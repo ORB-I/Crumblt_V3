@@ -1,0 +1,27 @@
+add_executable(crumblt-client
+    src/main.cpp
+)
+
+find_package(OpenGL REQUIRED)
+
+target_link_libraries(crumblt-client
+    PRIVATE
+        crumblt-core
+        enet
+        SDL3::SDL3
+        OpenGL::GL
+        glu32
+        ws2_32
+        winmm
+)
+
+target_compile_features(crumblt-client PRIVATE cxx_std_20)
+
+# Copy SDL3.dll next to crumblt-client if building shared
+if(TARGET SDL3-shared)
+    add_custom_command(TARGET crumblt-client POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:SDL3-shared>
+            $<TARGET_FILE_DIR:crumblt-client>
+    )
+endif()

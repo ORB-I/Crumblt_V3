@@ -1,0 +1,46 @@
+# CMake Build Directories
+build/
+out/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+.ninja_deps
+.ninja_log
+build.ninja
+
+# Compiled Binaries & Libraries
+*.exe
+*.dll
+*.lib
+*.a
+*.so
+*.dylib
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.md
+*.pdf
+*.ps1
+crumblt-server
+crumblt-client
+
+# IDE & Editor Directories
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & Test Outputs
+Logs/
+*.log
+soak_test.txt
+phase1_soak.txt
+room_state.json
+
+# OS Specific
+.DS_Store
+Thumbs.db
