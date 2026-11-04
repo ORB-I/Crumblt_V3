@@ -69,6 +69,16 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(SDL3)
 
+# 5. Dear ImGui (Docking Branch)
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG docking
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS TRUE
+)
+FetchContent_MakeAvailable(imgui)
+
 # Copy wasmtime.dll to binary output directory on build
 if(WIN32)
     add_custom_target(copy_wasmtime_dll ALL
@@ -78,6 +88,9 @@ if(WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${wasmtime_bin_SOURCE_DIR}/lib/wasmtime.dll
             ${CMAKE_BINARY_DIR}/src/client/wasmtime.dll
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${wasmtime_bin_SOURCE_DIR}/lib/wasmtime.dll
+            ${CMAKE_BINARY_DIR}/src/studio/wasmtime.dll
         COMMENT "Copying wasmtime.dll to output directories..."
     )
 endif()
@@ -90,3 +103,6 @@ add_subdirectory(src/server)
 
 # Client Target
 add_subdirectory(src/client)
+
+# Studio Target
+add_subdirectory(src/studio)
