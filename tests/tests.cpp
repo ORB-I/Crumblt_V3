@@ -284,6 +284,43 @@ int main() {
         CHECK(err.find("entities[0]") != std::string::npos);
     }
 
+    // --- Slice 4: Lighting/Atmosphere singleton on RoomSettings ---
+    {
+        // Defaults = locked renderer values; explicit values round-trip.
+        crumblt::ecs::WorldSnapshot s;
+        s.schema_version = 2;
+        s.room_name = "LightRoom";
+        s.room_settings.lighting_ambient = crumblt::math::Vec3{0.2f, 0.21f, 0.22f};
+        s.room_settings.lighting_key_ambient = crumblt::math::Vec3{0.3f, 0.31f, 0.32f};
+        s.room_settings.lighting_sky = crumblt::math::Vec3{0.01f, 0.02f, 0.03f};
+        const std::string j = s.to_json();
+        CHECK(j.find("\"lighting_ambient\"") != std::string::npos);
+        CHECK(j.find("\"lighting_key_ambient\"") != std::string::npos);
+        CHECK(j.find("\"lighting_sky\"") != std::string::npos);
+        crumblt::ecs::WorldSnapshot back;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json(j, back));
+        CHECK(std::abs(back.room_settings.lighting_ambient.x - 0.2f) < 1e-5f);
+        CHECK(std::abs(back.room_settings.lighting_key_ambient.y - 0.31f) < 1e-5f);
+        CHECK(std::abs(back.room_settings.lighting_sky.z - 0.03f) < 1e-5f);
+        // Delta carries lighting (whole room_settings copy).
+        crumblt::ecs::WorldSnapshot cur = back;
+        cur.room_settings.lighting_sky = crumblt::math::Vec3{0.5f, 0.5f, 0.5f};
+        cur.tick = 1;
+        auto delta = crumblt::ecs::WorldDelta::capture_delta(back, cur);
+        CHECK(std::abs(delta.room_settings.lighting_sky.x - 0.5f) < 1e-5f);
+        // Absent in old JSON = locked defaults (v1/v2 compat).
+        crumblt::ecs::WorldSnapshot old;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json("{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"Old\",\"entities\":[{\"id\":0}]}", old));
+        CHECK(std::abs(old.room_settings.lighting_ambient.x - 0.14f) < 1e-6f);
+        CHECK(std::abs(old.room_settings.lighting_key_ambient.x - 0.16f) < 1e-6f);
+        CHECK(std::abs(old.room_settings.lighting_sky.y - 0.15f) < 1e-6f);
+        // Upload validation: valid array passes, malformed rejected with path.
+        std::string err;
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"room_settings\":{\"lighting_sky\":[0.1,0.2,0.3]},\"entities\":[{\"id\":1}]}", err));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"room_settings\":{\"lighting_sky\":[0.1,0.2]},\"entities\":[{\"id\":1}]}", err));
+        CHECK(err.find("room_settings.lighting_sky") != std::string::npos);
+    }
+
     // --- Slice 3 acceptance: Workspace prop owned by a ServerScriptStorage script ---
     // Wire bytes must contain the prop (with NUMERIC owner_entity_id) but never
     // the script entity, its name, its service, or any ServerScriptStorage path.

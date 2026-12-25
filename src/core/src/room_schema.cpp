@@ -271,7 +271,10 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
             !expect_number_array(*rs, "gravity", 3, "room_settings", error) ||
             !expect_number_array(*rs, "bounds_min", 3, "room_settings", error) ||
             !expect_number_array(*rs, "bounds_max", 3, "room_settings", error) ||
-            !expect_number(*rs, "max_occupants", "room_settings", error, true, true, 100000.0)) return false;
+            !expect_number(*rs, "max_occupants", "room_settings", error, true, true, 100000.0) ||
+            !expect_number_array(*rs, "lighting_ambient", 3, "room_settings", error) ||
+            !expect_number_array(*rs, "lighting_key_ambient", 3, "room_settings", error) ||
+            !expect_number_array(*rs, "lighting_sky", 3, "room_settings", error)) return false;
     }
 
     const Value* entities = root.find("entities");

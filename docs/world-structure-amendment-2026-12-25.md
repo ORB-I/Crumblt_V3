@@ -129,3 +129,10 @@ Canonical wire names remain `Workspace`, `Lighting`, `ServerScriptStorage`, `Ser
 - Inspector: placement-aware (no Transform/Mesh/Avatar outside World; Atmosphere singleton note; server-only note).
 - Moves/adds validate via `validate_service_placement` (amendment §4/§5 placement rows; Script.context enum execution is slice 5) and reject with the offending path - no silent fallback.
 - Save/load round-trips `parent_id` + placement; `capture()` now includes non-Transform placed entities and emits topological (parents-first) order.
+
+
+## 15. Slice 4 Lighting (2026-12-25)
+- Storage: `RoomSettings.lighting_ambient/key_ambient/sky` with locked defaults (0.14,0.15,0.17) / (0.16,0.17,0.19) / (0.12,0.15,0.22); absent in JSON = defaults; deltas carry whole `room_settings`.
+- Registry ctx mirror: `apply_to` seeds ctx, `capture()` reads ctx back (single source of truth traversal), so Studio inspector edits persist without a parallel field drifting.
+- Renderers: Studio + Client parameterize ambient/key-ambient and use `lighting_sky` as clear color; pre-world login/menu clears unchanged.
+- Studio: Atmosphere service row offers "Edit Atmosphere"; Inspector edits the singleton via ColorEdit3 x3, writes ctx + `project.dirty`; Lighting takes no children/entities (structural, not serialized).

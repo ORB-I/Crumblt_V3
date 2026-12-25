@@ -277,6 +277,7 @@ bool save_project_to_file(ProjectState& project, const crumblt::Registry& regist
         std::filesystem::create_directories(fs_path.parent_path(), ec);
     }
     const std::string room_name = project.room_name.empty() ? "Room-Alpha" : project.room_name;
+    crumblt::ecs::set_room_settings(const_cast<crumblt::Registry&>(registry), project.room_settings);
     crumblt::WorldSnapshot snapshot = crumblt::WorldSnapshot::capture(registry, 0, room_name);
     if (!snapshot.save_to_file(path)) {
         error = "Failed to save project: " + path;
@@ -297,6 +298,8 @@ bool load_project_from_file(ProjectState& project, crumblt::Registry& registry,
         return false;
     }
     snapshot.apply_to(registry);
+    project.room_settings = snapshot.room_settings;
+    crumblt::ecs::set_room_settings(registry, project.room_settings);
     selected_entity = entt::null;
     project.current_path = path;
     project.project_name = std::filesystem::path(path).stem().string();
@@ -314,6 +317,8 @@ bool load_project_from_file(ProjectState& project, crumblt::Registry& registry,
 void create_new_project(ProjectState& project, crumblt::Registry& registry, entt::entity& selected_entity) {
     crumblt::WorldSnapshot starter = crumblt::WorldSnapshot::create_default();
     starter.apply_to(registry);
+    project.room_settings = starter.room_settings;
+    crumblt::ecs::set_room_settings(registry, project.room_settings);
     selected_entity = entt::null;
     project.current_path.clear();
     project.project_name = "Untitled Project";

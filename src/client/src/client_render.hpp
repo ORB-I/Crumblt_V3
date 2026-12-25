@@ -8,7 +8,7 @@
 namespace crumblt::client_render {
 struct ClientModelAsset { bool loaded{false}; crumblt::assets::ModelData data; std::vector<unsigned int> gl_textures; std::string error; };
 void setup_perspective(float fov_deg, float aspect, float near_z, float far_z);
-void setup_client_lighting();
+void setup_client_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{});
 ClientModelAsset* get_client_model(const std::string& path);
 void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh& mesh);
 void draw_grid(float size = 15.0f, float step = 1.0f);

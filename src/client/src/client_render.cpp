@@ -37,13 +37,13 @@ unsigned int client_upload_texture(const crumblt::assets::TextureData& texture) 
 
 // Fixed-function lights for imported glTF/GLB meshes, defined in eye space so
 // the shading rig follows the camera. Call while modelview is identity.
-void setup_client_lighting() {
-    const GLfloat model_ambient[4] = {0.14f, 0.15f, 0.17f, 1.0f};
+void setup_client_lighting(const crumblt::ecs::RoomSettings& rs) {
+    const GLfloat model_ambient[4] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z, 1.0f};
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, model_ambient);
 
     const GLfloat zero[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     const GLfloat key_pos[4] = {-0.45f, 0.65f, 1.0f, 0.0f};
-    const GLfloat key_ambient[4] = {0.16f, 0.17f, 0.19f, 1.0f};
+    const GLfloat key_ambient[4] = {rs.lighting_key_ambient.x, rs.lighting_key_ambient.y, rs.lighting_key_ambient.z, 1.0f};
     const GLfloat key_diffuse[4] = {0.82f, 0.82f, 0.80f, 1.0f};
     glLightfv(GL_LIGHT0, GL_POSITION, key_pos);
     glLightfv(GL_LIGHT0, GL_AMBIENT, key_ambient);

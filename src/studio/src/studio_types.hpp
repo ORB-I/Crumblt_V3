@@ -119,6 +119,11 @@ struct ProjectState {
 
 
     std::string room_name{"Room-Alpha"};
+    // Atmosphere/Lighting singleton (slice 4): mirrored into the registry
+    // ctx on load/edit and read back on save, so the editor viewport is
+    // lit by exactly what the room will ship with.
+    crumblt::ecs::RoomSettings room_settings{};
+    bool atmosphere_selected{false}; // Inspector shows Atmosphere singleton editor
     std::string status_message;
     bool dirty{false};
 

@@ -1339,6 +1339,29 @@ drop
                   << (tree_error.empty() ? "" : (" (" + tree_error + ")")) << ".\n";
     }
 
+    // Verify slice 4 Lighting round-trip: defaults on absent, explicit on save,
+    // ctx mirror apply->capture (inspector edits survive save/load).
+    {
+        bool light_ok = true;
+        {
+            crumblt::ecs::WorldSnapshot s;
+            s.room_settings.lighting_ambient = crumblt::math::Vec3{0.2f, 0.2f, 0.2f};
+            s.room_settings.lighting_sky = crumblt::math::Vec3{0.01f, 0.02f, 0.03f};
+            crumblt::Registry lr;
+            s.apply_to(lr);
+            auto cap = crumblt::WorldSnapshot::capture(lr, 0, "LightHeadless");
+            light_ok = std::abs(cap.room_settings.lighting_ambient.x - 0.2f) < 1e-5f &&
+                       std::abs(cap.room_settings.lighting_sky.z - 0.03f) < 1e-5f;
+            // Inspector-style edit: mutate ctx, then capture must see it.
+            crumblt::ecs::RoomSettings rs = crumblt::ecs::room_settings_or_default(lr);
+            rs.lighting_key_ambient = crumblt::math::Vec3{0.9f, 0.9f, 0.9f};
+            crumblt::ecs::set_room_settings(lr, rs);
+            auto cap2 = crumblt::WorldSnapshot::capture(lr, 0, "LightHeadless");
+            light_ok = light_ok && std::abs(cap2.room_settings.lighting_key_ambient.x - 0.9f) < 1e-5f;
+        }
+        std::cout << "[Studio] Lighting round-trip: " << (light_ok ? "ok" : "FAIL") << ".\n";
+    }
+
     // Verify developer console commands, safety confirmation, JSON output, and WASM script workflow.
     {
         namespace fs = std::filesystem;

@@ -67,7 +67,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
     ss << "  \"schema_version\": " << schema_version << ",\n";
-    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << " },\n";
+    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "] },\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
     ss << "  \"entities\": [\n";
@@ -92,10 +92,26 @@ bool WorldSnapshot::from_json(const std::string& json_str, WorldSnapshot& out_sn
     out_snapshot = std::move(result);
     return true;
 }
+RoomSettings& room_settings_ctx(entt::registry& registry) {
+    if (!registry.ctx().contains<RoomSettings>()) registry.ctx().emplace<RoomSettings>();
+    return registry.ctx().get<RoomSettings>();
+}
+const RoomSettings* room_settings_ctx_or_null(const entt::registry& registry) {
+    return registry.ctx().contains<RoomSettings>() ? &registry.ctx().get<RoomSettings>() : nullptr;
+}
+RoomSettings room_settings_or_default(const entt::registry& registry) {
+    if (const RoomSettings* p = room_settings_ctx_or_null(registry)) return *p;
+    return RoomSettings{};
+}
+void set_room_settings(entt::registry& registry, const RoomSettings& rs) {
+    room_settings_ctx(registry) = rs;
+}
+
 WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t tick, const std::string& room_name) {
     WorldSnapshot snap;
     snap.tick = tick;
     snap.room_name = room_name;
+    snap.room_settings = room_settings_or_default(registry);
 
     // Placement is captured from Placement components; entities without one
     // default to Workspace root children (v1 compat).
@@ -205,6 +221,7 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
 }
 
 void WorldSnapshot::apply_to(entt::registry& registry) const {
+    set_room_settings(registry, room_settings);
     using entity_traits = entt::entt_traits<entt::entity>;
     std::unordered_set<uint32_t> present_ids;
     present_ids.reserve(entities.size());

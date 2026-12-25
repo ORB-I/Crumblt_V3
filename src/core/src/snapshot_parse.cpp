@@ -132,6 +132,9 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         uint64_t occ = result.room_settings.max_occupants;
         if (!read_uint(*rs, "max_occupants", 100000.0, occ, false)) return false;
         result.room_settings.max_occupants = static_cast<uint32_t>(occ);
+        if (!read_float_array(*rs, "lighting_ambient", 3, &result.room_settings.lighting_ambient.x)) return false;
+        if (!read_float_array(*rs, "lighting_key_ambient", 3, &result.room_settings.lighting_key_ambient.x)) return false;
+        if (!read_float_array(*rs, "lighting_sky", 3, &result.room_settings.lighting_sky.x)) return false;
     }
     if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
 

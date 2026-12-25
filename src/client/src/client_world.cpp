@@ -769,7 +769,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 camera_follow_anchor = player_pos;
             }
             glViewport(0, 0, params.win_width, params.win_height);
-            glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+            { const auto& rs = current_snapshot.room_settings; glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
             float aspect = static_cast<float>(params.win_width) /
@@ -778,7 +778,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
             glMatrixMode(GL_MODELVIEW);
             glLoadIdentity();
-            crumblt::client_render::setup_client_lighting();
+            crumblt::client_render::setup_client_lighting(current_snapshot.room_settings);
             gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
                       camera.target.x, camera.target.y, camera.target.z,
                       0.0, 1.0, 0.0);

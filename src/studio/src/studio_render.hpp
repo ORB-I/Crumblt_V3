@@ -17,6 +17,6 @@ void draw_textured_cube(float s = 1.0f, float r = 1.0f, float g = 1.0f, float b 
 void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f);
 void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
 void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
-void setup_model_lighting();
+void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{});
 void apply_rotation(const crumblt::math::Quat& q);
 } // namespace crumblt::studio_render

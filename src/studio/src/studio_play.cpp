@@ -60,7 +60,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     glEnable(GL_SCISSOR_TEST);
     glScissor(viewport_x, viewport_y, viewport_width, viewport_height);
     glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
-    glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+    { const crumblt::ecs::RoomSettings rs = crumblt::ecs::room_settings_or_default(registry); glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -70,7 +70,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    setup_model_lighting();
+    setup_model_lighting(crumblt::ecs::room_settings_or_default(registry));
     gluLookAt(
         camera.pos.x, camera.pos.y, camera.pos.z,
         camera.target.x, camera.target.y, camera.target.z,

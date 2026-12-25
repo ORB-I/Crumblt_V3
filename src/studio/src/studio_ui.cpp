@@ -755,6 +755,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             const bool is_selected = (selected_entity == entity);
             if (ImGui::Selectable(label.c_str(), is_selected, ImGuiSelectableFlags_AllowDoubleClick)) {
                 selected_entity = entity;
+                project.atmosphere_selected = false;
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     begin_rename(entity);
                 }
@@ -794,6 +795,19 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         const auto roots = child_list(0, true, svc);
         const std::string label = display + " (" + std::string(svc) + ") [n=" + std::to_string(roots.size()) + "]";
         const bool svc_open = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow);
+        if (std::string(svc) == "Lighting" && !session.is_playing) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Edit Atmosphere")) {
+                // No entity selected: the inspector shows the Atmosphere
+                // editor when the Lighting service is chosen. We signal it
+                // by selecting the first Workspace entity if any, else by
+                // storing the choice in project state via status message.
+                project.status_message = "Atmosphere: edit lighting in the Inspector (room singleton).";
+                // Trigger the editor by faking a Lighting selection: use the
+                // dedicated flag on ProjectState.
+                project.atmosphere_selected = true;
+            }
+        }
         // Services are containers to drop INTO, never sources to drag out.
         if (ImGui::BeginDragDropTarget()) {
             if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CRUMBLT_ENTITY")) {
@@ -901,6 +915,21 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
 
     // 4. Inspector Window
     ImGui::Begin("Inspector");
+    if (project.atmosphere_selected) {
+        ImGui::Text("Atmosphere (Lighting singleton)");
+        ImGui::TextDisabled("Room settings singleton - no children, no entity.");
+        auto& rs_atm = project.room_settings;
+        float amb[3] = {rs_atm.lighting_ambient.x, rs_atm.lighting_ambient.y, rs_atm.lighting_ambient.z};
+        float key[3] = {rs_atm.lighting_key_ambient.x, rs_atm.lighting_key_ambient.y, rs_atm.lighting_key_ambient.z};
+        float sky[3] = {rs_atm.lighting_sky.x, rs_atm.lighting_sky.y, rs_atm.lighting_sky.z};
+        ImGui::BeginDisabled(session.is_playing);
+        if (ImGui::ColorEdit3("Ambient", amb)) { rs_atm.lighting_ambient = crumblt::math::Vec3(amb[0], amb[1], amb[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+        if (ImGui::ColorEdit3("Key Ambient", key)) { rs_atm.lighting_key_ambient = crumblt::math::Vec3(key[0], key[1], key[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+        if (ImGui::ColorEdit3("Sky / Clear", sky)) { rs_atm.lighting_sky = crumblt::math::Vec3(sky[0], sky[1], sky[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+        ImGui::EndDisabled();
+        if (ImGui::SmallButton("Done")) { project.atmosphere_selected = false; }
+        ImGui::Separator();
+    }
     if (selected_entity != entt::null && registry.valid(selected_entity)) {
         uint32_t entity_id = static_cast<uint32_t>(selected_entity);
         const std::string selected_name = entity_display_name(registry, selected_entity);
@@ -915,7 +944,19 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 }
             }
             if (svc_canon == "Lighting") {
-                ImGui::TextWrapped("Atmosphere is a settings singleton (slice 4); it takes no children and no components here.");
+                ImGui::TextWrapped("Atmosphere is a settings singleton: no children, no components. Edit the room lighting below.");
+                {
+                    auto& rs = project.room_settings;
+                    float amb[3] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z};
+                    float key[3] = {rs.lighting_key_ambient.x, rs.lighting_key_ambient.y, rs.lighting_key_ambient.z};
+                    float sky[3] = {rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z};
+                    ImGui::BeginDisabled(session.is_playing);
+                    if (ImGui::ColorEdit3("Ambient", amb)) { rs.lighting_ambient = crumblt::math::Vec3(amb[0], amb[1], amb[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
+                    if (ImGui::ColorEdit3("Key Ambient", key)) { rs.lighting_key_ambient = crumblt::math::Vec3(key[0], key[1], key[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
+                    if (ImGui::ColorEdit3("Sky / Clear", sky)) { rs.lighting_sky = crumblt::math::Vec3(sky[0], sky[1], sky[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
+                    ImGui::EndDisabled();
+                    ImGui::TextDisabled("Lighting is a room singleton stored in room_settings (not an entity).");
+                }
             } else if (svc_canon == "ServerScriptStorage" || svc_canon == "ServerStorage") {
                 ImGui::TextWrapped("Server-only service: not replicated to clients (ServerModules/ServerVault).");
             }

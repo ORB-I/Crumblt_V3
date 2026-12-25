@@ -18,6 +18,11 @@ struct RoomSettings {
     math::Vec3 bounds_min{-100.0f, -10.0f, -100.0f};
     math::Vec3 bounds_max{100.0f, 100.0f, 100.0f};
     uint32_t max_occupants{64};
+    // Atmosphere/Lighting singleton (amendment §10, slice 4). Defaults are
+    // the locked renderer values; absent in JSON = defaults (v1/v2 compat).
+    math::Vec3 lighting_ambient{0.14f, 0.15f, 0.17f};
+    math::Vec3 lighting_key_ambient{0.16f, 0.17f, 0.19f};
+    math::Vec3 lighting_sky{0.12f, 0.15f, 0.22f};
 };
 
 // Service placement + replication predicate (amendment §1-2). Unknown/future
@@ -75,6 +80,15 @@ struct EntitySnapshot {
     bool has_parent{false};
     std::string service{"Workspace"};
 };
+
+// Atmosphere/Lighting (amendment A1/A10, slice 4): RoomSettings is the
+// source of truth. Registry ctx mirrors it so renderers that only have a
+// registry can read it; capture() reads ctx back when present, so
+// apply_to -> capture round-trips through one place. Absent = defaults.
+RoomSettings& room_settings_ctx(entt::registry& registry);
+const RoomSettings* room_settings_ctx_or_null(const entt::registry& registry);
+RoomSettings room_settings_or_default(const entt::registry& registry);
+void set_room_settings(entt::registry& registry, const RoomSettings& rs);
 
 struct WorldSnapshot {
     uint32_t schema_version{kSupportedSchemaVersion};
