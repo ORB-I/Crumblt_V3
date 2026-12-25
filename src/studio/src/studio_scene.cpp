@@ -265,6 +265,7 @@ entt::entity create_named_entity(crumblt::Registry& registry, const std::string&
     entt::entity entity = registry.create();
     registry.emplace<crumblt::ecs::Name>(entity, name);
     registry.emplace<crumblt::ecs::Transform>(entity, position);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
     return entity;
 }
 
@@ -304,6 +305,12 @@ entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source) 
         registry.emplace<crumblt::ecs::Script>(copy, *script);
     }
 
+    if (const auto* pl = registry.try_get<crumblt::ecs::Placement>(source)) {
+        registry.emplace<crumblt::ecs::Placement>(copy, *pl);
+    } else {
+        registry.emplace<crumblt::ecs::Placement>(copy, crumblt::ecs::Placement{0, false, entity_service(registry, source)});
+    }
+
     std::string base_name = entity_display_name(registry, source);
     if (base_name.empty()) base_name = "Entity";
     registry.emplace<crumblt::ecs::Name>(copy, base_name + " Copy");
@@ -315,6 +322,80 @@ void delete_entity(crumblt::Registry& registry, entt::entity entity) {
     registry.destroy(entity);
 }
 
+
+
+// --- Service placement (slice 3.5): canonical service of an entity --------
+// Entities without a Placement component default to Workspace root children
+// (v1/flat compat). Display names are Crumblt-native; wire names canonical.
+std::string entity_service(const crumblt::Registry& registry, entt::entity entity) {
+    if (auto* pl = registry.try_get<crumblt::ecs::Placement>(entity)) {
+        return crumblt::ecs::canonical_service_name(pl->service);
+    }
+    return "Workspace";
+}
+
+bool set_entity_service(crumblt::Registry& registry, entt::entity entity,
+                        const std::string& canonical_service, std::string& error) {
+    if (entity == entt::null || !registry.valid(entity)) { error = "entity is no longer valid"; return false; }
+    const std::string canon = crumblt::ecs::canonical_service_name(canonical_service);
+    const bool has_transform = registry.try_get<crumblt::ecs::Transform>(entity) != nullptr;
+    const bool has_mesh = registry.try_get<crumblt::ecs::Mesh>(entity) != nullptr;
+    const bool has_avatar = registry.try_get<crumblt::ecs::Avatar>(entity) != nullptr;
+    const bool has_script = registry.try_get<crumblt::ecs::Script>(entity) != nullptr;
+    const std::string name = entity_display_name(registry, entity);
+    const std::string path = "entities/" + name + ".service";
+    const std::string err = crumblt::ecs::validate_service_placement(
+        canon, has_transform, has_mesh, has_avatar, has_script, path);
+    if (!err.empty()) { error = err + " (rejected; no fallback applied)"; return false; }
+    crumblt::ecs::Placement pl;
+    if (auto* old = registry.try_get<crumblt::ecs::Placement>(entity)) pl = *old;
+    pl.service = canon;
+    pl.has_parent = false;
+    pl.parent_id = 0;
+    registry.emplace_or_replace<crumblt::ecs::Placement>(entity, pl);
+    return true;
+}
+
+bool set_entity_parent(crumblt::Registry& registry, entt::entity entity, uint32_t parent_id, std::string& error) {
+    if (entity == entt::null || !registry.valid(entity)) { error = "entity is no longer valid"; return false; }
+    const uint32_t self_id = static_cast<uint32_t>(entity);
+    const std::string name = entity_display_name(registry, entity);
+    const std::string path = "entities/" + name;
+    if (parent_id == self_id) { error = path + ".parent_id: entity cannot parent itself"; return false; }
+    entt::entity parent = registry.valid(static_cast<entt::entity>(parent_id))
+        ? static_cast<entt::entity>(parent_id) : entt::null;
+    if (parent_id != 0 && parent == entt::null) { error = path + ".parent_id: parent " + std::to_string(parent_id) + " not found"; return false; }
+    // Cycle check: walk up from parent.
+    {
+        entt::entity cur = parent;
+        std::unordered_set<uint32_t> guard;
+        while (cur != entt::null && registry.valid(cur)) {
+            const uint32_t cid = static_cast<uint32_t>(cur);
+            if (cid == self_id) { error = path + ".parent_id: move would create a cycle"; return false; }
+            if (!guard.insert(cid).second) break;
+            const auto* pl = registry.try_get<crumblt::ecs::Placement>(cur);
+            cur = (pl && pl->has_parent && registry.valid(static_cast<entt::entity>(pl->parent_id)))
+                ? static_cast<entt::entity>(pl->parent_id) : entt::null;
+        }
+    }
+    const std::string svc = entity_service(registry, entity);
+    const std::string psvc = parent == entt::null ? std::string{} : entity_service(registry, parent);
+    if (parent != entt::null && !psvc.empty() && psvc != svc && svc != "Workspace") {
+        error = path + ".parent_id: cross-service parenting (" + svc + " -> " + psvc + ") is not allowed in the editor";
+        return false;
+    }
+    if (parent != entt::null && !crumblt::ecs::service_allows_children(psvc)) {
+        error = path + ".parent_id: " + psvc + " (Atmosphere) is a settings singleton and takes no children";
+        return false;
+    }
+    crumblt::ecs::Placement pl;
+    if (auto* old = registry.try_get<crumblt::ecs::Placement>(entity)) pl = *old;
+    pl.service = svc;
+    pl.has_parent = parent != entt::null;
+    pl.parent_id = parent_id;
+    registry.emplace_or_replace<crumblt::ecs::Placement>(entity, pl);
+    return true;
+}
 
 } // namespace crumblt::studio_scene
 

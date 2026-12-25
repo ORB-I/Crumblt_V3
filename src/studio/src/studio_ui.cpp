@@ -645,7 +645,14 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
 
     const bool has_selection = selected_entity != entt::null && registry.valid(selected_entity);
 
-    ImGui::Text("Entities (%zu total)", registry.storage<crumblt::ecs::Transform>().size());
+    {
+        size_t placed_count = 0;
+        for (auto e : registry.view<crumblt::ecs::Transform>()) { (void)e; ++placed_count; }
+        for (auto e : registry.view<crumblt::ecs::Name>()) {
+            if (!registry.try_get<crumblt::ecs::Transform>(e) && registry.try_get<crumblt::ecs::Placement>(e)) ++placed_count;
+        }
+        ImGui::Text("Entities (%zu total)", placed_count);
+    }
     ImGui::BeginDisabled(session.is_playing);
     if (ImGui::SmallButton("+ Add")) {
         const float spawn_x = std::round(camera.target.x);
@@ -684,18 +691,47 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
 
     // Amendment §1/§3: service spine. Visible, non-deletable, non-reparentable.
     // Structural only -- not serialized as entities (services are fixed).
-    ImGui::TextDisabled("Services");
-    for (const char* svc : {"Workspace", "Lighting", "ServerScriptStorage", "ServerStorage", "ReplicatedStorage"}) {
-        ImGui::PushID(svc);
-        ImGui::TextDisabled("  %s", svc);
-        ImGui::PopID();
+    // Slice 3.5: service-grouped tree. Canonical wire names stay
+    // (Workspace/Lighting/ServerScriptStorage/ServerStorage/
+    // ReplicatedStorage); labels show Crumblt-native display names
+    // (World/Atmosphere/ServerModules/ServerVault/Shared). Services are
+    // non-deletable, non-reparentable, drag targets only -- never sources.
+    // Flat/v1 entities (no Placement) default to World root children.
+    std::vector<entt::entity> all_entities;
+    for (auto entity : registry.view<crumblt::ecs::Transform>()) all_entities.push_back(entity);
+    // Play Mode script materializations have no Transform: include placed
+    // Name entities too (edit mode shows only room-JSON scripts).
+    for (auto entity : registry.view<crumblt::ecs::Name>()) {
+        bool seen = false;
+        for (auto e : all_entities) if (e == entity) { seen = true; break; }
+        if (seen) continue;
+        if (registry.try_get<crumblt::ecs::Transform>(entity) == nullptr &&
+            !registry.try_get<crumblt::ecs::Placement>(entity)) continue;
+        all_entities.push_back(entity);
     }
-    ImGui::Separator();
-
-    auto view = registry.view<crumblt::ecs::Transform>();
-    for (auto entity : view) {
+    auto child_list = [&](uint32_t parent_id, bool root_only, const std::string& svc) {
+        std::vector<entt::entity> out;
+        for (auto entity : all_entities) {
+            if (entity_service(registry, entity) != svc) continue;
+            const auto* pl = registry.try_get<crumblt::ecs::Placement>(entity);
+            const bool has_parent = pl && pl->has_parent;
+            if (root_only) { if (!has_parent) out.push_back(entity); }
+            else if (has_parent && pl->parent_id == parent_id) out.push_back(entity);
+        }
+        std::sort(out.begin(), out.end(), [](entt::entity a, entt::entity b) {
+            return static_cast<uint32_t>(a) < static_cast<uint32_t>(b); });
+        return out;
+    };
+    std::function<void(entt::entity, int)> draw_entity_row = [&](entt::entity entity, int depth) {
         ImGui::PushID(static_cast<int>(static_cast<uint32_t>(entity)));
-
+        ImGui::Indent(8.0f * static_cast<float>(depth));
+        const uint32_t eid = static_cast<uint32_t>(entity);
+        const auto kids = child_list(eid, false, entity_service(registry, entity));
+        const bool has_kids = !kids.empty();
+        bool open = true;
+        if (has_kids) {
+            open = ImGui::TreeNodeEx("##node", ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_DefaultOpen);
+        }
         if (renaming_entity == entity) {
             if (rename_focus_requested) {
                 ImGui::SetKeyboardFocusHere();
@@ -723,10 +759,70 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     begin_rename(entity);
                 }
             }
+            if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
+                ImGui::SetDragDropPayload("CRUMBLT_ENTITY", &eid, sizeof(eid));
+                ImGui::Text("Move %s", label.c_str());
+                ImGui::EndDragDropSource();
+            }
+            if (ImGui::BeginDragDropTarget()) {
+                if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CRUMBLT_ENTITY")) {
+                    const uint32_t dragged = *static_cast<const uint32_t*>(payload->Data);
+                    std::string err;
+                    if (dragged != eid && !session.is_playing &&
+                        set_entity_parent(registry, static_cast<entt::entity>(dragged), eid, err)) {
+                        project.dirty = true;
+                        project.status_message = "Parented entity " + std::to_string(dragged) + " under " + label;
+                    } else if (!err.empty()) {
+                        project.status_message = "Move rejected: " + err;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
         }
+        ImGui::Unindent(8.0f * static_cast<float>(depth));
+        if (has_kids && open) {
+            for (auto kid : kids) draw_entity_row(kid, depth + 1);
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    };
 
+    ImGui::TextDisabled("Room");
+    for (const char* svc : {"Workspace", "Lighting", "ServerScriptStorage", "ServerStorage", "ReplicatedStorage"}) {
+        ImGui::PushID(svc);
+        const std::string display = crumblt::ecs::service_display_name(svc);
+        const auto roots = child_list(0, true, svc);
+        const std::string label = display + " (" + std::string(svc) + ") [n=" + std::to_string(roots.size()) + "]";
+        const bool svc_open = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow);
+        // Services are containers to drop INTO, never sources to drag out.
+        if (ImGui::BeginDragDropTarget()) {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("CRUMBLT_ENTITY")) {
+                const uint32_t dragged = *static_cast<const uint32_t*>(payload->Data);
+                const entt::entity de = static_cast<entt::entity>(dragged);
+                std::string err;
+                if (registry.valid(de) && !session.is_playing &&
+                    set_entity_service(registry, de, svc, err)) {
+                    project.dirty = true;
+                    project.status_message = "Moved " + entity_display_name(registry, de) + " to " + display + " (" + std::string(svc) + ")";
+                } else if (!err.empty()) {
+                    project.status_message = "Move rejected: " + err;
+                } else {
+                    project.status_message = "Move rejected: entities/" + std::to_string(dragged) + ".service: entity is no longer valid";
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
+        if (svc_open) {
+            if (roots.empty()) ImGui::TextDisabled("    (empty)");
+            for (auto entity : roots) draw_entity_row(entity, 1);
+            ImGui::TreePop();
+        }
         ImGui::PopID();
     }
+    if (!session.is_playing) {
+        ImGui::TextDisabled("Scripts defined in room JSON run in Play Mode under ServerModules.");
+    }
+
     ImGui::End();
 
     // 3b. Assets Window (import + placement)
@@ -809,6 +905,21 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         uint32_t entity_id = static_cast<uint32_t>(selected_entity);
         const std::string selected_name = entity_display_name(registry, selected_entity);
         ImGui::Text("Selected: %s", selected_name.c_str());
+        {
+            const std::string svc_canon = entity_service(registry, selected_entity);
+            const std::string svc_disp = crumblt::ecs::service_display_name(svc_canon);
+            ImGui::TextDisabled("%s (%s)", svc_disp.c_str(), svc_canon.c_str());
+            if (const auto* pl = registry.try_get<crumblt::ecs::Placement>(selected_entity)) {
+                if (pl->has_parent) {
+                    ImGui::TextDisabled("Parent: %s", entity_display_name(registry, static_cast<entt::entity>(pl->parent_id)).c_str());
+                }
+            }
+            if (svc_canon == "Lighting") {
+                ImGui::TextWrapped("Atmosphere is a settings singleton (slice 4); it takes no children and no components here.");
+            } else if (svc_canon == "ServerScriptStorage" || svc_canon == "ServerStorage") {
+                ImGui::TextWrapped("Server-only service: not replicated to clients (ServerModules/ServerVault).");
+            }
+        }
         ImGui::BeginDisabled(session.is_playing);
         if (ImGui::SmallButton("Rename")) {
             begin_rename(selected_entity);
@@ -820,6 +931,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::BeginDisabled(session.is_playing);
         ImGui::PushItemWidth(-104.0f);
 
+        if (entity_service(registry, selected_entity) == "Workspace") {
         if (auto* transform = registry.try_get<crumblt::ecs::Transform>(selected_entity)) {
             if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
                 float pos[3] = { transform->position.x, transform->position.y, transform->position.z };
@@ -859,6 +971,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
         }
 
+        }
+        if (entity_service(registry, selected_entity) == "Workspace") {
         if (auto* mesh = registry.try_get<crumblt::ecs::Mesh>(selected_entity)) {
             if (ImGui::CollapsingHeader("Mesh", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ImGui::InputText("Asset", &mesh->mesh_asset)) project.dirty = true;
@@ -875,6 +989,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
         }
 
+        }
+        if (entity_service(registry, selected_entity) == "Workspace") {
         if (auto* avatar = registry.try_get<crumblt::ecs::Avatar>(selected_entity)) {
             if (ImGui::CollapsingHeader("Avatar", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ImGui::InputText("User ID", &avatar->user_id)) project.dirty = true;
@@ -889,6 +1005,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
         }
 
+        }
         if (auto* script = registry.try_get<crumblt::ecs::Script>(selected_entity)) {
             if (ImGui::CollapsingHeader("Script", ImGuiTreeNodeFlags_DefaultOpen)) {
                 static std::string script_feedback;

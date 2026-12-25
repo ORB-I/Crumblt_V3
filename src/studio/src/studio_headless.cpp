@@ -1258,6 +1258,87 @@ drop
                   << (error.empty() ? "" : (" (" + error + ")")) << ".\n";
     }
 
+    // Verify slice 3.5 placement round-trip: parent_id + service survive
+    // save/load; flat v1 JSON loads into World; invalid service move rejected.
+    {
+        crumblt::Registry tree_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(tree_reg);
+        entt::entity root_ent = entt::null;
+        for (auto [entity, name] : tree_reg.view<const crumblt::ecs::Name>().each()) {
+            if (name.value == "Baseplate") { root_ent = entity; break; }
+        }
+        bool tree_ok = root_ent != entt::null;
+        entt::entity child_ent = entt::null;
+        entt::entity script_ent = entt::null;
+        std::string placement_err;
+        if (tree_ok) {
+            child_ent = crumblt::studio_scene::create_named_entity(tree_reg, "ChildProp", crumblt::math::Vec3{1.0f, 0.5f, 1.0f});
+            tree_ok = crumblt::studio_scene::set_entity_parent(tree_reg, child_ent,
+                static_cast<uint32_t>(root_ent), placement_err);
+            script_ent = tree_reg.create();
+            tree_reg.emplace<crumblt::ecs::Name>(script_ent, std::string("ServerScript_0"));
+            crumblt::ecs::Script sc;
+            sc.module_path = "scripts/demo_ugc.wat";
+            sc.is_active = true;
+            tree_reg.emplace<crumblt::ecs::Script>(script_ent, sc);
+            crumblt::ecs::Placement spl;
+            spl.service = "ServerScriptStorage";
+            tree_reg.emplace<crumblt::ecs::Placement>(script_ent, spl);
+        }
+        // Invalid: Workspace leaf (has Transform+Mesh intent) cannot move to ServerVault.
+        if (tree_ok) {
+            std::string err;
+            const bool rejected = !crumblt::studio_scene::set_entity_service(tree_reg, child_ent, "ServerStorage", err);
+            tree_ok = rejected && err.find(".service") != std::string::npos;
+            placement_err = err;
+        }
+        // Save/load round-trip through JSON file.
+        ProjectState tree_project;
+        const std::filesystem::path tree_tmp =
+            std::filesystem::temp_directory_path() / "crumblt_studio_tree_smoke.json";
+        std::string tree_error;
+        const bool tree_saved = tree_ok &&
+            crumblt::studio_project::save_project_to_file(tree_project, tree_reg, tree_tmp.string(), tree_error);
+        crumblt::Registry tree_loaded;
+        entt::entity tree_selected = entt::null;
+        const bool tree_loaded_ok = tree_saved &&
+            crumblt::studio_project::load_project_from_file(tree_project, tree_loaded, tree_selected, tree_tmp.string(), tree_error);
+        bool roundtrip_ok = false;
+        if (tree_loaded_ok) {
+            bool saw_child = false, saw_script = false;
+            for (auto [entity, pl] : tree_loaded.view<const crumblt::ecs::Placement>().each()) {
+                const auto* nm = tree_loaded.try_get<crumblt::ecs::Name>(entity);
+                const std::string enm = nm ? nm->value : std::string{};
+                if (enm == "ChildProp") {
+                    saw_child = pl.has_parent && pl.parent_id == static_cast<uint32_t>(root_ent) &&
+                        crumblt::ecs::canonical_service_name(pl.service) == "Workspace";
+                }
+                if (enm == "ServerScript_0") {
+                    saw_script = crumblt::ecs::canonical_service_name(pl.service) == "ServerScriptStorage" &&
+                        tree_loaded.try_get<crumblt::ecs::Script>(entity) != nullptr &&
+                        tree_loaded.try_get<crumblt::ecs::Transform>(entity) == nullptr;
+                }
+            }
+            roundtrip_ok = saw_child && saw_script;
+        }
+        // Flat v1 JSON -> World default.
+        bool flat_ok = false;
+        {
+            const std::string flat = "{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"Flat\",\"entities\":[{\"id\":0,\"entity_name\":\"Only\",\"transform\":{\"position\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}]}";
+            crumblt::WorldSnapshot flat_snap;
+            if (crumblt::WorldSnapshot::from_json(flat, flat_snap) && flat_snap.entities.size() == 1) {
+                flat_ok = flat_snap.schema_version == 1 &&
+                    flat_snap.entities[0].service == "Workspace" && !flat_snap.entities[0].has_parent;
+            }
+        }
+        std::error_code tec;
+        std::filesystem::remove(tree_tmp, tec);
+        std::cout << "[Studio] Service tree round-trip: parent=" << (tree_loaded_ok && roundtrip_ok ? "ok" : "FAIL")
+                  << ", flat_to_world=" << (flat_ok ? "ok" : "FAIL")
+                  << ", invalid_move_rejected=" << (tree_ok ? "ok" : "FAIL")
+                  << (tree_error.empty() ? "" : (" (" + tree_error + ")")) << ".\n";
+    }
+
     // Verify developer console commands, safety confirmation, JSON output, and WASM script workflow.
     {
         namespace fs = std::filesystem;

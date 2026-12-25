@@ -324,6 +324,44 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
         scripts.push_back(std::move(rt));
     }
+    // Slice 3.5 mirror of server slice 3: every Play Mode runtime is
+    // materialized as a ServerScriptStorage entity in the embedded server
+    // registry (Script + Name ServerScript_N + Placement, 900000+ for
+    // autoloaded, existing entity reused for room-loaded). No Transform,
+    // so capture() places it structurally and the per-recipient filter
+    // below keeps it off the wire exactly like the real server.
+    {
+        uint32_t next_sss_id = 900000;
+        for (size_t si = 0; si < scripts.size(); ++si) {
+            auto& rt = scripts[si];
+            uint32_t sid = rt.entity_id != 0 ? rt.entity_id : next_sss_id++;
+            if (rt.entity_id == 0) rt.entity_id = sid;
+            const std::string sname = "ServerScript_" + std::to_string(si);
+            entt::entity se = entt::null;
+            auto existing = id_to_entity.find(sid);
+            if (existing != id_to_entity.end() && srv_reg.valid(existing->second)) {
+                se = existing->second;
+            } else {
+                while (id_to_entity.count(sid) != 0) { sid = next_sss_id++; rt.entity_id = sid; }
+                se = srv_reg.create(static_cast<entt::entity>(sid));
+                id_to_entity[sid] = se;
+            }
+            crumblt::ecs::Script sc;
+            sc.module_path = rt.inline_script ? std::string{} : rt.resolved_path;
+            sc.is_active = true;
+            srv_reg.emplace_or_replace<crumblt::ecs::Script>(se, sc);
+            srv_reg.emplace_or_replace<crumblt::ecs::Name>(se, sname);
+            crumblt::ecs::Placement pl;
+            pl.service = "ServerScriptStorage";
+            pl.has_parent = false;
+            srv_reg.emplace_or_replace<crumblt::ecs::Placement>(se, pl);
+        }
+        if (!scripts.empty()) {
+            std::cout << "[Studio] Play Mode: materialized " << scripts.size()
+                      << " script entit(y/ies) under ServerModules (ServerScriptStorage, amendment slice 3 mirror)\n";
+        }
+    }
+
     session.script_loaded_count = 0;
     const std::string play_manifest_path = resolve_relative_file("scripts/script_manifest.json");
 
@@ -434,7 +472,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                     enet_peer_disconnect_now(ev.peer, 0);
                     continue;
                 }
-                auto snap = crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation");
+                auto snap = crumblt::ecs::filter_snapshot_for_recipient(
+                    crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation"), "");
                 std::string j = snap.to_json();
                 ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                 enet_peer_send(ev.peer, 0, p);
@@ -613,7 +652,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         }
 
         if (srv->connectedPeers > 0) {
-            auto snap = crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation");
+            auto snap = crumblt::ecs::filter_snapshot_for_recipient(
+                crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation"), "");
             std::string j = snap.to_json();
             ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_UNSEQUENCED);
             enet_host_broadcast(srv, 1, p);
@@ -758,6 +798,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         }
     }
 
+
     auto initial_snap = session.edit_snapshot;
     // Avatars are connection-scoped and must not be seeded into a fresh Play session.
     initial_snap.entities.erase(
@@ -765,6 +806,43 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             [](const crumblt::EntitySnapshot& e) { return e.has_avatar; }),
         initial_snap.entities.end()
     );
+
+    // Slice 3.5: mirror server materialization into the CLIENT-visible
+    // snapshot so the editor hierarchy shows real ServerScript_N entities
+    // under ServerModules during Play Mode only. Edit mode keeps showing
+    // "scripts defined in room JSON" (the spec entities already in edit_snapshot).
+    // The embedded server thread materializes the same entities in srv_reg;
+    // the per-recipient filter then keeps them off the wire (slice 2).
+    {
+        std::unordered_set<uint32_t> snap_ids;
+        for (const auto& e : initial_snap.entities) snap_ids.insert(e.id);
+        uint32_t next_sss_id = 900000;
+        for (size_t si = 0; si < session.script_specs.size(); ++si) {
+            const auto& spec = session.script_specs[si];
+            uint32_t sid = spec.entity_id != 0 ? spec.entity_id : next_sss_id++;
+            while (snap_ids.count(sid) != 0 && !(spec.entity_id != 0 && sid == spec.entity_id)) {
+                sid = next_sss_id++;
+            }
+            const std::string sname = "ServerScript_" + std::to_string(si);
+            crumblt::EntitySnapshot se;
+            se.id = sid;
+            se.has_name = true;
+            se.name = crumblt::ecs::Name(sname);
+            se.service = "ServerScriptStorage";
+            se.has_script = true;
+            se.script.module_path = spec.inline_script ? std::string{} : spec.resolved_path;
+            se.script.is_active = true;
+            if (snap_ids.count(sid) != 0) {
+                // Room-loaded script entity already present: upgrade placement.
+                for (auto& e : initial_snap.entities) {
+                    if (e.id == sid) { e.service = "ServerScriptStorage"; e.has_parent = false; e.has_script = true; }
+                }
+            } else {
+                initial_snap.entities.push_back(se);
+                snap_ids.insert(sid);
+            }
+        }
+    }
 
     uint32_t avatar_id = choose_avatar_entity_id(initial_snap);
     session.my_avatar_id = avatar_id;

@@ -1,5 +1,6 @@
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/ecs/snapshot.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -108,8 +109,7 @@ bool validate_transform(const Value& entity, const std::string& path, std::strin
 }
 
 bool is_known_service(const std::string& s) {
-    return s == "Workspace" || s == "Lighting" || s == "ServerScriptStorage" ||
-           s == "ServerStorage" || s == "ReplicatedStorage" || s.rfind("PlayerStorage", 0) == 0;
+    return crumblt::ecs::is_known_service_name(s);
 }
 
 bool validate_entity(const Value& entity, size_t index, std::string& error,
@@ -141,6 +141,17 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
     if (const Value* svc = entity.find("service")) {
         if (!svc->is_string()) return fail(error, path + ".service", "expected string");
         if (!is_known_service(svc->as_string())) return fail(error, path + ".service", "unknown service \"" + svc->as_string() + "\"");
+        const std::string canon = crumblt::ecs::canonical_service_name(svc->as_string());
+        const bool placement_has_transform = entity.find("transform") != nullptr;
+        const bool placement_has_mesh = entity.find("mesh") != nullptr;
+        const bool placement_has_avatar = entity.find("avatar") != nullptr;
+        const bool placement_has_script = entity.find("script") != nullptr;
+        const std::string placement_error = crumblt::ecs::validate_service_placement(
+            canon, placement_has_transform, placement_has_mesh, placement_has_avatar, placement_has_script, path);
+        // Amendment §13 (slice 3.5): no silent fallback -- reject with path.
+        // Lighting/settings entities and storage Transforms fail here; the
+        // internal ServerScriptStorage materialization (no Transform) passes.
+        if (!placement_error.empty() && canon != "ServerScriptStorage") return fail(error, path + ".service", placement_error);
     }
     if (!expect_string(entity, "entity_name", path, error)) return false;
     if (!validate_transform(entity, path, error)) return false;

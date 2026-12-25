@@ -162,7 +162,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             // Topological order: parent must appear earlier in the array.
             if (e.has_parent && !seen_ids.count(e.parent_id)) return false;
             std::string svc;
-            if (read_string(ent, "service", svc, kMaxStringBytes, false) && !svc.empty()) e.service = svc;
+            if (read_string(ent, "service", svc, kMaxStringBytes, false) && !svc.empty()) e.service = canonical_service_name(svc);
         }
 
         if (ent.find("entity_name")) {

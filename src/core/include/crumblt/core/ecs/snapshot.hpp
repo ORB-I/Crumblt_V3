@@ -23,6 +23,27 @@ struct RoomSettings {
 // Service placement + replication predicate (amendment §1-2). Unknown/future
 // services default to server-only until added to the replicated table.
 bool is_replicated_service(const std::string& service);
+
+// Service naming (amendment §13, slice 3.5): canonical wire names are
+// Workspace/Lighting/ServerScriptStorage/ServerStorage/ReplicatedStorage.
+// Crumblt-native display labels (World/Atmosphere/ServerModules/ServerVault/
+// Shared) are UI-only; canonical_service_name maps display/legacy names back
+// to canonical on read (PlayerStorage[<uid>] passes through). Writes always
+// emit canonical names.
+std::string canonical_service_name(const std::string& service);
+std::string service_display_name(const std::string& canonical_service);
+bool is_known_service_name(const std::string& service);
+bool service_allows_transform(const std::string& canonical_service);
+bool service_allows_children(const std::string& canonical_service);
+// Placement matrix (amendment §4/§5, execution semantics deferred to slice 5):
+// returns "" when valid, else "<path>.service: <reason>" -- never a silent
+// fallback. has_script is allowed in Workspace/ServerScriptStorage/
+// ServerStorage/ReplicatedStorage (Server/module contexts; slice 5 adds the
+// Script.context enum).
+std::string validate_service_placement(const std::string& canonical_service,
+                                       bool has_transform, bool has_mesh,
+                                       bool has_avatar, bool has_script,
+                                       const std::string& path);
 bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
                           const std::string& owner_user_id);
 // Per-recipient filtered copy (amendment §2): entities failing is_replicated_entity

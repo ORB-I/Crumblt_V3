@@ -100,7 +100,7 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
     ss << "    {\n";
     ss << "      \"id\": " << e.id;
     if (e.has_parent) ss << ",\n      \"parent_id\": " << e.parent_id;
-    if (e.service != "Workspace") ss << ",\n      \"service\": \"" << json_escape(e.service) << "\"";
+    if (e.service != "Workspace" && !e.service.empty()) ss << ",\n      \"service\": \"" << json_escape(canonical_service_name(e.service)) << "\"";
 
     if (e.has_name) {
         ss << ",\n      \"entity_name\": \"" << json_escape(e.name.value) << "\"";

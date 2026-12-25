@@ -23,4 +23,7 @@ entt::entity create_named_entity(crumblt::Registry& registry, const std::string&
 void rename_entity(crumblt::Registry& registry, entt::entity entity, const std::string& raw_name);
 entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source);
 void delete_entity(crumblt::Registry& registry, entt::entity entity);
+std::string entity_service(const crumblt::Registry& registry, entt::entity entity);
+bool set_entity_service(crumblt::Registry& registry, entt::entity entity, const std::string& canonical_service, std::string& error);
+bool set_entity_parent(crumblt::Registry& registry, entt::entity entity, uint32_t parent_id, std::string& error);
 } // namespace crumblt::studio_scene

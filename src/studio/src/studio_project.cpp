@@ -303,6 +303,11 @@ bool load_project_from_file(ProjectState& project, crumblt::Registry& registry,
     project.room_name = snapshot.room_name.empty() ? "Room-Alpha" : snapshot.room_name;
     project.dirty = false;
     project.status_message = "Loaded " + path;
+    if (snapshot.schema_version < crumblt::ecs::kSupportedSchemaVersion) {
+        project.status_message += " (v1 flat room: entities defaulted to World; re-save to upgrade)";
+        std::cout << "[Studio] Loaded v1 flat room " << path
+                  << ": entities defaulted to World (placement deprecation)\n";
+    }
     return true;
 }
 

@@ -542,6 +542,17 @@ void DeveloperConsole::execute(const std::string& raw_line) {
         if (comp == "name") {
             if (registry->try_get<crumblt::ecs::Name>(entity)) already = true;
             else registry->emplace<crumblt::ecs::Name>(entity, entity_display_name(*registry, entity));
+            {
+                // Slice 3.5: placement matrix on attach (no silent fallback).
+                const auto* pl0 = registry->try_get<crumblt::ecs::Placement>(entity);
+                const std::string svc0 = pl0 ? crumblt::ecs::canonical_service_name(pl0->service) : std::string("Workspace");
+                const std::string path0 = "entities/" + entity_display_name(*registry, entity);
+                const bool want_mesh = comp == "mesh";
+                const bool want_avatar = comp == "avatar";
+                const std::string perr = crumblt::ecs::validate_service_placement(
+                    svc0, comp == "transform", want_mesh, want_avatar, comp == "script", path0);
+                if (!perr.empty()) { error(perr + " (attach rejected)"); return; }
+            }
         } else if (comp == "transform") {
             if (registry->try_get<crumblt::ecs::Transform>(entity)) already = true;
             else registry->emplace<crumblt::ecs::Transform>(entity, crumblt::math::Vec3(0.0f, 0.5f, 0.0f));

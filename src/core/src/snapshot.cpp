@@ -139,7 +139,7 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
         if (auto* pl = registry.try_get<Placement>(entity)) {
             e_snap.has_parent = pl->has_parent;
             e_snap.parent_id = pl->parent_id;
-            if (!pl->service.empty()) e_snap.service = pl->service;
+            if (!pl->service.empty()) e_snap.service = canonical_service_name(pl->service);
         }
         if (auto* owner = registry.try_get<UgcOwner>(entity)) {
             e_snap.has_ugc_owner = true;
@@ -147,6 +147,58 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
         }
 
         snap.entities.push_back(e_snap);
+    }
+
+    // Entities with Placement but no Transform (e.g. ServerScriptStorage
+    // script entities materialized by the server / Studio Play Mode) are
+    // part of the structural snapshot. Previously capture() only saw
+    // Transform entities, which is also why saved rooms could not carry
+    // script entities at all.
+    {
+        std::unordered_set<uint32_t> have;
+        have.reserve(snap.entities.size() * 2);
+        for (const auto& e : snap.entities) have.insert(e.id);
+        for (auto [entity, pl] : registry.view<const Placement>().each()) {
+            const uint32_t id = static_cast<uint32_t>(entity);
+            if (have.count(id)) continue;
+            EntitySnapshot e_snap;
+            e_snap.id = id;
+            e_snap.has_parent = pl.has_parent;
+            e_snap.parent_id = pl.parent_id;
+            e_snap.service = canonical_service_name(pl.service);
+            if (auto* name = registry.try_get<Name>(entity)) { e_snap.has_name = true; e_snap.name = *name; }
+            if (auto* script = registry.try_get<Script>(entity)) { e_snap.has_script = true; e_snap.script = *script; }
+            if (auto* mesh = registry.try_get<Mesh>(entity)) { e_snap.has_mesh = true; e_snap.mesh = *mesh; }
+            if (auto* collider = registry.try_get<BoxCollider>(entity)) { e_snap.has_collider = true; e_snap.collider = *collider; }
+            if (auto* avatar = registry.try_get<Avatar>(entity)) { e_snap.has_avatar = true; e_snap.avatar = *avatar; }
+            if (auto* space = registry.try_get<Space>(entity)) { e_snap.has_space = true; e_snap.space = *space; }
+            if (auto* owner = registry.try_get<UgcOwner>(entity)) { e_snap.has_ugc_owner = true; e_snap.ugc_owner = *owner; }
+            snap.entities.push_back(std::move(e_snap));
+            have.insert(id);
+        }
+    }
+
+    // Topological order (parents before children) so saved rooms and wire
+    // snapshots always reload: parse + schema both require it.
+    {
+        std::unordered_map<uint32_t, size_t> by_id;
+        by_id.reserve(snap.entities.size() * 2);
+        for (size_t i = 0; i < snap.entities.size(); ++i) by_id[snap.entities[i].id] = i;
+        std::vector<EntitySnapshot> ordered;
+        ordered.reserve(snap.entities.size());
+        std::vector<char> done(snap.entities.size(), 0);
+        std::function<void(size_t)> emit = [&](size_t idx) {
+            if (done[idx]) return;
+            done[idx] = 1;
+            const auto& e = snap.entities[idx];
+            if (e.has_parent) {
+                auto pit = by_id.find(e.parent_id);
+                if (pit != by_id.end() && pit->second != idx) emit(pit->second);
+            }
+            ordered.push_back(snap.entities[idx]);
+        };
+        for (size_t i = 0; i < snap.entities.size(); ++i) emit(i);
+        snap.entities = std::move(ordered);
     }
 
     return snap;
@@ -169,6 +221,15 @@ void WorldSnapshot::apply_to(entt::registry& registry) const {
     auto view = registry.view<Transform>();
     for (auto entity : view) {
         if (present_ids.find(static_cast<uint32_t>(entity)) == present_ids.end()) {
+            stale.push_back(entity);
+        }
+    }
+    // Placed entities without Transform (ServerScriptStorage materializations
+    // during Play Mode) must also be cleaned when the snapshot drops them,
+    // or stop_play_mode's edit-snapshot restore would leak them.
+    for (auto entity : registry.view<Placement>()) {
+        if (present_ids.find(static_cast<uint32_t>(entity)) == present_ids.end() &&
+            (!registry.valid(entity) || !registry.try_get<Transform>(entity))) {
             stale.push_back(entity);
         }
     }
@@ -234,7 +295,7 @@ void WorldSnapshot::apply_to(entt::registry& registry) const {
             registry.remove<UgcOwner>(entity);
         }
         {
-            Placement pl; pl.has_parent = e_snap.has_parent; pl.parent_id = e_snap.parent_id; pl.service = e_snap.service.empty() ? "Workspace" : e_snap.service;
+            Placement pl; pl.has_parent = e_snap.has_parent; pl.parent_id = e_snap.parent_id; pl.service = canonical_service_name(e_snap.service.empty() ? "Workspace" : e_snap.service);
             registry.emplace_or_replace<Placement>(entity, pl);
         }
     }

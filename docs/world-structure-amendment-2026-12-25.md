@@ -118,3 +118,14 @@ ctest green, warning-clean, manifest hash unchanged by headless tests.
 ## 12. Admin token fail-closed fix (same pass)
 POST /api/v1/admin/token: unparseable/non-object body -> 400; missing tier -> "user" (least privilege);
 unknown tier -> 400. Never default to owner. Valid tiers: user|normal, tester, owner|admin.
+
+
+## 13. Service naming (slice 3.5, 2026-12-25)
+Canonical wire names remain `Workspace`, `Lighting`, `ServerScriptStorage`, `ServerStorage`, `ReplicatedStorage` (plus `PlayerStorage[<uid>]`). Crumblt-native display labels are UI-only: World, Atmosphere, ServerModules, ServerVault, Shared. `canonical_service_name()` maps display/legacy names to canonical on read (parse + schema + snapshot apply); writes always emit canonical. Locked: do not rename wire strings mid-phase.
+
+## 14. Slice 3.5 Studio behavior
+- Hierarchy: service-grouped tree (`parent_id`/placement), flat/v1 entities default to World root children.
+- Play Mode only: script runtimes materialize as real `ServerScript_N` entities under ServerModules (mirrors server slice 3); edit mode shows "scripts defined in room JSON".
+- Inspector: placement-aware (no Transform/Mesh/Avatar outside World; Atmosphere singleton note; server-only note).
+- Moves/adds validate via `validate_service_placement` (amendment §4/§5 placement rows; Script.context enum execution is slice 5) and reject with the offending path - no silent fallback.
+- Save/load round-trips `parent_id` + placement; `capture()` now includes non-Transform placed entities and emits topological (parents-first) order.

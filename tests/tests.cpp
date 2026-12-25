@@ -239,6 +239,51 @@ int main() {
         CHECK(d.empty());
     }
 
+
+    // --- Slice 3.5: service naming (canonical wire + display labels, legacy read-map) ---
+    {
+        CHECK(crumblt::ecs::canonical_service_name("World") == "Workspace");
+        CHECK(crumblt::ecs::canonical_service_name("Atmosphere") == "Lighting");
+        CHECK(crumblt::ecs::canonical_service_name("ServerModules") == "ServerScriptStorage");
+        CHECK(crumblt::ecs::canonical_service_name("ServerVault") == "ServerStorage");
+        CHECK(crumblt::ecs::canonical_service_name("Shared") == "ReplicatedStorage");
+        CHECK(crumblt::ecs::canonical_service_name("PlayerStorage[alice]") == "PlayerStorage[alice]");
+        CHECK(crumblt::ecs::canonical_service_name("") == "Workspace");
+        CHECK(crumblt::ecs::service_display_name("Workspace") == "World");
+        CHECK(crumblt::ecs::service_display_name("Lighting") == "Atmosphere");
+        CHECK(crumblt::ecs::service_display_name("ServerScriptStorage") == "ServerModules");
+        CHECK(crumblt::ecs::service_display_name("ServerStorage") == "ServerVault");
+        CHECK(crumblt::ecs::service_display_name("ReplicatedStorage") == "Shared");
+        CHECK(crumblt::ecs::is_known_service_name("World"));
+        CHECK(!crumblt::ecs::is_known_service_name("NopeService"));
+        // Placement matrix: storage Transform rejected with offending path.
+        CHECK(!crumblt::ecs::validate_service_placement("ServerScriptStorage", true, false, false, true, "entities/X").empty());
+        CHECK(crumblt::ecs::validate_service_placement("ServerScriptStorage", false, false, false, true, "entities/X").empty());
+        CHECK(!crumblt::ecs::validate_service_placement("Lighting", false, false, false, false, "entities/Y").empty());
+        CHECK(crumblt::ecs::validate_service_placement("Workspace", true, true, true, true, "entities/Z").empty());
+        CHECK(!crumblt::ecs::validate_service_placement("ReplicatedStorage", false, true, false, false, "entities/W").empty());
+        // Legacy display name in JSON reads back canonical; write emits canonical.
+        crumblt::ecs::WorldSnapshot s;
+        s.schema_version = 2;
+        s.room_name = "NamingRoom";
+        crumblt::ecs::EntitySnapshot e;
+        e.id = 7; e.has_name = true; e.name = crumblt::ecs::Name("SharedModule");
+        e.has_script = true; e.script = crumblt::ecs::Script("shared/mod.wat");
+        e.service = "ServerModules";
+        s.entities = {e};
+        const std::string j = s.to_json();
+        CHECK(j.find("\"service\": \"ServerScriptStorage\"") != std::string::npos);
+        CHECK(j.find("ServerModules") == std::string::npos);
+        crumblt::ecs::WorldSnapshot back;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json(j, back));
+        CHECK(back.entities.size() == 1 && back.entities[0].service == "ServerScriptStorage");
+        // Upload validation accepts display names, rejects bad placement with path.
+        std::string err;
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"World\",\"transform\":{\"position\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}]}", err));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"ServerVault\",\"transform\":{\"position\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]}}]}", err));
+        CHECK(err.find("entities[0]") != std::string::npos);
+    }
+
     // --- Slice 3 acceptance: Workspace prop owned by a ServerScriptStorage script ---
     // Wire bytes must contain the prop (with NUMERIC owner_entity_id) but never
     // the script entity, its name, its service, or any ServerScriptStorage path.
