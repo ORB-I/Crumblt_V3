@@ -1,0 +1,860 @@
+#include "studio_all.hpp"
+#include <GL/gl.h>
+#include <GL/glu.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+namespace fs = std::filesystem;
+namespace crumblt::studio_play {
+using crumblt::studio_types::AssetCache;
+using crumblt::studio_types::Camera;
+using crumblt::studio_types::PlaySession;
+using crumblt::studio_types::g_enet_ready;
+using crumblt::studio_types::g_last_draw_calls;
+;
+
+// Opt-in Play Mode tracing for debugging local player/camera sync.
+// Enable by setting CRUMBLT_DEBUG_PLAY=1 in the environment.
+bool play_debug_enabled() {
+    static const bool enabled = std::getenv("CRUMBLT_DEBUG_PLAY") != nullptr;
+    return enabled;
+}
+
+void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry) {
+    {
+        std::lock_guard<std::mutex> lock(session.inline_update_mutex);
+        session.inline_source_updates.clear();
+        auto script_view = registry.view<const crumblt::ecs::Script>();
+        for (auto [entity, script] : script_view.each()) {
+            if (!script.is_active || script.script_source.empty()) continue;
+            session.inline_source_updates[static_cast<uint32_t>(entity)] = script.script_source;
+        }
+    }
+    session.script_reload_requested = true;
+}
+
+std::string resolve_script_path_studio(const std::string& raw) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(raw, ec)) return raw;
+    return resolve_relative_file(raw);
+}
+
+void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera,
+                     int framebuffer_width, int framebuffer_height,
+                     int viewport_x, int viewport_y, int viewport_width, int viewport_height,
+                     bool hide_local_avatar, uint32_t local_avatar_id,
+                         entt::entity selected_entity,
+                         entt::entity hovered_entity) {
+    if (framebuffer_width <= 0 || framebuffer_height <= 0) return;
+    if (viewport_width <= 0 || viewport_height <= 0) return;
+
+    viewport_x = std::max(0, std::min(viewport_x, framebuffer_width));
+    viewport_y = std::max(0, std::min(viewport_y, framebuffer_height));
+    viewport_width = std::min(viewport_width, framebuffer_width - viewport_x);
+    viewport_height = std::min(viewport_height, framebuffer_height - viewport_y);
+    if (viewport_width <= 0 || viewport_height <= 0) return;
+
+    // Render the 3D scene only inside the Viewport window's content rectangle.
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(viewport_x, viewport_y, viewport_width, viewport_height);
+    glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
+    glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+
+    float aspect = static_cast<float>(viewport_width) / static_cast<float>(viewport_height > 0 ? viewport_height : 1);
+    setup_perspective(60.0f, aspect, 0.1f, 1000.0f);
+
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    setup_model_lighting();
+    gluLookAt(
+        camera.pos.x, camera.pos.y, camera.pos.z,
+        camera.target.x, camera.target.y, camera.target.z,
+        0.0, 1.0, 0.0
+    );
+
+    g_last_draw_calls = 0;
+    draw_grid(20.0f, 1.0f);
+    g_last_draw_calls++;
+
+    glDisable(GL_TEXTURE_2D);
+    auto draw_loaded_model = [&](AssetCache::ModelEntry& entry, const crumblt::ecs::Mesh& mesh) {
+        // Light imported meshes with their glTF vertex normals. Built-in
+        // primitives use hand-painted per-face colors without lighting.
+        glEnable(GL_LIGHTING);
+        glEnable(GL_COLOR_MATERIAL);
+        unsigned int override_texture = 0;
+        if (!mesh.material_id.empty() && crumblt::assets::is_texture_path(mesh.material_id)) {
+            AssetCache::TextureEntry* tex = assets.get_texture(mesh.material_id);
+            if (tex && tex->loaded) {
+                if (tex->gl_texture == 0) tex->gl_texture = upload_texture_gl(tex->data);
+                override_texture = tex->gl_texture;
+            }
+        }
+        for (const auto& part : entry.data.meshes) {
+            crumblt::math::Vec3 base_color(1.0f, 1.0f, 1.0f);
+            int texture_index = -1;
+            if (part.material_index >= 0 &&
+                static_cast<size_t>(part.material_index) < entry.data.materials.size()) {
+                const auto& material = entry.data.materials[static_cast<size_t>(part.material_index)];
+                base_color = material.base_color;
+                texture_index = material.texture_index;
+            }
+            unsigned int texture_id = override_texture;
+            if (texture_id == 0 && texture_index >= 0 &&
+                static_cast<size_t>(texture_index) < entry.data.textures.size() &&
+                static_cast<size_t>(texture_index) < entry.gl_textures.size()) {
+                if (entry.gl_textures[static_cast<size_t>(texture_index)] == 0) {
+                    entry.gl_textures[static_cast<size_t>(texture_index)] =
+                        upload_texture_gl(entry.data.textures[static_cast<size_t>(texture_index)]);
+                }
+                texture_id = entry.gl_textures[static_cast<size_t>(texture_index)];
+            }
+            if (texture_id != 0) {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D, texture_id);
+            } else {
+                glDisable(GL_TEXTURE_2D);
+            }
+            glColor3f(base_color.x * mesh.tint_color.x,
+                      base_color.y * mesh.tint_color.y,
+                      base_color.z * mesh.tint_color.z);
+            glBegin(GL_TRIANGLES);
+            for (uint32_t index : part.indices) {
+                if (index >= part.vertices.size()) continue;
+                const auto& vertex = part.vertices[index];
+                glNormal3f(vertex.normal.x, vertex.normal.y, vertex.normal.z);
+                if (texture_id != 0) glTexCoord2f(vertex.u, vertex.v);
+                glVertex3f(vertex.position.x, vertex.position.y, vertex.position.z);
+            }
+            glEnd();
+            if (texture_id != 0) {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glDisable(GL_TEXTURE_2D);
+            }
+        }
+        glDisable(GL_COLOR_MATERIAL);
+        glDisable(GL_LIGHTING);
+    };
+
+    auto view = registry.view<crumblt::ecs::Transform>();
+    for (auto entity : view) {
+        // First-person play mode: do not draw the local player's own avatar
+        // capsule at the camera eye position, as it would fill/obstruct the view.
+        if (hide_local_avatar &&
+            static_cast<uint32_t>(entity) == local_avatar_id &&
+            registry.try_get<crumblt::ecs::Avatar>(entity) != nullptr) {
+            continue;
+        }
+
+        auto& tf = registry.get<crumblt::ecs::Transform>(entity);
+        auto* avatar = registry.try_get<crumblt::ecs::Avatar>(entity);
+        auto* mesh = registry.try_get<crumblt::ecs::Mesh>(entity);
+        if (!avatar && mesh && !mesh->is_visible) {
+            continue;
+        }
+
+        glPushMatrix();
+        glTranslatef(tf.position.x, tf.position.y, tf.position.z);
+        apply_rotation(tf.rotation);
+        glScalef(tf.scale.x, tf.scale.y, tf.scale.z);
+        g_last_draw_calls++;
+
+        if (avatar) {
+            draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                         0.1f, 0.9f, 0.8f);
+        } else if (mesh) {
+            AssetCache::ModelEntry* imported = nullptr;
+            if (crumblt::assets::is_model_path(mesh->mesh_asset)) {
+                imported = assets.get_model(mesh->mesh_asset);
+                if (imported && !imported->loaded) imported = nullptr;
+            }
+            if (imported) {
+                draw_loaded_model(*imported, *mesh);
+            } else if (!mesh->material_id.empty() && crumblt::assets::is_texture_path(mesh->material_id)) {
+                AssetCache::TextureEntry* tex = assets.get_texture(mesh->material_id);
+                if (tex && tex->loaded) {
+                    if (tex->gl_texture == 0) tex->gl_texture = upload_texture_gl(tex->data);
+                    glEnable(GL_TEXTURE_2D);
+                    glBindTexture(GL_TEXTURE_2D, tex->gl_texture);
+                    draw_textured_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glDisable(GL_TEXTURE_2D);
+                } else {
+                    draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+                }
+            } else if (mesh->mesh_asset.find("orb") != std::string::npos) {
+                draw_orb(0.5f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+            } else if (mesh->mesh_asset.find("pyramid") != std::string::npos) {
+                draw_pyramid(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+            } else {
+                draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+            }
+        } else {
+            draw_cube(1.0f, 0.85f, 0.55f, 0.25f);
+        }
+
+        glPopMatrix();
+    }
+    glDisable(GL_TEXTURE_2D);
+
+    // Selection / hover outlines drawn on top of the scene geometry.
+    auto draw_entity_outline = [&](entt::entity entity, float r, float g, float b, float inflate) {
+        if (entity == entt::null || !registry.valid(entity)) return;
+        const auto* tf = registry.try_get<crumblt::ecs::Transform>(entity);
+        if (!tf) return;
+        if (hide_local_avatar &&
+            static_cast<uint32_t>(entity) == local_avatar_id &&
+            registry.try_get<crumblt::ecs::Avatar>(entity) != nullptr) {
+            return;
+        }
+
+        crumblt::math::Vec3 bounds_min, bounds_max;
+        entity_local_bounds(registry, entity, assets, bounds_min, bounds_max);
+        const crumblt::math::Vec3 center((bounds_min.x + bounds_max.x) * 0.5f,
+                                         (bounds_min.y + bounds_max.y) * 0.5f,
+                                         (bounds_min.z + bounds_max.z) * 0.5f);
+        const crumblt::math::Vec3 half((bounds_max.x - bounds_min.x) * 0.5f * inflate,
+                                       (bounds_max.y - bounds_min.y) * 0.5f * inflate,
+                                       (bounds_max.z - bounds_min.z) * 0.5f * inflate);
+
+        glPushMatrix();
+        glTranslatef(tf->position.x, tf->position.y, tf->position.z);
+        apply_rotation(tf->rotation);
+        glScalef(tf->scale.x, tf->scale.y, tf->scale.z);
+        glColor3f(r, g, b);
+        const float corners[8][3] = {
+            {center.x - half.x, center.y - half.y, center.z - half.z},
+            {center.x + half.x, center.y - half.y, center.z - half.z},
+            {center.x + half.x, center.y + half.y, center.z - half.z},
+            {center.x - half.x, center.y + half.y, center.z - half.z},
+            {center.x - half.x, center.y - half.y, center.z + half.z},
+            {center.x + half.x, center.y - half.y, center.z + half.z},
+            {center.x + half.x, center.y + half.y, center.z + half.z},
+            {center.x - half.x, center.y + half.y, center.z + half.z},
+        };
+        const int edges[12][2] = {
+            {0, 1}, {1, 2}, {2, 3}, {3, 0},
+            {4, 5}, {5, 6}, {6, 7}, {7, 4},
+            {0, 4}, {1, 5}, {2, 6}, {3, 7},
+        };
+        g_last_draw_calls++;
+        glBegin(GL_LINES);
+        for (const auto& edge : edges) {
+            glVertex3f(corners[edge[0]][0], corners[edge[0]][1], corners[edge[0]][2]);
+            glVertex3f(corners[edge[1]][0], corners[edge[1]][1], corners[edge[1]][2]);
+        }
+        glEnd();
+        glPopMatrix();
+    };
+
+    glDisable(GL_DEPTH_TEST);
+    glLineWidth(2.0f);
+    if (hovered_entity != entt::null && hovered_entity != selected_entity) {
+        draw_entity_outline(hovered_entity, 0.85f, 0.92f, 1.0f, 1.06f);
+    }
+    draw_entity_outline(selected_entity, 1.0f, 0.82f, 0.2f, 1.05f);
+    glLineWidth(1.0f);
+    glEnable(GL_DEPTH_TEST);
+
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, framebuffer_width, framebuffer_height);
+}
+
+void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id,
+                           crumblt::WorldSnapshot initial_state, PlaySession& session) {
+    if (!srv) return;
+
+    crumblt::Registry srv_reg;
+    initial_state.apply_to(srv_reg);
+    uint64_t tick = 0;
+    entt::entity server_avatar = entt::null;
+    std::unordered_map<uint32_t, entt::entity> id_to_entity;
+    struct EmbeddedPlayerSim {
+        crumblt::physics::PlayerBody body;
+        float target_x{0.0f};
+        float target_z{0.0f};
+        bool has_target{false};
+        bool jump_pending{false};
+    };
+    std::unordered_map<uint32_t, EmbeddedPlayerSim> player_sim;
+    uint32_t next_ugc_id = 500;
+    std::vector<uint32_t> online_user_ids;
+    for (auto entity : srv_reg.view<crumblt::ecs::Transform>()) {
+        const uint32_t id = static_cast<uint32_t>(entity);
+        id_to_entity[id] = entity;
+        if (id >= next_ugc_id) next_ugc_id = id + 1;
+    }
+
+    struct PlayScriptRuntime {
+        std::string source_path;
+        std::string resolved_path;
+        std::string inline_source;
+        std::string module_name;
+        std::string script_id;
+        bool inline_script{false};
+        bool autoloaded{false};
+        bool persist_across_reload{false};
+        uint32_t entity_id{0};
+        uint64_t fuel_limit{50000};
+        uint64_t generation{0};
+        uint32_t tick_interval{1};
+        std::unique_ptr<crumblt::wasm::WasmSandbox> sandbox;
+        std::filesystem::file_time_type mtime{};
+        bool loaded{false};
+    };
+    std::vector<PlayScriptRuntime> scripts;
+    scripts.reserve(session.script_specs.size());
+    for (const auto& spec : session.script_specs) {
+        PlayScriptRuntime rt;
+        rt.source_path = spec.source_path;
+        rt.resolved_path = spec.resolved_path;
+        rt.inline_source = spec.inline_source;
+        rt.module_name = spec.module_name.empty() ? "StudioPlayScript" : spec.module_name;
+        rt.script_id = spec.script_id();
+        rt.inline_script = spec.inline_script;
+        rt.autoloaded = spec.autoloaded;
+        rt.persist_across_reload = spec.persist_across_reload;
+        rt.entity_id = spec.entity_id;
+        rt.fuel_limit = spec.fuel_limit;
+        rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
+        scripts.push_back(std::move(rt));
+    }
+    session.script_loaded_count = 0;
+    const std::string play_manifest_path = resolve_relative_file("scripts/script_manifest.json");
+
+    auto script_label = [](const PlayScriptRuntime& rt) {
+        return rt.inline_script ? std::string("inline source") : rt.resolved_path;
+    };
+
+    // Drop stale owned props from a previous run for non-persistent scripts
+    // before any init runs.
+    for (const auto& rt : scripts) {
+        if (rt.persist_across_reload || rt.script_id.empty()) continue;
+        size_t removed = crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
+        if (removed > 0) {
+            std::cout << "[Studio] Play Mode: removed " << removed
+                      << " stale owned entities for " << rt.script_id
+                      << " (persist_across_reload=false)\n";
+        }
+    }
+
+    auto handle_play_runtime_failure = [&](PlayScriptRuntime& rt, const char* phase) {
+        if (rt.persist_across_reload || !rt.sandbox) return;
+        size_t removed = crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
+        std::cerr << "[Studio] Play Mode script failed during " << phase << " ("
+                  << script_label(rt) << "); despawned " << removed
+                  << " owned entities (persist_across_reload=false)\n";
+    };
+
+    auto load_script_runtime = [&](PlayScriptRuntime& rt, bool initial_load) -> bool {
+        if (rt.inline_script ? rt.inline_source.empty() : rt.resolved_path.empty()) {
+            return false;
+        }
+        if (!rt.inline_script) {
+            std::error_code ec;
+            auto mt = std::filesystem::last_write_time(rt.resolved_path, ec);
+            if (!ec) rt.mtime = mt;
+        }
+        // Default reload: despawn the old instance's spawned entities
+        // BEFORE the new instance's init runs so props are not duplicated.
+        if (rt.sandbox && !rt.persist_across_reload) {
+            size_t removed = crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
+            if (removed > 0) {
+                std::cout << "[Studio] Play Mode: despawned " << removed
+                          << " owned entities before reload of " << rt.script_id << "\n";
+            }
+        }
+        rt.generation++;
+        auto candidate = std::make_unique<crumblt::wasm::WasmSandbox>();
+        if (!candidate->init(nullptr, rt.fuel_limit, 16 * 1024 * 1024,
+                             &srv_reg, &id_to_entity, &next_ugc_id,
+                             &session.script_capabilities, &online_user_ids,
+                             rt.script_id, rt.generation, rt.persist_across_reload,
+                             rt.entity_id, 256)) {
+            session.script_errors++;
+            std::cerr << "[Studio] Play Mode script init failed ("
+                      << script_label(rt) << "): " << candidate->last_error << "\n";
+            return false;
+        }
+        bool loaded = false;
+        if (rt.inline_script) {
+            loaded = candidate->load_wat(rt.inline_source, rt.module_name);
+        } else {
+            loaded = candidate->load_file(rt.resolved_path, rt.module_name);
+        }
+        if (!loaded) {
+            if (!rt.persist_across_reload) {
+                crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
+            }
+            session.script_errors++;
+            std::cerr << "[Studio] Play Mode script load failed ("
+                      << script_label(rt) << "): "
+                      << (candidate->last_error.empty() ? "compile/instantiate error" : candidate->last_error)
+                      << "\n";
+            return false;
+        }
+        rt.sandbox = std::move(candidate);
+        rt.loaded = true;
+        std::cout << "[Studio] Play Mode script "
+                  << (initial_load ? "loaded" : "reloaded") << ": "
+                  << script_label(rt) << " (generation=" << rt.generation
+                  << ", persist=" << (rt.persist_across_reload ? "true" : "false")
+                  << ", exports:";
+        for (const auto& name : rt.sandbox->export_names()) std::cout << " " << name;
+        std::cout << ")\n";
+        return true;
+    };
+
+    uint32_t loaded_count = 0;
+    for (auto& rt : scripts) {
+        if (load_script_runtime(rt, true)) ++loaded_count;
+    }
+    session.script_loaded_count = loaded_count;
+    if (scripts.empty()) {
+        std::cout << "[Studio] Play Mode: no WASM scripts found "
+                     "(scripts/ folder empty and no active Script components).\n";
+    }
+
+    ENetPeer* authorized_peer = nullptr;
+
+    while (should_run) {
+        auto t0 = std::chrono::steady_clock::now();
+        ENetEvent ev;
+        while (enet_host_service(srv, &ev, 0) > 0) {
+            if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+                if (!authorized_peer) {
+                    authorized_peer = ev.peer;
+                }
+                else {
+                    enet_peer_disconnect_now(ev.peer, 0);
+                    continue;
+                }
+                auto snap = crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation");
+                std::string j = snap.to_json();
+                ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+                enet_peer_send(ev.peer, 0, p);
+                enet_host_flush(srv);
+            }
+            else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                if (ev.peer == authorized_peer) authorized_peer = nullptr;
+            }
+            else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                if (ev.peer != authorized_peer || ev.packet->dataLength > 4096) {
+                    enet_packet_destroy(ev.packet);
+                    continue;
+                }
+                std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
+                while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                enet_packet_destroy(ev.packet);
+                if (payload.find("\"player_input\"") != std::string::npos) {
+                    size_t p_pos = payload.find("\"position\"");
+                    if (p_pos != std::string::npos) {
+                        size_t b1 = payload.find('[', p_pos);
+                        size_t b2 = payload.find(']', b1);
+                        if (b1 != std::string::npos && b2 != std::string::npos) {
+                            std::stringstream ss(payload.substr(b1 + 1, b2 - b1 - 1));
+                            std::string item;
+                            std::vector<float> coords;
+                            while (std::getline(ss, item, ',')) {
+                                try { coords.push_back(std::stof(item)); } catch (...) {}
+                            }
+                            if (coords.size() >= 3 &&
+                                std::isfinite(coords[0]) && std::isfinite(coords[1]) && std::isfinite(coords[2])) {
+                                bool jump_requested = false;
+                                size_t jump_pos = payload.find("\"jump\"");
+                                if (jump_pos != std::string::npos) {
+                                    size_t c = payload.find(':', jump_pos);
+                                    if (c != std::string::npos) {
+                                        const size_t t = payload.find("true", c);
+                                        const size_t end_val = payload.find_first_of(",}\n", c);
+                                        jump_requested = (t != std::string::npos &&
+                                                          (end_val == std::string::npos || t < end_val));
+                                    }
+                                }
+                                // Keep the Studio simulation server authoritative over client transforms.
+                                float px = std::max(-100.0f, std::min(100.0f, coords[0]));
+                                float py = std::max(0.0f, std::min(100.0f, coords[1]));
+                                float pz = std::max(-100.0f, std::min(100.0f, coords[2]));
+
+                                auto av_entity = static_cast<entt::entity>(avatar_id);
+                                const bool have_avatar = server_avatar != entt::null &&
+                                                         srv_reg.valid(server_avatar);
+                                if (!have_avatar) {
+                                    av_entity = srv_reg.create(av_entity);
+                                    server_avatar = av_entity;
+                                    if (py < crumblt::physics::kCapsuleHalfHeight) {
+                                        py = crumblt::physics::kCapsuleHalfHeight;
+                                    }
+                                    srv_reg.emplace_or_replace<crumblt::ecs::Transform>(av_entity, crumblt::math::Vec3(px, py, pz));
+                                    srv_reg.emplace_or_replace<crumblt::ecs::Mesh>(av_entity, "models/avatar_capsule.obj", "materials/player.mat");
+                                    srv_reg.emplace_or_replace<crumblt::ecs::Avatar>(av_entity, "StudioUser", "StudioPlayer", 1u);
+                                    id_to_entity[avatar_id] = av_entity;
+                                    online_user_ids.push_back(avatar_id);
+                                    {
+                                        auto& sim = player_sim[static_cast<uint32_t>(av_entity)];
+                                        sim.body = crumblt::physics::PlayerBody{};
+                                        sim.target_x = px;
+                                        sim.target_z = pz;
+                                        sim.has_target = true;
+                                        sim.jump_pending = jump_requested;
+                                    }
+                                    for (auto& rt : scripts) {
+                                        if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
+                                        if (!rt.sandbox->execute_on_user_enter(avatar_id, 25000)) {
+                                            session.script_errors++;
+                                            handle_play_runtime_failure(rt, "on_user_enter");
+                                        }
+                                    }
+                                } else {
+                                    av_entity = server_avatar;
+                                    auto& sim = player_sim[static_cast<uint32_t>(av_entity)];
+                                    sim.target_x = px;
+                                    sim.target_z = pz;
+                                    sim.has_target = true;
+                                    if (jump_requested) sim.jump_pending = true;
+                                }
+                                if (play_debug_enabled()) {
+                                    static std::atomic<uint32_t> debug_count{0};
+                                    if ((debug_count.fetch_add(1) % 15u) == 0u) {
+                                        const auto* dbg_tf = srv_reg.try_get<crumblt::ecs::Transform>(av_entity);
+                                        std::cout << "[Studio][debug] server avatar="
+                                                  << static_cast<uint32_t>(av_entity)
+                                                  << " created=" << (!have_avatar ? 1 : 0)
+                                                  << " pos=["
+                                                  << (dbg_tf ? dbg_tf->position.x : 0.0f) << ", "
+                                                  << (dbg_tf ? dbg_tf->position.y : 0.0f) << ", "
+                                                  << (dbg_tf ? dbg_tf->position.z : 0.0f) << "]\n";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Script watch-folder swap / explicit reload request (simple swap per script).
+        const bool reload_all_requested = session.script_reload_requested.exchange(false);
+        std::unordered_map<uint32_t, std::string> inline_updates;
+        if (reload_all_requested) {
+            std::lock_guard<std::mutex> lock(session.inline_update_mutex);
+            inline_updates = session.inline_source_updates;
+            session.inline_source_updates.clear();
+        }
+        for (auto& rt : scripts) {
+            bool reload_rt = reload_all_requested;
+            if (reload_all_requested && rt.inline_script && rt.entity_id != 0) {
+                auto update = inline_updates.find(rt.entity_id);
+                if (update != inline_updates.end() && !update->second.empty()) {
+                    rt.inline_source = update->second;
+                }
+            }
+            if (!rt.inline_script && !rt.resolved_path.empty()) {
+                std::error_code ec;
+                auto mt = std::filesystem::last_write_time(rt.resolved_path, ec);
+                if (!ec && mt != rt.mtime) {
+                    rt.mtime = mt;
+                    reload_rt = true;
+                }
+            }
+            if (reload_rt) {
+                // Pick up manifest persist_across_reload changes on reload.
+                ScriptManifestInfo live_manifest;
+                if (load_script_manifest_info(play_manifest_path, live_manifest)) {
+                    rt.persist_across_reload = studio_manifest_persist_for(live_manifest, rt.script_id);
+                }
+                load_script_runtime(rt, false);
+            }
+        }
+        uint32_t loaded_count_now = 0;
+        for (const auto& rt : scripts) {
+            if (rt.loaded) ++loaded_count_now;
+        }
+        session.script_loaded_count = loaded_count_now;
+
+        tick++;
+        session.server_tick = static_cast<uint32_t>(tick);
+
+        // Authoritative player-capsule simulation (20Hz fixed step). Only the
+        // player capsule is dynamic; placed props and the baseplate are static
+        // AABB colliders and never fall.
+        {
+            const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(srv_reg);
+            const auto colliders = crumblt::physics::collect_static_colliders(srv_reg);
+            for (auto [entity, avatar, tf] :
+                 srv_reg.view<crumblt::ecs::Avatar, crumblt::ecs::Transform>().each()) {
+                auto& sim = player_sim[static_cast<uint32_t>(entity)];
+                crumblt::math::Vec3 delta(0.0f, 0.0f, 0.0f);
+                if (sim.has_target) {
+                    delta.x = sim.target_x - tf.position.x;
+                    delta.z = sim.target_z - tf.position.z;
+                }
+                const bool jump = sim.jump_pending;
+                sim.jump_pending = false;
+                crumblt::physics::step_player(sim.body, tf.position, gravity, 0.05f,
+                                              jump, colliders, delta);
+                avatar.is_grounded = sim.body.grounded;
+            }
+        }
+
+        for (auto& rt : scripts) {
+            if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_tick) continue;
+            if (rt.tick_interval > 1 && (tick % rt.tick_interval != 0)) continue;
+            session.script_ticks++;
+            if (!rt.sandbox->execute_on_tick(rt.fuel_limit)) {
+                session.script_errors++;
+                handle_play_runtime_failure(rt, "on_tick");
+            }
+        }
+
+        if (srv->connectedPeers > 0) {
+            auto snap = crumblt::WorldSnapshot::capture(srv_reg, tick, "StudioSimulation");
+            std::string j = snap.to_json();
+            ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_UNSEQUENCED);
+            enet_host_broadcast(srv, 1, p);
+            enet_host_flush(srv);
+        }
+
+        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+        if (elapsed < std::chrono::milliseconds(50)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50) - elapsed);
+        }
+    }
+
+    scripts.clear();
+    enet_host_destroy(srv);
+}
+
+uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap,
+                                 uint32_t start_id, uint32_t limit) {
+    using entity_traits = entt::entt_traits<entt::entity>;
+    // Compare entity indices, not raw handles: saved/protocol entity IDs may
+    // carry EnTT version bits, so a room entity at index 888 can have a raw
+    // ID like 3146616 and still collide with the avatar slot.
+    for (uint32_t id = start_id; id < limit; ++id) {
+        const uint32_t avatar_index = static_cast<uint32_t>(
+            entity_traits::to_entity(static_cast<entt::entity>(id)));
+        bool index_in_use = false;
+        for (const auto& e : initial_snap.entities) {
+            const uint32_t entity_index = static_cast<uint32_t>(
+                entity_traits::to_entity(static_cast<entt::entity>(e.id)));
+            if (entity_index == avatar_index) {
+                index_in_use = true;
+                break;
+            }
+        }
+        if (!index_in_use) return id;
+    }
+    return start_id;
+}
+
+void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
+                     const std::unordered_set<std::string>& capabilities) {
+    if (session.is_playing) return;
+    if (!g_enet_ready) {
+        std::cerr << "[Studio] Play Mode unavailable: ENet failed to initialize.\n";
+        return;
+    }
+
+    // Capture the edit-time scene so Play Mode runtime mutations can be rolled back on Stop.
+    session.edit_snapshot = crumblt::WorldSnapshot::capture(current_reg, 0, "StudioLiveState");
+    session.has_edit_snapshot = true;
+
+    // Build Play Mode scripts: autoload every module in scripts/ (no entity
+    // Script component required), then add active entity Script components.
+    {
+        std::lock_guard<std::mutex> lock(session.inline_update_mutex);
+        session.inline_source_updates.clear();
+    }
+    session.script_specs.clear();
+    session.script_fuel_limit = 50000;
+    session.script_reload_requested = false;
+    session.server_tick = 0;
+    session.script_loaded_count = 0;
+    session.script_ticks = 0;
+    session.script_errors = 0;
+    session.script_spawns = 0;
+    session.player_body = crumblt::physics::PlayerBody{};
+
+    std::unordered_set<std::string> seen_script_files;
+    for (const auto& file_path : list_autoload_script_files()) {
+        PlaySession::PlayScriptSpec spec;
+        spec.source_path = file_path;
+        spec.resolved_path = file_path;
+        spec.inline_script = false;
+        spec.autoloaded = true;
+        spec.fuel_limit = 50000;
+        spec.tick_interval = 1;
+        const std::filesystem::path fs_path(file_path);
+        spec.module_name = fs_path.stem().string();
+        if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
+        session.script_specs.push_back(spec);
+        seen_script_files.insert(canonical_script_key(file_path));
+    }
+
+    std::vector<entt::entity> script_entities;
+    for (auto entity : current_reg.view<const crumblt::ecs::Script>()) {
+        script_entities.push_back(entity);
+    }
+    std::sort(script_entities.begin(), script_entities.end(),
+              [](entt::entity a, entt::entity b) {
+                  return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+              });
+    for (entt::entity entity : script_entities) {
+        const auto* script = current_reg.try_get<crumblt::ecs::Script>(entity);
+        if (!script || !script->is_active) continue;
+        if (script->module_path.empty() && script->script_source.empty()) continue;
+        PlaySession::PlayScriptSpec spec;
+        spec.entity_id = static_cast<uint32_t>(entity);
+        spec.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
+        spec.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
+        spec.source_path = script->module_path;
+        if (!script->script_source.empty()) {
+            spec.inline_script = true;
+            spec.inline_source = script->script_source;
+            spec.module_name = script->module_path.empty() ? "StudioInlineScript"
+                : std::filesystem::path(script->module_path).stem().string();
+            if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
+            session.script_specs.push_back(std::move(spec));
+        } else {
+            spec.inline_script = false;
+            spec.resolved_path = resolve_script_path_studio(script->module_path);
+            const std::string key = canonical_script_key(spec.resolved_path);
+            if (seen_script_files.find(key) != seen_script_files.end()) {
+                // Already autoloaded from scripts/; avoid executing it twice.
+                continue;
+            }
+            seen_script_files.insert(key);
+            spec.autoloaded = false;
+            spec.module_name = std::filesystem::path(spec.resolved_path).stem().string();
+            if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
+            session.script_specs.push_back(std::move(spec));
+            session.script_fuel_limit = std::max(session.script_fuel_limit,
+                                                 session.script_specs.back().fuel_limit);
+        }
+    }
+    for (const auto& spec : session.script_specs) {
+        if (!spec.inline_script) {
+            session.script_fuel_limit = std::max(session.script_fuel_limit, spec.fuel_limit);
+        }
+    }
+    ScriptManifestInfo manifest_info;
+    const std::string manifest_path = resolve_relative_file("scripts/script_manifest.json");
+    const bool have_manifest = load_script_manifest_info(manifest_path, manifest_info);
+    for (auto& spec : session.script_specs) {
+        spec.persist_across_reload = studio_manifest_persist_for(manifest_info, spec.script_id());
+    }
+    session.script_capabilities = capabilities;
+    if (session.script_capabilities.empty()) {
+        if (!have_manifest || manifest_info.capabilities.empty()) {
+            session.script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform"};
+        } else {
+            session.script_capabilities = manifest_info.capabilities;
+        }
+    }
+
+    auto initial_snap = session.edit_snapshot;
+    // Avatars are connection-scoped and must not be seeded into a fresh Play session.
+    initial_snap.entities.erase(
+        std::remove_if(initial_snap.entities.begin(), initial_snap.entities.end(),
+            [](const crumblt::EntitySnapshot& e) { return e.has_avatar; }),
+        initial_snap.entities.end()
+    );
+
+    uint32_t avatar_id = choose_avatar_entity_id(initial_snap);
+    session.my_avatar_id = avatar_id;
+
+    ENetAddress srv_addr;
+    enet_address_set_host(&srv_addr, "127.0.0.1");
+    srv_addr.port = session.port;
+    ENetHost* srv = enet_host_create(&srv_addr, 1, 2, 0, 0);
+    if (!srv) {
+        std::cerr << "[Studio] Play Mode failed: could not bind ENet server port " << session.port << ".\n";
+        session.has_edit_snapshot = false;
+        return;
+    }
+
+    session.server_should_run = true;
+    session.server_thread = std::thread(
+        run_server_simulation,
+        std::ref(session.server_should_run),
+        srv,
+        avatar_id,
+        std::move(initial_snap),
+        std::ref(session)
+    );
+
+    session.client_host = enet_host_create(nullptr, 1, 2, 0, 0);
+    if (!session.client_host) {
+        std::cerr << "[Studio] Play Mode failed: could not create client ENet host.\n";
+        session.server_should_run = false;
+        if (session.server_thread.joinable()) session.server_thread.join();
+        session.has_edit_snapshot = false;
+        return;
+    }
+
+    ENetAddress addr;
+    enet_address_set_host(&addr, "127.0.0.1");
+    addr.port = session.port;
+    session.server_peer = enet_host_connect(session.client_host, &addr, 2, 0);
+    if (!session.server_peer) {
+        std::cerr << "[Studio] Play Mode failed: could not initiate ENet connection.\n";
+        enet_host_destroy(session.client_host);
+        session.client_host = nullptr;
+        session.server_should_run = false;
+        if (session.server_thread.joinable()) session.server_thread.join();
+        session.has_edit_snapshot = false;
+        return;
+    }
+    session.client_connected = false;
+    session.is_playing = true;
+    std::cout << "[Studio] Play Mode started: Headless server thread running on port " << session.port << ".\n";
+}
+
+void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
+    if (!session.is_playing && !session.server_thread.joinable() && !session.client_host) return;
+    if (session.server_peer) {
+        enet_peer_disconnect_now(session.server_peer, 0);
+        if (session.client_host) {
+            enet_host_flush(session.client_host);
+        }
+        session.server_peer = nullptr;
+    }
+    if (session.client_host) {
+        enet_host_destroy(session.client_host);
+        session.client_host = nullptr;
+    }
+    session.client_connected = false;
+    session.server_should_run = false;
+    if (session.server_thread.joinable()) {
+        session.server_thread.join();
+    }
+    if (registry && session.has_edit_snapshot) {
+        session.edit_snapshot.apply_to(*registry);
+    }
+    session.has_edit_snapshot = false;
+    session.edit_snapshot = crumblt::WorldSnapshot{};
+    session.is_playing = false;
+    session.script_specs.clear();
+    {
+        std::lock_guard<std::mutex> lock(session.inline_update_mutex);
+        session.inline_source_updates.clear();
+    }
+    session.script_loaded_count = 0;
+    session.script_reload_requested = false;
+    session.player_body = crumblt::physics::PlayerBody{};
+    std::cout << "[Studio] Play Mode stopped: Headless server thread terminated cleanly.\n";
+}
+
+
+} // namespace crumblt::studio_play
+
+
+namespace crumblt::studio_types::studio_play_fwd {
+std::string resolve_script_path_studio(const std::string& raw) { return crumblt::studio_play::resolve_script_path_studio(raw); }
+}

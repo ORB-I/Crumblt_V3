@@ -1,4 +1,6 @@
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "snapshot_parse.hpp"
+#include "snapshot_write.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include <sstream>
@@ -21,7 +23,6 @@ constexpr size_t kMaxAssetBytes = 1024;
 constexpr size_t kMaxScriptSourceBytes = 512u * 1024u;
 constexpr double kMaxNumericValue = 1e30;
 constexpr double kMaxExactUint = 9007199254740992.0;
-
 bool valid_utf8_no_nul(const std::string& s) {
     for (size_t i = 0; i < s.size(); ++i) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
@@ -92,16 +93,6 @@ bool read_uint(const json::Value& obj, const char* key, double max_value, uint64
     return true;
 }
 
-bool read_int64(const json::Value& obj, const char* key, int64_t& out) {
-    const json::Value* v = obj.find(key);
-    if (!v) return true;
-    if (!v->is_number() || !std::isfinite(v->as_number())) return false;
-    const double n = v->as_number();
-    if (std::floor(n) != n || std::fabs(n) > kMaxExactUint) return false;
-    out = static_cast<int64_t>(n);
-    return true;
-}
-
 bool read_float_array(const json::Value& obj, const char* key, size_t expected,
                       float* out) {
     const json::Value* v = obj.find(key);
@@ -119,165 +110,7 @@ bool read_float_array(const json::Value& obj, const char* key, size_t expected,
     return true;
 }
 
-bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
-    if (!root.is_object()) return false;
-    const json::Value* type = root.find("type");
-    if (type) {
-        if (!type->is_string() || type->as_string() != "snapshot") return false;
-    }
-    if (!read_uint(root, "tick", kMaxExactUint, result.tick, false)) return false;
-    if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
-
-    const json::Value* entities = root.find("entities");
-    if (!entities || !entities->is_array()) return false;
-    if (entities->size() > kMaxSnapshotEntities) return false;
-
-    std::unordered_set<uint32_t> seen_ids;
-    seen_ids.reserve(entities->size());
-    result.entities.clear();
-    result.entities.reserve(entities->size());
-    for (size_t i = 0; i < entities->size(); ++i) {
-        const json::Value& ent = entities->as_array()[i];
-        if (!ent.is_object()) return false;
-        EntitySnapshot e;
-        uint64_t id = 0;
-        if (!read_uint(ent, "id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
-                       id, true)) {
-            return false;
-        }
-        e.id = static_cast<uint32_t>(id);
-        if (!seen_ids.insert(e.id).second) return false;
-
-        if (ent.find("entity_name")) {
-            if (!read_string(ent, "entity_name", e.name.value, kMaxStringBytes, true)) return false;
-            e.has_name = true;
-        }
-
-        if (const json::Value* tf = ent.find("transform")) {
-            if (!tf->is_object()) return false;
-            e.has_transform = true;
-            if (!read_float_array(*tf, "position", 3, &e.transform.position.x) ||
-                !read_float_array(*tf, "rotation", 4, &e.transform.rotation.x) ||
-                !read_float_array(*tf, "scale", 3, &e.transform.scale.x)) {
-                return false;
-            }
-        }
-
-        if (const json::Value* mesh = ent.find("mesh")) {
-            if (!mesh->is_object()) return false;
-            e.has_mesh = true;
-            if (!read_string(*mesh, "asset", e.mesh.mesh_asset, kMaxAssetBytes, false) ||
-                !read_string(*mesh, "material", e.mesh.material_id, kMaxAssetBytes, false) ||
-                !read_float_array(*mesh, "tint", 3, &e.mesh.tint_color.x)) {
-                return false;
-            }
-            bool present = false;
-            if (!read_bool(*mesh, "visible", e.mesh.is_visible, present)) return false;
-            if (!read_bool(*mesh, "cast_shadows", e.mesh.cast_shadows, present)) return false;
-        }
-
-        if (const json::Value* collider = ent.find("collider")) {
-            if (!collider->is_object()) return false;
-            e.has_collider = true;
-            if (!read_float_array(*collider, "center", 3, &e.collider.center.x) ||
-                !read_float_array(*collider, "half_extents", 3, &e.collider.half_extents.x)) {
-                return false;
-            }
-            bool present = false;
-            if (!read_bool(*collider, "static", e.collider.is_static, present)) return false;
-        }
-
-        if (const json::Value* avatar = ent.find("avatar")) {
-            if (!avatar->is_object()) return false;
-            e.has_avatar = true;
-            if (!read_string(*avatar, "user_id", e.avatar.user_id, 128, false) ||
-                !read_string(*avatar, "username", e.avatar.username, 64, false)) {
-                return false;
-            }
-            uint64_t peer_id = e.avatar.peer_id;
-            if (!read_uint(*avatar, "peer_id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
-                           peer_id, false)) {
-                return false;
-            }
-            e.avatar.peer_id = static_cast<uint32_t>(peer_id);
-            double eye_height = e.avatar.eye_height;
-            if (!read_number(*avatar, "eye_height", eye_height)) return false;
-            e.avatar.eye_height = static_cast<float>(eye_height);
-            bool present = false;
-            if (!read_bool(*avatar, "is_grounded", e.avatar.is_grounded, present)) return false;
-            if (!read_int64(*avatar, "last_input_sent_ms", e.avatar.last_input_sent_ms)) return false;
-            uint64_t seq = e.avatar.last_input_seq;
-            if (!read_uint(*avatar, "last_input_seq", kMaxExactUint, seq, false)) return false;
-            e.avatar.last_input_seq = seq;
-        }
-
-        if (const json::Value* script = ent.find("script")) {
-            if (!script->is_object()) return false;
-            e.has_script = true;
-            if (!read_string(*script, "module_path", e.script.module_path, kMaxStringBytes, false) ||
-                !read_string(*script, "script_source", e.script.script_source,
-                             kMaxScriptSourceBytes, false)) {
-                return false;
-            }
-            uint64_t fuel = e.script.fuel_limit;
-            if (!read_uint(*script, "fuel_limit", kMaxExactUint, fuel, false)) return false;
-            e.script.fuel_limit = fuel;
-            bool present = false;
-            if (!read_bool(*script, "is_active", e.script.is_active, present)) return false;
-            uint64_t interval = e.script.tick_interval;
-            if (!read_uint(*script, "tick_interval", 4294967295.0, interval, false)) return false;
-            e.script.tick_interval = static_cast<uint32_t>(interval);
-        }
-
-        if (const json::Value* space = ent.find("space")) {
-            if (!space->is_object()) return false;
-            e.has_space = true;
-            if (!read_string(*space, "space_id", e.space.space_id, kMaxStringBytes, false) ||
-                !read_string(*space, "name", e.space.name, kMaxStringBytes, false) ||
-                !read_float_array(*space, "gravity", 3, &e.space.gravity.x) ||
-                !read_float_array(*space, "bounds_min", 3, &e.space.bounds_min.x) ||
-                !read_float_array(*space, "bounds_max", 3, &e.space.bounds_max.x)) {
-                return false;
-            }
-            uint64_t occupants = e.space.max_occupants;
-            if (!read_uint(*space, "max_occupants", 100000.0, occupants, false)) return false;
-            e.space.max_occupants = static_cast<uint32_t>(occupants);
-        }
-
-        if (const json::Value* owner = ent.find("ugc_owner")) {
-            if (!owner->is_object()) return false;
-            e.has_ugc_owner = true;
-            if (!read_string(*owner, "script_id", e.ugc_owner.script_id, kMaxAssetBytes, false)) {
-                return false;
-            }
-            uint64_t generation = e.ugc_owner.instance_generation;
-            if (!read_uint(*owner, "instance_generation", kMaxExactUint, generation, false)) {
-                return false;
-            }
-            e.ugc_owner.instance_generation = generation;
-            uint64_t owner_id = e.ugc_owner.owner_entity_id;
-            if (!read_uint(*owner, "owner_entity_id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
-                           owner_id, false)) {
-                return false;
-            }
-            e.ugc_owner.owner_entity_id = static_cast<uint32_t>(owner_id);
-        }
-
-        result.entities.push_back(std::move(e));
-    }
-    return true;
-}
-} // namespace
-
-static bool vec3_equal(const math::Vec3& a, const math::Vec3& b) {
-    return a.x == b.x && a.y == b.y && a.z == b.z;
-}
-
-static bool quat_equal(const math::Quat& a, const math::Quat& b) {
-    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
-}
-
-static std::string json_escape(const std::string& in) {
+std::string json_escape(const std::string& in) {
     std::string out;
     out.reserve(in.size() + 8);
     for (char c : in) {
@@ -298,150 +131,7 @@ static std::string json_escape(const std::string& in) {
     return out;
 }
 
-static bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
-    if (a.id != b.id || a.has_name != b.has_name ||
-        a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
-        a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
-        a.has_script != b.has_script || a.has_space != b.has_space ||
-        a.has_ugc_owner != b.has_ugc_owner) {
-        return false;
-    }
-    if (a.has_name && a.name.value != b.name.value) {
-        return false;
-    }
-    if (a.has_transform) {
-        if (!vec3_equal(a.transform.position, b.transform.position) ||
-            !quat_equal(a.transform.rotation, b.transform.rotation) ||
-            !vec3_equal(a.transform.scale, b.transform.scale)) {
-            return false;
-        }
-    }
-    if (a.has_mesh) {
-        if (a.mesh.mesh_asset != b.mesh.mesh_asset || a.mesh.material_id != b.mesh.material_id ||
-            !vec3_equal(a.mesh.tint_color, b.mesh.tint_color) ||
-            a.mesh.is_visible != b.mesh.is_visible || a.mesh.cast_shadows != b.mesh.cast_shadows) {
-            return false;
-        }
-    }
-    if (a.has_collider) {
-        if (!vec3_equal(a.collider.center, b.collider.center) ||
-            !vec3_equal(a.collider.half_extents, b.collider.half_extents) ||
-            a.collider.is_static != b.collider.is_static) {
-            return false;
-        }
-    }
-    if (a.has_avatar) {
-        if (a.avatar.user_id != b.avatar.user_id || a.avatar.username != b.avatar.username ||
-            a.avatar.peer_id != b.avatar.peer_id || a.avatar.eye_height != b.avatar.eye_height ||
-            a.avatar.is_grounded != b.avatar.is_grounded ||
-            a.avatar.last_input_sent_ms != b.avatar.last_input_sent_ms ||
-            a.avatar.last_input_seq != b.avatar.last_input_seq) {
-            return false;
-        }
-    }
-    if (a.has_script) {
-        if (a.script.module_path != b.script.module_path || a.script.script_source != b.script.script_source ||
-            a.script.fuel_limit != b.script.fuel_limit || a.script.is_active != b.script.is_active ||
-            a.script.tick_interval != b.script.tick_interval) {
-            return false;
-        }
-    }
-    if (a.has_space) {
-        if (a.space.space_id != b.space.space_id || a.space.name != b.space.name ||
-            !vec3_equal(a.space.gravity, b.space.gravity) ||
-            !vec3_equal(a.space.bounds_min, b.space.bounds_min) ||
-            !vec3_equal(a.space.bounds_max, b.space.bounds_max) ||
-            a.space.max_occupants != b.space.max_occupants) {
-            return false;
-        }
-    }
-    if (a.has_ugc_owner) {
-        if (a.ugc_owner.script_id != b.ugc_owner.script_id ||
-            a.ugc_owner.instance_generation != b.ugc_owner.instance_generation ||
-            a.ugc_owner.owner_entity_id != b.ugc_owner.owner_entity_id) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
-    ss << "    {\n";
-    ss << "      \"id\": " << e.id;
-
-    if (e.has_name) {
-        ss << ",\n      \"entity_name\": \"" << json_escape(e.name.value) << "\"";
-    }
-
-    if (e.has_transform) {
-        ss << ",\n      \"transform\": {\n";
-        ss << "        \"position\": [" << e.transform.position.x << ", " << e.transform.position.y << ", " << e.transform.position.z << "],\n";
-        ss << "        \"rotation\": [" << e.transform.rotation.x << ", " << e.transform.rotation.y << ", " << e.transform.rotation.z << ", " << e.transform.rotation.w << "],\n";
-        ss << "        \"scale\": [" << e.transform.scale.x << ", " << e.transform.scale.y << ", " << e.transform.scale.z << "]\n";
-        ss << "      }";
-    }
-
-    if (e.has_mesh) {
-        ss << ",\n      \"mesh\": {\n";
-        ss << "        \"asset\": \"" << json_escape(e.mesh.mesh_asset) << "\",\n";
-        ss << "        \"material\": \"" << json_escape(e.mesh.material_id) << "\",\n";
-        ss << "        \"tint\": [" << e.mesh.tint_color.x << ", " << e.mesh.tint_color.y << ", " << e.mesh.tint_color.z << "],\n";
-        ss << "        \"visible\": " << (e.mesh.is_visible ? "true" : "false") << ",\n";
-        ss << "        \"cast_shadows\": " << (e.mesh.cast_shadows ? "true" : "false") << "\n";
-        ss << "      }";
-    }
-
-    if (e.has_collider) {
-        ss << ",\n      \"collider\": {\n";
-        ss << "        \"center\": [" << e.collider.center.x << ", " << e.collider.center.y << ", " << e.collider.center.z << "],\n";
-        ss << "        \"half_extents\": [" << e.collider.half_extents.x << ", " << e.collider.half_extents.y << ", " << e.collider.half_extents.z << "],\n";
-        ss << "        \"static\": " << (e.collider.is_static ? "true" : "false") << "\n";
-        ss << "      }";
-    }
-
-    if (e.has_avatar) {
-        ss << ",\n      \"avatar\": {\n";
-        ss << "        \"user_id\": \"" << json_escape(e.avatar.user_id) << "\",\n";
-        ss << "        \"username\": \"" << json_escape(e.avatar.username) << "\",\n";
-        ss << "        \"peer_id\": " << e.avatar.peer_id << ",\n";
-        ss << "        \"eye_height\": " << e.avatar.eye_height << ",\n";
-        ss << "        \"is_grounded\": " << (e.avatar.is_grounded ? "true" : "false") << ",\n";
-        ss << "        \"last_input_sent_ms\": " << e.avatar.last_input_sent_ms << ",\n";
-        ss << "        \"last_input_seq\": " << e.avatar.last_input_seq << "\n";
-        ss << "      }";
-    }
-
-    if (e.has_script) {
-        ss << ",\n      \"script\": {\n";
-        ss << "        \"module_path\": \"" << json_escape(e.script.module_path) << "\",\n";
-        ss << "        \"script_source\": \"" << json_escape(e.script.script_source) << "\",\n";
-        ss << "        \"fuel_limit\": " << e.script.fuel_limit << ",\n";
-        ss << "        \"is_active\": " << (e.script.is_active ? "true" : "false") << ",\n";
-        ss << "        \"tick_interval\": " << e.script.tick_interval << "\n";
-        ss << "      }";
-    }
-
-    if (e.has_space) {
-        ss << ",\n      \"space\": {\n";
-        ss << "        \"space_id\": \"" << json_escape(e.space.space_id) << "\",\n";
-        ss << "        \"name\": \"" << json_escape(e.space.name) << "\",\n";
-        ss << "        \"gravity\": [" << e.space.gravity.x << ", " << e.space.gravity.y << ", " << e.space.gravity.z << "],\n";
-        ss << "        \"bounds_min\": [" << e.space.bounds_min.x << ", " << e.space.bounds_min.y << ", " << e.space.bounds_min.z << "],\n";
-        ss << "        \"bounds_max\": [" << e.space.bounds_max.x << ", " << e.space.bounds_max.y << ", " << e.space.bounds_max.z << "],\n";
-        ss << "        \"max_occupants\": " << e.space.max_occupants << "\n";
-        ss << "      }";
-    }
-
-    if (e.has_ugc_owner) {
-        ss << ",\n      \"ugc_owner\": {\n";
-        ss << "        \"script_id\": \"" << json_escape(e.ugc_owner.script_id) << "\",\n";
-        ss << "        \"instance_generation\": " << e.ugc_owner.instance_generation << ",\n";
-        ss << "        \"owner_entity_id\": " << e.ugc_owner.owner_entity_id << "\n";
-        ss << "      }";
-    }
-
-    ss << "\n    }";
-}
+} // namespace
 
 std::string WorldSnapshot::to_json() const {
     std::ostringstream ss;
@@ -452,7 +142,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "  \"entities\": [\n";
 
     for (size_t i = 0; i < entities.size(); ++i) {
-        append_entity_json(ss, entities[i]);
+        snapshot_write::append_entity_json(ss, entities[i]);
         ss << (i + 1 < entities.size() ? "," : "") << "\n";
     }
 
@@ -467,7 +157,7 @@ bool WorldSnapshot::from_json(const std::string& json_str, WorldSnapshot& out_sn
     std::string parse_error;
     if (!json::Value::parse(json_str, root, parse_error)) return false;
     WorldSnapshot result;
-    if (!parse_snapshot_value(root, result)) return false;
+    if (!snapshot_parse::parse_snapshot_value(root, result)) return false;
     out_snapshot = std::move(result);
     return true;
 }
@@ -624,7 +314,7 @@ std::string WorldDelta::to_json() const {
     ss << "],\n";
     ss << "  \"entities\": [\n";
     for (size_t i = 0; i < entities.size(); ++i) {
-        append_entity_json(ss, entities[i]);
+        snapshot_write::append_entity_json(ss, entities[i]);
         ss << (i + 1 < entities.size() ? "," : "") << "\n";
     }
     ss << "  ]\n";
@@ -644,7 +334,7 @@ bool WorldDelta::from_json(const std::string& json_str, WorldDelta& out_delta) {
     result.is_delta = true;
     if (!read_uint(root, "base_tick", kMaxExactUint, result.base_tick, false)) return false;
     WorldSnapshot base_parse;
-    if (!parse_snapshot_value(root, base_parse)) return false;
+    if (!snapshot_parse::parse_snapshot_value(root, base_parse)) return false;
     result.tick = base_parse.tick;
     result.room_name = base_parse.room_name;
     result.entities = std::move(base_parse.entities);
@@ -680,7 +370,7 @@ WorldDelta WorldDelta::capture_delta(const WorldSnapshot& baseline, const WorldS
     for (const auto& e : current.entities) {
         current_ids.insert(e.id);
         auto it = baseline_by_id.find(e.id);
-        if (it == baseline_by_id.end() || !entity_snapshot_equal(*it->second, e)) {
+        if (it == baseline_by_id.end() || !snapshot_write::entity_snapshot_equal(*it->second, e)) {
             delta.entities.push_back(e);
         }
     }

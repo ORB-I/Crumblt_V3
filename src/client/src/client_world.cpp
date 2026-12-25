@@ -1,0 +1,976 @@
+#include <iostream>
+#include <iomanip>
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <string>
+#include <sstream>
+#include <chrono>
+#include <thread>
+#include <random>
+#include <csignal>
+#include <atomic>
+#include <cmath>
+#include <vector>
+#include <unordered_map>
+#include <filesystem>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
+#include "crumblt/core/net_ws.hpp"
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_opengl.h>
+#include <GL/gl.h>
+#include <GL/glu.h>
+
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+#include "imgui_impl_opengl3.h"
+
+#include "crumblt/core/room_state.hpp"
+#include "crumblt/core/ecs.hpp"
+#include "crumblt/core/logger.hpp"
+#include "crumblt/core/assets.hpp"
+#include "crumblt/core/physics.hpp"
+#include "crumblt/core/identity.hpp"
+#include "crumblt/core/io.hpp"
+#include "crumblt/core/auth.hpp"
+#include "crumblt/core/json.hpp"
+#include "crumblt/core/http_client.hpp"
+
+#include "join_menu.hpp"
+#include "client_world.hpp"
+#include "client_render.hpp"
+#include "client_session.hpp"
+
+namespace crumblt::client_world {
+std::atomic<bool> g_running{true};
+namespace {
+    struct InterpTransformSample {
+        std::chrono::steady_clock::time_point time;
+        crumblt::math::Vec3 position;
+        crumblt::math::Quat rotation;
+        crumblt::math::Vec3 scale;
+    };
+
+    struct EntityInterpState {
+        InterpTransformSample prev;
+        InterpTransformSample curr;
+        bool has_prev{false};
+    };
+
+    struct ClientCamera {
+        crumblt::math::Vec3 pos{0.0f, 7.0f, 14.0f};
+        crumblt::math::Vec3 target{0.0f, 1.0f, 4.0f};
+    };
+
+    crumblt::math::Vec3 client_cross3(const crumblt::math::Vec3& a,
+                                      const crumblt::math::Vec3& b) {
+        return crumblt::math::Vec3(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x);
+    }
+
+    // Right-drag orbit using Studio's yaw/pitch look math, but pivoting around
+    // the supplied point (the local player): the look direction rotates and
+    // the eye stays on a sphere around the pivot at a fixed distance.
+    void client_camera_orbit(ClientCamera& camera, const crumblt::math::Vec3& pivot,
+                             float delta_x, float delta_y) {
+        const crumblt::math::Vec3 offset = pivot - camera.pos;
+        const float distance = std::max(0.5f, offset.length());
+        const crumblt::math::Vec3 forward = offset.length() > 1e-5f
+            ? offset.normalized() : crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
+        float yaw = std::atan2(-forward.x, -forward.z);
+        float pitch = std::asin(std::max(-1.0f, std::min(1.0f, forward.y)));
+        constexpr float kLookSensitivity = 0.0045f;
+        yaw -= delta_x * kLookSensitivity;
+        pitch = std::max(-1.5f, std::min(1.5f, pitch - delta_y * kLookSensitivity));
+        const float cos_pitch = std::cos(pitch);
+        const crumblt::math::Vec3 look_dir(
+            -cos_pitch * std::sin(yaw),
+            std::sin(pitch),
+            -cos_pitch * std::cos(yaw));
+        camera.target = pivot;
+        camera.pos = pivot - look_dir * distance;
+    }
+
+    crumblt::math::Quat nlerp_rotation(const crumblt::math::Quat& a,
+                                       const crumblt::math::Quat& b, float t) {
+        crumblt::math::Quat bb = b;
+        const float dot = a.x * bb.x + a.y * bb.y + a.z * bb.z + a.w * bb.w;
+        if (dot < 0.0f) {
+            bb.x = -bb.x;
+            bb.y = -bb.y;
+            bb.z = -bb.z;
+            bb.w = -bb.w;
+        }
+        crumblt::math::Quat out(
+            a.x + (bb.x - a.x) * t,
+            a.y + (bb.y - a.y) * t,
+            a.z + (bb.z - a.z) * t,
+            a.w + (bb.w - a.w) * t);
+        const float len = std::sqrt(out.x * out.x + out.y * out.y +
+                                    out.z * out.z + out.w * out.w);
+        if (len > 1e-8f) {
+            out.x /= len;
+            out.y /= len;
+            out.z /= len;
+            out.w /= len;
+        } else {
+            out = crumblt::math::Quat::identity();
+        }
+        return out;
+    }
+} // namespace
+static void send_chat_message(ENetPeer* peer, ENetHost* client, const std::string& sender, const std::string& text) {
+    using crumblt::json::Value;
+    Value msg = Value::make_object();
+    msg["type"] = Value::make_string("chat_message");
+    msg["sender"] = Value::make_string(sender);
+    msg["text"] = Value::make_string(text);
+    std::string json_str = msg.dump();
+    ENetPacket* p = enet_packet_create(json_str.data(), json_str.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(peer, 0, p);
+    enet_host_flush(client);
+}
+
+static int64_t wall_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static void send_player_input(ENetPeer* peer, ENetHost* client, uint32_t entity_id,
+                              const std::string& user_id, const crumblt::math::Vec3& pos,
+                              bool jump = false, int64_t sent_ms = 0, uint64_t seq = 0) {
+    using crumblt::json::Value;
+    Value msg = Value::make_object();
+    msg["type"] = Value::make_string("player_input");
+    msg["entity_id"] = Value::make_integer(entity_id);
+    msg["user_id"] = Value::make_string(user_id);
+    Value arr = Value::make_array();
+    arr.push_back(Value::make_number(pos.x));
+    arr.push_back(Value::make_number(pos.y));
+    arr.push_back(Value::make_number(pos.z));
+    msg["position"] = std::move(arr);
+    if (jump) msg["jump"] = Value::make_bool(true);
+    if (sent_ms > 0) msg["sent_ms"] = Value::make_integer(sent_ms);
+    if (seq > 0) msg["seq"] = Value::make_unsigned(seq);
+    std::string json_str = msg.dump();
+    ENetPacket* p = enet_packet_create(json_str.data(), json_str.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(peer, 0, p);
+    enet_host_flush(client);
+}
+
+static void send_resync_request(ENetPeer* peer, ENetHost* client, uint32_t entity_id, uint64_t have_tick) {
+    std::ostringstream ss;
+    ss << "{\n"
+       << "  \"type\": \"resync_request\",\n"
+       << "  \"entity_id\": " << entity_id << ",\n"
+       << "  \"have_tick\": " << have_tick << "\n"
+       << "}\n";
+    std::string json_str = ss.str();
+    ENetPacket* p = enet_packet_create(json_str.data(), json_str.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+    enet_peer_send(peer, 0, p);
+    enet_host_flush(client);
+}
+
+
+// ============================================================================
+// Authoritative world loop (shared by GUI and headless modes)
+// ============================================================================
+
+
+
+
+
+
+WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldParams& params) {
+    using crumblt::json::Value;
+    ENetHost* client = session.host;
+    ENetPeer* peer = session.peer;
+    const uint32_t my_entity_id = session.entity_id;
+    const std::string my_user_id = session.user_id;
+    const std::string client_name = session.username.empty() ? params.client_name : session.username;
+    const std::string room_label = session.resolved_room_id.empty() ? session.room_id : session.resolved_room_id;
+    auto& client_registry = session.registry;
+    auto& current_snapshot = session.snapshot;
+    int& received_count = session.received_count;
+    int& dropped_count = session.dropped_count;
+    int& processed_count = session.processed_count;
+    const bool gui = !params.headless && params.window && params.gl_context;
+
+    std::mt19937 rng(1337 + std::hash<std::string>{}(client_name));
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+
+    // Input-to-remote-render latency (Phase 1 metric). Each local input
+    // carries its wall-clock send time and sequence number; the server copies
+    // them onto the avatar and the remote client measures arrival delta.
+    uint64_t input_seq = 0;
+    auto last_probe_time = std::chrono::steady_clock::now();
+    float probe_sign = 1.0f;
+    int probe_steps = 0;
+    std::unordered_map<uint32_t, uint64_t> last_seen_input_seq;
+    std::vector<double> latency_samples_ms;
+    auto observe_latency = [&](const crumblt::ecs::EntitySnapshot& entity) {
+        if (!entity.has_avatar || entity.avatar.last_input_sent_ms <= 0 ||
+            entity.avatar.last_input_seq == 0) {
+            return;
+        }
+        if (entity.id == my_entity_id) return; // remote avatar only
+        auto& seen_seq = last_seen_input_seq[entity.id];
+        if (entity.avatar.last_input_seq <= seen_seq) return;
+        seen_seq = entity.avatar.last_input_seq;
+        const int64_t recv_ms = wall_clock_ms();
+        int64_t latency_ms = recv_ms - entity.avatar.last_input_sent_ms;
+        if (latency_ms < 0) latency_ms = 0;
+        latency_samples_ms.push_back(static_cast<double>(latency_ms));
+        std::ostringstream ls;
+        ls << "[Latency] remote_avatar=" << entity.avatar.username
+           << " entity=" << entity.id
+           << " seq=" << entity.avatar.last_input_seq
+           << " sent_ms=" << entity.avatar.last_input_sent_ms
+           << " recv_ms=" << recv_ms
+           << " latency_ms=" << latency_ms;
+        std::cout << ls.str() << "\n";
+        crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(entity.id),
+            static_cast<int32_t>(my_entity_id), "LatencyProbe", ls.str());
+    };
+
+    // Start the local capsule from the authoritative avatar position carried in
+    // the post-join snapshot so client prediction and server physics agree.
+    crumblt::math::Vec3 player_pos(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
+    for (const auto& entity : current_snapshot.entities) {
+        if (entity.id == my_entity_id && entity.has_transform) {
+            player_pos = entity.transform.position;
+            if (player_pos.y < crumblt::physics::kCapsuleHalfHeight) {
+                player_pos.y = crumblt::physics::kPlayerGroundY;
+            }
+            break;
+        }
+    }
+    const float move_speed = 5.0f;
+    ClientCamera camera;
+    // The local player is the camera's pivot and follow anchor. Start from
+    // the previous eye offset (0,6,10) relative to the spawn position.
+    camera.target = player_pos;
+    camera.pos = player_pos + crumblt::math::Vec3(0.0f, 6.0f, 10.0f);
+    crumblt::math::Vec3 camera_follow_anchor = player_pos;
+    crumblt::physics::PlayerBody player_body;
+    player_body.grounded = true;
+    bool space_was_down = false;
+    bool in_chat_mode = false;
+    bool show_session_menu = false;
+    std::string chat_input_buffer;
+    int wasd_step = 0;
+    auto last_input_time = std::chrono::steady_clock::now();
+    auto last_input_log_time = std::chrono::steady_clock::time_point{};
+    auto last_frame_time = std::chrono::steady_clock::now();
+    auto joined_at = std::chrono::steady_clock::now();
+    auto client_start_time = std::chrono::steady_clock::now();
+    const auto frame_interval = std::chrono::microseconds(16667); // 60 Hz cap
+    auto next_frame_deadline = std::chrono::steady_clock::now();
+
+    // TEMP per-frame diagnostics (requested investigation only).
+    bool diag_started = false;
+    bool diag_finished = false;
+    int diag_snapshot_apply_count = 0;
+    int diag_frame_count = 0;
+    auto diag_start_time = std::chrono::steady_clock::now();
+    auto diag_last_snapshot_time = std::chrono::steady_clock::now();
+
+    // Rendering interpolation (Defect 3):
+    //  - Remote entities render between the previous and current received
+    //    transforms, buffered one server tick (~50 ms) behind receive time.
+    //  - The local avatar renders from the existing local physics/collision
+    //    prediction (player_pos), with a gentle 10% correction toward each
+    //    authoritative server position (temporary 2b preview).
+    constexpr auto kInterpDelay = std::chrono::milliseconds(50);
+    constexpr float kLocalServerCorrection = 0.10f;
+    std::unordered_map<uint32_t, EntityInterpState> entity_interp;
+    auto push_interp_transform = [&](uint32_t id, const crumblt::ecs::Transform& tf,
+                                     std::chrono::steady_clock::time_point when) {
+        if (id == my_entity_id) return; // local avatar renders from prediction
+        auto& state = entity_interp[id];
+        InterpTransformSample sample{when, tf.position, tf.rotation, tf.scale};
+        if (!state.has_prev) {
+            state.prev = sample;
+            state.curr = sample;
+            state.has_prev = true;
+        } else {
+            state.prev = state.curr;
+            state.curr = sample;
+        }
+    };
+    {
+        const auto seed_time = std::chrono::steady_clock::now();
+        for (const auto& entity : current_snapshot.entities) {
+            if (entity.has_transform) {
+                push_interp_transform(entity.id, entity.transform, seed_time);
+            }
+        }
+    }
+    auto correct_local_toward_server = [&]() {
+        for (const auto& entity : current_snapshot.entities) {
+            if (entity.id != my_entity_id || !entity.has_transform) continue;
+            const crumblt::math::Vec3 error = entity.transform.position - player_pos;
+            const float error_len = error.length();
+            if (error_len < 1e-5f) break;
+            crumblt::math::Vec3 correction = error * kLocalServerCorrection;
+            const float max_correction = 0.5f;
+            const float correction_len = correction.length();
+            if (correction_len > max_correction && correction_len > 1e-5f) {
+                correction = correction * (max_correction / correction_len);
+            }
+            player_pos = player_pos + correction;
+            break;
+        }
+    };
+
+    std::cout << "[" << client_name << "] Spawned Local Player Avatar Entity ID "
+              << my_entity_id << " at initial position [" << player_pos.x << ", "
+              << player_pos.y << ", " << player_pos.z << "]\n";
+    crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id),
+        static_cast<int32_t>(my_entity_id), "ClientPresence",
+        "Joined room " + room_label + " as " + my_user_id + " at [" +
+        std::to_string(player_pos.x) + ", " + std::to_string(player_pos.y) + ", " +
+        std::to_string(player_pos.z) + "]");
+
+    if (!params.initial_chat.empty()) {
+        send_chat_message(peer, client, client_name, params.initial_chat);
+        std::cout << "[" << client_name << "] Dispatched initial chat message: \""
+                  << params.initial_chat << "\"\n";
+        crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+            "ClientChat", "Sent chat: " + params.initial_chat);
+    }
+
+    if (gui) {
+        std::cout << "\n=======================================================\n";
+        std::cout << " CONTROLS:\n";
+        std::cout << "  - WASD / Arrow Keys : Move avatar\n";
+        std::cout << "  - Space             : Jump (gravity pulls the avatar to the ground)\n";
+        std::cout << "  - Esc               : Open/close the in-game menu\n";
+        std::cout << "  - '/' or Enter      : Open text chat\n";
+        std::cout << "  - Leave Room button : Disconnect and return to the join menu\n";
+        std::cout << "=======================================================\n\n";
+    }
+
+    bool leave_to_menu = false;
+    bool quit_app = false;
+
+    while (g_running && !leave_to_menu && !quit_app) {
+        auto frame_now = std::chrono::steady_clock::now();
+        const double raw_frame_dt_ms =
+            std::chrono::duration<double, std::milli>(frame_now - last_frame_time).count();
+        if (!diag_started && !diag_finished && processed_count > 0) {
+            diag_started = true;
+            diag_start_time = frame_now;
+            diag_last_snapshot_time = frame_now;
+            diag_snapshot_apply_count = 0;
+            diag_frame_count = 0;
+        }
+        if (params.duration_seconds > 0) {
+            auto total_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                frame_now - client_start_time).count();
+            if (total_elapsed >= params.duration_seconds) {
+                std::cout << "[" << client_name << "] Duration limit reached ("
+                          << params.duration_seconds << "s). Disconnecting...\n";
+                quit_app = true;
+                break;
+            }
+        }
+        float dt = std::chrono::duration<float>(frame_now - last_frame_time).count();
+        last_frame_time = frame_now;
+        if (dt > 0.1f) dt = 0.1f;
+
+        // 1. Process SDL events, chat and WASD input (feeding ImGui first).
+        crumblt::math::Vec3 move_delta(0.0f, 0.0f, 0.0f);
+        bool jump_requested = false;
+        if (gui) {
+            SDL_Event sdl_event;
+            while (SDL_PollEvent(&sdl_event)) {
+                ImGui_ImplSDL3_ProcessEvent(&sdl_event);
+                if (sdl_event.type == SDL_EVENT_QUIT) {
+                    quit_app = true;
+                } else if (sdl_event.type == SDL_EVENT_WINDOW_RESIZED) {
+                    params.win_width = sdl_event.window.data1;
+                    params.win_height = sdl_event.window.data2;
+                } else if (sdl_event.type == SDL_EVENT_KEY_DOWN) {
+                    if (!in_chat_mode) {
+                        if (!sdl_event.key.repeat && sdl_event.key.key == SDLK_ESCAPE) {
+                            show_session_menu = !show_session_menu;
+                        } else if (sdl_event.key.key == SDLK_SLASH || sdl_event.key.key == SDLK_RETURN) {
+                            in_chat_mode = true;
+                            chat_input_buffer.clear();
+                            SDL_StartTextInput(params.window);
+                            std::cout << "[Chat] Type your message (press ENTER to send, ESC to cancel):\n> ";
+                            std::cout.flush();
+                        }
+                    } else {
+                        if (sdl_event.key.key == SDLK_RETURN || sdl_event.key.key == SDLK_KP_ENTER) {
+                            if (!chat_input_buffer.empty()) {
+                                send_chat_message(peer, client, client_name, chat_input_buffer);
+                            }
+                            chat_input_buffer.clear();
+                            in_chat_mode = false;
+                            SDL_StopTextInput(params.window);
+                        } else if (sdl_event.key.key == SDLK_ESCAPE) {
+                            chat_input_buffer.clear();
+                            in_chat_mode = false;
+                            SDL_StopTextInput(params.window);
+                            std::cout << "[Chat] Cancelled.\n";
+                        } else if (sdl_event.key.key == SDLK_BACKSPACE) {
+                            if (!chat_input_buffer.empty()) {
+                                chat_input_buffer.pop_back();
+                                std::cout << "\b \b";
+                                std::cout.flush();
+                            }
+                        }
+                    }
+                } else if (sdl_event.type == SDL_EVENT_TEXT_INPUT && in_chat_mode) {
+                    chat_input_buffer += sdl_event.text.text;
+                    std::cout << sdl_event.text.text;
+                    std::cout.flush();
+                }
+            }
+            ImGui_ImplOpenGL3_NewFrame();
+            ImGui_ImplSDL3_NewFrame();
+            ImGui::NewFrame();
+
+            if (!in_chat_mode && !show_session_menu) {
+                ImGuiIO& io = ImGui::GetIO();
+                if (io.MouseDown[ImGuiMouseButton_Right] &&
+                    (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
+                    client_camera_orbit(camera, player_pos, io.MouseDelta.x, io.MouseDelta.y);
+                }
+            }
+
+            if (!in_chat_mode && !show_session_menu && !ImGui::GetIO().WantCaptureKeyboard) {
+                const bool* key_state = SDL_GetKeyboardState(nullptr);
+                if (key_state) {
+                    const crumblt::math::Vec3 look = (camera.target - camera.pos).normalized();
+                    crumblt::math::Vec3 flat_forward(look.x, 0.0f, look.z);
+                    if (flat_forward.length() < 1e-4f) {
+                        flat_forward = crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
+                    }
+                    flat_forward = flat_forward.normalized();
+                    crumblt::math::Vec3 flat_right = client_cross3(
+                        flat_forward, crumblt::math::Vec3(0.0f, 1.0f, 0.0f));
+                    if (flat_right.length() < 1e-4f) {
+                        flat_right = crumblt::math::Vec3(1.0f, 0.0f, 0.0f);
+                    }
+                    flat_right = flat_right.normalized();
+                    if (key_state[SDL_SCANCODE_W] || key_state[SDL_SCANCODE_UP]) {
+                        move_delta = move_delta + flat_forward * (move_speed * dt);
+                    }
+                    if (key_state[SDL_SCANCODE_S] || key_state[SDL_SCANCODE_DOWN]) {
+                        move_delta = move_delta - flat_forward * (move_speed * dt);
+                    }
+                    if (key_state[SDL_SCANCODE_A] || key_state[SDL_SCANCODE_LEFT]) {
+                        move_delta = move_delta - flat_right * (move_speed * dt);
+                    }
+                    if (key_state[SDL_SCANCODE_D] || key_state[SDL_SCANCODE_RIGHT]) {
+                        move_delta = move_delta + flat_right * (move_speed * dt);
+                    }
+                    const bool space_down = key_state[SDL_SCANCODE_SPACE];
+                    if (space_down && !space_was_down) {
+                        jump_requested = true;
+                    }
+                    space_was_down = space_down;
+                }
+            }
+        }
+
+        // Simulated WASD step for test/automated execution.
+        if (params.simulate_wasd && processed_count > 0) {
+            if (wasd_step < 5) {
+                wasd_step++;
+                move_delta.x += 0.5f;
+                move_delta.z -= 0.75f;
+                std::cout << "[" << client_name << "] [WASD Input Triggered] Step " << wasd_step
+                          << " -> Local Player Pos: [" << (player_pos.x + move_delta.x) << ", "
+                          << player_pos.y << ", " << (player_pos.z + move_delta.z) << "]\n";
+            }
+        }
+
+        // Continuous movement probe for headless latency measurement under
+        // simulated packet loss. Oscillates near spawn so it stays in-bounds.
+        if (params.latency_probe && processed_count > 0) {
+            const auto probe_now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                    probe_now - last_probe_time).count() >= 100) {
+                last_probe_time = probe_now;
+                ++probe_steps;
+                if (probe_steps % 4 == 0) probe_sign = -probe_sign;
+                move_delta.x += 0.30f * probe_sign;
+            }
+        }
+
+        // Local capsule physics against the shared static colliders.
+        if (processed_count > 0) {
+            const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
+            const auto colliders = crumblt::physics::collect_static_colliders(client_registry);
+            const crumblt::math::Vec3 before = player_pos;
+            crumblt::physics::step_player(player_body, player_pos, gravity, dt, jump_requested,
+                                          colliders, move_delta);
+            const bool moved = (player_pos - before).length() > 1e-4f ||
+                               jump_requested || move_delta.length() > 1e-4f;
+            if (params.simulate_wasd && wasd_step > 0 && move_delta.length() > 1e-4f) {
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(3)
+                   << "[" << client_name << "] [WASD Physics] Step " << wasd_step
+                   << " -> Local Player Pos: [" << player_pos.x << ", " << player_pos.y
+                   << ", " << player_pos.z << "]\n";
+                std::cout << ss.str();
+            }
+            if (moved) {
+                auto now = std::chrono::steady_clock::now();
+                // Keep fresh targets flowing at least once per 60 Hz frame
+                // while moving. A 30 ms throttle could leave a 50 ms server
+                // tick with no newer target, producing a stationary tick and
+                // an empty delta (a 50 ms hole in replication cadence).
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time).count() >= 15) {
+                    last_input_time = now;
+                    const int64_t sent_ms = wall_clock_ms();
+                    const uint64_t seq = ++input_seq;
+                    send_player_input(peer, client, my_entity_id, my_user_id, player_pos,
+                                      jump_requested, sent_ms, seq);
+                    // Sends run at frame cadence; keep the flushed input log
+                    // at the previous 30 ms cadence so logging cannot stall
+                    // the render frame every tick.
+                    if (now - last_input_log_time >= std::chrono::milliseconds(30)) {
+                        last_input_log_time = now;
+                        crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id),
+                            static_cast<int32_t>(my_entity_id), "ClientInput",
+                            "Sent player_input seq=" + std::to_string(seq) +
+                            " sent_ms=" + std::to_string(sent_ms) +
+                            " position=[" + std::to_string(player_pos.x) + ", " +
+                            std::to_string(player_pos.y) + ", " + std::to_string(player_pos.z) + "]");
+                    }
+                }
+            }
+        }
+
+        // 2. Process ENet network events.
+        ENetEvent event;
+        while (enet_host_service(client, &event, 0) > 0) {
+            switch (event.type) {
+                case ENET_EVENT_TYPE_RECEIVE: {
+                    received_count++;
+                    const bool is_late_join_sync = (event.channelID == 0);
+                    if (!is_late_join_sync && dist(rng) < params.simulated_loss_rate) {
+                        dropped_count++;
+                        std::cout << "[" << client_name << "] [SIMULATED PACKET DROP] Dropped snapshot #"
+                                  << received_count << " (Total Dropped: " << dropped_count
+                                  << "/" << received_count << ")\n";
+                        crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                            "ClientReplication", "Dropped delta packet #" + std::to_string(received_count) +
+                            " (total dropped " + std::to_string(dropped_count) + "/" +
+                            std::to_string(received_count) + ")");
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
+
+                    std::string payload(reinterpret_cast<char*>(event.packet->data), event.packet->dataLength);
+                    while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                    enet_packet_destroy(event.packet);
+
+                    Value root;
+                    std::string parse_error;
+                    const bool parsed = Value::parse(payload, root, parse_error) && root.is_object();
+                    const std::string ptype = parsed ? root["type"].as_string() : "";
+                    const bool is_delta = parsed && root["is_delta"].as_bool(false);
+
+                    if (ptype == "chat_message") {
+                        const std::string sender = root["sender"].as_string();
+                        const std::string text = root["text"].as_string();
+                        std::cout << "\n=======================================================\n";
+                        std::cout << " [CHAT] [" << sender << "]: " << text << "\n";
+                        std::cout << "=======================================================\n\n";
+                        crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                            "ClientChat", "Received chat from " + sender + ": " + text);
+                    } else if (ptype == "join_accepted" || ptype == "join_rejected") {
+                        // Handshake control message; already handled before the world loop.
+                    } else if (is_delta) {
+                        crumblt::ecs::WorldDelta delta;
+                        if (crumblt::ecs::WorldDelta::from_json(payload, delta)) {
+                            if (delta.base_tick != current_snapshot.tick) {
+                                crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                                    "Replication", "Delta baseline mismatch (have tick " +
+                                    std::to_string(current_snapshot.tick) + ", delta base " +
+                                    std::to_string(delta.base_tick) + "); requesting resync");
+                                send_resync_request(peer, client, my_entity_id, current_snapshot.tick);
+                            } else {
+                                delta.apply_to_snapshot(current_snapshot);
+                                current_snapshot.apply_to(client_registry);
+                                processed_count++;
+                                const auto recv_time = std::chrono::steady_clock::now();
+                                diag_last_snapshot_time = recv_time;
+                                ++diag_snapshot_apply_count;
+                                for (const auto& changed : delta.entities) {
+                                    if (changed.has_transform) {
+                                        push_interp_transform(changed.id, changed.transform, recv_time);
+                                    }
+                                    observe_latency(changed);
+                                }
+                                for (uint32_t removed_id : delta.removed_ids) {
+                                    entity_interp.erase(removed_id);
+                                }
+                                correct_local_toward_server();
+
+                                crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                                    "ClientReplication", "Applied delta: changed=" +
+                                    std::to_string(delta.entities.size()) + ", removed=" +
+                                    std::to_string(delta.removed_ids.size()) + ", total_entities=" +
+                                    std::to_string(current_snapshot.entities.size()));
+
+                                std::cout << "[" << client_name << "] [ECS Delta] Tick "
+                                          << std::setw(4) << current_snapshot.tick
+                                          << " | Changed (" << delta.entities.size() << "), Removed ("
+                                          << delta.removed_ids.size() << "), Total Entities ("
+                                          << current_snapshot.entities.size() << "):\n";
+                                for (const auto& entity : delta.entities) {
+                                    if (entity.has_transform) {
+                                        std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
+                                                  << std::fixed << std::setprecision(3)
+                                                  << entity.transform.position.x << ", "
+                                                  << entity.transform.position.y << ", "
+                                                  << entity.transform.position.z << "]";
+                                        if (entity.has_mesh) {
+                                            std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                                        }
+                                        if (entity.has_avatar) {
+                                            std::cout << " | Avatar: " << entity.avatar.username;
+                                        }
+                                        std::cout << "\n";
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        crumblt::WorldSnapshot incoming_snapshot;
+                        if (crumblt::WorldSnapshot::from_json(payload, incoming_snapshot)) {
+                            current_snapshot = incoming_snapshot;
+                            current_snapshot.apply_to(client_registry);
+                            processed_count++;
+                            const auto recv_time = std::chrono::steady_clock::now();
+                            diag_last_snapshot_time = recv_time;
+                            ++diag_snapshot_apply_count;
+                            for (const auto& observed : current_snapshot.entities) {
+                                if (observed.has_transform) {
+                                    push_interp_transform(observed.id, observed.transform, recv_time);
+                                }
+                                observe_latency(observed);
+                            }
+                            for (auto it = entity_interp.begin(); it != entity_interp.end(); ) {
+                                bool present = false;
+                                for (const auto& observed : current_snapshot.entities) {
+                                    if (observed.id == it->first) {
+                                        present = true;
+                                        break;
+                                    }
+                                }
+                                if (present) {
+                                    ++it;
+                                } else {
+                                    it = entity_interp.erase(it);
+                                }
+                            }
+                            correct_local_toward_server();
+
+                            crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                                "ClientReplication", std::string(is_late_join_sync
+                                    ? "Applied late-join full snapshot" : "Applied keyframe full snapshot") +
+                                ": entities=" + std::to_string(current_snapshot.entities.size()));
+
+                            std::cout << "[" << client_name << "] "
+                                      << (is_late_join_sync ? "[LATE-JOIN ECS SYNC]" : "[ECS Snapshot]")
+                                      << " Tick " << std::setw(4) << current_snapshot.tick
+                                      << " | Entities (" << current_snapshot.entities.size() << "):\n";
+                            for (const auto& entity : current_snapshot.entities) {
+                                if (entity.has_transform) {
+                                    std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
+                                              << std::fixed << std::setprecision(3)
+                                              << entity.transform.position.x << ", "
+                                              << entity.transform.position.y << ", "
+                                              << entity.transform.position.z << "] Rot: ["
+                                              << entity.transform.rotation.x << ", "
+                                              << entity.transform.rotation.y << ", "
+                                              << entity.transform.rotation.z << ", "
+                                              << entity.transform.rotation.w << "]";
+                                    if (entity.has_mesh) {
+                                        std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                                    }
+                                    if (entity.has_avatar) {
+                                        std::cout << " | Avatar: " << entity.avatar.username;
+                                    }
+                                    std::cout << "\n";
+                                }
+                            }
+                        }
+                    }
+
+                    if (params.max_packets > 0 && processed_count >= params.max_packets) {
+                        std::cout << "[" << client_name << "] Target processed packet count ("
+                                  << params.max_packets << ") reached. Exiting...\n";
+                        quit_app = true;
+                    }
+                    break;
+                }
+                case ENET_EVENT_TYPE_DISCONNECT: {
+                    std::cout << "[" << client_name << "] Disconnected from server.\n";
+                    crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                        "ClientNetwork", "Disconnected from server");
+                    session.disconnected = true;
+                    leave_to_menu = true;
+                    break;
+                }
+                case ENET_EVENT_TYPE_NONE:
+                case ENET_EVENT_TYPE_CONNECT:
+                    break;
+            }
+        }
+        if (quit_app || leave_to_menu) {
+            if (gui) {
+                // Finish the ImGui frame started above so backends stay balanced.
+                ImGui::Render();
+            }
+            break;
+        }
+
+        // TEMP diagnostics: capture authoritative snapshot position and the
+        // transform actually passed to the renderer for the local avatar.
+        crumblt::math::Vec3 diag_server_pos = player_pos;
+        crumblt::math::Vec3 diag_render_pos = player_pos;
+        bool diag_have_server_pos = false;
+        bool diag_have_render_pos = false;
+        (void)diag_have_server_pos; (void)diag_have_render_pos;
+        for (const auto& entity : current_snapshot.entities) {
+            if (entity.id == my_entity_id && entity.has_transform) {
+                diag_server_pos = entity.transform.position;
+                diag_have_server_pos = true;
+                break;
+            }
+        }
+
+        // 3. Render 3D OpenGL scene + ImGui overlay.
+        if (gui) {
+            const crumblt::math::Vec3 follow_delta = player_pos - camera_follow_anchor;
+            if (follow_delta.length() > 1e-6f) {
+                camera.pos = camera.pos + follow_delta;
+                camera.target = camera.target + follow_delta;
+                camera_follow_anchor = player_pos;
+            }
+            glViewport(0, 0, params.win_width, params.win_height);
+            glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            float aspect = static_cast<float>(params.win_width) /
+                           static_cast<float>(params.win_height > 0 ? params.win_height : 1);
+            crumblt::client_render::setup_perspective(60.0f, aspect, 0.1f, 1000.0f);
+
+            glMatrixMode(GL_MODELVIEW);
+            glLoadIdentity();
+            crumblt::client_render::setup_client_lighting();
+            gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
+                      camera.target.x, camera.target.y, camera.target.z,
+                      0.0, 1.0, 0.0);
+
+            crumblt::client_render::draw_grid(20.0f, 1.0f);
+
+            const auto render_sample_time =
+                std::chrono::steady_clock::now() - kInterpDelay;
+            for (const auto& entity : current_snapshot.entities) {
+                if (entity.has_transform) {
+                    crumblt::ecs::Transform render_transform = entity.transform;
+                    if (entity.id == my_entity_id) {
+                        // Local avatar: smooth local prediction + gentle server correction.
+                        render_transform.position = player_pos;
+                        diag_render_pos = render_transform.position;
+                        diag_have_render_pos = true;
+                    } else {
+                        const auto interp_it = entity_interp.find(entity.id);
+                        if (interp_it != entity_interp.end() && interp_it->second.has_prev) {
+                            const auto& state = interp_it->second;
+                            float alpha = 0.0f;
+                            const auto span = state.curr.time - state.prev.time;
+                            if (span > std::chrono::steady_clock::duration::zero()) {
+                                const double elapsed =
+                                    std::chrono::duration<double, std::milli>(
+                                        render_sample_time - state.prev.time).count();
+                                const double total =
+                                    std::chrono::duration<double, std::milli>(span).count();
+                                alpha = static_cast<float>(
+                                    std::max(0.0, std::min(1.0, elapsed / total)));
+                            }
+                            render_transform.position =
+                                state.prev.position + (state.curr.position - state.prev.position) * alpha;
+                            render_transform.rotation =
+                                nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
+                            render_transform.scale =
+                                state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
+                        }
+                    }
+                    glPushMatrix();
+                    glTranslatef(render_transform.position.x, render_transform.position.y, render_transform.position.z);
+                    crumblt::client_render::apply_rotation(render_transform.rotation);
+                    glScalef(render_transform.scale.x, render_transform.scale.y, render_transform.scale.z);
+
+                    const bool is_avatar = entity.has_avatar || entity.id == my_entity_id ||
+                        (entity.has_mesh && entity.mesh.mesh_asset.find("avatar") != std::string::npos);
+                    if (is_avatar) {
+                        if (entity.id == my_entity_id) {
+                            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                         0.1f, 0.9f, 0.8f);
+                        } else {
+                            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                         0.2f, 0.85f, 0.4f);
+                        }
+                    } else if (entity.has_mesh && crumblt::assets::is_model_path(entity.mesh.mesh_asset) &&
+                               entity.mesh.is_visible) {
+                        crumblt::client_render::ClientModelAsset* model = crumblt::client_render::get_client_model(entity.mesh.mesh_asset);
+                        if (model && model->loaded) {
+                            crumblt::client_render::draw_loaded_client_model(*model, entity.mesh);
+                        } else {
+                            crumblt::client_render::draw_cube(1.0f, entity.mesh.tint_color.x,
+                                      entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                        }
+                    } else if (entity.has_mesh && entity.mesh.mesh_asset.find("ugc_orb") != std::string::npos) {
+                        crumblt::client_render::draw_orb(0.5f, entity.mesh.tint_color.x, entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                    } else if (entity.has_mesh && entity.mesh.mesh_asset.find("ugc_pyramid") != std::string::npos) {
+                        crumblt::client_render::draw_pyramid(1.0f, entity.mesh.tint_color.x, entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                    } else if (entity.has_mesh) {
+                        crumblt::client_render::draw_cube(1.0f, entity.mesh.tint_color.x,
+                                  entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                    }
+                    glPopMatrix();
+                }
+            }
+
+            int avatar_count = 0;
+            for (const auto& entity : current_snapshot.entities) {
+                if (entity.has_avatar) ++avatar_count;
+            }
+            if (show_session_menu) {
+                ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
+                ImGui::SetNextWindowSize(ImVec2(330, 0), ImGuiCond_FirstUseEver);
+                ImGui::Begin("Session");
+                ImGui::Text("Room: %s", room_label.c_str());
+                ImGui::Text("User: %s", my_user_id.c_str());
+                ImGui::Text("Entity: %u", my_entity_id);
+                ImGui::Text("Joined space: %zu entities (%d avatars)",
+                            current_snapshot.entities.size(), avatar_count);
+                ImGui::Separator();
+                if (ImGui::Button("Resume")) {
+                    show_session_menu = false;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Leave Room")) {
+                    leave_to_menu = true;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Quit")) {
+                    quit_app = true;
+                }
+                ImGui::TextDisabled("Press Esc to close this menu.");
+                ImGui::End();
+            }
+
+            const double joined_elapsed = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - joined_at).count();
+            if (joined_elapsed < 4.0 && !leave_to_menu && !quit_app) {
+                ImGui::SetNextWindowPos(
+                    ImVec2(params.win_width * 0.5f, 70.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+                ImGui::Begin("JoinBanner", nullptr,
+                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs);
+                ImGui::Text("Joined space: %s (%zu entities)",
+                            room_label.c_str(), current_snapshot.entities.size());
+                ImGui::End();
+            }
+
+            ImGui::Render();
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            SDL_GL_SwapWindow(params.window);
+        }
+
+        if (diag_started && !diag_finished) {
+            const auto diag_now = std::chrono::steady_clock::now();
+            const double diag_elapsed_ms = std::chrono::duration<double, std::milli>(
+                diag_now - diag_start_time).count();
+            if (diag_elapsed_ms < 2000.0) {
+                if (!diag_have_render_pos) diag_render_pos = player_pos;
+                const double ms_since_last_snapshot = std::max(0.0,
+                    std::chrono::duration<double, std::milli>(
+                        diag_now - diag_last_snapshot_time).count());
+                const float dx = diag_server_pos.x - diag_render_pos.x;
+                const float dy = diag_server_pos.y - diag_render_pos.y;
+                const float dz = diag_server_pos.z - diag_render_pos.z;
+                const float delta_len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                std::ostringstream dl;
+                dl << std::fixed << std::setprecision(3)
+                   << "[FrameDiag] frame=" << diag_frame_count++
+                   << " frame_dt_ms=" << raw_frame_dt_ms
+                   << " ms_since_last_snapshot=" << ms_since_last_snapshot
+                   << " snapshot_apply_count=" << diag_snapshot_apply_count
+                   << " server_pos=(" << diag_server_pos.x << "," << diag_server_pos.y << "," << diag_server_pos.z << ")"
+                   << " render_pos=(" << diag_render_pos.x << "," << diag_render_pos.y << "," << diag_render_pos.z << ")"
+                   << " server_minus_render=(" << dx << "," << dy << "," << dz << ")"
+                   << " delta_len=" << delta_len
+                   << "\n";
+                std::cout << dl.str();
+            } else {
+                diag_finished = true;
+            }
+        }
+
+        // Absolute frame deadline (Defect 2): pace from the schedule rather
+        // than sleeping 16 ms after however long rendering took. If the
+        // renderer/VSync already consumed the budget, don't sleep.
+        next_frame_deadline += frame_interval;
+        const auto after_frame = std::chrono::steady_clock::now();
+        if (after_frame < next_frame_deadline) {
+            std::this_thread::sleep_until(next_frame_deadline);
+        } else if (after_frame - next_frame_deadline > frame_interval * 4) {
+            // Recover from a long stall (window drag, debugger break) by
+            // re-anchoring the deadline instead of bursting frames.
+            next_frame_deadline = after_frame;
+        }
+    }
+
+    std::cout << "========================================\n";
+    std::cout << "[" << client_name << "] Summary: Total Packets: " << received_count
+              << ", Processed: " << processed_count
+              << ", Dropped: " << dropped_count << "\n";
+    if (!latency_samples_ms.empty()) {
+        std::vector<double> sorted = latency_samples_ms;
+        std::sort(sorted.begin(), sorted.end());
+        double sum = 0.0;
+        for (double v : sorted) sum += v;
+        const size_t p95_idx = std::min(sorted.size() - 1,
+            static_cast<size_t>(0.95 * static_cast<double>(sorted.size() - 1)));
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(1)
+           << "[" << client_name << "] [Latency] summary samples=" << sorted.size()
+           << " min_ms=" << sorted.front()
+           << " avg_ms=" << (sum / static_cast<double>(sorted.size()))
+           << " p95_ms=" << sorted[p95_idx]
+           << " max_ms=" << sorted.back();
+        std::cout << ss.str() << "\n";
+    } else if (params.latency_probe) {
+        std::cout << "[" << client_name << "] [Latency] summary samples=0 (no remote inputs observed)\n";
+    }
+    std::cout << "[" << client_name << "] Client execution finished.\n";
+    std::cout << "========================================\n";
+
+    return (quit_app || !g_running) ? WorldExit::Quit : WorldExit::LeaveToMenu;
+}
+
+} // namespace crumblt::client_world

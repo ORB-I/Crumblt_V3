@@ -1,0 +1,22 @@
+#pragma once
+#include "studio_types.hpp"
+#include "crumblt/core/physics.hpp"
+namespace crumblt::studio_render {
+using crumblt::studio_types::Mat4;
+void setup_perspective(float fov_deg, float aspect, float near_z, float far_z);
+void draw_grid(float size = 15.0f, float step = 1.0f);
+Mat4 mat4_perspective(float fov_deg, float aspect, float near_z, float far_z);
+Mat4 mat4_look_at(const crumblt::math::Vec3& eye, const crumblt::math::Vec3& target, const crumblt::math::Vec3& up);
+Mat4 mat4_from_trs(const crumblt::math::Vec3& position, const crumblt::math::Quat& rotation, const crumblt::math::Vec3& scale);
+crumblt::math::Quat quat_from_matrix(const Mat4& matrix);
+void mat4_to_trs(const Mat4& matrix, crumblt::math::Vec3& position, crumblt::math::Quat& rotation, crumblt::math::Vec3& scale);
+crumblt::math::Vec3 quat_to_euler_deg(const crumblt::math::Quat& q);
+crumblt::math::Quat euler_deg_to_quat(const crumblt::math::Vec3& euler_deg);
+void draw_cube(float s = 1.0f, float r = 0.85f, float g = 0.55f, float b = 0.25f);
+void draw_textured_cube(float s = 1.0f, float r = 1.0f, float g = 1.0f, float b = 1.0f);
+void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f);
+void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
+void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
+void setup_model_lighting();
+void apply_rotation(const crumblt::math::Quat& q);
+} // namespace crumblt::studio_render

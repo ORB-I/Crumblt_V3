@@ -1,6 +1,8 @@
 add_executable(crumblt-server
     src/main.cpp
     src/self_tests.cpp
+    src/server_helpers.cpp
+    src/server_peer.cpp
 )
 
 target_link_libraries(crumblt-server

@@ -1,6 +1,10 @@
 add_executable(crumblt-client
     src/main.cpp
+    src/client_render.cpp
+    src/client_session.cpp
+    src/client_world.cpp
     src/join_menu.cpp
+    src/supervisor_client.cpp
     src/join_menu.hpp
 )
 

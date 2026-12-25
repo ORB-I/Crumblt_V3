@@ -1,4 +1,5 @@
 #include "crumblt/core/net_ws.hpp"
+#include "ws_parse.hpp"
 #include "crumblt/core/ws_url.hpp"
 #include "crumblt/core/tls.hpp"
 #include "crumblt/core/sha256.hpp"
@@ -70,6 +71,8 @@ uintptr_t from_socket(ws_socket_t socket) {
     return static_cast<uintptr_t>(socket);
 }
 
+bool has_ctl_ws(const std::string& value, bool allow_tab = false) { for (unsigned char c : value) { if (c == 0x7f) return true; if (c < 0x20 && !(allow_tab && (c == 9))) return true; } return false; }
+int64_t steady_now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool socket_valid(uintptr_t handle) {
     return handle != kInvalidSocketValue;
 }
@@ -200,112 +203,6 @@ std::string trim_ascii(const std::string& value) {
     return std::string(begin, end);
 }
 
-
-int64_t steady_now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-bool is_ws_tchar(unsigned char c) {
-    if (std::isalnum(c)) return true;
-    switch (c) {
-        case '!': case '#': case '$': case '%': case '&': case '\'':
-        case '*': case '+': case '-': case '.': case '^': case '_':
-        case '`': case '|': case '~':
-            return true;
-        default:
-            return false;
-    }
-}
-
-bool has_ws_ctl(const std::string& value, bool allow_tab = false) {
-    for (unsigned char c : value) {
-        if (c == 0x7f) return true;
-        if (c < 0x20 && !(allow_tab && c == '\t')) return true;
-    }
-    return false;
-}
-
-
-bool valid_ws_key(const std::string& key) {
-    if (key.size() != 24 || key[22] != '=' || key[23] != '=') return false;
-    for (size_t i = 0; i < 22; ++i) {
-        const unsigned char c = static_cast<unsigned char>(key[i]);
-        if (!(std::isalnum(c) || c == '+' || c == '/')) return false;
-    }
-    const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const size_t index = alphabet.find(key[21]);
-    return index != std::string::npos && (index & 0x0F) == 0;
-}
-
-bool parse_strict_headers(const std::string& header_block,
-                          std::vector<std::pair<std::string, std::string>>& headers,
-                          std::string& error) {
-    headers.clear();
-    size_t pos = 0;
-    size_t count = 0;
-    while (pos < header_block.size()) {
-        const size_t next = header_block.find("\r\n", pos);
-        const std::string line = next == std::string::npos
-            ? header_block.substr(pos) : header_block.substr(pos, next - pos);
-        pos = next == std::string::npos ? header_block.size() : next + 2;
-        if (line.empty()) {
-            error = "empty header line";
-            return false;
-        }
-        if (++count > 100) {
-            error = "too many headers";
-            return false;
-        }
-        if (line[0] == ' ' || line[0] == '\t') {
-            error = "obsolete header folding";
-            return false;
-        }
-        if (has_ws_ctl(line)) {
-            error = "control character in header";
-            return false;
-        }
-        const size_t colon = line.find(':');
-        if (colon == std::string::npos || colon == 0) {
-            error = "malformed header";
-            return false;
-        }
-        std::string name = lower_ascii(line.substr(0, colon));
-        for (unsigned char c : name) {
-            if (!is_ws_tchar(c)) {
-                error = "invalid header name";
-                return false;
-            }
-        }
-        for (const auto& existing : headers) {
-            if (existing.first == name) {
-                error = "duplicate header";
-                return false;
-            }
-        }
-        std::string value = trim_ascii(line.substr(colon + 1));
-        if (has_ws_ctl(value, true)) {
-            error = "control character in header value";
-            return false;
-        }
-        headers.emplace_back(std::move(name), std::move(value));
-    }
-    return true;
-}
-
-std::string ws_header_get(const std::vector<std::pair<std::string, std::string>>& headers,
-                          const std::string& name) {
-    for (const auto& [key, value] : headers) {
-        if (key == name) return value;
-    }
-    return {};
-}
-
-bool valid_ws_host_header(const std::string& host) {
-    if (host.empty() || host.size() > 255 || has_ws_ctl(host)) return false;
-    if (host.find_first_of(" /\\@#?") != std::string::npos) return false;
-    return true;
-}
 
 bool read_headers(ws_socket_t socket, std::string& buffer, size_t max_bytes) {
     while (buffer.find("\r\n\r\n") == std::string::npos) {
@@ -871,8 +768,8 @@ void service_pending_handshakes(ENetHost* host) {
             ? std::string{} : headers.substr(first_end + 2);
         if (method != "GET" || version != "HTTP/1.1" ||
             target.empty() || target[0] != '/' || target.size() > 2048 ||
-            has_ws_ctl(target) || target.find('#') != std::string::npos ||
-            !parse_strict_headers(header_lines, parsed_headers, error)) {
+            crumblt::ws_parse::has_ctl_ws(target) || target.find('#') != std::string::npos ||
+            !crumblt::ws_parse::parse_strict_headers(header_lines, parsed_headers, error)) {
             reject_pending(host, i, "400 Bad Request");
             continue;
         }
@@ -887,14 +784,14 @@ void service_pending_handshakes(ENetHost* host) {
             reject_pending(host, i, "404 Not Found");
             continue;
         }
-        const std::string host_header = ws_header_get(parsed_headers, "host");
-        const std::string upgrade = lower_ascii(ws_header_get(parsed_headers, "upgrade"));
-        const std::string connection = ws_header_get(parsed_headers, "connection");
-        const std::string ws_version = ws_header_get(parsed_headers, "sec-websocket-version");
-        const std::string key = ws_header_get(parsed_headers, "sec-websocket-key");
-        if (!valid_ws_host_header(host_header) || upgrade != "websocket" ||
+        const std::string host_header = crumblt::ws_parse::ws_header_get(parsed_headers, "host");
+        const std::string upgrade = lower_ascii(crumblt::ws_parse::ws_header_get(parsed_headers, "upgrade"));
+        const std::string connection = crumblt::ws_parse::ws_header_get(parsed_headers, "connection");
+        const std::string ws_version = crumblt::ws_parse::ws_header_get(parsed_headers, "sec-websocket-version");
+        const std::string key = crumblt::ws_parse::ws_header_get(parsed_headers, "sec-websocket-key");
+        if (!crumblt::ws_parse::valid_ws_host_header(host_header) || upgrade != "websocket" ||
             !crumblt::io::header_has_token(connection, "upgrade") || ws_version != "13" ||
-            !valid_ws_key(key)) {
+            !crumblt::ws_parse::valid_ws_key_hdr(key)) {
             reject_pending(host, i, "400 Bad Request");
             continue;
         }
@@ -1155,17 +1052,17 @@ ENetPeer* enet_host_connect(ENetHost* host,
     if (status_sp1 != std::string::npos && status_sp2 != std::string::npos &&
         status_line.substr(0, status_sp1) == "HTTP/1.1" &&
         status_line.substr(status_sp1 + 1, status_sp2 - status_sp1 - 1) == "101" &&
-        !has_ws_ctl(status_line)) {
+        !crumblt::ws_parse::has_ctl_ws(status_line)) {
         std::vector<std::pair<std::string, std::string>> parsed;
         std::string parse_error;
         const std::string header_lines = first_end == std::string::npos
             ? std::string{} : headers.substr(first_end + 2);
-        if (parse_strict_headers(header_lines, parsed, parse_error)) {
-            const std::string upgrade = lower_ascii(ws_header_get(parsed, "upgrade"));
-            const std::string connection = ws_header_get(parsed, "connection");
+        if (crumblt::ws_parse::parse_strict_headers(header_lines, parsed, parse_error)) {
+            const std::string upgrade = lower_ascii(crumblt::ws_parse::ws_header_get(parsed, "upgrade"));
+            const std::string connection = crumblt::ws_parse::ws_header_get(parsed, "connection");
             response_ok = upgrade == "websocket" &&
                           crumblt::io::header_has_token(connection, "upgrade") &&
-                          ws_header_get(parsed, "sec-websocket-accept") == expected_accept;
+                          crumblt::ws_parse::ws_header_get(parsed, "sec-websocket-accept") == expected_accept;
         }
     }
     if (!response_ok) {
@@ -1364,7 +1261,7 @@ void enet_host_set_expected_path(ENetHost* host, const std::string& path) {
         host->expected_ws_path = "/";
         return;
     }
-    if (path.size() > 2048 || path[0] != '/' || has_ws_ctl(path) ||
+    if (path.size() > 2048 || path[0] != '/' || crumblt::ws_parse::has_ctl_ws(path) ||
         path.find(' ') != std::string::npos || path.find('#') != std::string::npos) {
         host->expected_ws_path = "\x01invalid"; // rejects every valid request target
         return;
@@ -1375,7 +1272,7 @@ void enet_host_set_expected_path(ENetHost* host, const std::string& path) {
 void enet_ws_set_path(const std::string& path) {
     std::lock_guard<std::mutex> lock(g_path_mutex);
     const bool valid = !path.empty() && path.size() <= 2048 && path[0] == '/' &&
-                       !has_ws_ctl(path) && path.find(' ') == std::string::npos &&
+                       !crumblt::ws_parse::has_ctl_ws(path) && path.find(' ') == std::string::npos &&
                        path.find('#') == std::string::npos;
     g_ws_path = valid ? path : "/";
     g_ws_path_valid = valid;

@@ -1,0 +1,262 @@
+#include "snapshot_parse.hpp"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+namespace crumblt::ecs {
+namespace snapshot_parse {
+namespace {
+constexpr size_t kMaxSnapshotBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxSnapshotEntities = 100000;
+constexpr size_t kMaxStringBytes = 512;
+constexpr size_t kMaxAssetBytes = 1024;
+constexpr size_t kMaxScriptSourceBytes = 512u * 1024u;
+constexpr double kMaxNumericValue = 1e30;
+constexpr double kMaxExactUint = 9007199254740992.0;
+bool valid_utf8_no_nul(const std::string& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == 0) return false;
+        if (c < 0x80) continue;
+        size_t extra = 0;
+        if ((c & 0xE0) == 0xC0) {
+            if (c < 0xC2) return false;
+            extra = 1;
+        } else if ((c & 0xF0) == 0xE0) {
+            extra = 2;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (c > 0xF4) return false;
+            extra = 3;
+        } else {
+            return false;
+        }
+        if (i + extra >= s.size()) return false;
+        for (size_t j = 1; j <= extra; ++j) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + j]);
+            if ((cc & 0xC0) != 0x80) return false;
+        }
+        i += extra;
+    }
+    return true;
+}
+
+bool read_string(const json::Value& obj, const char* key, std::string& out,
+                 size_t max_bytes, bool required) {
+    const json::Value* v = obj.find(key);
+    if (!v) return !required;
+    if (!v->is_string()) return false;
+    const std::string& s = v->as_string();
+    if (s.size() > max_bytes || !valid_utf8_no_nul(s)) return false;
+    out = s;
+    return true;
+}
+
+bool read_bool(const json::Value& obj, const char* key, bool& out, bool& present) {
+    const json::Value* v = obj.find(key);
+    present = false;
+    if (!v) return true;
+    if (!v->is_bool()) return false;
+    out = v->as_bool();
+    present = true;
+    return true;
+}
+
+bool read_number(const json::Value& obj, const char* key, double& out) {
+    const json::Value* v = obj.find(key);
+    if (!v) return true;
+    if (!v->is_number() || !std::isfinite(v->as_number()) ||
+        std::fabs(v->as_number()) > kMaxNumericValue) {
+        return false;
+    }
+    out = v->as_number();
+    return true;
+}
+
+bool read_uint(const json::Value& obj, const char* key, double max_value, uint64_t& out,
+               bool required) {
+    const json::Value* v = obj.find(key);
+    if (!v) return !required;
+    if (!v->is_number() || !std::isfinite(v->as_number())) return false;
+    const double n = v->as_number();
+    if (std::floor(n) != n || n < 0.0 || n > max_value) return false;
+    out = static_cast<uint64_t>(n);
+    return true;
+}
+
+bool read_int64(const json::Value& obj, const char* key, int64_t& out) {
+    const json::Value* v = obj.find(key);
+    if (!v) return true;
+    if (!v->is_number() || !std::isfinite(v->as_number())) return false;
+    const double n = v->as_number();
+    if (std::floor(n) != n || std::fabs(n) > kMaxExactUint) return false;
+    out = static_cast<int64_t>(n);
+    return true;
+}
+
+bool read_float_array(const json::Value& obj, const char* key, size_t expected,
+                      float* out) {
+    const json::Value* v = obj.find(key);
+    if (!v) return true;
+    if (!v->is_array() || v->size() != expected) return false;
+    const auto& arr = v->as_array();
+    for (size_t i = 0; i < expected; ++i) {
+        if (!arr[i].is_number() || !std::isfinite(arr[i].as_number()) ||
+            std::fabs(arr[i].as_number()) > kMaxNumericValue) {
+            return false;
+        }
+        if (!std::isfinite(static_cast<float>(arr[i].as_number()))) return false;
+        out[i] = static_cast<float>(arr[i].as_number());
+    }
+    return true;
+}
+
+} // namespace
+bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
+    if (!root.is_object()) return false;
+    const json::Value* type = root.find("type");
+    if (type) {
+        if (!type->is_string() || type->as_string() != "snapshot") return false;
+    }
+    if (!read_uint(root, "tick", kMaxExactUint, result.tick, false)) return false;
+    if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
+
+    const json::Value* entities = root.find("entities");
+    if (!entities || !entities->is_array()) return false;
+    if (entities->size() > kMaxSnapshotEntities) return false;
+
+    std::unordered_set<uint32_t> seen_ids;
+    seen_ids.reserve(entities->size());
+    result.entities.clear();
+    result.entities.reserve(entities->size());
+    for (size_t i = 0; i < entities->size(); ++i) {
+        const json::Value& ent = entities->as_array()[i];
+        if (!ent.is_object()) return false;
+        EntitySnapshot e;
+        uint64_t id = 0;
+        if (!read_uint(ent, "id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
+                       id, true)) {
+            return false;
+        }
+        e.id = static_cast<uint32_t>(id);
+        if (!seen_ids.insert(e.id).second) return false;
+
+        if (ent.find("entity_name")) {
+            if (!read_string(ent, "entity_name", e.name.value, kMaxStringBytes, true)) return false;
+            e.has_name = true;
+        }
+
+        if (const json::Value* tf = ent.find("transform")) {
+            if (!tf->is_object()) return false;
+            e.has_transform = true;
+            if (!read_float_array(*tf, "position", 3, &e.transform.position.x) ||
+                !read_float_array(*tf, "rotation", 4, &e.transform.rotation.x) ||
+                !read_float_array(*tf, "scale", 3, &e.transform.scale.x)) {
+                return false;
+            }
+        }
+
+        if (const json::Value* mesh = ent.find("mesh")) {
+            if (!mesh->is_object()) return false;
+            e.has_mesh = true;
+            if (!read_string(*mesh, "asset", e.mesh.mesh_asset, kMaxAssetBytes, false) ||
+                !read_string(*mesh, "material", e.mesh.material_id, kMaxAssetBytes, false) ||
+                !read_float_array(*mesh, "tint", 3, &e.mesh.tint_color.x)) {
+                return false;
+            }
+            bool present = false;
+            if (!read_bool(*mesh, "visible", e.mesh.is_visible, present)) return false;
+            if (!read_bool(*mesh, "cast_shadows", e.mesh.cast_shadows, present)) return false;
+        }
+
+        if (const json::Value* collider = ent.find("collider")) {
+            if (!collider->is_object()) return false;
+            e.has_collider = true;
+            if (!read_float_array(*collider, "center", 3, &e.collider.center.x) ||
+                !read_float_array(*collider, "half_extents", 3, &e.collider.half_extents.x)) {
+                return false;
+            }
+            bool present = false;
+            if (!read_bool(*collider, "static", e.collider.is_static, present)) return false;
+        }
+
+        if (const json::Value* avatar = ent.find("avatar")) {
+            if (!avatar->is_object()) return false;
+            e.has_avatar = true;
+            if (!read_string(*avatar, "user_id", e.avatar.user_id, 128, false) ||
+                !read_string(*avatar, "username", e.avatar.username, 64, false)) {
+                return false;
+            }
+            uint64_t peer_id = e.avatar.peer_id;
+            if (!read_uint(*avatar, "peer_id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
+                           peer_id, false)) {
+                return false;
+            }
+            e.avatar.peer_id = static_cast<uint32_t>(peer_id);
+            double eye_height = e.avatar.eye_height;
+            if (!read_number(*avatar, "eye_height", eye_height)) return false;
+            e.avatar.eye_height = static_cast<float>(eye_height);
+            bool present = false;
+            if (!read_bool(*avatar, "is_grounded", e.avatar.is_grounded, present)) return false;
+            if (!read_int64(*avatar, "last_input_sent_ms", e.avatar.last_input_sent_ms)) return false;
+            uint64_t seq = e.avatar.last_input_seq;
+            if (!read_uint(*avatar, "last_input_seq", kMaxExactUint, seq, false)) return false;
+            e.avatar.last_input_seq = seq;
+        }
+
+        if (const json::Value* script = ent.find("script")) {
+            if (!script->is_object()) return false;
+            e.has_script = true;
+            if (!read_string(*script, "module_path", e.script.module_path, kMaxStringBytes, false) ||
+                !read_string(*script, "script_source", e.script.script_source,
+                             kMaxScriptSourceBytes, false)) {
+                return false;
+            }
+            uint64_t fuel = e.script.fuel_limit;
+            if (!read_uint(*script, "fuel_limit", kMaxExactUint, fuel, false)) return false;
+            e.script.fuel_limit = fuel;
+            bool present = false;
+            if (!read_bool(*script, "is_active", e.script.is_active, present)) return false;
+            uint64_t interval = e.script.tick_interval;
+            if (!read_uint(*script, "tick_interval", 4294967295.0, interval, false)) return false;
+            e.script.tick_interval = static_cast<uint32_t>(interval);
+        }
+
+        if (const json::Value* space = ent.find("space")) {
+            if (!space->is_object()) return false;
+            e.has_space = true;
+            if (!read_string(*space, "space_id", e.space.space_id, kMaxStringBytes, false) ||
+                !read_string(*space, "name", e.space.name, kMaxStringBytes, false) ||
+                !read_float_array(*space, "gravity", 3, &e.space.gravity.x) ||
+                !read_float_array(*space, "bounds_min", 3, &e.space.bounds_min.x) ||
+                !read_float_array(*space, "bounds_max", 3, &e.space.bounds_max.x)) {
+                return false;
+            }
+            uint64_t occupants = e.space.max_occupants;
+            if (!read_uint(*space, "max_occupants", 100000.0, occupants, false)) return false;
+            e.space.max_occupants = static_cast<uint32_t>(occupants);
+        }
+
+        if (const json::Value* owner = ent.find("ugc_owner")) {
+            if (!owner->is_object()) return false;
+            e.has_ugc_owner = true;
+            if (!read_string(*owner, "script_id", e.ugc_owner.script_id, kMaxAssetBytes, false)) {
+                return false;
+            }
+            uint64_t generation = e.ugc_owner.instance_generation;
+            if (!read_uint(*owner, "instance_generation", kMaxExactUint, generation, false)) {
+                return false;
+            }
+            e.ugc_owner.instance_generation = generation;
+            uint64_t owner_id = e.ugc_owner.owner_entity_id;
+            if (!read_uint(*owner, "owner_entity_id", static_cast<double>(std::numeric_limits<uint32_t>::max()),
+                           owner_id, false)) {
+                return false;
+            }
+            e.ugc_owner.owner_entity_id = static_cast<uint32_t>(owner_id);
+        }
+
+        result.entities.push_back(std::move(e));
+    }
+    return true;
+}
+} // namespace snapshot_parse
+} // namespace crumblt::ecs

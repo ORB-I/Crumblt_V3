@@ -2,14 +2,19 @@ add_library(crumblt-core STATIC
     src/math.cpp
     src/room_state.cpp
     src/snapshot.cpp
+    src/snapshot_parse.cpp
+    src/snapshot_write.cpp
     src/assets.cpp
+    src/gltf.cpp
     src/wasm_sandbox.cpp
+    src/wasm_host_abi.cpp
     src/physics.cpp
     src/json.cpp
     src/io.cpp
     src/identity.cpp
     src/room_schema.cpp
     src/http_client.cpp
+    src/http_url.cpp
     src/sha256.cpp
     src/tokens.cpp
     src/logger.cpp
@@ -22,6 +27,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/ecs/snapshot.hpp
     include/crumblt/core/assets.hpp
     include/crumblt/core/wasm_sandbox.hpp
+    include/crumblt/core/wasm_host_abi.hpp
     include/crumblt/core/physics.hpp
     include/crumblt/core/json.hpp
     include/crumblt/core/io.hpp
@@ -59,7 +65,10 @@ target_compile_features(crumblt-core PUBLIC cxx_std_20)
 # without duplicate transport symbols.
 add_library(crumblt-net STATIC
     src/net_ws.cpp
+    src/ws_key.cpp
+    src/ws_parse.cpp
     src/ws_url.cpp
+    include/crumblt/core/ws_key.hpp
     include/crumblt/core/ws_url.hpp
     include/crumblt/core/net_ws.hpp
 )

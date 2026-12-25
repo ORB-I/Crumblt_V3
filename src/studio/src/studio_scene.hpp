@@ -1,0 +1,26 @@
+#pragma once
+#include "studio_types.hpp"
+namespace crumblt::studio_scene {
+using crumblt::studio_types::AssetCache;
+using crumblt::studio_types::Camera;
+using crumblt::studio_types::Ray;
+using crumblt::studio_types::ViewportRect;
+void camera_free_look(Camera& camera, float delta_x, float delta_y);
+unsigned int upload_texture_gl(const crumblt::assets::TextureData& texture);
+void entity_local_bounds(const crumblt::Registry& registry, entt::entity entity, AssetCache& assets, crumblt::math::Vec3& out_min, crumblt::math::Vec3& out_max);
+crumblt::math::Vec3 cross3(const crumblt::math::Vec3& a, const crumblt::math::Vec3& b);
+crumblt::math::Vec3 rotate_by_quat(const crumblt::math::Quat& q, const crumblt::math::Vec3& v);
+crumblt::math::Quat quat_conjugate_normalized(const crumblt::math::Quat& q);
+Ray camera_mouse_ray(const Camera& camera, const ViewportRect& viewport, const ImVec2& mouse);
+bool ray_intersects_bounds(const Ray& ray, const crumblt::ecs::Transform& tf, const crumblt::math::Vec3& bounds_min, const crumblt::math::Vec3& bounds_max, float& out_t);
+entt::entity pick_entity_under_mouse(const crumblt::Registry& registry, AssetCache& assets, const Camera& camera, const ViewportRect& viewport, const ImVec2& mouse);
+bool ray_plane_y(const Ray& ray, float plane_y, crumblt::math::Vec3& out_hit);
+crumblt::math::Vec3 viewport_ground_point(const Camera& camera, const ViewportRect& viewport, const ImVec2& mouse, float plane_y = 0.0f);
+std::string entity_display_name(const crumblt::Registry& registry, entt::entity entity);
+std::string sanitize_entity_name(const std::string& raw);
+std::string next_entity_name(const crumblt::Registry& registry);
+entt::entity create_named_entity(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position);
+void rename_entity(crumblt::Registry& registry, entt::entity entity, const std::string& raw_name);
+entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source);
+void delete_entity(crumblt::Registry& registry, entt::entity entity);
+} // namespace crumblt::studio_scene

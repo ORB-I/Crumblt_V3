@@ -1,0 +1,92 @@
+#pragma once
+#include "http_server.hpp"
+#include "process.hpp"
+#include "tunnel.hpp"
+#include "supervisor_main_helpers.hpp"
+#include "crumblt/core/auth.hpp"
+#include "crumblt/core/tokens.hpp"
+#include "crumblt/core/io.hpp"
+#include "crumblt/core/json.hpp"
+#include <atomic>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+namespace fs = std::filesystem;
+using crumblt::json::Value;
+using crumblt::sup::HttpRequest;
+using crumblt::sup::HttpResponse;
+using crumblt::sup::HttpServer;
+namespace crumblt::supervisor_app {
+class Supervisor {
+public:
+    explicit Supervisor(crumblt::sup_main::Config config);
+    bool initialize(std::string& error);
+    void run();
+    static void set_argv0(const char* argv0);
+    static void request_stop();
+    static bool stop_requested();
+private:
+    static inline const char* g_exe_argv0{"crumblt-supervisor"};
+    crumblt::sup_main::Config cfg_;
+    std::string exe_dir_;
+    fs::path rooms_dir_;
+    fs::path quarantine_dir_;
+    fs::path registry_path_;
+    fs::path log_path_;
+    fs::path server_bin_;
+    HttpServer server_;
+    std::map<std::string, crumblt::sup_main::RoomRecord> rooms_;
+    std::map<std::string, std::deque<int64_t>> upload_history_;
+    std::shared_ptr<crumblt::sup_tunnel::AuditSink> audit_sink_{std::make_shared<crumblt::sup_tunnel::AuditSink>()};
+    std::shared_ptr<std::atomic<size_t>> active_tunnels_{std::make_shared<std::atomic<size_t>>(0)};
+    std::shared_ptr<crumblt::sup_tunnel::TunnelIpTracker> ip_tunnels_{std::make_shared<crumblt::sup_tunnel::TunnelIpTracker>()};
+    bool registry_dirty_{false};
+    crumblt::auth::TokenStore tokens_;
+    fs::path tokens_path_;
+    std::mutex tokens_mutex_;
+
+public:
+
+private:
+        void audit(const std::string& event, const std::string& room_id,
+               const std::string& uploader, const std::string& ip,
+               const std::string& detail) ;
+        fs::path room_dir(const std::string& id) const ;
+        bool path_is_inside_rooms(const fs::path& candidate) const ;
+        Value room_to_json(const crumblt::sup_main::RoomRecord& room) const ;
+        void mark_dirty() ;
+        bool persist_registry() ;
+        void apply_record_from_json(const Value& obj) ;
+        void refresh_record_from_room_json(crumblt::sup_main::RoomRecord& room) ;
+        bool load_registry(std::string& error) ;
+        void refresh_room_record(crumblt::sup_main::RoomRecord& room) ;
+        std::string uploader_from_request(const HttpRequest& req) const ;
+        size_t directory_usage_bytes() const ;
+        bool init_tokens(std::string& error) ;
+        void persist_tokens() ;
+        std::string presented_bearer(const HttpRequest& req) const ;
+        bool require_scope(const HttpRequest& req, const std::string& scope, HttpResponse& out,
+                       crumblt::auth::TokenRecord* matched = nullptr) ;
+        bool require_any_valid(const HttpRequest& req, HttpResponse& out, crumblt::auth::TokenRecord* matched = nullptr) ;
+        Value room_public_json(const crumblt::sup_main::RoomRecord& room) const ;
+        HttpResponse handle_health_redacted() const ;
+        HttpResponse handle_delete_room(const std::string& id) ;
+        bool handle_tunnel(const HttpRequest& req, uintptr_t socket_handle,
+                       const std::string& initial_bytes, HttpResponse& error) ;
+        HttpResponse handle_request(const HttpRequest& req) ;
+        HttpResponse handle_upload(const HttpRequest& req) ;
+        uint16_t choose_free_port() ;
+        std::string quarantine_reason_path(const fs::path& dir) const ;
+        fs::path quarantine_existing_dir(const std::string& id, const std::string& reason, bool move_files) ;
+        HttpResponse handle_spawn(const std::string& id) ;
+        HttpResponse handle_stop(const std::string& id) ;
+        void request_stop(crumblt::sup_main::RoomRecord& room, const std::string& reason) ;
+        void poll_status(crumblt::sup_main::RoomRecord& room) ;
+        void poll_children() ;
+        void enforce_idle() ;
+        void shutdown() ;
+};
+} // namespace crumblt::supervisor_app

@@ -1,0 +1,33 @@
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+namespace crumblt::server_helpers {
+inline constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
+inline constexpr size_t kMaxScriptBytes = 1024u * 1024u;
+inline constexpr size_t kMaxInlineScriptBytes = 512u * 1024u;
+inline constexpr size_t kMaxManifestBytes = 64u * 1024u;
+inline constexpr size_t kMaxScriptRuntimes = 16;
+inline constexpr size_t kMaxJoinPayloadBytes = 16u * 1024u;
+inline constexpr size_t kMaxChatPayloadBytes = 8u * 1024u;
+inline constexpr size_t kMaxInputPayloadBytes = 8u * 1024u;
+inline constexpr size_t kMaxChatSenderBytes = 32;
+inline constexpr size_t kMaxChatTextBytes = 512;
+bool parse_uint_strict(const std::string& text, uint64_t max_value, uint64_t& out);
+bool script_extension_allowed(const std::filesystem::path& path);
+bool safe_relative_script_path(const std::string& raw);
+bool path_is_within(const std::filesystem::path& candidate, const std::filesystem::path& root);
+bool capability_is_allowed(const std::string& cap);
+std::string resolve_repo_file(const std::string& relative);
+bool is_script_module_extension(const std::filesystem::path& path);
+std::string canonical_script_key(const std::string& path);
+std::string stable_script_id(const std::string& path);
+std::vector<std::string> list_autoload_script_files();
+std::string normalize_manifest_script_key(std::string value);
+struct ScriptManifest { std::string script_path; std::unordered_set<std::string> capabilities; bool persist_across_reload{false}; std::unordered_map<std::string, bool> persist_overrides; };
+bool manifest_persist_for(const ScriptManifest& manifest, const std::string& script_id);
+ScriptManifest load_script_manifest(const std::string& manifest_path);
+} // namespace crumblt::server_helpers

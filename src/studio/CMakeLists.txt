@@ -1,6 +1,13 @@
 # Studio Target Executable
 add_executable(crumblt-studio
     src/main.cpp
+    src/studio_render.cpp
+    src/studio_scene.cpp
+    src/studio_project.cpp
+    src/studio_play.cpp
+    src/studio_console.cpp
+    src/studio_ui.cpp
+    src/studio_headless.cpp
 )
 
 find_package(OpenGL REQUIRED)

@@ -68,322 +68,13 @@ namespace {
 }
 
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "server_helpers.hpp"
+#include "server_peer.hpp"
+using crumblt::server_peer::RoomRuntimePaths;
+using crumblt::server_peer::PeerReplicationState;
+using crumblt::server_peer::PeerSession;
 
 using crumblt::wasm::WasmSandbox;
-
-struct RoomRuntimePaths {
-    bool room_mode{false};
-    std::string room_id;
-    std::filesystem::path rooms_dir;
-    std::filesystem::path room_dir;
-    std::filesystem::path room_json;
-    std::filesystem::path state_json;
-    std::filesystem::path status_json;
-    std::filesystem::path persist_path;
-};
-
-static bool is_valid_room_id_value(const std::string& id) {
-    if (id.empty() || id.size() > 64) return false;
-    if (id == "." || id == "..") return false;
-    for (unsigned char c : id) {
-        if (!(std::isalnum(c) || c == '_' || c == '-')) return false;
-    }
-    return true;
-}
-
-
-namespace {
-constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
-constexpr size_t kMaxScriptBytes = 1024u * 1024u;
-constexpr size_t kMaxInlineScriptBytes = 512u * 1024u;
-constexpr size_t kMaxManifestBytes = 64u * 1024u;
-constexpr size_t kMaxScriptRuntimes = 16;
-constexpr size_t kMaxJoinPayloadBytes = 16u * 1024u;
-constexpr size_t kMaxChatPayloadBytes = 8u * 1024u;
-constexpr size_t kMaxInputPayloadBytes = 8u * 1024u;
-constexpr size_t kMaxChatSenderBytes = 32;
-constexpr size_t kMaxChatTextBytes = 512;
-
-
-
-bool parse_uint_strict(const std::string& text, uint64_t max_value, uint64_t& out) {
-    if (text.empty()) return false;
-    uint64_t value = 0;
-    for (char c : text) {
-        if (c < '0' || c > '9') return false;
-        const unsigned digit = static_cast<unsigned>(c - '0');
-        if (value > (max_value - digit) / 10) return false;
-        value = value * 10 + digit;
-    }
-    out = value;
-    return true;
-}
-
-bool script_extension_allowed(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".wat" || ext == ".wast" || ext == ".wasm";
-}
-
-bool safe_relative_script_path(const std::string& raw) {
-    if (raw.empty() || raw.size() > 512) return false;
-    for (unsigned char c : raw) {
-        if (c < 0x20 || c == 0x7f) return false;
-    }
-    std::string normalized = raw;
-    std::replace(normalized.begin(), normalized.end(), '\\', '/');
-    if (normalized.front() == '/' || normalized.find(':') != std::string::npos) return false;
-    size_t start = 0;
-    while (start <= normalized.size()) {
-        const size_t slash = normalized.find('/', start);
-        const std::string part = normalized.substr(
-            start, slash == std::string::npos ? std::string::npos : slash - start);
-        if (part.empty() || part == "." || part == "..") return false;
-        if (slash == std::string::npos) break;
-        start = slash + 1;
-    }
-    return script_extension_allowed(std::filesystem::path(normalized));
-}
-
-bool path_is_within(const std::filesystem::path& candidate,
-                    const std::filesystem::path& root) {
-    std::error_code ec;
-    const std::filesystem::path c = std::filesystem::weakly_canonical(candidate, ec);
-    if (ec || c.empty()) return false;
-    const std::filesystem::path r = std::filesystem::weakly_canonical(root, ec);
-    if (ec || r.empty()) return false;
-    auto ci = c.begin();
-    auto ri = r.begin();
-    for (; ri != r.end(); ++ri, ++ci) {
-        if (ci == c.end() || *ci != *ri) return false;
-    }
-    return true;
-}
-
-bool capability_is_allowed(const std::string& cap) {
-    static const std::unordered_set<std::string> allowed = {
-        "spawn_prop", "set_transform", "identity", "read_transform"
-    };
-    return allowed.find(cap) != allowed.end();
-}
-} // namespace
-
-static uint32_t world_max_occupants(const crumblt::Registry& registry) {
-    auto view = registry.view<const crumblt::ecs::Space>();
-    for (auto entity : view) {
-        const auto& space = view.get<const crumblt::ecs::Space>(entity);
-        if (space.max_occupants > 0) return space.max_occupants;
-    }
-    return 64;
-}
-
-static crumblt::math::Vec3 world_spawn_position(const crumblt::Registry& registry, size_t index) {
-    crumblt::math::Vec3 base(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
-    auto view = registry.view<const crumblt::ecs::Name, const crumblt::ecs::Transform>();
-    for (auto entity : view) {
-        const auto& name = view.get<const crumblt::ecs::Name>(entity);
-        const std::string lower = crumblt::io::ascii_lower(name.value);
-        if (lower.find("spawn") != std::string::npos) {
-            base = view.get<const crumblt::ecs::Transform>(entity).position;
-            break;
-        }
-    }
-    if (base.y < crumblt::physics::kCapsuleHalfHeight) {
-        base.y = crumblt::physics::kCapsuleHalfHeight;
-    }
-    base.x += static_cast<float>(index) * 1.0f;
-    return base;
-}
-
-
-struct PeerReplicationState {
-    bool has_baseline{false};
-    crumblt::ecs::WorldSnapshot baseline;
-};
-
-struct PeerSession {
-    PeerReplicationState rep;
-    bool joined{false};
-    bool legacy{false};
-    bool join_rejected{false};
-    std::string token;
-    std::string token_tag;
-    std::string user_id;
-    std::string username;
-    uint32_t entity_id{0};
-};
-
-static std::string resolve_repo_file(const std::string& relative) {
-    namespace fs = std::filesystem;
-    std::vector<std::string> candidates = {
-        relative,
-        "../" + relative,
-        "../../" + relative,
-        "../../../" + relative
-    };
-    for (const auto& c : candidates) {
-        std::error_code ec;
-        if (fs::exists(c, ec)) return c;
-    }
-    return relative;
-}
-
-static bool is_script_module_extension(const std::filesystem::path& path) {
-    std::string ext = path.extension().string();
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".wat" || ext == ".wast" || ext == ".wasm";
-}
-
-static std::string canonical_script_key(const std::string& path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::path canonical = fs::weakly_canonical(fs::path(path), ec);
-    if (ec || canonical.empty()) canonical = fs::path(path).lexically_normal();
-    std::string key = canonical.generic_string();
-#ifdef _WIN32
-    std::transform(key.begin(), key.end(), key.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-#endif
-    return key;
-}
-
-// Stable identity tag persisted in UgcOwner: project-relative "scripts/..."
-// wherever possible so ownership survives restarts from another working dir.
-static std::string stable_script_id(const std::string& path) {
-    std::string key = canonical_script_key(path);
-    static const std::string marker = "/scripts/";
-    const size_t pos = key.rfind(marker);
-    if (pos != std::string::npos) return key.substr(pos + 1);
-    return key;
-}
-
-static std::vector<std::string> list_autoload_script_files() {
-    namespace fs = std::filesystem;
-    std::vector<std::string> files;
-    std::error_code ec;
-    const fs::path scripts_dir = resolve_repo_file("scripts");
-    if (!fs::is_directory(scripts_dir, ec)) return files;
-    for (const auto& entry : fs::directory_iterator(scripts_dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        if (!is_script_module_extension(entry.path())) continue;
-        files.push_back(entry.path().generic_string());
-    }
-    std::sort(files.begin(), files.end());
-    return files;
-}
-
-static std::string normalize_manifest_script_key(std::string value) {
-    std::replace(value.begin(), value.end(), '\\', '/');
-    while (value.size() > 2 && value[0] == '.' && value[1] == '/') {
-        value.erase(0, 2);
-    }
-    return value;
-}
-
-struct ScriptManifest {
-    std::string script_path;
-    std::unordered_set<std::string> capabilities;
-    bool persist_across_reload{false};
-    std::unordered_map<std::string, bool> persist_overrides;
-};
-
-// Resolve persist_across_reload for one script. An explicit per-script entry
-// in persist_overrides wins; otherwise the manifest-level flag applies.
-static bool manifest_persist_for(const ScriptManifest& manifest, const std::string& script_id) {
-    const std::string norm = normalize_manifest_script_key(script_id);
-    for (const auto& entry : manifest.persist_overrides) {
-        const std::string key = normalize_manifest_script_key(entry.first);
-        if (key.empty()) continue;
-        if (norm == key || (norm.size() > key.size() &&
-                            norm.compare(norm.size() - key.size(), key.size(), key) == 0 &&
-                            norm[norm.size() - key.size() - 1] == '/')) {
-            return entry.second;
-        }
-    }
-    return manifest.persist_across_reload;
-}
-
-static ScriptManifest load_script_manifest(const std::string& manifest_path) {
-    ScriptManifest manifest;
-    std::string json;
-    std::string read_error;
-    if (!crumblt::io::read_file(manifest_path, json, &read_error, kMaxManifestBytes)) {
-        crumblt::log::warn(0, -1, -1, "ScriptManifest",
-            "Manifest unavailable: " + crumblt::io::sanitize_log_text(manifest_path) + " (" +
-            read_error + "); all capabilities denied");
-        return manifest;
-    }
-    crumblt::json::Value root;
-    std::string parse_error;
-    if (!crumblt::json::Value::parse(json, root, parse_error) || !root.is_object()) {
-        crumblt::log::warn(0, -1, -1, "ScriptManifest",
-            "Manifest is not valid JSON (" + parse_error + "); all capabilities denied");
-        return manifest;
-    }
-
-    const auto* script = root.find("script");
-    if (script && script->is_string() && script->as_string().size() <= 512) {
-        manifest.script_path = script->as_string();
-        if (!manifest.script_path.empty() && !safe_relative_script_path(manifest.script_path)) {
-            crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                "Manifest script path rejected by path policy");
-            manifest.script_path.clear();
-        }
-    }
-
-    if (const auto* caps = root.find("capabilities")) {
-        if (caps->is_array()) {
-            const size_t limit = std::min<size_t>(caps->size(), 64);
-            for (size_t i = 0; i < limit; ++i) {
-                const auto& item = caps->as_array()[i];
-                if (!item.is_string()) continue;
-                if (capability_is_allowed(item.as_string())) {
-                    manifest.capabilities.insert(item.as_string());
-                } else {
-                    crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                        "Ignoring unknown capability: " + crumblt::io::sanitize_log_text(item.as_string(), 64));
-                }
-            }
-        }
-    }
-
-    if (const auto* persist = root.find("persist_across_reload")) {
-        if (persist->is_bool()) manifest.persist_across_reload = persist->as_bool();
-    }
-
-    if (const auto* overrides = root.find("persist_overrides")) {
-        if (overrides->is_object()) {
-            size_t count = 0;
-            for (const auto& [key, value] : overrides->as_object()) {
-                if (++count > 128) {
-                    crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                        "Too many persist_overrides entries; extra entries ignored");
-                    break;
-                }
-                if (key.empty() || key.size() > 512) continue;
-                if (value.is_bool()) manifest.persist_overrides[key] = value.as_bool();
-            }
-        }
-    }
-    return manifest;
-}
-
-static crumblt::ecs::WorldSnapshot capture_persistent_snapshot(
-    const crumblt::Registry& registry,
-    uint64_t tick,
-    const std::string& room_name
-) {
-    auto snap = crumblt::ecs::WorldSnapshot::capture(registry, tick, room_name);
-    snap.entities.erase(
-        std::remove_if(snap.entities.begin(), snap.entities.end(),
-            [](const crumblt::ecs::EntitySnapshot& e) { return e.has_avatar; }),
-        snap.entities.end()
-    );
-    return snap;
-}
 
 int main(int argc, char* argv[]) {
     TimerResolutionGuard timer_resolution;
@@ -412,14 +103,14 @@ int main(int argc, char* argv[]) {
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Server] Missing value for " << flag << "\n"; print_server_usage(); std::exit(2); } return argv[++i]; };
         if (arg == "--help" || arg == "-h") { print_server_usage(); return 0; } else if (arg == "--ticks") {
             uint64_t parsed = 0;
-            if (!parse_uint_strict(need_value("--ticks"), 1000000000ull, parsed)) {
+            if (!crumblt::server_helpers::parse_uint_strict(need_value("--ticks"), 1000000000ull, parsed)) {
                 std::cerr << "[Server] Invalid --ticks value\n";
                 return 2;
             }
             max_ticks = static_cast<int>(parsed);
         } else if (arg == "--port") {
             uint64_t parsed = 0;
-            if (!parse_uint_strict(need_value("--port"), 65535ull, parsed) || parsed == 0) {
+            if (!crumblt::server_helpers::parse_uint_strict(need_value("--port"), 65535ull, parsed) || parsed == 0) {
                 std::cerr << "[Server] Invalid --port value\n";
                 return 2;
             }
@@ -494,7 +185,7 @@ int main(int argc, char* argv[]) {
         }
     }
     if (room_paths.room_mode) {
-        if (!is_valid_room_id_value(room_paths.room_id)) {
+        if (!crumblt::server_peer::is_valid_room_id_value(room_paths.room_id)) {
             std::cerr << "[Server] Invalid room id: " << room_paths.room_id << "\n";
             return 2;
         }
@@ -526,7 +217,7 @@ int main(int argc, char* argv[]) {
     if (room_paths.room_mode) {
         std::string raw;
         std::string validation_error;
-        if (!crumblt::io::read_file(room_path, raw, &validation_error, kMaxRoomJsonBytes) ||
+        if (!crumblt::io::read_file(room_path, raw, &validation_error, crumblt::server_helpers::kMaxRoomJsonBytes) ||
             !crumblt::room::validate_room_json(raw, validation_error)) {
             std::cerr << "[Server] Invalid room JSON (" << crumblt::io::sanitize_log_text(room_path, 512) << "): "
                       << crumblt::io::sanitize_log_text(validation_error, 512) << "\n";
@@ -697,9 +388,9 @@ int main(int argc, char* argv[]) {
     // supported .wat/.wast/.wasm files there are autoloaded on startup.
     std::string script_path_override;
     std::string manifest_path = manifest_override.empty()
-        ? resolve_repo_file("scripts/script_manifest.json")
+        ? crumblt::server_helpers::resolve_repo_file("scripts/script_manifest.json")
         : manifest_override;
-    ScriptManifest script_manifest = load_script_manifest(manifest_path);
+    crumblt::server_helpers::ScriptManifest script_manifest = crumblt::server_helpers::load_script_manifest(manifest_path);
     script_path_override = script_manifest.script_path;
     auto script_capabilities = script_manifest.capabilities;
 
@@ -707,18 +398,18 @@ int main(int argc, char* argv[]) {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (raw.empty() || raw.size() > 512) return "";
-        if (!script_extension_allowed(fs::path(raw))) return "";
+        if (!crumblt::server_helpers::script_extension_allowed(fs::path(raw))) return "";
         if (trusted_operator) {
             fs::path candidate(raw);
             if (!fs::is_regular_file(candidate, ec)) {
-                candidate = fs::path(resolve_repo_file(raw));
+                candidate = fs::path(crumblt::server_helpers::resolve_repo_file(raw));
             }
             if (!fs::is_regular_file(candidate, ec)) return "";
             const auto size = fs::file_size(candidate, ec);
-            if (ec || size > kMaxScriptBytes) return "";
+            if (ec || size > crumblt::server_helpers::kMaxScriptBytes) return "";
             return candidate.generic_string();
         }
-        if (!safe_relative_script_path(raw)) return "";
+        if (!crumblt::server_helpers::safe_relative_script_path(raw)) return "";
         std::string normalized = raw;
         std::replace(normalized.begin(), normalized.end(), '\\', '/');
         const fs::path rel(normalized);
@@ -728,7 +419,7 @@ int main(int argc, char* argv[]) {
         if (!room_dir.empty()) {
             candidates.emplace_back(room_dir, room_dir / rel);
         }
-        const fs::path scripts_root(resolve_repo_file("scripts"));
+        const fs::path scripts_root(crumblt::server_helpers::resolve_repo_file("scripts"));
         if (fs::is_directory(scripts_root, ec)) {
             fs::path sub = rel;
             const std::string norm_str = rel.generic_string();
@@ -738,10 +429,10 @@ int main(int argc, char* argv[]) {
             candidates.emplace_back(scripts_root, scripts_root / sub);
         }
         for (const auto& [root, candidate] : candidates) {
-            if (!path_is_within(candidate, root)) continue;
+            if (!crumblt::server_helpers::path_is_within(candidate, root)) continue;
             if (!fs::is_regular_file(candidate, ec)) continue;
             const auto size = fs::file_size(candidate, ec);
-            if (ec || size > kMaxScriptBytes) continue;
+            if (ec || size > crumblt::server_helpers::kMaxScriptBytes) continue;
             return candidate.generic_string();
         }
         return "";
@@ -769,9 +460,9 @@ int main(int argc, char* argv[]) {
         if (rt.inline_script) {
             rt.script_id = "inline:" + std::to_string(rt.entity_id);
         } else {
-            rt.script_id = stable_script_id(rt.path);
+            rt.script_id = crumblt::server_helpers::stable_script_id(rt.path);
         }
-        rt.persist_across_reload = manifest_persist_for(script_manifest, rt.script_id);
+        rt.persist_across_reload = crumblt::server_helpers::manifest_persist_for(script_manifest, rt.script_id);
     };
 
     const bool explicit_script_requested = !script_override.empty() ||
@@ -781,9 +472,9 @@ int main(int argc, char* argv[]) {
         ugc_runtimes.clear();
         seen_script_files.clear();
         auto runtime_limit_reached = [&]() {
-            if (ugc_runtimes.size() < kMaxScriptRuntimes) return false;
+            if (ugc_runtimes.size() < crumblt::server_helpers::kMaxScriptRuntimes) return false;
             crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
-                "Script runtime limit (" + std::to_string(kMaxScriptRuntimes) + ") reached; extra scripts ignored");
+                "Script runtime limit (" + std::to_string(crumblt::server_helpers::kMaxScriptRuntimes) + ") reached; extra scripts ignored");
             return true;
         };
         if (!script_override.empty()) {
@@ -821,7 +512,7 @@ int main(int argc, char* argv[]) {
                 const std::string resolved = resolve_script_path(e.script.module_path, false);
                 std::error_code ec;
                 if (!resolved.empty() && std::filesystem::is_regular_file(resolved, ec)) {
-                    const std::string key = canonical_script_key(resolved);
+                    const std::string key = crumblt::server_helpers::canonical_script_key(resolved);
                     if (seen_script_files.insert(key).second) {
                         ServerScriptRuntime rt;
                         rt.path = resolved;
@@ -834,7 +525,7 @@ int main(int argc, char* argv[]) {
                 }
             }
             if (!added && !e.script.script_source.empty()) {
-                if (e.script.script_source.size() > kMaxInlineScriptBytes) {
+                if (e.script.script_source.size() > crumblt::server_helpers::kMaxInlineScriptBytes) {
                     crumblt::log::warn(room.tick, static_cast<int32_t>(e.id), static_cast<int32_t>(e.id),
                         "ScriptSandbox", "Inline script_source exceeds size limit; ignored");
                     continue;
@@ -851,7 +542,7 @@ int main(int argc, char* argv[]) {
         }
         // With no explicit/room selection, every script in scripts/ autoloads.
         if (ugc_runtimes.empty()) {
-            for (const auto& path : list_autoload_script_files()) {
+            for (const auto& path : crumblt::server_helpers::list_autoload_script_files()) {
                 if (runtime_limit_reached()) break;
                 ServerScriptRuntime rt;
                 rt.path = path;
@@ -893,9 +584,9 @@ int main(int argc, char* argv[]) {
         }
         // Re-read the manifest so a persist_across_reload edit takes effect on
         // the next reload without restarting the server.
-        script_manifest = load_script_manifest(manifest_path);
+        script_manifest = crumblt::server_helpers::load_script_manifest(manifest_path);
         script_capabilities = script_manifest.capabilities;
-        rt.persist_across_reload = manifest_persist_for(script_manifest, rt.script_id);
+        rt.persist_across_reload = crumblt::server_helpers::manifest_persist_for(script_manifest, rt.script_id);
 
         // Default lifecycle: despawn the previous instance's owned entities
         // BEFORE the new instance's init runs (no duplicate props). Opt-in
@@ -991,7 +682,7 @@ int main(int argc, char* argv[]) {
         root["players"] = crumblt::json::Value::make_integer(joined_player_count);
         root["connected_tunnels"] = crumblt::json::Value::make_integer(
             static_cast<int64_t>(server->connectedPeers));
-        const uint32_t max_occ = world_max_occupants(world_registry);
+        const uint32_t max_occ = crumblt::server_peer::world_max_occupants(world_registry);
         root["max_occupants"] = crumblt::json::Value::make_integer(max_occ > 0 ? max_occ : 64);
         root["tick"] = crumblt::json::Value::make_integer(static_cast<int64_t>(room.tick));
         root["port"] = crumblt::json::Value::make_integer(port);
@@ -1059,7 +750,7 @@ int main(int argc, char* argv[]) {
         }
         if (entity_id == 0) return false;
 
-        const crumblt::math::Vec3 spawn = world_spawn_position(world_registry,
+        const crumblt::math::Vec3 spawn = crumblt::server_peer::world_spawn_position(world_registry,
             static_cast<size_t>(std::max(0, joined_player_count)));
         entt::entity pe = static_cast<entt::entity>(entity_id);
         pe = world_registry.create(pe);
@@ -1106,7 +797,7 @@ int main(int argc, char* argv[]) {
             acc["entity_id"] = crumblt::json::Value::make_integer(session->entity_id);
             acc["username"] = crumblt::json::Value::make_string(session->username);
             acc["players"] = crumblt::json::Value::make_integer(joined_player_count);
-            acc["max_occupants"] = crumblt::json::Value::make_integer(world_max_occupants(world_registry));
+            acc["max_occupants"] = crumblt::json::Value::make_integer(crumblt::server_peer::world_max_occupants(world_registry));
             send_peer_json(target, acc.dump(), true, 0);
             enet_host_flush(server);
             return;
@@ -1171,7 +862,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        const uint32_t max_occ = world_max_occupants(world_registry);
+        const uint32_t max_occ = crumblt::server_peer::world_max_occupants(world_registry);
         if (max_occ > 0 && joined_player_count >= static_cast<int>(max_occ)) {
             reject_join(target, session, "room is full (" + std::to_string(max_occ) + " max occupants)");
             return;
@@ -1242,7 +933,7 @@ int main(int argc, char* argv[]) {
         std::error_code ec;
         fs::path path(target);
         if (!fs::exists(path, ec)) {
-            const std::string resolved = resolve_repo_file(target);
+            const std::string resolved = crumblt::server_helpers::resolve_repo_file(target);
             if (resolved != target) {
                 target = resolved;
                 path = fs::path(target);
@@ -1334,7 +1025,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Re-select and reload scripts for the loaded room.
-        script_manifest = load_script_manifest(manifest_path);
+        script_manifest = crumblt::server_helpers::load_script_manifest(manifest_path);
         script_capabilities = script_manifest.capabilities;
         populate_runtimes();
         print_runtimes();
@@ -1380,7 +1071,7 @@ int main(int argc, char* argv[]) {
             return;
         }
         if (command == "save") {
-            auto snapshot = capture_persistent_snapshot(world_registry, room.tick, room.room_name);
+            auto snapshot = crumblt::server_peer::capture_persistent_snapshot(world_registry, room.tick, room.room_name);
             if (atomic_save_snapshot(snapshot)) {
                 std::cout << "[Server] Saved authoritative world to "
                           << room_paths.persist_path.generic_string() << ".\n";
@@ -1517,7 +1208,7 @@ int main(int argc, char* argv[]) {
                     auto* session = static_cast<PeerSession*>(event.peer->data);
 
                     if (payload.find("\"join_request\"") != std::string::npos) {
-                        if (payload.size() > kMaxJoinPayloadBytes) {
+                        if (payload.size() > crumblt::server_helpers::kMaxJoinPayloadBytes) {
                             reject_join(event.peer, session, "join_request exceeds size limit");
                         } else {
                             handle_join_request(event.peer, session, payload);
@@ -1532,17 +1223,17 @@ int main(int argc, char* argv[]) {
                     } else if (payload.find("\"chat_message\"") != std::string::npos) {
                         // Chat is only relayed for joined identities; the sender
                         // label always comes from the authenticated session state.
-                        if (!session || !session->joined || payload.size() > kMaxChatPayloadBytes) break;
+                        if (!session || !session->joined || payload.size() > crumblt::server_helpers::kMaxChatPayloadBytes) break;
                         std::string sender = session->username;
                         std::string text;
                         crumblt::json::Value msg;
                         std::string parse_error;
                         if (crumblt::json::Value::parse(payload, msg, parse_error) && msg.is_object()) {
-                            text = crumblt::io::sanitize_chat_text(msg["text"].as_string(), kMaxChatTextBytes);
+                            text = crumblt::io::sanitize_chat_text(msg["text"].as_string(), crumblt::server_helpers::kMaxChatTextBytes);
                         }
                         if (text.empty()) break;
                         crumblt::log::info(room.tick, peer_id, -1, "ChatRelay",
-                            "[" + crumblt::io::sanitize_log_text(sender, kMaxChatSenderBytes) + "]: " + text);
+                            "[" + crumblt::io::sanitize_log_text(sender, crumblt::server_helpers::kMaxChatSenderBytes) + "]: " + text);
                         crumblt::json::Value broadcast = crumblt::json::Value::make_object();
                         broadcast["type"] = crumblt::json::Value::make_string("chat_message");
                         broadcast["sender"] = crumblt::json::Value::make_string(sender);
@@ -1553,7 +1244,7 @@ int main(int argc, char* argv[]) {
                         enet_host_flush(server);
                     } else if (payload.find("\"player_input\"") != std::string::npos) {
                         if (!session || !session->joined || session->join_rejected ||
-                            payload.size() > kMaxInputPayloadBytes) {
+                            payload.size() > crumblt::server_helpers::kMaxInputPayloadBytes) {
                             break;
                         }
                         crumblt::json::Value input;
@@ -1775,7 +1466,7 @@ int main(int argc, char* argv[]) {
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_save).count() >= 5) {
             last_save = now;
-            auto auto_save_snap = capture_persistent_snapshot(world_registry, room.tick, room.room_name);
+            auto auto_save_snap = crumblt::server_peer::capture_persistent_snapshot(world_registry, room.tick, room.room_name);
             if (atomic_save_snapshot(auto_save_snap)) {
                 crumblt::log::info(room.tick, -1, -1, "Persistence",
                     "Periodic ECS auto-save completed -> " + room_paths.persist_path.generic_string());
@@ -1815,7 +1506,7 @@ int main(int argc, char* argv[]) {
 
     // Save on shutdown (connection-scoped avatars are excluded from persistent state)
     crumblt::log::info(room.tick, -1, -1, "Persistence", "Executing graceful shutdown ECS state persistence...");
-    auto shutdown_snap = capture_persistent_snapshot(world_registry, room.tick, room.room_name);
+    auto shutdown_snap = crumblt::server_peer::capture_persistent_snapshot(world_registry, room.tick, room.room_name);
     if (atomic_save_snapshot(shutdown_snap)) {
         crumblt::log::info(room.tick, -1, -1, "Persistence",
             "Authoritative ECS registry successfully persisted to " + room_paths.persist_path.generic_string());

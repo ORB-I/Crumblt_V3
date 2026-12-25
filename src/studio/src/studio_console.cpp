@@ -1,0 +1,1488 @@
+#include "studio_all.hpp"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+#include "ImGuizmo.h"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <iostream>
+namespace fs = std::filesystem;
+namespace crumblt::studio_types {
+// --- Developer Console (Phase 2a) ---------------------------------------
+
+;
+
+;
+
+;
+
+;
+
+
+void DeveloperConsole::emit_help(const std::string& topic) {
+    static const std::vector<std::pair<std::string, std::string>> entries = {
+        {"help [command]", "Show command list or detail for one command."},
+        {"clear", "Clear the console output."},
+        {"history", "Show recent console command history."},
+        {"echo <text>", "Print text to the console."},
+        {"version", "Show Studio version."},
+        {"quit", "Request Studio shutdown."},
+        {"space / space info", "Show active Space ID/name, gravity, bounds, occupants, tick rate, persistence."},
+        {"entities / ls", "List entities with ID, name, components, and position."},
+        {"inspect <name|id>", "Dump full component state for an entity."},
+        {"components <name|id>", "List attached component types."},
+        {"spawn <mesh> [name] [pos]", "Create an entity with Transform + Mesh."},
+        {"delete <name|id> [--force] / rm", "Delete an entity (asks for confirmation without --force)."},
+        {"rename <name|id> <new>", "Rename an entity."},
+        {"move <name|id> <x> <y> <z>", "Set entity world position."},
+        {"rotate <name|id> <x> <y> <z>", "Set entity Euler rotation in degrees."},
+        {"scale <name|id> <x> <y> <z>", "Set entity scale."},
+        {"attach <name|id> <component>", "Attach Name/Transform/Mesh/Avatar/Script/Space."},
+        {"detach <name|id> <component>", "Detach Mesh/Avatar/Script/Space/Name."},
+        {"select <name|id>", "Select an entity."},
+        {"deselect", "Clear the current selection."},
+        {"selection", "Show current selection."},
+        {"focus <name|id>", "Move the editor camera to an entity."},
+        {"gizmo [move|rotate|scale|world|local|on|off|snap on|off]", "Inspect or configure the transform gizmo."},
+        {"script list", "List validated/loaded modules, scripts/ autoload files, and entity Script components."},
+        {"script load <path>", "Compile/validate and register a WAT/WASM module."},
+        {"script unload <name>", "Remove a module from the module registry."},
+        {"script reload", "Re-validate modules and request a Play Mode script swap."},
+        {"script attach <name|id> <module>", "Attach a module to an entity."},
+        {"script detach <name|id>", "Detach the Script component from an entity."},
+        {"script validate <path>", "Compile/link/validate a module without running it."},
+        {"script info <name>", "Show module ABI, exports, limits, path, and status."},
+        {"script run <inline...>", "Inline evaluation is not supported; use load + attach + tick/play."},
+        {"room / room info", "Show current room/project details."},
+        {"room <name>", "Switch/load a saved room from rooms/<name>.json."},
+        {"save [path]", "Save the current room (defaults to current path or rooms/<name>.json)."},
+        {"load <path> [--force]", "Load a saved room (asks for confirmation without --force)."},
+        {"new [--force]", "Create a new starter project (asks for confirmation without --force)."},
+        {"autosave [on|off]", "Inspect or toggle 60-second autosave for saved projects."},
+        {"play / stop / restart", "Control Studio Play Mode."},
+        {"tick", "Step one active script on_tick in edit mode (debug)."},
+        {"time", "Show runtime, frame count, FPS, and Play Mode ticks."},
+        {"gravity <x> <y> <z>", "Update gravity on all Space components."},
+        {"perf", "Show frame stats, entity count, draw calls, memory, and WASM activity."},
+        {"nancheck [name|id]", "Detect NaN/inf Transform values."},
+        {"validate", "Sanity-check bounds, gravity, transforms, and script paths."}
+    };
+    std::string key = lower_copy(trim_copy(topic));
+    if (key.empty()) {
+        info("Commands (use 'help <command>' for detail; aliases: ls, rm, del, cls, ?):");
+        for (const auto& entry : entries) {
+            info("  " + entry.first + " - " + entry.second);
+        }
+        for (const auto& entry : custom_help) {
+            info("  " + entry.first + " - " + entry.second);
+        }
+        return;
+    }
+    if (key == "ls") key = "entities";
+    if (key == "rm" || key == "del") key = "delete";
+    if (key == "cls") key = "clear";
+    if (key == "?") key = "help";
+    auto custom = custom_help.find(key);
+    if (custom != custom_help.end()) {
+        info(custom->first + " - " + custom->second);
+        return;
+    }
+    for (const auto& entry : entries) {
+        std::string first_word = entry.first.substr(0, entry.first.find(' '));
+        if (first_word == key || entry.first == key) {
+            info(entry.first + " - " + entry.second);
+            return;
+        }
+    }
+    warn("No help entry for '" + key + "'. Type 'help' for all commands.");
+}
+
+void DeveloperConsole::execute(const std::string& raw_line) {
+    const std::string trimmed = trim_copy(raw_line);
+    if (trimmed.empty()) return;
+    std::vector<std::string> tokens = tokenize(trimmed);
+    if (tokens.empty()) return;
+
+    bool json = false;
+    bool force = false;
+    std::vector<std::string> filtered;
+    filtered.push_back(tokens[0]);
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        if (tokens[i] == "--json") {
+            json = true;
+        } else if (tokens[i] == "--force") {
+            force = true;
+        } else {
+            filtered.push_back(tokens[i]);
+        }
+    }
+    tokens = std::move(filtered);
+
+    for (int guard = 0; guard < 8; ++guard) {
+        const std::string key = lower_copy(tokens[0]);
+        auto alias_it = aliases.find(key);
+        if (alias_it == aliases.end()) break;
+        std::vector<std::string> replacement = tokenize(alias_it->second);
+        if (replacement.empty()) break;
+        replacement.insert(replacement.end(), tokens.begin() + 1, tokens.end());
+        tokens = std::move(replacement);
+    }
+
+    const std::string cmd = lower_copy(tokens[0]);
+    json_mode = json;
+    active_command = cmd;
+
+    if (cmd == "confirm") {
+        if (pending_command.empty()) {
+            warn("Nothing is waiting for confirmation.");
+            return;
+        }
+        const std::string pending = pending_command;
+        pending_command.clear();
+        execute(pending);
+        return;
+    }
+    if (cmd == "cancel") {
+        if (pending_command.empty()) {
+            info("No pending command.");
+        } else {
+            pending_command.clear();
+            info("Cancelled pending command.");
+        }
+        return;
+    }
+
+    auto require_edit = [&]() -> bool {
+        if (session && session->is_playing) {
+            error("Stop Play Mode first with 'stop'.");
+            return false;
+        }
+        return true;
+    };
+    auto confirm_destructive = [&](const std::string& prompt) -> bool {
+        if (force) return true;
+        pending_command = trimmed + " --force";
+        warn("Confirmation required: " + prompt +
+             ". Type 'confirm' to proceed, 'cancel' to abort, or re-run with --force.");
+        return false;
+    };
+
+    if (cmd == "help") {
+        emit_help(tokens.size() > 1 ? tokens[1] : "");
+        return;
+    }
+    if (cmd == "clear") {
+        lines.clear();
+        scroll_to_bottom = false;
+        return;
+    }
+    if (cmd == "history") {
+        if (history.empty()) {
+            info("History is empty.");
+        } else {
+            for (size_t i = 0; i < history.size(); ++i) {
+                output(std::to_string(i + 1) + ": " + history[i]);
+            }
+        }
+        return;
+    }
+    if (cmd == "echo") {
+        std::string text;
+        for (size_t i = 1; i < tokens.size(); ++i) {
+            if (i > 1) text += ' ';
+            text += tokens[i];
+        }
+        output(text);
+        return;
+    }
+    if (cmd == "version") {
+        info(std::string("Crumblt Studio ") + kStudioVersion);
+        return;
+    }
+    if (cmd == "quit" || cmd == "exit") {
+        info("Shutting down Studio...");
+        crumblt::studio_types::g_running = false;
+        return;
+    }
+    if (cmd == "alias") {
+        if (tokens.size() == 1) {
+            info("Aliases:");
+            std::vector<std::string> keys;
+            for (const auto& kv : aliases) keys.push_back(kv.first);
+            std::sort(keys.begin(), keys.end());
+            for (const auto& k : keys) info("  " + k + " -> " + aliases[k]);
+        } else if (tokens.size() == 3) {
+            const std::string name = lower_copy(tokens[1]);
+            const std::string target = tokens[2];
+            if (name == target || custom_commands.count(name) || aliases.count(name)) {
+                warn("Alias '" + name + "' already exists or would recurse.");
+            } else {
+                aliases[name] = target;
+                info("Alias added: " + name + " -> " + target);
+            }
+        } else {
+            error("Usage: alias <name> <command>");
+        }
+        return;
+    }
+
+    // --- World / Space Inspection ------------------------------------------
+    if (cmd == "space") {
+        auto space_view = registry->view<const crumblt::ecs::Space>();
+        if (space_view.size() == 0) {
+            warn("No Space component in the current room.");
+        } else {
+            size_t occupants = 0;
+            for (auto e : registry->view<const crumblt::ecs::Avatar>()) { (void)e; ++occupants; }
+            const std::string persistence = project->current_path.empty()
+                ? "unsaved project" : ("saved to " + project->current_path);
+            size_t index = 0;
+            for (auto [entity, space] : space_view.each()) {
+                (void)entity;
+                const std::string prefix = space_view.size() > 1
+                    ? ("[" + std::to_string(++index) + "] ") : "";
+                info(prefix + "Space: " + space.name + " (" + space.space_id + ")");
+                info("  Gravity: " + fmt_vec(space.gravity));
+                info("  Bounds: min " + fmt_vec(space.bounds_min) + " max " + fmt_vec(space.bounds_max));
+                info("  Max Occupants: " + std::to_string(space.max_occupants) + ", current occupant entities: " + std::to_string(occupants));
+                info("  Tick Rate: 20 Hz server simulation / 60 Hz editor");
+                info("  Persistence: " + persistence + " (room_name=" + project->room_name + ")");
+            }
+        }
+        return;
+    }
+    if (cmd == "entities" || cmd == "list") {
+        auto view = registry->view<const crumblt::ecs::Transform>();
+        if (view.size() == 0) {
+            output("No entities.");
+            return;
+        }
+        std::vector<entt::entity> entities(view.begin(), view.end());
+        std::sort(entities.begin(), entities.end(), [](entt::entity a, entt::entity b) {
+            return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+        });
+        for (auto entity : entities) {
+            const auto* tf = registry->try_get<crumblt::ecs::Transform>(entity);
+            const std::string comps = join_strings(components_of(*registry, entity));
+            output("#" + std::to_string(static_cast<uint32_t>(entity)) + " " +
+                   entity_display_name(*registry, entity) + " [" + comps + "] @ " +
+                   fmt_vec(tf ? tf->position : crumblt::math::Vec3{}));
+        }
+        return;
+    }
+    if (cmd == "inspect") {
+        if (tokens.size() < 2) { error("Usage: inspect <name|id>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        info("Entity #" + std::to_string(static_cast<uint32_t>(entity)) + " " +
+             entity_display_name(*registry, entity));
+        info("  Components: " + join_strings(components_of(*registry, entity)));
+        if (const auto* n = registry->try_get<crumblt::ecs::Name>(entity)) {
+            info("  Name: " + n->value);
+        }
+        if (const auto* tf = registry->try_get<crumblt::ecs::Transform>(entity)) {
+            const auto euler = quat_to_euler_deg(tf->rotation);
+            info("  Transform: pos=" + fmt_vec(tf->position) + " euler_deg=" + fmt_vec(euler) +
+                 " quat=(" + fmt_float(tf->rotation.x, 4) + ", " + fmt_float(tf->rotation.y, 4) + ", " +
+                 fmt_float(tf->rotation.z, 4) + ", " + fmt_float(tf->rotation.w, 4) + ") scale=" +
+                 fmt_vec(tf->scale));
+        }
+        if (const auto* m = registry->try_get<crumblt::ecs::Mesh>(entity)) {
+            info("  Mesh: asset=" + m->mesh_asset + " material=" + m->material_id +
+                 " tint=" + fmt_vec(m->tint_color) +
+                 " visible=" + (m->is_visible ? "true" : "false") +
+                 " cast_shadows=" + (m->cast_shadows ? "true" : "false"));
+        }
+        if (const auto* a = registry->try_get<crumblt::ecs::Avatar>(entity)) {
+            info("  Avatar: user_id=" + a->user_id + " username=" + a->username +
+                 " peer_id=" + std::to_string(a->peer_id) + " eye_height=" + fmt_float(a->eye_height) +
+                 " grounded=" + (a->is_grounded ? "true" : "false"));
+        }
+        if (const auto* s = registry->try_get<crumblt::ecs::Script>(entity)) {
+            std::string source = s->script_source;
+            std::string one_line;
+            for (char c : source) one_line += (c == '\n' ? ' ' : (c == '\r' ? ' ' : c));
+            info("  Script: module=" + s->module_path + " source_bytes=" + std::to_string(source.size()) +
+                 " fuel_limit=" + std::to_string(s->fuel_limit) +
+                 " active=" + (s->is_active ? "true" : "false") +
+                 " tick_interval=" + std::to_string(s->tick_interval));
+            if (!source.empty()) info("    source: " + one_line);
+        }
+        if (const auto* sp = registry->try_get<crumblt::ecs::Space>(entity)) {
+            info("  Space: id=" + sp->space_id + " name=" + sp->name + " gravity=" + fmt_vec(sp->gravity) +
+                 " bounds_min=" + fmt_vec(sp->bounds_min) + " bounds_max=" + fmt_vec(sp->bounds_max) +
+                 " max_occupants=" + std::to_string(sp->max_occupants));
+        }
+        return;
+    }
+    if (cmd == "components") {
+        if (tokens.size() < 2) { error("Usage: components <name|id>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        output("Components: " + join_strings(components_of(*registry, entity)));
+        return;
+    }
+
+    // --- Selection / Gizmo ------------------------------------------------
+    if (cmd == "select") {
+        if (tokens.size() < 2) { error("Usage: select <name|id>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        *selected_entity = entity;
+        if (hovered_entity) *hovered_entity = entt::null;
+        info("Selected #" + std::to_string(static_cast<uint32_t>(entity)) + " " +
+             entity_display_name(*registry, entity));
+        return;
+    }
+    if (cmd == "deselect") {
+        *selected_entity = entt::null;
+        if (hovered_entity) *hovered_entity = entt::null;
+        info("Selection cleared.");
+        return;
+    }
+    if (cmd == "selection") {
+        if (*selected_entity != entt::null && registry->valid(*selected_entity)) {
+            info("Selected: #" + std::to_string(static_cast<uint32_t>(*selected_entity)) + " " +
+                 entity_display_name(*registry, *selected_entity));
+        } else {
+            info("No entity selected.");
+        }
+        return;
+    }
+    if (cmd == "focus") {
+        if (tokens.size() < 2) { error("Usage: focus <name|id>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        const auto* tf = registry->try_get<crumblt::ecs::Transform>(entity);
+        if (!tf) { error("Entity has no Transform: " + tokens[1]); return; }
+        crumblt::math::Vec3 offset = camera->pos - camera->target;
+        if (offset.length() < 0.1f) offset = crumblt::math::Vec3(5.0f, 3.5f, 7.0f);
+        camera->target = tf->position;
+        camera->pos = tf->position + offset;
+        info("Focused camera on " + entity_display_name(*registry, entity) + " at " + fmt_vec(tf->position));
+        return;
+    }
+    if (cmd == "gizmo") {
+        if (tokens.size() == 1) {
+            const char* op = gizmo->operation == ImGuizmo::TRANSLATE ? "move" :
+                (gizmo->operation == ImGuizmo::ROTATE ? "rotate" : "scale");
+            const char* mode = gizmo->mode == ImGuizmo::WORLD ? "world" : "local";
+            info(std::string("Gizmo: operation=") + op + " mode=" + mode +
+                 " enabled=" + (gizmo->enabled ? "true" : "false") +
+                 " snap=" + (gizmo->snap ? "true" : "false"));
+            return;
+        }
+        const std::string arg = lower_copy(tokens[1]);
+        if (arg == "move" || arg == "translate") gizmo->operation = ImGuizmo::TRANSLATE;
+        else if (arg == "rotate") gizmo->operation = ImGuizmo::ROTATE;
+        else if (arg == "scale") gizmo->operation = ImGuizmo::SCALE;
+        else if (arg == "world" || arg == "global") gizmo->mode = ImGuizmo::WORLD;
+        else if (arg == "local") gizmo->mode = ImGuizmo::LOCAL;
+        else if (arg == "on") gizmo->enabled = true;
+        else if (arg == "off") gizmo->enabled = false;
+        else if (arg == "snap") {
+            if (tokens.size() >= 3) {
+                const std::string v = lower_copy(tokens[2]);
+                if (v == "on" || v == "true" || v == "1") gizmo->snap = true;
+                else if (v == "off" || v == "false" || v == "0") gizmo->snap = false;
+                else { error("Usage: gizmo snap on|off"); return; }
+            } else {
+                gizmo->snap = !gizmo->snap;
+            }
+        } else {
+            error("Usage: gizmo [move|rotate|scale|world|local|on|off|snap on|off]");
+            return;
+        }
+        const char* op = gizmo->operation == ImGuizmo::TRANSLATE ? "move" :
+            (gizmo->operation == ImGuizmo::ROTATE ? "rotate" : "scale");
+        const char* mode = gizmo->mode == ImGuizmo::WORLD ? "world" : "local";
+        info(std::string("Gizmo set: operation=") + op + " mode=" + mode +
+             " enabled=" + (gizmo->enabled ? "true" : "false") +
+             " snap=" + (gizmo->snap ? "true" : "false"));
+        return;
+    }
+
+    // --- Mutation / Editing -----------------------------------------------
+    if (cmd == "spawn") {
+        if (!require_edit()) return;
+        if (tokens.size() < 2) { error("Usage: spawn <mesh> [name] [pos]"); return; }
+        const std::string mesh_spec = tokens[1];
+        const std::string lower_mesh = lower_copy(mesh_spec);
+        std::string mesh_path = mesh_spec;
+        if (lower_mesh == "cube" || lower_mesh == "box") mesh_path = "models/primitive_cube.obj";
+        else if (lower_mesh == "orb" || lower_mesh == "sphere") mesh_path = "models/orb.obj";
+        else if (lower_mesh == "pyramid") mesh_path = "models/pyramid.obj";
+        else if (lower_mesh == "capsule") mesh_path = "models/capsule.obj";
+
+        std::string requested_name;
+        size_t idx = 2;
+        crumblt::math::Vec3 position(camera->target.x, 0.5f, camera->target.z);
+        if (idx < tokens.size()) {
+            crumblt::math::Vec3 parsed;
+            size_t consumed = 0;
+            const bool first_is_pos = parse_vec3_tokens(tokens, idx, parsed, consumed);
+            if (first_is_pos) {
+                position = parsed;
+                idx += consumed;
+            } else {
+                requested_name = tokens[idx++];
+                if (idx < tokens.size()) {
+                    if (!parse_vec3_tokens(tokens, idx, parsed, consumed)) {
+                        error("Invalid position. Use x y z or \"x,y,z\".");
+                        return;
+                    }
+                    position = parsed;
+                    idx += consumed;
+                }
+            }
+        }
+        if (idx < tokens.size()) warn("Ignoring extra spawn arguments.");
+
+        entt::entity entity = entt::null;
+        if (crumblt::assets::is_model_path(mesh_path)) {
+            AssetCache::ModelEntry* entry = assets->get_model(mesh_path);
+            if (!entry || !entry->loaded) {
+                error("Model not found or not loadable: " + mesh_path);
+                return;
+            }
+            entity = place_model_entity(*registry, *assets, mesh_path, position, *project, *selected_entity);
+            if (entity != entt::null && !requested_name.empty()) {
+                rename_entity(*registry, entity, requested_name);
+            }
+        } else {
+            std::string base = std::filesystem::path(mesh_path).stem().string();
+            if (base.empty()) base = "Entity";
+            const std::string name = requested_name.empty()
+                ? unique_entity_name(*registry, base) : sanitize_entity_name(requested_name);
+            entity = create_named_entity(*registry, name, position);
+            registry->emplace<crumblt::ecs::Mesh>(entity, mesh_path, "materials/default.mat");
+            registry->emplace<crumblt::ecs::BoxCollider>(entity);
+            *selected_entity = entity;
+            project->dirty = true;
+            project->status_message = "Spawned " + name;
+        }
+        if (entity == entt::null) {
+            error("Failed to spawn entity.");
+            return;
+        }
+        if (hovered_entity) *hovered_entity = entt::null;
+        info("Spawned #" + std::to_string(static_cast<uint32_t>(entity)) + " " +
+             entity_display_name(*registry, entity) + " mesh=" + mesh_path + " at " + fmt_vec(position));
+        return;
+    }
+    if (cmd == "delete") {
+        if (!require_edit()) return;
+        if (tokens.size() < 2) { error("Usage: delete <name|id> [--force]"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        const std::string name = entity_display_name(*registry, entity);
+        if (!confirm_destructive("delete entity '" + name + "'")) return;
+        if (*selected_entity == entity) *selected_entity = entt::null;
+        if (hovered_entity && *hovered_entity == entity) *hovered_entity = entt::null;
+        delete_entity(*registry, entity);
+        project->dirty = true;
+        project->status_message = "Deleted " + name;
+        info("Deleted #" + std::to_string(static_cast<uint32_t>(entity)) + " " + name);
+        return;
+    }
+    if (cmd == "rename") {
+        if (!require_edit()) return;
+        if (tokens.size() < 3) { error("Usage: rename <name|id> <new>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        std::string new_name;
+        for (size_t i = 2; i < tokens.size(); ++i) {
+            if (i > 2) new_name += ' ';
+            new_name += tokens[i];
+        }
+        new_name = sanitize_entity_name(new_name);
+        if (new_name.empty()) { error("New name is empty."); return; }
+        const std::string before = entity_display_name(*registry, entity);
+        rename_entity(*registry, entity, new_name);
+        project->dirty = true;
+        info("Renamed '" + before + "' -> '" + new_name + "'");
+        return;
+    }
+    if (cmd == "move" || cmd == "rotate" || cmd == "scale") {
+        if (!require_edit()) return;
+        if (tokens.size() < 5) {
+            error("Usage: " + cmd + " <name|id> <x> <y> <z>");
+            return;
+        }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        auto* tf = registry->try_get<crumblt::ecs::Transform>(entity);
+        if (!tf) { error("Entity has no Transform."); return; }
+        crumblt::math::Vec3 v;
+        size_t consumed = 0;
+        if (!parse_vec3_tokens(tokens, 2, v, consumed)) {
+            error("Invalid vector. Use x y z.");
+            return;
+        }
+        if (cmd == "move") tf->position = v;
+        else if (cmd == "rotate") tf->rotation = euler_deg_to_quat(v);
+        else tf->scale = v;
+        project->dirty = true;
+        info("Updated " + entity_display_name(*registry, entity) + " " + cmd + " -> " + fmt_vec(v));
+        return;
+    }
+    if (cmd == "attach") {
+        if (!require_edit()) return;
+        if (tokens.size() < 3) { error("Usage: attach <name|id> <component>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        const std::string comp = lower_copy(tokens[2]);
+        bool already = false;
+        if (comp == "name") {
+            if (registry->try_get<crumblt::ecs::Name>(entity)) already = true;
+            else registry->emplace<crumblt::ecs::Name>(entity, entity_display_name(*registry, entity));
+        } else if (comp == "transform") {
+            if (registry->try_get<crumblt::ecs::Transform>(entity)) already = true;
+            else registry->emplace<crumblt::ecs::Transform>(entity, crumblt::math::Vec3(0.0f, 0.5f, 0.0f));
+        } else if (comp == "mesh") {
+            if (registry->try_get<crumblt::ecs::Mesh>(entity)) already = true;
+            else {
+                registry->emplace<crumblt::ecs::Mesh>(entity);
+                if (!registry->try_get<crumblt::ecs::BoxCollider>(entity)) {
+                    registry->emplace<crumblt::ecs::BoxCollider>(entity);
+                }
+            }
+        } else if (comp == "avatar") {
+            if (registry->try_get<crumblt::ecs::Avatar>(entity)) already = true;
+            else registry->emplace<crumblt::ecs::Avatar>(entity, "user-local", "Creator", 0);
+        } else if (comp == "script") {
+            if (registry->try_get<crumblt::ecs::Script>(entity)) already = true;
+            else registry->emplace<crumblt::ecs::Script>(entity);
+        } else if (comp == "space") {
+            if (registry->try_get<crumblt::ecs::Space>(entity)) already = true;
+            else registry->emplace<crumblt::ecs::Space>(entity);
+        } else {
+            error("Unknown component '" + tokens[2] + "'. Use Name/Transform/Mesh/Avatar/Script/Space.");
+            return;
+        }
+        if (already) {
+            info(entity_display_name(*registry, entity) + " already has " + tokens[2]);
+        } else {
+            project->dirty = true;
+            info("Attached " + tokens[2] + " to " + entity_display_name(*registry, entity));
+        }
+        return;
+    }
+    if (cmd == "detach") {
+        if (!require_edit()) return;
+        if (tokens.size() < 3) { error("Usage: detach <name|id> <component>"); return; }
+        const entt::entity entity = find_entity(tokens[1]);
+        if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
+        const std::string comp = lower_copy(tokens[2]);
+        if (comp == "transform") {
+            error("Transform is required by the editor hierarchy and cannot be detached.");
+            return;
+        }
+        bool removed = false;
+        if (comp == "name") { removed = registry->remove<crumblt::ecs::Name>(entity) > 0; }
+        else if (comp == "mesh") {
+            removed = registry->remove<crumblt::ecs::Mesh>(entity) > 0;
+            registry->remove<crumblt::ecs::BoxCollider>(entity);
+        }
+        else if (comp == "avatar") { removed = registry->remove<crumblt::ecs::Avatar>(entity) > 0; }
+        else if (comp == "script") { removed = registry->remove<crumblt::ecs::Script>(entity) > 0; }
+        else if (comp == "space") { removed = registry->remove<crumblt::ecs::Space>(entity) > 0; }
+        else {
+            error("Unknown component '" + tokens[2] + "'. Use Name/Mesh/Avatar/Script/Space.");
+            return;
+        }
+        if (!removed) {
+            warn(entity_display_name(*registry, entity) + " has no " + tokens[2] + " component.");
+        } else {
+            project->dirty = true;
+            info("Detached " + tokens[2] + " from " + entity_display_name(*registry, entity));
+        }
+        return;
+    }
+
+
+    // --- Scripting / WASM --------------------------------------------------
+    if (cmd == "script") {
+        cmd_script(tokens, force, trimmed);
+        return;
+    }
+    if (cmd == "tick") {
+        cmd_tick(tokens);
+        return;
+    }
+
+    // --- Room / Persistence -------------------------------------------------
+    if (cmd == "room") {
+        if (tokens.size() > 1 && lower_copy(tokens[1]) != "info") {
+            if (!require_edit()) return;
+            std::string raw;
+            for (size_t i = 1; i < tokens.size(); ++i) {
+                if (i > 1) raw += ' ';
+                raw += tokens[i];
+            }
+            std::error_code ec;
+            std::string resolved;
+            std::filesystem::path candidates[4] = {
+                std::filesystem::path(raw),
+                std::filesystem::path(kRoomsDirectory) / raw,
+                std::filesystem::path(kRoomsDirectory) / (raw + ".json"),
+                std::filesystem::path(raw + ".json")
+            };
+            for (const auto& candidate : candidates) {
+                if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
+                    resolved = candidate.generic_string();
+                    break;
+                }
+            }
+            if (resolved.empty()) {
+                error("Room not found: " + raw);
+            } else if (confirm_destructive("load room '" + resolved + "' and replace the current scene")) {
+                std::string err;
+                if (load_project_from_file(*project, *registry, *selected_entity, resolved, err)) {
+                    *selected_entity = entt::null;
+                    if (hovered_entity) *hovered_entity = entt::null;
+                    info("Loaded room " + resolved);
+                } else {
+                    error(err);
+                }
+            }
+            return;
+        }
+        info("Project: " + project->project_name + " (" + project->room_name + ")");
+        info("Path: " + (project->current_path.empty() ? std::string("<unsaved>") : project->current_path));
+        info("Dirty: " + std::string(project->dirty ? "true" : "false"));
+        info("Entities: " + std::to_string(registry->storage<crumblt::ecs::Transform>().size()));
+        info("Autosave: " + std::string(autosave_enabled ? "on" : "off") + " (60s interval for saved projects)");
+        const std::vector<std::string> files = list_project_files();
+        info("Saved rooms (" + std::to_string(files.size()) + "):");
+        for (const auto& file : files) info("  " + file);
+        return;
+    }
+    if (cmd == "save") {
+        if (!require_edit()) return;
+        std::string path;
+        if (tokens.size() > 1) {
+            for (size_t i = 1; i < tokens.size(); ++i) {
+                if (i > 1) path += ' ';
+                path += tokens[i];
+            }
+        }
+        if (path.empty()) {
+            if (!project->current_path.empty()) {
+                path = project->current_path;
+            } else {
+                std::string stem = sanitize_file_stem(project->project_name);
+                if (stem.empty() || stem == "Untitled Project") stem = "my_room";
+                path = std::string(kRoomsDirectory) + "/" + stem + ".json";
+            }
+        } else if (std::filesystem::path(path).extension().empty()) {
+            path += ".json";
+        }
+        if (!is_safe_subpath(kRoomsDirectory, path, { ".json" })) {
+            error("Save blocked: room files must stay inside rooms/ and end with .json.");
+            return;
+        }
+        std::string err;
+        if (save_project_to_file(*project, *registry, path, err)) {
+            info("Saved " + path);
+        } else {
+            error(err);
+        }
+        return;
+    }
+    if (cmd == "load") {
+        if (!require_edit()) return;
+        if (tokens.size() < 2) { error("Usage: load <path> [--force]"); return; }
+        std::string raw;
+        for (size_t i = 1; i < tokens.size(); ++i) {
+            if (i > 1) raw += ' ';
+            raw += tokens[i];
+        }
+        std::string resolved = raw;
+        std::error_code ec;
+        if (!std::filesystem::exists(resolved, ec)) {
+            std::filesystem::path candidate = std::filesystem::path(kRoomsDirectory) / raw;
+            if (std::filesystem::exists(candidate, ec)) resolved = candidate.generic_string();
+            else if (std::filesystem::exists(candidate.string() + ".json", ec)) resolved = candidate.string() + ".json";
+        }
+        if (!confirm_destructive("load '" + resolved + "' and replace the current scene")) return;
+        std::string err;
+        if (load_project_from_file(*project, *registry, *selected_entity, resolved, err)) {
+            *selected_entity = entt::null;
+            if (hovered_entity) *hovered_entity = entt::null;
+            info("Loaded " + resolved);
+        } else {
+            error(err);
+        }
+        return;
+    }
+    if (cmd == "new") {
+        if (!require_edit()) return;
+        if (!confirm_destructive("create a new starter project and discard the current scene")) return;
+        create_new_project(*project, *registry, *selected_entity);
+        *selected_entity = entt::null;
+        if (hovered_entity) *hovered_entity = entt::null;
+        info("New project created (starter room template).");
+        return;
+    }
+    if (cmd == "autosave") {
+        if (tokens.size() == 1) {
+            info(std::string("Autosave is ") + (autosave_enabled ? "on" : "off") +
+                 " (60s interval for saved projects).");
+            return;
+        }
+        const std::string value = lower_copy(tokens[1]);
+        if (value == "on" || value == "true" || value == "1") {
+            autosave_enabled = true;
+            autosave_timer = 0.0;
+            info("Autosave enabled (60s interval for saved projects).");
+        } else if (value == "off" || value == "false" || value == "0") {
+            autosave_enabled = false;
+            autosave_timer = 0.0;
+            info("Autosave disabled.");
+        } else {
+            error("Usage: autosave [on|off]");
+        }
+        return;
+    }
+
+    // --- Play / Server Controls --------------------------------------------
+    if (cmd == "play") {
+        if (session->is_playing) {
+            warn("Play Mode is already active.");
+            return;
+        }
+        start_play_mode(*session, *registry, script_capabilities);
+        if (session->is_playing) {
+            std::string script_desc = "none";
+            if (session->script_specs.size() == 1) {
+                const auto& spec = session->script_specs[0];
+                script_desc = spec.inline_script ? "inline script_source"
+                    : (spec.autoloaded ? spec.resolved_path : spec.source_path);
+            } else if (session->script_specs.size() > 1) {
+                script_desc = std::to_string(session->script_specs.size()) + " scripts (";
+                for (size_t i = 0; i < session->script_specs.size(); ++i) {
+                    if (i > 0) script_desc += ", ";
+                    const auto& spec = session->script_specs[i];
+                    script_desc += spec.inline_script ? "inline script_source"
+                        : (spec.autoloaded ? spec.resolved_path : spec.source_path);
+                }
+                script_desc += ")";
+            }
+            info("Play Mode started on port " + std::to_string(session->port) +
+                 " (WASM script: " + script_desc + ").");
+        } else {
+            error("Play Mode failed to start.");
+        }
+        return;
+    }
+    if (cmd == "stop") {
+        if (!session->is_playing && !session->server_thread.joinable() && !session->client_host) {
+            warn("Play Mode is not active.");
+            return;
+        }
+        stop_play_mode(*session, registry);
+        if (*selected_entity != entt::null && !registry->valid(*selected_entity)) {
+            *selected_entity = entt::null;
+        }
+        if (hovered_entity) *hovered_entity = entt::null;
+        info("Play Mode stopped; edit scene restored.");
+        return;
+    }
+    if (cmd == "restart") {
+        if (session->is_playing) stop_play_mode(*session, registry);
+        start_play_mode(*session, *registry, script_capabilities);
+        if (session->is_playing) info("Play Mode restarted on port " + std::to_string(session->port) + ".");
+        else error("Play Mode restart failed.");
+        return;
+    }
+    if (cmd == "time") {
+        const double uptime = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - start_time).count();
+        info("Uptime: " + fmt_float(static_cast<float>(uptime), 1) + " s");
+        info("Frames: " + std::to_string(frame_count) + ", FPS: " + fmt_float(fps, 1) +
+             ", frame_ms: " + fmt_float(frame_ms, 2));
+        info(std::string("Play Mode: ") + (session->is_playing ? "active" : "inactive") +
+             ", server_tick=" + std::to_string(session->server_tick.load()) +
+             ", script_ticks=" + std::to_string(session->script_ticks.load()) +
+             ", script_errors=" + std::to_string(session->script_errors.load()));
+        return;
+    }
+    if (cmd == "gravity") {
+        if (!require_edit()) return;
+        if (tokens.size() < 5) { error("Usage: gravity <x> <y> <z>"); return; }
+        crumblt::math::Vec3 g;
+        size_t consumed = 0;
+        if (!parse_vec3_tokens(tokens, 2, g, consumed) || !is_finite_vec(g)) {
+            error("Invalid gravity vector. Use x y z.");
+            return;
+        }
+        size_t updated = 0;
+        for (auto [entity, space] : registry->view<crumblt::ecs::Space>().each()) {
+            (void)entity;
+            space.gravity = g;
+            ++updated;
+        }
+        if (updated == 0) {
+            warn("No Space components found to update.");
+        } else {
+            project->dirty = true;
+            info("Updated gravity to " + fmt_vec(g) + " on " + std::to_string(updated) + " Space component(s).");
+        }
+        return;
+    }
+    if (cmd == "perf") {
+        size_t memory_bytes = 0;
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            memory_bytes = static_cast<size_t>(pmc.WorkingSetSize);
+        }
+#endif
+        info("Perf: fps=" + fmt_float(fps, 1) + " frame_ms=" + fmt_float(frame_ms, 2) +
+             " frames=" + std::to_string(frame_count) +
+             " draw_calls=" + std::to_string(draw_calls) +
+             " entities=" + std::to_string(registry->storage<crumblt::ecs::Transform>().size()));
+        info("  memory_mb=" + fmt_float(static_cast<float>(memory_bytes) / (1024.0f * 1024.0f), 2) +
+             " script_modules=" + std::to_string(script_modules.size()) +
+             " wasm_fuel_limit=" + std::to_string(session->script_fuel_limit) +
+             " wasm_ticks=" + std::to_string(session->script_ticks.load()) +
+             " wasm_errors=" + std::to_string(session->script_errors.load()) +
+             " playing=" + (session->is_playing ? "true" : "false"));
+        return;
+    }
+
+    // --- Validation ----------------------------------------------------------
+    if (cmd == "validate") {
+        cmd_validate();
+        return;
+    }
+    if (cmd == "nancheck") {
+        cmd_nancheck(tokens);
+        return;
+    }
+
+    auto custom = custom_commands.find(cmd);
+    if (custom != custom_commands.end()) {
+        custom->second(*this, tokens);
+        return;
+    }
+    error("Unknown command '" + tokens[0] + "'. Type 'help' for commands.");
+}
+
+void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool force, const std::string& raw_line) {
+    (void)force;
+    (void)raw_line;
+    if (args.size() < 2) {
+        error("Usage: script <list|load|unload|reload|attach|detach|validate|info|run> ...");
+        return;
+    }
+    const std::string sub = lower_copy(args[1]);
+    auto find_module = [&](const std::string& key) -> ScriptModuleInfo* {
+        const std::string lower_key = lower_copy(key);
+        for (auto& kv : script_modules) {
+            if (lower_copy(kv.first) == lower_key ||
+                lower_copy(kv.second.name) == lower_key ||
+                kv.second.source_path == key || kv.second.path == key ||
+                lower_copy(kv.second.source_path) == lower_key ||
+                lower_copy(kv.second.path) == lower_key) {
+                return &kv.second;
+            }
+        }
+        return nullptr;
+    };
+    auto join_from = [&](size_t start) {
+        std::string out;
+        for (size_t i = start; i < args.size(); ++i) {
+            if (i > start) out += ' ';
+            out += args[i];
+        }
+        return out;
+    };
+
+    if (sub == "list") {
+        if (script_modules.empty()) {
+            info("No validated/loaded script modules.");
+        } else {
+            std::vector<std::string> keys;
+            for (const auto& kv : script_modules) keys.push_back(kv.first);
+            std::sort(keys.begin(), keys.end());
+            for (const auto& key : keys) {
+                const auto& info = script_modules.at(key);
+                output("module " + info.name + " path=" + info.path +
+                       " status=" + (info.validate_ok ? (info.loaded ? "loaded" : "validated") : "invalid") +
+                       " exports=[" + join_strings(info.exports) + "]" +
+                       (info.error.empty() ? "" : (" error=" + info.error)));
+            }
+        }
+        size_t attached = 0;
+        for (auto [entity, script] : registry->view<const crumblt::ecs::Script>().each()) {
+            ++attached;
+            output("entity #" + std::to_string(static_cast<uint32_t>(entity)) + " " +
+                   entity_display_name(*registry, entity) +
+                   " script=" + (script.module_path.empty() ? std::string("<inline>") : script.module_path) +
+                   " active=" + (script.is_active ? "true" : "false") +
+                   " tick_interval=" + std::to_string(script.tick_interval) +
+                   " source_bytes=" + std::to_string(script.script_source.size()));
+        }
+        if (attached == 0) info("No entity Script components attached.");
+        const auto autoload_files = list_autoload_script_files();
+        for (const auto& path : autoload_files) {
+            output("autoload " + path + " status=scripts-folder");
+        }
+        if (!autoload_files.empty()) {
+            info("Autoload scripts/ folder: " + std::to_string(autoload_files.size()) +
+                 " module(s) will load automatically at Play Mode startup.");
+        }
+        return;
+    }
+    if (sub == "load" || sub == "validate") {
+        if (args.size() < 3) { error("Usage: script " + sub + " <path>"); return; }
+        const std::string path = join_from(2);
+        ScriptModuleInfo mod_info;
+        const bool ok = validate_script_file(path, mod_info, sub == "load");
+        if (!ok) {
+            error("Script validation failed for " + path + ": " + mod_info.error);
+            return;
+        }
+        script_modules[mod_info.name] = mod_info;
+        if (sub == "load") {
+            info("Loaded module " + mod_info.name + " (" + mod_info.path + ") exports=[" +
+                 join_strings(mod_info.exports) + "] fuel_limit=" + std::to_string(mod_info.fuel_limit));
+        } else {
+            info("Validated module " + mod_info.name + " (" + mod_info.path + ") exports=[" +
+                 join_strings(mod_info.exports) + "] (not run)");
+        }
+        return;
+    }
+    if (sub == "unload") {
+        if (args.size() < 3) { error("Usage: script unload <name>"); return; }
+        ScriptModuleInfo* mod = find_module(args[2]);
+        if (!mod) { error("Module not found: " + args[2]); return; }
+        const std::string name = mod->name;
+        const std::string mod_path = mod->source_path;
+        size_t attached = 0;
+        for (auto [entity, script] : registry->view<const crumblt::ecs::Script>().each()) {
+            (void)entity;
+            if (script.module_path == mod_path || script.module_path == mod->path) ++attached;
+        }
+        if (attached > 0) warn("Module is still attached to " + std::to_string(attached) + " entity(s).");
+        script_modules.erase(name);
+        info("Unloaded module " + name + ".");
+        return;
+    }
+    if (sub == "reload") {
+        if (script_modules.empty()) {
+            for (auto [entity, script] : registry->view<const crumblt::ecs::Script>().each()) {
+                (void)entity;
+                if (script.module_path.empty()) continue;
+                ScriptModuleInfo info;
+                if (validate_script_file(script.module_path, info, true)) {
+                    script_modules[info.name] = info;
+                }
+            }
+        }
+        if (script_modules.empty()) {
+            warn("No file-backed script modules to reload.");
+        } else {
+            std::vector<std::string> keys;
+            for (const auto& kv : script_modules) keys.push_back(kv.first);
+            for (const auto& key : keys) {
+                ScriptModuleInfo old = script_modules[key];
+                ScriptModuleInfo fresh;
+                if (validate_script_file(old.source_path, fresh, old.loaded)) {
+                    script_modules[key] = fresh;
+                    info("Reloaded module " + fresh.name + " exports=[" + join_strings(fresh.exports) + "]");
+                } else {
+                    fresh.source_path = old.source_path;
+                    fresh.path = old.path;
+                    fresh.name = old.name;
+                    fresh.loaded = false;
+                    script_modules[key] = fresh;
+                    error("Reload failed for " + old.source_path + ": " + fresh.error);
+                }
+            }
+        }
+        if (session && session->is_playing) {
+            queue_play_script_reload(*session, *registry);
+            info("Play Mode script reload requested.");
+        }
+        return;
+    }
+    if (sub == "attach") {
+        if (args.size() < 4) { error("Usage: script attach <name|id> <module>"); return; }
+        if (session && session->is_playing) { error("Stop Play Mode first with 'stop'."); return; }
+        const entt::entity entity = find_entity(args[2]);
+        if (entity == entt::null) { error("Entity not found: " + args[2]); return; }
+        const std::string module_arg = join_from(3);
+        ScriptModuleInfo* mod = find_module(module_arg);
+        if (!mod) {
+            std::error_code ec;
+            if (std::filesystem::exists(resolve_script_path_studio(module_arg), ec)) {
+                ScriptModuleInfo mod_info;
+                if (validate_script_file(module_arg, mod_info, true)) {
+                    script_modules[mod_info.name] = mod_info;
+                    mod = &script_modules[mod_info.name];
+                } else {
+                    error("Module validation failed: " + mod_info.error);
+                    return;
+                }
+            } else {
+                error("Module not found: " + module_arg + ". Use script load <path> first.");
+                return;
+            }
+        }
+        auto* script = registry->try_get<crumblt::ecs::Script>(entity);
+        if (!script) script = &registry->emplace<crumblt::ecs::Script>(entity);
+        script->module_path = mod->source_path;
+        script->script_source.clear();
+        script->is_active = true;
+        script->tick_interval = std::max<uint32_t>(1u, script->tick_interval);
+        if (script->fuel_limit < 10000) script->fuel_limit = 10000;
+        project->dirty = true;
+        info("Attached module " + mod->name + " to #" + std::to_string(static_cast<uint32_t>(entity)) +
+             " " + entity_display_name(*registry, entity));
+        return;
+    }
+    if (sub == "detach") {
+        if (args.size() < 3) { error("Usage: script detach <name|id>"); return; }
+        if (session && session->is_playing) { error("Stop Play Mode first with 'stop'."); return; }
+        const entt::entity entity = find_entity(args[2]);
+        if (entity == entt::null) { error("Entity not found: " + args[2]); return; }
+        if (!registry->try_get<crumblt::ecs::Script>(entity)) {
+            warn(entity_display_name(*registry, entity) + " has no Script component.");
+            return;
+        }
+        registry->remove<crumblt::ecs::Script>(entity);
+        project->dirty = true;
+        info("Detached Script from " + entity_display_name(*registry, entity));
+        return;
+    }
+    if (sub == "info") {
+        if (args.size() < 3) { error("Usage: script info <name>"); return; }
+        ScriptModuleInfo* mod = find_module(args[2]);
+        if (!mod) {
+            error("Module not registered: " + args[2] + ". Try script validate <path>.");
+            return;
+        }
+        info("Module: " + mod->name);
+        info("  Path: " + mod->path + " (requested: " + mod->source_path + ")");
+        info("  Status: " + std::string(mod->validate_ok ? (mod->loaded ? "loaded" : "validated") : "invalid"));
+        info("  ABI: Crumblt WASM host ABI v1");
+        info("  Entry points/exports: [" + join_strings(mod->exports) + "]");
+        info("  Lifecycle: init=" + std::string(mod->has_init ? "yes" : "no") +
+             " on_tick=" + std::string(mod->has_on_tick ? "yes" : "no") +
+             " on_user_enter=" + std::string(mod->has_on_user_enter ? "yes" : "no") +
+             " on_user_leave=" + std::string(mod->has_on_user_leave ? "yes" : "no"));
+        info("  Limits: fuel_limit=" + std::to_string(mod->fuel_limit) +
+             " memory_limit=" + std::to_string(mod->memory_limit) + " bytes" +
+             " module_bytes=" + std::to_string(mod->byte_size));
+        info("  Capabilities: [" + join_strings(std::vector<std::string>(
+             script_capabilities.begin(), script_capabilities.end())) + "]");
+        if (!mod->error.empty()) info("  Error: " + mod->error);
+        return;
+    }
+    if (sub == "run") {
+        warn("Inline script evaluation is not supported. Use script load + script attach + tick/play for WAT/WASM modules.");
+        return;
+    }
+    error("Unknown script subcommand '" + args[1] + "'. Use list/load/unload/reload/attach/detach/validate/info/run.");
+}
+
+void DeveloperConsole::cmd_tick(const std::vector<std::string>& args) {
+    (void)args;
+    if (session->is_playing) {
+        error("Stop Play Mode before single-stepping ('tick').");
+        return;
+    }
+    entt::entity chosen_entity = entt::null;
+    std::string module_path;
+    std::string inline_source;
+    uint64_t fuel = 10000;
+    for (auto [entity, script] : registry->view<const crumblt::ecs::Script>().each()) {
+        if (!script.is_active) continue;
+        if (script.script_source.empty() && script.module_path.empty()) continue;
+        chosen_entity = entity;
+        module_path = script.module_path;
+        inline_source = script.script_source;
+        fuel = std::max<uint64_t>(10000ULL, script.fuel_limit);
+        break;
+    }
+    if (chosen_entity == entt::null) {
+        error("No active Script component with a module_path or inline script_source.");
+        return;
+    }
+    std::unordered_map<uint32_t, entt::entity> id_map;
+    uint32_t next_ugc_id = 500;
+    for (auto entity : registry->view<const crumblt::ecs::Transform>()) {
+        const uint32_t id = static_cast<uint32_t>(entity);
+        id_map[id] = entity;
+        if (id >= next_ugc_id) next_ugc_id = id + 1;
+    }
+    std::vector<uint32_t> online_users;
+    crumblt::wasm::WasmSandbox sandbox;
+    if (!sandbox.init(nullptr, fuel, 16 * 1024 * 1024, registry, &id_map,
+                      &next_ugc_id, &script_capabilities, &online_users,
+                      "console:" + std::to_string(static_cast<uint32_t>(chosen_entity)),
+                      1, false, static_cast<uint32_t>(chosen_entity), 256)) {
+        error("Tick failed: sandbox init error: " + sandbox.last_error);
+        sandbox.cleanup();
+        return;
+    }
+    bool loaded = false;
+    if (!inline_source.empty()) {
+        loaded = sandbox.load_wat(inline_source, "StudioConsoleTick");
+    } else {
+        loaded = sandbox.load_file(resolve_script_path_studio(module_path), "StudioConsoleTick");
+    }
+    if (!loaded) {
+        error("Tick failed: script load error: " + sandbox.last_error);
+        sandbox.cleanup();
+        return;
+    }
+    if (!sandbox.has_on_tick) {
+        error("Tick failed: module has no on_tick export.");
+        sandbox.cleanup();
+        return;
+    }
+    if (!sandbox.execute_on_tick(fuel)) {
+        error("Tick failed: " + sandbox.last_error);
+        sandbox.cleanup();
+        return;
+    }
+    sandbox.cleanup();
+    project->dirty = true;
+    info("Stepped one script tick: " + entity_display_name(*registry, chosen_entity) +
+         " on_tick=ok (fuel_limit=" + std::to_string(fuel) + ")");
+}
+
+void DeveloperConsole::cmd_validate() {
+    std::vector<std::string> issues;
+    size_t entities = 0;
+    auto push_issue = [&](const std::string& entity_name, const std::string& message) {
+        issues.push_back(entity_name + ": " + message);
+    };
+    for (auto [entity, tf] : registry->view<const crumblt::ecs::Transform>().each()) {
+        ++entities;
+        const std::string name = entity_display_name(*registry, entity);
+        if (!is_finite_vec(tf.position) || !is_finite_quat(tf.rotation) || !is_finite_vec(tf.scale)) {
+            push_issue(name, "non-finite Transform value");
+        }
+        const auto* space = registry->try_get<crumblt::ecs::Space>(entity);
+        if (space) {
+            if (!is_finite_vec(space->gravity)) push_issue(name, "non-finite Space gravity");
+            if (!is_finite_vec(space->bounds_min) || !is_finite_vec(space->bounds_max)) {
+                push_issue(name, "non-finite Space bounds");
+            } else if (space->bounds_min.x > space->bounds_max.x ||
+                       space->bounds_min.y > space->bounds_max.y ||
+                       space->bounds_min.z > space->bounds_max.z) {
+                push_issue(name, "Space bounds_min exceeds bounds_max");
+            }
+            if (space->max_occupants == 0) push_issue(name, "Space max_occupants is 0");
+        }
+        const auto* script = registry->try_get<crumblt::ecs::Script>(entity);
+        if (script) {
+            if (script->module_path.empty() && script->script_source.empty()) {
+                push_issue(name, "Script has neither module_path nor script_source");
+            } else if (!script->module_path.empty()) {
+                std::error_code ec;
+                if (!std::filesystem::exists(resolve_script_path_studio(script->module_path), ec)) {
+                    push_issue(name, "Script module_path not found: " + script->module_path);
+                }
+            }
+        }
+    }
+    if (issues.empty()) {
+        info("Validation passed: " + std::to_string(entities) + " entities checked (spaces, gravity, transforms, scripts).");
+    } else {
+        for (const auto& issue : issues) error("Validate: " + issue);
+        error("Validation found " + std::to_string(issues.size()) + " issue(s) across " +
+              std::to_string(entities) + " entities.");
+    }
+}
+
+void DeveloperConsole::cmd_nancheck(const std::vector<std::string>& args) {
+    std::vector<entt::entity> entities;
+    if (args.size() > 1) {
+        const entt::entity entity = find_entity(args[1]);
+        if (entity == entt::null) {
+            error("Entity not found: " + args[1]);
+            return;
+        }
+        entities.push_back(entity);
+    } else {
+        for (auto entity : registry->view<const crumblt::ecs::Transform>()) {
+            entities.push_back(entity);
+        }
+    }
+    size_t issues = 0;
+    for (auto entity : entities) {
+        const auto* tf = registry->try_get<crumblt::ecs::Transform>(entity);
+        if (!tf) continue;
+        std::vector<std::string> bad;
+        if (!is_finite_vec(tf->position)) bad.push_back("position");
+        if (!is_finite_quat(tf->rotation)) bad.push_back("rotation");
+        if (!is_finite_vec(tf->scale)) bad.push_back("scale");
+        if (!bad.empty()) {
+            ++issues;
+            error("nancheck: " + entity_display_name(*registry, entity) + " has non-finite " +
+                  join_strings(bad));
+        }
+    }
+    if (issues == 0) {
+        info("nancheck clean: " + std::to_string(entities.size()) + " entity(s) have finite Transform values.");
+    } else {
+        error("nancheck found " + std::to_string(issues) + " entity(s) with NaN/inf Transform values.");
+    }
+}
+
+
+std::string DeveloperConsole::complete(const std::string& line) const {
+    const size_t last_space = line.find_last_of(" \t");
+    const size_t token_start = (last_space == std::string::npos) ? 0 : last_space + 1;
+    const std::string prefix = line.substr(token_start);
+    const std::string before = line.substr(0, token_start);
+    const std::string lower_prefix = lower_copy(prefix);
+
+    struct Candidate { std::string match; std::string insert; };
+    std::vector<Candidate> candidates;
+    auto add_candidate = [&](const std::string& value) {
+        if (value.empty()) return;
+        if (lower_copy(value).rfind(lower_prefix, 0) != 0) return;
+        for (const auto& existing : candidates) {
+            if (existing.insert == value) return;
+        }
+        candidates.push_back({value, value});
+    };
+    auto add_entity_candidates = [&]() {
+        std::vector<entt::entity> entities;
+        for (auto entity : registry->view<const crumblt::ecs::Transform>()) entities.push_back(entity);
+        std::sort(entities.begin(), entities.end(), [](entt::entity a, entt::entity b) {
+            return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+        });
+        for (auto entity : entities) {
+            const std::string id = std::to_string(static_cast<uint32_t>(entity));
+            add_candidate(id);
+            const std::string name = entity_display_name(*registry, entity);
+            const std::string quoted = "\"" + name + "\"";
+            const std::string match = (!prefix.empty() && prefix[0] == '"') ? quoted : name;
+            if (lower_copy(match).rfind(lower_prefix, 0) == 0) {
+                const std::string insert = (name.find(' ') != std::string::npos) ? quoted : name;
+                bool exists = false;
+                for (const auto& c : candidates) if (c.insert == insert) exists = true;
+                if (!exists) candidates.push_back({match, insert});
+            }
+        }
+    };
+    auto add_script_candidates = [&]() {
+        for (const auto& kv : script_modules) {
+            add_candidate(kv.second.name);
+            add_candidate(kv.second.source_path);
+            add_candidate(kv.second.path);
+        }
+        std::error_code ec;
+        const std::filesystem::path scripts_dir = resolve_relative_file("scripts");
+        if (std::filesystem::is_directory(scripts_dir, ec)) {
+            const std::string prefix_path = scripts_dir == std::filesystem::path("scripts")
+                ? "scripts/" : (scripts_dir.generic_string() + "/");
+            for (const auto& entry : std::filesystem::directory_iterator(scripts_dir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                const std::string ext = lower_copy(entry.path().extension().string());
+                if (ext != ".wat" && ext != ".wasm" && ext != ".wast") continue;
+                add_candidate(prefix_path + entry.path().filename().string());
+                add_candidate(entry.path().filename().string());
+            }
+        }
+    };
+
+    if (token_start == 0) {
+        static const std::vector<std::string> commands = {
+            "help", "clear", "history", "echo", "version", "quit", "alias",
+            "space", "entities", "inspect", "components",
+            "spawn", "delete", "rename", "move", "rotate", "scale", "attach", "detach",
+            "select", "deselect", "selection", "focus", "gizmo",
+            "script", "tick", "room", "save", "load", "new", "autosave",
+            "play", "stop", "restart", "time", "gravity", "perf",
+            "validate", "nancheck", "confirm", "cancel"
+        };
+        for (const auto& c : commands) add_candidate(c);
+        for (const auto& kv : aliases) add_candidate(kv.first);
+        for (const auto& kv : custom_commands) add_candidate(kv.first);
+    } else {
+        const std::vector<std::string> tokens_before = tokenize(before);
+        std::string first = tokens_before.empty() ? std::string() : lower_copy(tokens_before[0]);
+        auto alias_it = aliases.find(first);
+        if (alias_it != aliases.end()) first = lower_copy(alias_it->second);
+        if (first == "script") {
+            if (tokens_before.size() == 1) {
+                for (const char* sub : {"list", "load", "unload", "reload", "attach", "detach",
+                                        "validate", "info", "run"}) {
+                    add_candidate(sub);
+                }
+            } else if (tokens_before.size() >= 2) {
+                const std::string sub = lower_copy(tokens_before[1]);
+                if (sub == "attach") {
+                    if (tokens_before.size() == 2) add_entity_candidates();
+                    else add_script_candidates();
+                } else if (sub == "detach") {
+                    add_entity_candidates();
+                } else {
+                    add_script_candidates();
+                }
+            }
+        } else if (first == "select" || first == "delete" || first == "rename" ||
+                   first == "move" || first == "rotate" || first == "scale" ||
+                   first == "attach" || first == "detach" || first == "focus" ||
+                   first == "inspect" || first == "components" || first == "nancheck") {
+            add_entity_candidates();
+            if ((first == "attach" || first == "detach") && tokens_before.size() >= 2) {
+                for (const char* comp : {"Name", "Transform", "Mesh", "Avatar", "Script", "Space"}) {
+                    add_candidate(comp);
+                }
+            }
+        } else if (first == "gizmo") {
+            for (const char* arg : {"move", "rotate", "scale", "world", "local", "on", "off", "snap"}) {
+                add_candidate(arg);
+            }
+        } else if (first == "autosave") {
+            add_candidate("on");
+            add_candidate("off");
+        } else if (first == "save" || first == "load" || first == "room") {
+            std::error_code ec;
+            if (std::filesystem::is_directory(kRoomsDirectory, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(kRoomsDirectory, ec)) {
+                    if (!entry.is_regular_file(ec) || entry.path().extension() != ".json") continue;
+                    add_candidate(entry.path().stem().string());
+                    add_candidate(entry.path().generic_string());
+                }
+            }
+        }
+    }
+
+    if (candidates.empty()) return {};
+    if (candidates.size() == 1) {
+        const std::string insert = candidates[0].insert;
+        // Add closing quote if we completed inside an unterminated quote.
+        std::string completed = insert;
+        if (!prefix.empty() && prefix[0] == '"' && (completed.empty() || completed.back() != '"')) {
+            completed += '"';
+        }
+        return before + completed + " ";
+    }
+    std::string lcp = candidates[0].insert;
+    for (size_t i = 1; i < candidates.size(); ++i) {
+        const std::string& s = candidates[i].insert;
+        size_t n = 0;
+        while (n < lcp.size() && n < s.size() &&
+               std::tolower(static_cast<unsigned char>(lcp[n])) ==
+               std::tolower(static_cast<unsigned char>(s[n]))) {
+            ++n;
+        }
+        lcp.resize(n);
+        if (lcp.empty()) break;
+    }
+    if (lcp.size() > prefix.size()) {
+        return before + lcp;
+    }
+    return {};
+}
+
+int DeveloperConsole::input_callback(ImGuiInputTextCallbackData* data) {
+    auto* self = static_cast<DeveloperConsole*>(data->UserData);
+    if (!self) return 0;
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
+        if (self->history.empty()) return 0;
+        if (data->EventKey == ImGuiKey_UpArrow) {
+            if (self->history_pos < 0) self->history_pos = static_cast<int>(self->history.size()) - 1;
+            else if (self->history_pos > 0) --self->history_pos;
+        } else if (data->EventKey == ImGuiKey_DownArrow) {
+            if (self->history_pos >= 0) {
+                ++self->history_pos;
+                if (self->history_pos >= static_cast<int>(self->history.size())) self->history_pos = -1;
+            }
+        } else {
+            return 0;
+        }
+        const char* text = (self->history_pos >= 0)
+            ? self->history[self->history_pos].c_str() : "";
+        data->DeleteChars(0, data->BufTextLen);
+        data->InsertChars(0, text);
+    } else if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
+        const std::string line(data->Buf, static_cast<size_t>(data->BufTextLen));
+        const std::string completed = self->complete(line);
+        if (!completed.empty() && completed != line) {
+            data->DeleteChars(0, data->BufTextLen);
+            data->InsertChars(0, completed.c_str());
+        }
+    }
+    return 0;
+}
+
+void DeveloperConsole::render() {
+    if (!open) return;
+    ImGui::SetNextWindowBgAlpha(0.97f);
+    if (!ImGui::Begin("Developer Console", &open, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+
+    if (ImGui::SmallButton("Clear")) execute("clear");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Help")) execute("help");
+    ImGui::SameLine();
+    ImGui::TextDisabled("| ~ toggles console | Up/Down history | Tab completes");
+    if (!pending_command.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
+                           "Pending confirmation: %s (type 'confirm', 'cancel', or use --force)",
+                           pending_command.c_str());
+    }
+
+    const float footer_height = ImGui::GetFrameHeightWithSpacing() + 4.0f;
+    if (ImGui::BeginChild("##ConsoleOutput", ImVec2(0.0f, -footer_height), true,
+                          ImGuiWindowFlags_HorizontalScrollbar)) {
+        for (const auto& line : lines) {
+            ImVec4 color(0.86f, 0.89f, 0.94f, 1.0f);
+            const char* tag = "[info] ";
+            switch (line.level) {
+                case ConsoleLevel::Info: color = ImVec4(0.72f, 0.80f, 0.92f, 1.0f); tag = "[info] "; break;
+                case ConsoleLevel::Output: color = ImVec4(0.94f, 0.95f, 0.97f, 1.0f); tag = "[out]  "; break;
+                case ConsoleLevel::Warn: color = ImVec4(1.0f, 0.80f, 0.30f, 1.0f); tag = "[warn] "; break;
+                case ConsoleLevel::Error: color = ImVec4(1.0f, 0.42f, 0.42f, 1.0f); tag = "[error]"; break;
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, color);
+            ImGui::TextUnformatted((std::string(tag) + " " + line.text).c_str());
+            ImGui::PopStyleColor();
+        }
+        if (scroll_to_bottom) {
+            ImGui::SetScrollHereY(1.0f);
+            scroll_to_bottom = false;
+        }
+    }
+    ImGui::EndChild();
+
+    if (focus_requested) {
+        ImGui::SetKeyboardFocusHere();
+        focus_requested = false;
+    }
+    ImGui::SetNextItemWidth(-1.0f);
+    const ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue |
+        ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackCompletion;
+    if (ImGui::InputText("##ConsoleInput", input_buffer, sizeof(input_buffer), flags,
+                         &DeveloperConsole::input_callback, this)) {
+        const std::string command = input_buffer;
+        input_buffer[0] = '\0';
+        submit(command);
+        focus_requested = true;
+    }
+    ImGui::End();
+}
+
+
+
+} // namespace crumblt::studio_types

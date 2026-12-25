@@ -1,0 +1,178 @@
+#include "snapshot_write.hpp"
+namespace crumblt::ecs::snapshot_write {
+bool vec3_equal(const math::Vec3& a, const math::Vec3& b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+bool quat_equal(const math::Quat& a, const math::Quat& b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) < 0x20) {
+                    break; // Drop other control characters rather than emit invalid JSON.
+                }
+                out += c;
+                break;
+        }
+    }
+    return out;
+}
+
+bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
+    if (a.id != b.id || a.has_name != b.has_name ||
+        a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
+        a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
+        a.has_script != b.has_script || a.has_space != b.has_space ||
+        a.has_ugc_owner != b.has_ugc_owner) {
+        return false;
+    }
+    if (a.has_name && a.name.value != b.name.value) {
+        return false;
+    }
+    if (a.has_transform) {
+        if (!vec3_equal(a.transform.position, b.transform.position) ||
+            !quat_equal(a.transform.rotation, b.transform.rotation) ||
+            !vec3_equal(a.transform.scale, b.transform.scale)) {
+            return false;
+        }
+    }
+    if (a.has_mesh) {
+        if (a.mesh.mesh_asset != b.mesh.mesh_asset || a.mesh.material_id != b.mesh.material_id ||
+            !vec3_equal(a.mesh.tint_color, b.mesh.tint_color) ||
+            a.mesh.is_visible != b.mesh.is_visible || a.mesh.cast_shadows != b.mesh.cast_shadows) {
+            return false;
+        }
+    }
+    if (a.has_collider) {
+        if (!vec3_equal(a.collider.center, b.collider.center) ||
+            !vec3_equal(a.collider.half_extents, b.collider.half_extents) ||
+            a.collider.is_static != b.collider.is_static) {
+            return false;
+        }
+    }
+    if (a.has_avatar) {
+        if (a.avatar.user_id != b.avatar.user_id || a.avatar.username != b.avatar.username ||
+            a.avatar.peer_id != b.avatar.peer_id || a.avatar.eye_height != b.avatar.eye_height ||
+            a.avatar.is_grounded != b.avatar.is_grounded ||
+            a.avatar.last_input_sent_ms != b.avatar.last_input_sent_ms ||
+            a.avatar.last_input_seq != b.avatar.last_input_seq) {
+            return false;
+        }
+    }
+    if (a.has_script) {
+        if (a.script.module_path != b.script.module_path || a.script.script_source != b.script.script_source ||
+            a.script.fuel_limit != b.script.fuel_limit || a.script.is_active != b.script.is_active ||
+            a.script.tick_interval != b.script.tick_interval) {
+            return false;
+        }
+    }
+    if (a.has_space) {
+        if (a.space.space_id != b.space.space_id || a.space.name != b.space.name ||
+            !vec3_equal(a.space.gravity, b.space.gravity) ||
+            !vec3_equal(a.space.bounds_min, b.space.bounds_min) ||
+            !vec3_equal(a.space.bounds_max, b.space.bounds_max) ||
+            a.space.max_occupants != b.space.max_occupants) {
+            return false;
+        }
+    }
+    if (a.has_ugc_owner) {
+        if (a.ugc_owner.script_id != b.ugc_owner.script_id ||
+            a.ugc_owner.instance_generation != b.ugc_owner.instance_generation ||
+            a.ugc_owner.owner_entity_id != b.ugc_owner.owner_entity_id) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
+    ss << "    {\n";
+    ss << "      \"id\": " << e.id;
+
+    if (e.has_name) {
+        ss << ",\n      \"entity_name\": \"" << json_escape(e.name.value) << "\"";
+    }
+
+    if (e.has_transform) {
+        ss << ",\n      \"transform\": {\n";
+        ss << "        \"position\": [" << e.transform.position.x << ", " << e.transform.position.y << ", " << e.transform.position.z << "],\n";
+        ss << "        \"rotation\": [" << e.transform.rotation.x << ", " << e.transform.rotation.y << ", " << e.transform.rotation.z << ", " << e.transform.rotation.w << "],\n";
+        ss << "        \"scale\": [" << e.transform.scale.x << ", " << e.transform.scale.y << ", " << e.transform.scale.z << "]\n";
+        ss << "      }";
+    }
+
+    if (e.has_mesh) {
+        ss << ",\n      \"mesh\": {\n";
+        ss << "        \"asset\": \"" << json_escape(e.mesh.mesh_asset) << "\",\n";
+        ss << "        \"material\": \"" << json_escape(e.mesh.material_id) << "\",\n";
+        ss << "        \"tint\": [" << e.mesh.tint_color.x << ", " << e.mesh.tint_color.y << ", " << e.mesh.tint_color.z << "],\n";
+        ss << "        \"visible\": " << (e.mesh.is_visible ? "true" : "false") << ",\n";
+        ss << "        \"cast_shadows\": " << (e.mesh.cast_shadows ? "true" : "false") << "\n";
+        ss << "      }";
+    }
+
+    if (e.has_collider) {
+        ss << ",\n      \"collider\": {\n";
+        ss << "        \"center\": [" << e.collider.center.x << ", " << e.collider.center.y << ", " << e.collider.center.z << "],\n";
+        ss << "        \"half_extents\": [" << e.collider.half_extents.x << ", " << e.collider.half_extents.y << ", " << e.collider.half_extents.z << "],\n";
+        ss << "        \"static\": " << (e.collider.is_static ? "true" : "false") << "\n";
+        ss << "      }";
+    }
+
+    if (e.has_avatar) {
+        ss << ",\n      \"avatar\": {\n";
+        ss << "        \"user_id\": \"" << json_escape(e.avatar.user_id) << "\",\n";
+        ss << "        \"username\": \"" << json_escape(e.avatar.username) << "\",\n";
+        ss << "        \"peer_id\": " << e.avatar.peer_id << ",\n";
+        ss << "        \"eye_height\": " << e.avatar.eye_height << ",\n";
+        ss << "        \"is_grounded\": " << (e.avatar.is_grounded ? "true" : "false") << ",\n";
+        ss << "        \"last_input_sent_ms\": " << e.avatar.last_input_sent_ms << ",\n";
+        ss << "        \"last_input_seq\": " << e.avatar.last_input_seq << "\n";
+        ss << "      }";
+    }
+
+    if (e.has_script) {
+        ss << ",\n      \"script\": {\n";
+        ss << "        \"module_path\": \"" << json_escape(e.script.module_path) << "\",\n";
+        ss << "        \"script_source\": \"" << json_escape(e.script.script_source) << "\",\n";
+        ss << "        \"fuel_limit\": " << e.script.fuel_limit << ",\n";
+        ss << "        \"is_active\": " << (e.script.is_active ? "true" : "false") << ",\n";
+        ss << "        \"tick_interval\": " << e.script.tick_interval << "\n";
+        ss << "      }";
+    }
+
+    if (e.has_space) {
+        ss << ",\n      \"space\": {\n";
+        ss << "        \"space_id\": \"" << json_escape(e.space.space_id) << "\",\n";
+        ss << "        \"name\": \"" << json_escape(e.space.name) << "\",\n";
+        ss << "        \"gravity\": [" << e.space.gravity.x << ", " << e.space.gravity.y << ", " << e.space.gravity.z << "],\n";
+        ss << "        \"bounds_min\": [" << e.space.bounds_min.x << ", " << e.space.bounds_min.y << ", " << e.space.bounds_min.z << "],\n";
+        ss << "        \"bounds_max\": [" << e.space.bounds_max.x << ", " << e.space.bounds_max.y << ", " << e.space.bounds_max.z << "],\n";
+        ss << "        \"max_occupants\": " << e.space.max_occupants << "\n";
+        ss << "      }";
+    }
+
+    if (e.has_ugc_owner) {
+        ss << ",\n      \"ugc_owner\": {\n";
+        ss << "        \"script_id\": \"" << json_escape(e.ugc_owner.script_id) << "\",\n";
+        ss << "        \"instance_generation\": " << e.ugc_owner.instance_generation << ",\n";
+        ss << "        \"owner_entity_id\": " << e.ugc_owner.owner_entity_id << "\n";
+        ss << "      }";
+    }
+
+    ss << "\n    }";
+}
+
+
+} // namespace crumblt::ecs::snapshot_write

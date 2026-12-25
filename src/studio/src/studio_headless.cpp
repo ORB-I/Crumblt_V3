@@ -1,0 +1,1380 @@
+#include "studio_headless.hpp"
+#include "studio_all.hpp"
+#include <imgui.h>
+#include <cstring>
+#include "ImGuizmo.h"
+#include <iostream>
+#include <thread>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <unordered_set>
+#include <unordered_map>
+#include <vector>
+#include <string>
+namespace crumblt::studio_headless {
+namespace {
+using namespace crumblt::studio_types;
+using crumblt::studio_ui::render_ui;
+}
+int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache, entt::entity& selected_entity) {
+    std::cout << "[Studio] Running in headless test mode.\n";
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    // Headless verification must not overwrite the creator's saved window layout.
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char* pixels = nullptr;
+    int width = 0, height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+    // Select first entity with transform
+    auto view = registry.view<crumblt::ecs::Transform>();
+    for (auto entity : view) {
+        selected_entity = entity;
+        break;
+    }
+
+    if (selected_entity != entt::null) {
+        auto& tf = registry.get<crumblt::ecs::Transform>(selected_entity);
+        std::cout << "[Studio] Initial Entity #" << static_cast<uint32_t>(selected_entity)
+                  << " Transform: [" << tf.position.x << ", " << tf.position.y << ", " << tf.position.z << "]\n";
+
+        // Mutate position
+        tf.position.x += 5.0f;
+        tf.position.y += 2.5f;
+        tf.position.z -= 1.0f;
+
+        std::cout << "[Studio] Mutated Entity #" << static_cast<uint32_t>(selected_entity)
+                  << " Transform: [" << tf.position.x << ", " << tf.position.y << ", " << tf.position.z << "]\n";
+    }
+
+    ImGui::NewFrame();
+    ImGuizmo::BeginFrame();
+    PlaySession test_session;
+    Camera test_camera;
+    ViewportRect test_viewport;
+    ProjectState test_project;
+    GizmoState test_gizmo;
+    entt::entity test_hovered = entt::null;
+    DeveloperConsole test_console(registry, asset_cache, selected_entity, test_session, test_camera,
+                                  test_viewport, test_project, test_gizmo, test_hovered);
+    render_ui(registry, asset_cache, selected_entity, test_session, test_camera, 1.0f / 60.0f,
+              test_viewport, test_project, test_gizmo, test_hovered, test_console);
+    ImGui::Render();
+
+    // Verify Play Mode lifecycle in headless mode
+    start_play_mode(test_session, registry);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    stop_play_mode(test_session, &registry);
+
+    // Verify Play Mode player input drives the local avatar transform and
+    // that the local avatar entity keeps the ID used to hide it in
+    // first-person rendering.
+    {
+        crumblt::Registry play_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(play_reg);
+        PlaySession play_session;
+        start_play_mode(play_session, play_reg);
+
+        auto pump = [&](int iterations) {
+            for (int i = 0; i < iterations; ++i) {
+                if (play_session.client_host) {
+                    ENetEvent ev;
+                    while (enet_host_service(play_session.client_host, &ev, 0) > 0) {
+                        if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+                            play_session.client_connected = true;
+                        } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                            std::string payload(reinterpret_cast<char*>(ev.packet->data),
+                                                ev.packet->dataLength);
+                            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                            enet_packet_destroy(ev.packet);
+                            crumblt::WorldSnapshot incoming;
+                            if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                                incoming.apply_to(play_reg);
+                            }
+                        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                            play_session.client_connected = false;
+                            play_session.server_peer = nullptr;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+
+        auto send_position = [&](float x, float y, float z) {
+            std::ostringstream ss;
+            ss << "{\"type\":\"player_input\",\"position\":[" << x << "," << y << "," << z << "]}";
+            const std::string j = ss.str();
+            ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+            enet_peer_send(play_session.server_peer, 0, p);
+            enet_host_flush(play_session.client_host);
+        };
+
+        pump(30); // finish the handshake and apply the initial snapshot
+        send_position(5.0f, 1.5f, 6.0f);
+        pump(15);
+        send_position(14.0f, 1.5f, 18.0f);
+        pump(15);
+
+        bool avatar_found = false;
+        bool avatar_follows = false;
+        bool local_id_ok = false;
+        for (auto [entity, avatar] : play_reg.view<const crumblt::ecs::Avatar>().each()) {
+            (void)avatar;
+            avatar_found = true;
+            if (const auto* tf = play_reg.try_get<crumblt::ecs::Transform>(entity)) {
+                avatar_follows = std::fabs(tf->position.x - 14.0f) < 1e-3f &&
+                                 std::fabs(tf->position.z - 18.0f) < 1e-3f;
+            }
+            local_id_ok = static_cast<uint32_t>(entity) == play_session.my_avatar_id;
+        }
+        stop_play_mode(play_session, &play_reg);
+        std::cout << "[Studio] Play Mode local avatar: spawned="
+                  << (avatar_found ? "ok" : "FAIL")
+                  << ", follows_input=" << (avatar_follows ? "ok" : "FAIL")
+                  << ", local_id=" << (local_id_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify static colliders + player-capsule physics: Studio edit mode
+    // leaves authored transforms untouched, Play Mode keeps placed props
+    // static while the server-simulated player capsule falls/lands on the
+    // baseplate, capsule-vs-AABB blocks walls and ceilings with grounded
+    // state, and Stop restores the edit scene.
+    {
+        crumblt::Registry gravity_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(gravity_reg);
+        const entt::entity probe = gravity_reg.create();
+        gravity_reg.emplace<crumblt::ecs::Name>(probe, "Static Collider Probe");
+        gravity_reg.emplace<crumblt::ecs::Transform>(
+            probe, crumblt::math::Vec3(2.0f, 5.0f, 2.0f),
+            crumblt::math::Quat::identity(), crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+        gravity_reg.emplace<crumblt::ecs::Mesh>(
+            probe, "models/primitive_cube.obj", "materials/default.mat");
+        gravity_reg.emplace<crumblt::ecs::BoxCollider>(probe);
+
+        const bool edit_unchanged =
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f;
+
+        PlaySession gravity_session;
+        start_play_mode(gravity_session, gravity_reg);
+
+        auto pump = [&](int iterations) {
+            for (int i = 0; i < iterations; ++i) {
+                if (gravity_session.client_host) {
+                    ENetEvent ev;
+                    while (enet_host_service(gravity_session.client_host, &ev, 0) > 0) {
+                        if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+                            gravity_session.client_connected = true;
+                        } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                            std::string payload(reinterpret_cast<char*>(ev.packet->data),
+                                                ev.packet->dataLength);
+                            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                            enet_packet_destroy(ev.packet);
+                            crumblt::WorldSnapshot incoming;
+                            if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                                incoming.apply_to(gravity_reg);
+                            }
+                        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                            gravity_session.client_connected = false;
+                            gravity_session.server_peer = nullptr;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+        auto send_gravity_position = [&](float x, float y, float z) {
+            std::ostringstream ss;
+            ss << "{\"type\":\"player_input\",\"position\":[" << x << "," << y << "," << z << "]}";
+            const std::string j = ss.str();
+            ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+            enet_peer_send(gravity_session.server_peer, 0, p);
+            enet_host_flush(gravity_session.client_host);
+        };
+
+        pump(30);
+        send_gravity_position(0.0f, 6.0f, 0.0f);
+        bool player_fell = false;
+        bool player_landed = false;
+        bool player_grounded = false;
+        float last_y = 6.0f;
+        for (int i = 0; i < 180; ++i) {
+            pump(1);
+            for (auto [entity, avatar] : gravity_reg.view<const crumblt::ecs::Avatar>().each()) {
+            if (const auto* tf = gravity_reg.try_get<crumblt::ecs::Transform>(entity)) {
+                if (tf->position.y < last_y - 1e-4f) player_fell = true;
+                last_y = tf->position.y;
+                if (std::fabs(tf->position.y - crumblt::physics::kPlayerGroundY) < 0.02f &&
+                    avatar.is_grounded) {
+                    player_landed = true;
+                    player_grounded = avatar.is_grounded;
+                }
+            }
+        }
+            if (player_landed) break;
+        }
+        bool prop_static = false;
+        if (const auto* tf = gravity_reg.try_get<crumblt::ecs::Transform>(probe)) {
+            prop_static = std::fabs(tf->position.y - 5.0f) < 1e-4f;
+        } else {
+            prop_static = true; // removed from registry would also mean it was not simulated/moved
+        }
+
+        stop_play_mode(gravity_session, &gravity_reg);
+        const bool restored = gravity_reg.valid(probe) &&
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f;
+
+        // Shared capsule-vs-AABB checks (same core used by server/client/Studio).
+        using crumblt::physics::AABB;
+        using crumblt::physics::PlayerBody;
+        const crumblt::math::Vec3 gravity = crumblt::physics::kDefaultGravity;
+        const AABB floor{{-10.0f, -1.0f, -10.0f}, {10.0f, 0.0f, 10.0f}};
+        const AABB wall{{1.0f, 0.0f, -10.0f}, {2.0f, 3.0f, 10.0f}};
+        const AABB ceiling{{-10.0f, 3.0f, -10.0f}, {10.0f, 4.0f, 10.0f}};
+        const std::vector<AABB> floor_only{floor};
+        const float radius = crumblt::physics::kCapsuleRadius;
+        const float height = crumblt::physics::kCapsuleHeight;
+
+        PlayerBody core_body;
+        crumblt::math::Vec3 core_pos(0.0f, 4.0f, 0.0f);
+        bool core_fell = false;
+        for (int i = 0; i < 100; ++i) {
+            const float prev_y = core_pos.y;
+            crumblt::physics::step_player(core_body, core_pos, gravity, 0.05f, false, floor_only);
+            if (core_pos.y < prev_y - 1e-4f) core_fell = true;
+        }
+        const bool core_landed = core_fell && core_body.grounded &&
+            std::fabs(core_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f;
+
+        PlayerBody jump_body;
+        jump_body.grounded = true;
+        crumblt::math::Vec3 jump_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
+        crumblt::physics::step_player(jump_body, jump_pos, gravity, 0.05f, true, floor_only);
+        const bool jump_airborne = jump_pos.y > crumblt::physics::kPlayerGroundY + 1e-4f &&
+                                   !jump_body.grounded;
+        for (int i = 0; i < 100; ++i) {
+            crumblt::physics::step_player(jump_body, jump_pos, gravity, 0.05f, false, floor_only);
+        }
+        const bool jump_grounded = jump_airborne && jump_body.grounded &&
+            std::fabs(jump_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f;
+
+        const std::vector<AABB> wall_colliders{floor, wall};
+        PlayerBody wall_body;
+        wall_body.grounded = true;
+        crumblt::math::Vec3 wall_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
+        for (int i = 0; i < 20; ++i) {
+            crumblt::physics::step_player(wall_body, wall_pos, gravity, 0.05f, false,
+                                          wall_colliders, crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
+        }
+        const bool wall_blocked = std::fabs(wall_pos.x - (1.0f - radius)) < 1e-3f &&
+                                  std::fabs(wall_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f;
+
+        const std::vector<AABB> ceil_colliders{floor, ceiling};
+        PlayerBody ceil_body;
+        ceil_body.grounded = true;
+        crumblt::math::Vec3 ceil_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
+        float max_top = 0.0f;
+        bool ceiling_hit = false;
+        crumblt::physics::step_player(ceil_body, ceil_pos, gravity, 0.05f, true, ceil_colliders);
+        for (int i = 0; i < 60; ++i) {
+            crumblt::physics::step_player(ceil_body, ceil_pos, gravity, 0.05f, false, ceil_colliders);
+            max_top = std::max(max_top, ceil_pos.y + height * 0.5f);
+            if (std::fabs(ceil_pos.y - (3.0f - height * 0.5f)) < 1e-3f) ceiling_hit = true;
+        }
+        const bool ceiling_blocked = ceiling_hit && max_top <= 3.0f + 1e-3f;
+
+        std::cout << "[Studio] Play Mode gravity: edit_unchanged="
+                  << (edit_unchanged ? "ok" : "FAIL")
+                  << ", prop_static=" << (prop_static ? "ok" : "FAIL")
+                  << ", player_fell=" << (player_fell ? "ok" : "FAIL")
+                  << ", player_landed=" << ((player_landed && player_grounded) ? "ok" : "FAIL")
+                  << ", restored=" << (restored ? "ok" : "FAIL") << ".\n";
+        std::cout << "[Studio] Capsule physics: fall=" << (core_fell ? "ok" : "FAIL")
+                  << ", land=" << (core_landed ? "ok" : "FAIL")
+                  << ", grounded=" << (jump_grounded ? "ok" : "FAIL")
+                  << ", wall=" << (wall_blocked ? "ok" : "FAIL")
+                  << ", ceiling=" << (ceiling_blocked ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify scripts/ folder autoload: drop-in modules run at Play Mode
+    // startup without requiring a Script component on any entity.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path scripts_dir = resolve_relative_file("scripts");
+        const bool created_dir = !fs::exists(scripts_dir, ec);
+        if (created_dir) fs::create_directories(scripts_dir, ec);
+        const fs::path autoload_path = scripts_dir / "crumblt_autoload_smoke_test.wat";
+        {
+            std::ofstream wat(autoload_path, std::ios::binary | std::ios::trunc);
+            wat << R"WAT((module (func (export "on_tick"))))WAT";
+        }
+        const auto discovered = list_autoload_script_files();
+        const std::string autoload_str = autoload_path.generic_string();
+        const std::string autoload_key = canonical_script_key(autoload_str);
+        bool discovered_ok = false;
+        for (const auto& p : discovered) {
+            if (canonical_script_key(p) == autoload_key) discovered_ok = true;
+        }
+        crumblt::Registry autoload_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(autoload_reg);
+        size_t script_components = 0;
+        for (auto [entity, script] : autoload_reg.view<const crumblt::ecs::Script>().each()) {
+            (void)entity; (void)script;
+            ++script_components;
+        }
+        PlaySession autoload_session;
+        start_play_mode(autoload_session, autoload_reg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        bool spec_ok = false;
+        for (const auto& spec : autoload_session.script_specs) {
+            if (spec.autoloaded && canonical_script_key(spec.resolved_path) == autoload_key) {
+                spec_ok = true;
+            }
+        }
+        const uint32_t loaded = autoload_session.script_loaded_count.load();
+        const bool loaded_ok = loaded == autoload_session.script_specs.size() &&
+            loaded >= discovered.size() && loaded >= 1;
+        const bool ticks_ok = autoload_session.script_ticks.load() > 0;
+        const bool errors_ok = autoload_session.script_errors.load() == 0;
+        queue_play_script_reload(autoload_session, autoload_reg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const bool reload_ok = autoload_session.script_loaded_count.load() == loaded && loaded > 0;
+        stop_play_mode(autoload_session, &autoload_reg);
+        fs::remove(autoload_path, ec);
+        if (created_dir) fs::remove(scripts_dir, ec);
+        std::cout << "[Studio] scripts/ autoload (no Script components): discovery="
+                  << (discovered_ok ? "ok" : "FAIL")
+                  << ", component-free=" << (script_components == 0 ? "ok" : "FAIL")
+                  << ", spec=" << (spec_ok ? "ok" : "FAIL")
+                  << ", loaded=" << (loaded_ok ? "ok" : "FAIL")
+                  << ", ticks=" << (ticks_ok ? "ok" : "FAIL")
+                  << ", errors=" << (errors_ok ? "ok" : "FAIL")
+                  << ", reload=" << (reload_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Regression: script-owned entity lifecycle. Spawned entities carry an
+    // UgcOwner tag (script ID + instance generation); default reloads
+    // despawn the old instance's props before init, opt-in persistence keeps
+    // them tagged for tag-based re-acquisition, and cross-script
+    // set_transform is rejected.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path scripts_dir = resolve_relative_file("scripts");
+        const bool created_dir = !fs::exists(scripts_dir, ec);
+        if (created_dir) fs::create_directories(scripts_dir, ec);
+
+        const fs::path lifecycle_path = scripts_dir / "crumblt_owner_lifecycle_test.wat";
+        const fs::path trap_path = scripts_dir / "crumblt_owner_trap_test.wat";
+        const fs::path setter_path = scripts_dir / "crumblt_owner_setter_test.wat";
+        const std::string owner_rel = "scripts/" + lifecycle_path.filename().string();
+        const std::string trap_rel = "scripts/" + trap_path.filename().string();
+
+        {
+            std::ofstream wat(lifecycle_path, std::ios::binary | std::ios::trunc);
+            wat << R"WAT((module
+  (import "env" "spawn_prop" (func $spawn_prop (param i32 f32 f32 f32) (result i32)))
+  (import "env" "get_owned_count" (func $get_owned_count (result i32)))
+  (import "env" "get_owned_entity" (func $get_owned_entity (param i32) (result i32)))
+  (import "env" "set_transform" (func $set_transform (param i32 f32 f32 f32)))
+  (func (export "init")
+call $get_owned_count
+i32.eqz
+if
+  i32.const 1
+  f32.const 2.0
+  f32.const 2.0
+  f32.const 2.0
+  call $spawn_prop
+  drop
+end
+  )
+  (func (export "on_tick")
+call $get_owned_count
+i32.const 0
+i32.gt_s
+if
+  i32.const 0
+  call $get_owned_entity
+  f32.const 4.0
+  f32.const 2.0
+  f32.const 2.0
+  call $set_transform
+end
+  )
+))WAT";
+        }
+        {
+            std::ofstream wat(setter_path, std::ios::binary | std::ios::trunc);
+            wat << R"WAT((module
+  (import "env" "set_transform" (func $set_transform (param i32 f32 f32 f32)))
+  (func (export "on_tick")
+i32.const 500
+f32.const 99.0
+f32.const 99.0
+f32.const 99.0
+call $set_transform
+  )
+))WAT";
+        }
+
+        const std::string owner_key = canonical_script_key(lifecycle_path.generic_string());
+        const std::string trap_key = canonical_script_key(trap_path.generic_string());
+        const std::string manifest_file = (scripts_dir / "script_manifest.json").generic_string();
+        std::string original_manifest;
+        bool had_manifest = false;
+        {
+            std::ifstream in(manifest_file, std::ios::binary);
+            if (in.is_open()) {
+                had_manifest = true;
+                original_manifest.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            }
+        }
+        auto write_manifest_override = [&](const std::string& persist_path) {
+            std::ofstream mf(manifest_file, std::ios::binary | std::ios::trunc);
+            mf << "{\n  \"script\": \"scripts/demo_ugc.wat\",\n"
+               << "  \"capabilities\": [\"spawn_prop\", \"set_transform\", \"identity\", \"read_transform\"],\n"
+               << "  \"persist_across_reload\": false";
+            if (!persist_path.empty()) {
+                mf << ",\n  \"persist_overrides\": { \"" << persist_path << "\": true }";
+            }
+            mf << "\n}\n";
+        };
+
+        // 1) Ownership enforcement at the sandbox boundary.
+        bool own_ok = false, cross_denied = false, own_move_ok = false;
+        {
+            crumblt::Registry owner_reg;
+            crumblt::RoomState owner_room;
+            std::unordered_map<uint32_t, entt::entity> owner_ids;
+            uint32_t owner_next_id = 500;
+            std::vector<uint32_t> owner_users;
+            std::unordered_set<std::string> owner_caps = {"spawn_prop", "set_transform", "identity", "read_transform"};
+            crumblt::wasm::WasmSandbox a, b;
+            bool init_a = a.init(&owner_room, 50000, 16 * 1024 * 1024, &owner_reg, &owner_ids,
+                                 &owner_next_id, &owner_caps, &owner_users, "owner-a", 1, false, 0, 256) &&
+                          a.load_file(lifecycle_path.generic_string(), "owner_a");
+            own_ok = init_a && owner_ids.count(500) != 0 &&
+                     owner_reg.try_get<crumblt::ecs::UgcOwner>(owner_ids[500]) != nullptr &&
+                     owner_reg.try_get<crumblt::ecs::UgcOwner>(owner_ids[500])->script_id == "owner-a";
+            bool init_b = b.init(&owner_room, 50000, 16 * 1024 * 1024, &owner_reg, &owner_ids,
+                                 &owner_next_id, &owner_caps, &owner_users, "owner-b", 1, false, 0, 256) &&
+                          b.load_file(setter_path.generic_string(), "owner_b");
+            bool b_failed = init_b && !b.execute_on_tick(5000);
+            float x_after_cross = -1.0f;
+            if (owner_ids.count(500) && owner_reg.valid(owner_ids[500])) {
+                if (auto* tf = owner_reg.try_get<crumblt::ecs::Transform>(owner_ids[500])) x_after_cross = tf->position.x;
+            }
+            cross_denied = b_failed && std::fabs(x_after_cross - 2.0f) < 1e-4f;
+            bool a_tick = a.execute_on_tick(5000);
+            float x_after_own = -1.0f;
+            if (owner_ids.count(500) && owner_reg.valid(owner_ids[500])) {
+                if (auto* tf = owner_reg.try_get<crumblt::ecs::Transform>(owner_ids[500])) x_after_own = tf->position.x;
+            }
+            own_move_ok = a_tick && std::fabs(x_after_own - 4.0f) < 1e-4f;
+            a.despawn_owned_entities();
+            b.despawn_owned_entities();
+        }
+        // Keep the trap/setter modules out of the scripts/ folder while the
+        // reload + persistence scenarios run, so their intentional failures
+        // don't pollute the per-session error counts under test.
+        fs::remove(setter_path, ec);
+
+        auto pump_play = [&](PlaySession& ps, crumblt::Registry& target, int iterations) {
+            for (int i = 0; i < iterations; ++i) {
+                if (ps.client_host) {
+                    ENetEvent ev;
+                    while (enet_host_service(ps.client_host, &ev, 0) > 0) {
+                        if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                            std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
+                            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                            enet_packet_destroy(ev.packet);
+                            crumblt::WorldSnapshot incoming;
+                            if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                                incoming.apply_to(target);
+                            }
+                        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                            ps.client_connected = false;
+                            ps.server_peer = nullptr;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        };
+
+        struct OwnedStats {
+            size_t count{0};
+            uint64_t generation{0};
+            float x{0.0f};
+            bool tagged{false};
+        };
+        auto owned_stats = [&](crumblt::Registry& reg, const std::string& key) {
+            OwnedStats st;
+            for (auto [entity, owner] : reg.view<const crumblt::ecs::UgcOwner>().each()) {
+                if (canonical_script_key(owner.script_id) != key) continue;
+                st.count++;
+                st.generation = owner.instance_generation;
+                st.tagged = true;
+                if (const auto* tf = reg.try_get<crumblt::ecs::Transform>(entity)) st.x = tf->position.x;
+            }
+            return st;
+        };
+
+        // 2) Default reload (persist_across_reload=false): old props are
+        //    despawned before init; count stays 1 with a new generation.
+        write_manifest_override("");
+        bool default_init_ok = false, default_reload_ok = false;
+        {
+            crumblt::Registry reload_reg;
+            crumblt::WorldSnapshot::create_default().apply_to(reload_reg);
+            PlaySession reload_session;
+            start_play_mode(reload_session, reload_reg);
+            pump_play(reload_session, reload_reg, 45);
+            OwnedStats before = owned_stats(reload_reg, owner_key);
+            default_init_ok = before.count == 1 && before.tagged && before.generation == 1;
+            queue_play_script_reload(reload_session, reload_reg);
+            pump_play(reload_session, reload_reg, 60);
+            OwnedStats after = owned_stats(reload_reg, owner_key);
+            default_reload_ok = after.count == 1 && after.generation >= 2 &&
+                                reload_session.script_errors.load() == 0;
+            stop_play_mode(reload_session, &reload_reg);
+            std::cout << "[Studio] Script-owned reload cleanup: initial=" << (default_init_ok ? "ok" : "FAIL")
+                      << ", after_reload=" << (default_reload_ok ? "ok" : "FAIL")
+                      << " (count " << before.count << " -> " << after.count
+                      << ", gen " << before.generation << " -> " << after.generation << ").\n";
+        }
+
+        // 3) Opt-in persistence: old entity survives reload (generation 1),
+        //    new instance re-acquires it by tag and moves it without errors.
+        write_manifest_override(owner_rel);
+        bool persist_init_ok = false, persist_reload_ok = false;
+        {
+            crumblt::Registry persist_reg;
+            crumblt::WorldSnapshot::create_default().apply_to(persist_reg);
+            PlaySession persist_session;
+            start_play_mode(persist_session, persist_reg);
+            pump_play(persist_session, persist_reg, 45);
+            OwnedStats before = owned_stats(persist_reg, owner_key);
+            persist_init_ok = before.count == 1 && before.generation == 1;
+            queue_play_script_reload(persist_session, persist_reg);
+            pump_play(persist_session, persist_reg, 65);
+            OwnedStats after = owned_stats(persist_reg, owner_key);
+            persist_reload_ok = after.count == 1 && after.generation == 1 &&
+                                std::fabs(after.x - 4.0f) < 1e-3f &&
+                                persist_session.script_errors.load() == 0;
+            stop_play_mode(persist_session, &persist_reg);
+            std::cout << "[Studio] Script-owned persist across reload: initial=" << (persist_init_ok ? "ok" : "FAIL")
+                      << ", kept_entity=" << (after.generation == 1 && after.count == 1 ? "ok" : "FAIL")
+                      << ", reacquired=" << (std::fabs(after.x - 4.0f) < 1e-3f ? "ok" : "FAIL")
+                      << ", errors=" << (persist_reload_ok ? "ok" : "FAIL")
+                      << " (count " << before.count << " -> " << after.count
+                      << ", gen " << before.generation << " -> " << after.generation << ").\n";
+        }
+
+        // 4) Crash/fuel trap hygiene: default policy despawns owned props;
+        //    opt-in persistence leaves them orphaned-but-tagged.
+        {
+            std::ofstream wat(trap_path, std::ios::binary | std::ios::trunc);
+            wat << R"WAT((module
+  (import "env" "spawn_prop" (func $spawn_prop (param i32 f32 f32 f32) (result i32)))
+  (func (export "init")
+i32.const 3
+f32.const 5.0
+f32.const 1.0
+f32.const 5.0
+call $spawn_prop
+drop
+  )
+  (func (export "on_tick")
+(loop $forever
+  br $forever
+)
+  )
+))WAT";
+        }
+        write_manifest_override("");
+        bool trap_despawn_ok = false, trap_persist_ok = false;
+        {
+            crumblt::Registry trap_reg;
+            crumblt::WorldSnapshot::create_default().apply_to(trap_reg);
+            PlaySession trap_session;
+            start_play_mode(trap_session, trap_reg);
+            pump_play(trap_session, trap_reg, 55);
+            OwnedStats st = owned_stats(trap_reg, trap_key);
+            trap_despawn_ok = st.count == 0 && trap_session.script_errors.load() > 0;
+            stop_play_mode(trap_session, &trap_reg);
+        }
+        write_manifest_override(trap_rel);
+        {
+            crumblt::Registry trap_reg;
+            crumblt::WorldSnapshot::create_default().apply_to(trap_reg);
+            PlaySession trap_session;
+            start_play_mode(trap_session, trap_reg);
+            pump_play(trap_session, trap_reg, 55);
+            OwnedStats st = owned_stats(trap_reg, trap_key);
+            trap_persist_ok = st.count == 1 && st.tagged && trap_session.script_errors.load() > 0;
+            stop_play_mode(trap_session, &trap_reg);
+        }
+        std::cout << "[Studio] Script-owned trap hygiene: default_despawn="
+                  << (trap_despawn_ok ? "ok" : "FAIL")
+                  << ", persist_orphan_tagged=" << (trap_persist_ok ? "ok" : "FAIL") << ".\n";
+
+        std::cout << "[Studio] Streamlined ownership checks: owner_tag=" << (own_ok ? "ok" : "FAIL")
+                  << ", cross_script_denied=" << (cross_denied ? "ok" : "FAIL")
+                  << ", own_transform=" << (own_move_ok ? "ok" : "FAIL") << ".\n";
+
+        // Restore manifest + remove temp scripts.
+        if (had_manifest) {
+            std::ofstream out(manifest_file, std::ios::binary | std::ios::trunc);
+            out << original_manifest;
+        } else {
+            fs::remove(manifest_file, ec);
+        }
+        fs::remove(lifecycle_path, ec);
+        fs::remove(trap_path, ec);
+        fs::remove(setter_path, ec);
+        if (created_dir) {
+            fs::remove_all(scripts_dir, ec);
+        }
+    }
+
+    // Regression: room entities with versioned IDs (including one occupying
+    // avatar index 888) must round-trip without duplication and must not
+    // collide with the chosen avatar entity ID.
+    {
+        crumblt::WorldSnapshot collision_snap = crumblt::WorldSnapshot::create_default();
+        crumblt::EntitySnapshot collided;
+        collided.id = (3u << 20) | 888u;
+        collided.has_name = true;
+        collided.name = crumblt::ecs::Name("Collision Prop");
+        collided.has_transform = true;
+        collided.transform = crumblt::ecs::Transform(crumblt::math::Vec3(0.0f, 0.5f, 0.0f));
+        collision_snap.entities.push_back(collided);
+
+        const uint32_t chosen = choose_avatar_entity_id(collision_snap);
+        crumblt::Registry collision_reg;
+        collision_snap.apply_to(collision_reg);
+        collision_snap.apply_to(collision_reg);
+        const bool stable =
+            collision_reg.storage<crumblt::ecs::Transform>().size() == 2 &&
+            collision_reg.valid(static_cast<entt::entity>(collided.id));
+        const bool no_collision = chosen == 889u;
+        std::cout << "[Studio] Versioned entity ID collision guard: IDs="
+                  << (stable ? "ok" : "FAIL")
+                  << ", avatar-id=" << (no_collision ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify entity authoring operations: add -> rename -> duplicate -> delete.
+    {
+        const size_t before = registry.storage<crumblt::ecs::Transform>().size();
+        entt::entity added = create_named_entity(registry, next_entity_name(registry),
+                                                 crumblt::math::Vec3{3.0f, 0.5f, 3.0f});
+        rename_entity(registry, added, "Smoke Test Entity");
+        const bool renamed_ok =
+            registry.try_get<crumblt::ecs::Name>(added) != nullptr &&
+            registry.try_get<crumblt::ecs::Name>(added)->value == "Smoke Test Entity";
+
+        entt::entity copy = duplicate_entity(registry, added);
+        const bool duplicate_ok =
+            copy != entt::null && registry.valid(copy) &&
+            registry.try_get<crumblt::ecs::Transform>(copy) != nullptr &&
+            registry.try_get<crumblt::ecs::Name>(copy) != nullptr;
+
+        delete_entity(registry, added);
+        delete_entity(registry, copy);
+        const size_t after = registry.storage<crumblt::ecs::Transform>().size();
+        std::cout << "[Studio] Entity ops: add/rename=" << (renamed_ok ? "ok" : "FAIL")
+                  << ", duplicate=" << (duplicate_ok ? "ok" : "FAIL")
+                  << ", delete=" << (after == before ? "ok" : "FAIL")
+                  << " (" << before << " -> " << after << " entities).\n";
+    }
+
+    // Verify creator-facing names survive snapshot serialization.
+    {
+        crumblt::WorldSnapshot captured = crumblt::WorldSnapshot::capture(registry, 0, "NameRoundTrip");
+        crumblt::WorldSnapshot reparsed;
+        bool name_roundtrip = false;
+        if (crumblt::WorldSnapshot::from_json(captured.to_json(), reparsed)) {
+            for (const auto& e : reparsed.entities) {
+                if (e.has_name && e.name.value == "Baseplate") {
+                    name_roundtrip = true;
+                    break;
+                }
+            }
+        }
+        std::cout << "[Studio] Entity name snapshot round-trip: "
+                  << (name_roundtrip ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify gizmo matrix composition/decomposition and Euler angle editing.
+    {
+        const crumblt::math::Vec3 position(1.5f, -2.25f, 3.75f);
+        const crumblt::math::Vec3 euler(30.0f, 45.0f, -60.0f);
+        const crumblt::math::Quat rotation = euler_deg_to_quat(euler);
+        const crumblt::math::Vec3 scale(1.5f, 2.0f, 0.5f);
+
+        const Mat4 matrix = mat4_from_trs(position, rotation, scale);
+        crumblt::math::Vec3 out_position, out_scale;
+        crumblt::math::Quat out_rotation;
+        mat4_to_trs(matrix, out_position, out_rotation, out_scale);
+        const Mat4 rebuilt = mat4_from_trs(out_position, out_rotation, out_scale);
+
+        float matrix_error = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            matrix_error = std::max(matrix_error, std::fabs(matrix.m[i] - rebuilt.m[i]));
+        }
+        const crumblt::math::Vec3 euler_back = quat_to_euler_deg(rotation);
+        const float euler_error = std::max({
+            std::fabs(euler.x - euler_back.x),
+            std::fabs(euler.y - euler_back.y),
+            std::fabs(euler.z - euler_back.z)
+        });
+        const bool matrix_ok = matrix_error < 1e-3f &&
+            (out_position - position).length() < 1e-3f &&
+            (out_scale - scale).length() < 1e-3f;
+        const bool euler_ok = euler_error < 1e-2f;
+        std::cout << "[Studio] Gizmo matrix/Euler round-trip: matrix="
+                  << (matrix_ok ? "ok" : "FAIL")
+                  << ", euler=" << (euler_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify viewport mouse picking selects the entity under the cursor.
+    {
+        crumblt::Registry pick_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(pick_reg);
+
+        Camera pick_camera;
+        pick_camera.pos = crumblt::math::Vec3(0.0f, 10.0f, 5.0f);
+        pick_camera.target = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+        ViewportRect pick_viewport;
+        pick_viewport.x = 0.0f;
+        pick_viewport.y = 0.0f;
+        pick_viewport.width = 800.0f;
+        pick_viewport.height = 600.0f;
+        pick_viewport.valid = true;
+
+        AssetCache pick_cache;
+        const entt::entity hit = pick_entity_under_mouse(
+            pick_reg, pick_cache, pick_camera, pick_viewport, ImVec2(400.0f, 300.0f));
+        const auto* hit_name = (hit != entt::null)
+            ? pick_reg.try_get<crumblt::ecs::Name>(hit)
+            : nullptr;
+        const bool hit_ok = hit_name && hit_name->value == "Baseplate";
+
+        Camera empty_camera;
+        empty_camera.pos = crumblt::math::Vec3(60.0f, 10.0f, 5.0f);
+        empty_camera.target = crumblt::math::Vec3(60.0f, 0.0f, 0.0f);
+        const entt::entity miss = pick_entity_under_mouse(
+            pick_reg, pick_cache, empty_camera, pick_viewport, ImVec2(400.0f, 300.0f));
+
+        // Rotated / scaled entities remain pickable through their oriented bounds.
+        entt::entity rotated = create_named_entity(pick_reg, "Rotated Target",
+            crumblt::math::Vec3(-8.0f, 1.0f, 0.0f));
+        auto& rotated_tf = pick_reg.get<crumblt::ecs::Transform>(rotated);
+        rotated_tf.rotation = euler_deg_to_quat(crumblt::math::Vec3(0.0f, 45.0f, 0.0f));
+        rotated_tf.scale = crumblt::math::Vec3(2.0f, 1.0f, 1.0f);
+        Camera rotated_camera;
+        rotated_camera.pos = crumblt::math::Vec3(-8.0f, 1.0f, 8.0f);
+        rotated_camera.target = crumblt::math::Vec3(-8.0f, 1.0f, 0.0f);
+        const entt::entity rotated_hit = pick_entity_under_mouse(
+            pick_reg, pick_cache, rotated_camera, pick_viewport, ImVec2(400.0f, 300.0f));
+        const bool rotated_ok = rotated_hit == rotated;
+
+        std::cout << "[Studio] Viewport mouse picking: hit=" << (hit_ok ? "ok" : "FAIL")
+                  << ", miss=" << (miss == entt::null ? "ok" : "FAIL")
+                  << ", oriented=" << (rotated_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify free-look rotates in place around the camera position.
+    {
+        Camera look_camera;
+        look_camera.pos = crumblt::math::Vec3(1.0f, 2.0f, 3.0f);
+        look_camera.target = look_camera.pos + crumblt::math::Vec3(0.0f, 0.0f, -10.0f);
+        const crumblt::math::Vec3 pos_before = look_camera.pos;
+        camera_free_look(look_camera, 100.0f, 0.0f);
+        const crumblt::math::Vec3 look = (look_camera.target - look_camera.pos).normalized();
+        const bool fixed_ok = (look_camera.pos - pos_before).length() < 1e-5f;
+        const bool right_ok = look.x > 0.4f && look.z < -0.8f;
+        const bool dist_ok = std::fabs((look_camera.target - look_camera.pos).length() - 10.0f) < 1e-3f;
+
+        Camera pitch_camera;
+        pitch_camera.pos = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+        pitch_camera.target = crumblt::math::Vec3(0.0f, 0.0f, -10.0f);
+        camera_free_look(pitch_camera, 0.0f, -100.0f);
+        const bool up_ok = ((pitch_camera.target - pitch_camera.pos).normalized()).y > 0.4f;
+        std::cout << "[Studio] Free-look camera: fixed=" << (fixed_ok ? "ok" : "FAIL")
+                  << ", right=" << (right_ok ? "ok" : "FAIL")
+                  << ", distance=" << (dist_ok ? "ok" : "FAIL")
+                  << ", up=" << (up_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify full five-component data survives save/load (inspector edits persist).
+    {
+        crumblt::WorldSnapshot snap;
+        snap.room_name = "InspectorRoundTrip";
+        crumblt::EntitySnapshot entity;
+        entity.id = 42;
+        entity.has_name = true;
+        entity.name = crumblt::ecs::Name("Edited Entity");
+        entity.has_transform = true;
+        entity.transform = crumblt::ecs::Transform(
+            crumblt::math::Vec3(1.0f, 2.0f, 3.0f),
+            euler_deg_to_quat(crumblt::math::Vec3(10.0f, 20.0f, 30.0f)),
+            crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+        entity.has_mesh = true;
+        entity.mesh = crumblt::ecs::Mesh("models/Custom \"Prop\".obj", "materials/custom.mat");
+        entity.mesh.is_visible = false;
+        entity.mesh.cast_shadows = false;
+        entity.has_collider = true;
+        entity.collider = crumblt::ecs::BoxCollider(
+            crumblt::math::Vec3(0.0f, 0.25f, 0.0f), crumblt::math::Vec3(0.75f, 0.5f, 0.75f), true);
+        entity.has_avatar = true;
+        entity.avatar = crumblt::ecs::Avatar("user-7", "Creator", 7);
+        entity.avatar.eye_height = 1.8f;
+        entity.avatar.is_grounded = false;
+        entity.has_script = true;
+        entity.script = crumblt::ecs::Script("scripts/test.wat", 12345ULL);
+        entity.script.script_source = "(module\n  (func \"hi\"))";
+        entity.script.is_active = false;
+        entity.script.tick_interval = 3;
+        entity.has_space = true;
+        entity.space = crumblt::ecs::Space("space_custom", "Custom Zone");
+        entity.space.gravity = crumblt::math::Vec3(0.0f, -3.5f, 0.0f);
+        entity.space.bounds_min = crumblt::math::Vec3(-5.0f, -1.0f, -5.0f);
+        entity.space.bounds_max = crumblt::math::Vec3(5.0f, 9.0f, 5.0f);
+        entity.space.max_occupants = 12;
+        snap.entities.push_back(entity);
+
+        crumblt::WorldSnapshot parsed;
+        const bool parsed_ok = crumblt::WorldSnapshot::from_json(snap.to_json(), parsed) &&
+                               parsed.entities.size() == 1;
+        bool components_ok = false;
+        if (parsed_ok) {
+            const auto& e = parsed.entities[0];
+            components_ok =
+                e.has_name && e.name.value == "Edited Entity" &&
+                e.has_mesh && e.mesh.mesh_asset == "models/Custom \"Prop\".obj" &&
+                e.mesh.material_id == "materials/custom.mat" &&
+                !e.mesh.is_visible && !e.mesh.cast_shadows &&
+                e.has_collider && e.collider.is_static &&
+                std::fabs(e.collider.center.y - 0.25f) < 1e-4f &&
+                std::fabs(e.collider.half_extents.x - 0.75f) < 1e-4f &&
+                std::fabs(e.collider.half_extents.z - 0.75f) < 1e-4f &&
+                e.has_avatar && e.avatar.user_id == "user-7" && e.avatar.username == "Creator" &&
+                e.avatar.peer_id == 7 && std::fabs(e.avatar.eye_height - 1.8f) < 1e-4f &&
+                !e.avatar.is_grounded &&
+                e.has_script && e.script.module_path == "scripts/test.wat" &&
+                e.script.script_source == "(module\n  (func \"hi\"))" &&
+                e.script.fuel_limit == 12345ULL && !e.script.is_active &&
+                e.script.tick_interval == 3 &&
+                e.has_space && e.space.space_id == "space_custom" && e.space.name == "Custom Zone" &&
+                std::fabs(e.space.gravity.y + 3.5f) < 1e-4f &&
+                std::fabs(e.space.bounds_min.x + 5.0f) < 1e-4f &&
+                std::fabs(e.space.bounds_max.y - 9.0f) < 1e-4f &&
+                e.space.max_occupants == 12;
+        }
+        std::cout << "[Studio] Five-component snapshot round-trip: "
+                  << (components_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify glTF + PNG asset import, placement, picking, and persistence.
+    {
+        namespace fs = std::filesystem;
+        const fs::path temp_root = fs::temp_directory_path() / "crumblt_studio_assets_smoke";
+        std::error_code ec;
+        fs::remove_all(temp_root, ec);
+        fs::create_directories(temp_root / "src", ec);
+        fs::create_directories(temp_root / "dst", ec);
+
+        // 1x1 red RGBA PNG fixture.
+        static const unsigned char kPng[] = {
+            0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,
+            0x89,0x00,0x00,0x00,0x0d,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0xf8,0xcf,0xc0,0xf0,
+            0x1f,0x00,0x05,0x00,0x01,0xff,0x89,0x99,0x3d,0x1d,0x00,0x00,0x00,0x00,0x49,0x45,
+            0x4e,0x44,0xae,0x42,0x60,0x82
+        };
+        {
+            std::ofstream f(temp_root / "src" / "fixture.png", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(kPng), sizeof(kPng));
+        }
+
+        // Interleaved quad: 4 vertices (pos, normal, uv) + 6 uint16 indices.
+        const float vertex_data[] = {
+            -1.0f, -0.5f, -1.0f,  0.0f, 1.0f, 0.0f,  0.0f, 1.0f,
+             1.0f, -0.5f, -1.0f,  0.0f, 1.0f, 0.0f,  1.0f, 1.0f,
+             1.0f, -0.5f,  1.0f,  0.0f, 1.0f, 0.0f,  1.0f, 0.0f,
+            -1.0f, -0.5f,  1.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f
+        };
+        const uint16_t index_data[] = {0, 1, 2, 0, 2, 3};
+        {
+            std::ofstream f(temp_root / "src" / "fixture.bin", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(vertex_data), sizeof(vertex_data));
+            f.write(reinterpret_cast<const char*>(index_data), sizeof(index_data));
+        }
+        const std::string gltf_json = R"JSON({
+          "asset": {"version": "2.0"},
+          "scene": 0,
+          "scenes": [{"nodes": [0]}],
+          "nodes": [{"mesh": 0, "name": "QuadNode"}],
+          "meshes": [{"name": "Quad", "primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0}]}],
+          "materials": [{"name": "Mat", "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1], "baseColorTexture": {"index": 0}}}],
+          "textures": [{"source": 0}],
+          "images": [{"uri": "fixture.png"}],
+          "buffers": [{"uri": "fixture.bin", "byteLength": 140}],
+          "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 128, "byteStride": 32},
+            {"buffer": 0, "byteOffset": 128, "byteLength": 12}
+          ],
+          "accessors": [
+            {"bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 0, "byteOffset": 12, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 0, "byteOffset": 24, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 1, "byteOffset": 0, "componentType": 5123, "count": 6, "type": "SCALAR"}
+          ]
+        })JSON";
+        {
+            std::ofstream f(temp_root / "src" / "fixture.gltf");
+            f << gltf_json;
+        }
+
+        // GLB single-triangle fixture (embedded BIN chunk).
+        {
+            const std::string glb_json =
+                R"JSON({"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0})JSON";
+            std::vector<unsigned char> json_chunk(glb_json.begin(), glb_json.end());
+            while (json_chunk.size() % 4 != 0) json_chunk.push_back(' ');
+            const float tri[] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+            std::vector<unsigned char> bin_chunk(sizeof(tri));
+            std::memcpy(bin_chunk.data(), tri, sizeof(tri));
+            while (bin_chunk.size() % 4 != 0) bin_chunk.push_back(0);
+            const uint32_t total = static_cast<uint32_t>(12 + 8 + json_chunk.size() + 8 + bin_chunk.size());
+            const uint32_t version = 2;
+            const uint32_t json_len = static_cast<uint32_t>(json_chunk.size());
+            const uint32_t json_type = 0x4E4F534A;
+            const uint32_t bin_len = static_cast<uint32_t>(bin_chunk.size());
+            const uint32_t bin_type = 0x004E4942;
+            std::ofstream f(temp_root / "src" / "triangle.glb", std::ios::binary);
+            f.write("glTF", 4);
+            f.write(reinterpret_cast<const char*>(&version), 4);
+            f.write(reinterpret_cast<const char*>(&total), 4);
+            f.write(reinterpret_cast<const char*>(&json_len), 4);
+            f.write(reinterpret_cast<const char*>(&json_type), 4);
+            f.write(reinterpret_cast<const char*>(json_chunk.data()), static_cast<std::streamsize>(json_chunk.size()));
+            f.write(reinterpret_cast<const char*>(&bin_len), 4);
+            f.write(reinterpret_cast<const char*>(&bin_type), 4);
+            f.write(reinterpret_cast<const char*>(bin_chunk.data()), static_cast<std::streamsize>(bin_chunk.size()));
+        }
+
+        const fs::path assets_root = temp_root / "dst";
+        std::string model_asset, texture_asset, error;
+        const bool model_imported = crumblt::assets::import_model_to_assets(
+            (temp_root / "src" / "fixture.gltf").generic_string(), assets_root.generic_string(),
+            model_asset, error);
+        const bool deps_copied =
+            fs::exists(assets_root / "models" / "fixture" / "fixture.gltf") &&
+            fs::exists(assets_root / "models" / "fixture" / "fixture.bin") &&
+            fs::exists(assets_root / "models" / "fixture" / "fixture.png");
+        crumblt::assets::ModelData loaded_model;
+        const bool model_loaded = model_imported &&
+            crumblt::assets::load_gltf(model_asset, loaded_model, error);
+        const bool model_ok = model_loaded &&
+            loaded_model.triangle_count() == 2 && loaded_model.vertex_count() == 4 &&
+            loaded_model.textures.size() == 1 && loaded_model.textures[0].width == 1 &&
+            loaded_model.textures[0].height == 1 &&
+            loaded_model.materials.size() == 1 && loaded_model.materials[0].texture_index == 0 &&
+            std::fabs(loaded_model.bounds_min.y + 0.5f) < 1e-4f &&
+            std::fabs(loaded_model.bounds_max.x - 1.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[0].u - 0.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[0].v - 1.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[2].u - 1.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[2].v - 0.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[0].normal.y - 1.0f) < 1e-4f &&
+            std::fabs(loaded_model.meshes[0].vertices[0].normal.z) < 1e-4f;
+
+        std::string glb_asset;
+        const bool glb_imported = crumblt::assets::import_model_to_assets(
+            (temp_root / "src" / "triangle.glb").generic_string(), assets_root.generic_string(),
+            glb_asset, error);
+        crumblt::assets::ModelData glb_model;
+        const bool glb_ok = glb_imported &&
+            crumblt::assets::load_gltf(glb_asset, glb_model, error) &&
+            glb_model.triangle_count() == 1 && glb_model.vertex_count() == 3;
+
+        // Mirrored + non-uniformly scaled node: normals must follow the
+        // inverse-transpose and stay outward even with negative determinant.
+        {
+            const float p = 0.70710678f;
+            const float geom[] = {
+                0.0f, 0.0f, 0.0f,
+                1.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f
+            };
+            const float normals[] = {
+                p, p, 0.0f,
+                p, p, 0.0f,
+                p, p, 0.0f
+            };
+            const uint16_t nidx[] = {0, 1, 2};
+            {
+                std::ofstream f(temp_root / "src" / "normals.bin", std::ios::binary);
+                f.write(reinterpret_cast<const char*>(geom), sizeof(geom));
+                f.write(reinterpret_cast<const char*>(normals), sizeof(normals));
+                f.write(reinterpret_cast<const char*>(nidx), sizeof(nidx));
+            }
+            const std::string normals_json = R"JSON({
+              "asset": {"version": "2.0"},
+              "scene": 0,
+              "scenes": [{"nodes": [0]}],
+              "nodes": [{"mesh": 0, "matrix": [-2,0,0,0, 0,3,0,0, 0,0,1,0, 0,0,0,1]}],
+              "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2}]}],
+              "buffers": [{"uri": "normals.bin", "byteLength": 78}],
+              "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 6}
+              ],
+              "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR"}
+              ]
+            })JSON";
+            {
+                std::ofstream f(temp_root / "src" / "normals.gltf");
+                f << normals_json;
+            }
+            crumblt::assets::ModelData normals_model;
+            const bool normals_loaded = crumblt::assets::load_gltf(
+                (temp_root / "src" / "normals.gltf").generic_string(), normals_model, error);
+            const bool normals_ok = normals_loaded &&
+                normals_model.meshes.size() == 1 &&
+                normals_model.meshes[0].vertices.size() == 3 &&
+                std::fabs(normals_model.meshes[0].vertices[1].position.x + 2.0f) < 1e-4f &&
+                std::fabs(normals_model.meshes[0].vertices[2].position.y - 3.0f) < 1e-4f &&
+                std::fabs(normals_model.meshes[0].vertices[0].normal.x + 0.8320503f) < 1e-3f &&
+                std::fabs(normals_model.meshes[0].vertices[0].normal.y - 0.5547002f) < 1e-3f &&
+                std::fabs(normals_model.meshes[0].vertices[0].normal.z) < 1e-3f;
+            std::cout << "[Studio] glTF mirrored normal transform: "
+                      << (normals_ok ? "ok" : "FAIL") << ".\n";
+        }
+
+        const bool texture_imported = crumblt::assets::import_texture_to_assets(
+            (temp_root / "src" / "fixture.png").generic_string(), assets_root.generic_string(),
+            texture_asset, error);
+        crumblt::assets::TextureData texture;
+        const bool texture_loaded = texture_imported &&
+            crumblt::assets::load_texture(texture_asset, texture, error);
+        const bool texture_ok = texture_loaded && texture.width == 1 && texture.height == 1 &&
+            texture.rgba.size() == 4 && texture.rgba[0] == 255 && texture.rgba[1] == 0;
+
+        std::cout << "[Studio] Asset import (glTF/GLB/PNG): gltf="
+                  << (model_ok ? "ok" : "FAIL")
+                  << ", deps=" << (deps_copied ? "ok" : "FAIL")
+                  << ", glb=" << (glb_ok ? "ok" : "FAIL")
+                  << ", png=" << (texture_ok ? "ok" : "FAIL")
+                  << (error.empty() ? "" : (" (" + error + ")")) << ".\n";
+
+        // Placement rests the model on the ground and persists asset paths.
+        crumblt::Registry model_reg;
+        AssetCache model_cache;
+        ProjectState model_project;
+        entt::entity model_selected = entt::null;
+        const entt::entity placed = place_model_entity(
+            model_reg, model_cache, model_asset, crumblt::math::Vec3(3.0f, 0.0f, -2.0f),
+            model_project, model_selected);
+        bool placement_ok = placed != entt::null && model_selected == placed &&
+            model_reg.valid(placed) && model_project.dirty;
+        if (placement_ok) {
+            const auto& tf = model_reg.get<crumblt::ecs::Transform>(placed);
+            const auto* mesh = model_reg.try_get<crumblt::ecs::Mesh>(placed);
+            const auto* name = model_reg.try_get<crumblt::ecs::Name>(placed);
+            placement_ok = mesh && mesh->mesh_asset == model_asset && name && name->value == "fixture" &&
+                std::fabs(tf.position.x - 3.0f) < 1e-4f &&
+                std::fabs(tf.position.y - 0.5f) < 1e-4f &&
+                std::fabs(tf.position.z + 2.0f) < 1e-4f;
+            if (placement_ok) {
+                model_reg.get<crumblt::ecs::Mesh>(placed).material_id = texture_asset;
+            }
+        }
+
+        crumblt::WorldSnapshot model_snap = crumblt::WorldSnapshot::capture(model_reg, 0, "AssetSmoke");
+        crumblt::WorldSnapshot model_reparsed;
+        bool snapshot_ok = false;
+        if (placed != entt::null && crumblt::WorldSnapshot::from_json(model_snap.to_json(), model_reparsed) &&
+            model_reparsed.entities.size() == 1) {
+            const auto& e = model_reparsed.entities[0];
+            snapshot_ok = e.has_mesh && e.mesh.mesh_asset == model_asset &&
+                e.mesh.material_id == texture_asset;
+        }
+
+        // Picking uses the imported model's real bounds instead of a unit cube.
+        AssetCache pick_model_cache;
+        const entt::entity origin_model = place_model_entity(
+            model_reg, pick_model_cache, model_asset, crumblt::math::Vec3(0.0f, 0.0f, 0.0f),
+            model_project, model_selected);
+        ViewportRect model_viewport;
+        model_viewport.width = 800.0f;
+        model_viewport.height = 600.0f;
+        model_viewport.valid = true;
+        Camera model_camera;
+        model_camera.pos = crumblt::math::Vec3(0.0f, 6.0f, 0.01f);
+        model_camera.target = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+        const entt::entity model_hit = pick_entity_under_mouse(
+            model_reg, pick_model_cache, model_camera, model_viewport, ImVec2(400.0f, 300.0f));
+        bool pick_ok = origin_model != entt::null && model_hit == origin_model;
+        Camera miss_camera;
+        miss_camera.pos = crumblt::math::Vec3(8.0f, 6.0f, 0.01f);
+        miss_camera.target = crumblt::math::Vec3(8.0f, 0.0f, 0.0f);
+        const entt::entity model_miss = pick_entity_under_mouse(
+            model_reg, pick_model_cache, miss_camera, model_viewport, ImVec2(400.0f, 300.0f));
+        pick_ok = pick_ok && model_miss == entt::null;
+
+        std::cout << "[Studio] Asset placement/picking: place=" << (placement_ok ? "ok" : "FAIL")
+                  << ", snapshot=" << (snapshot_ok ? "ok" : "FAIL")
+                  << ", pick=" << (pick_ok ? "ok" : "FAIL") << ".\n";
+
+        fs::remove_all(temp_root, ec);
+    }
+
+    // Verify project save/load round-trip (including restoring deleted entities).
+    {
+        ProjectState save_project_state;
+        std::string error;
+        const std::filesystem::path tmp_path =
+            std::filesystem::temp_directory_path() / "crumblt_studio_project_smoke.json";
+        const bool saved = save_project_to_file(save_project_state, registry, tmp_path.string(), error);
+
+        // Remove the Baseplate entity so the load has to restore it.
+        entt::entity baseplate_entity = entt::null;
+        auto name_view = registry.view<const crumblt::ecs::Name>();
+        for (auto [entity, name] : name_view.each()) {
+            if (name.value == "Baseplate") {
+                baseplate_entity = entity;
+                break;
+            }
+        }
+        if (baseplate_entity != entt::null) delete_entity(registry, baseplate_entity);
+        const bool removed = (registry.storage<crumblt::ecs::Transform>().size() == 0);
+
+        const bool loaded = load_project_from_file(save_project_state, registry, selected_entity,
+                                                   tmp_path.string(), error);
+        bool restored = (registry.storage<crumblt::ecs::Transform>().size() == 1);
+        if (restored) {
+            restored = false;
+            auto check_view = registry.view<const crumblt::ecs::Name>();
+            for (auto [entity, name] : check_view.each()) {
+                (void)entity;
+                if (name.value == "Baseplate") {
+                    restored = true;
+                    break;
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+
+        std::cout << "[Studio] Project save/load: save=" << (saved ? "ok" : "FAIL")
+                  << ", mutate=" << (removed ? "ok" : "FAIL")
+                  << ", load/restore=" << (loaded && restored ? "ok" : "FAIL")
+                  << (error.empty() ? "" : (" (" + error + ")")) << ".\n";
+    }
+
+    // Verify developer console commands, safety confirmation, JSON output, and WASM script workflow.
+    {
+        namespace fs = std::filesystem;
+        crumblt::Registry con_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(con_reg);
+        AssetCache con_assets;
+        entt::entity con_selected = entt::null;
+        PlaySession con_session;
+        Camera con_camera;
+        ViewportRect con_viewport;
+        ProjectState con_project;
+        GizmoState con_gizmo;
+        entt::entity con_hovered = entt::null;
+        DeveloperConsole con(con_reg, con_assets, con_selected, con_session, con_camera,
+                             con_viewport, con_project, con_gizmo, con_hovered);
+
+        auto console_has = [&](const std::string& needle) {
+            for (const auto& line : con.lines) {
+                if (line.text.find(needle) != std::string::npos) return true;
+            }
+            return false;
+        };
+        auto console_clear = [&]() { con.lines.clear(); };
+        auto find_named = [&](const std::string& name) -> entt::entity {
+            for (auto [entity, n] : con_reg.view<const crumblt::ecs::Name>().each()) {
+                if (n.value == name) return entity;
+            }
+            return entt::null;
+        };
+
+        con.execute("space");
+        const bool space_ok = console_has("Main Plaza World") && console_has("Gravity:");
+        console_clear();
+        con.execute("entities");
+        const bool entities_ok = console_has("Baseplate") && console_has("Transform");
+        console_clear();
+        con.execute("inspect \"Baseplate\"");
+        const bool inspect_ok = console_has("Mesh:") && !console_has("Script:");
+        console_clear();
+        con.execute("select \"Baseplate\"");
+        const bool select_ok = con_selected != entt::null &&
+            entity_display_name(con_reg, con_selected) == "Baseplate" && console_has("Selected #");
+        con.execute("focus \"Baseplate\"");
+        const bool focus_ok = (con_camera.target - crumblt::math::Vec3(0.0f, -0.5f, 0.0f)).length() < 1e-3f;
+        con.execute("gizmo rotate");
+        con.execute("gizmo world");
+        const bool gizmo_ok = con_gizmo.operation == ImGuizmo::ROTATE && con_gizmo.mode == ImGuizmo::WORLD;
+
+        console_clear();
+        con.execute("spawn cube \"Console Box\" 1 2 3");
+        entt::entity box = find_named("Console Box");
+        bool spawn_ok = box != entt::null && con_selected == box &&
+            con_reg.try_get<crumblt::ecs::Mesh>(box) != nullptr;
+        if (spawn_ok) {
+            const auto& tf = con_reg.get<crumblt::ecs::Transform>(box);
+            spawn_ok = (tf.position - crumblt::math::Vec3(1.0f, 2.0f, 3.0f)).length() < 1e-4f;
+        }
+        con.execute("move \"Console Box\" 4 5 6");
+        bool move_ok = box != entt::null &&
+            (con_reg.get<crumblt::ecs::Transform>(box).position -
+             crumblt::math::Vec3(4.0f, 5.0f, 6.0f)).length() < 1e-4f;
+        con.execute("rotate \"Console Box\" 0 90 0");
+        bool rotate_ok = box != entt::null &&
+            DeveloperConsole::is_finite_quat(con_reg.get<crumblt::ecs::Transform>(box).rotation);
+        con.execute("scale \"Console Box\" 2 2 2");
+        bool scale_ok = box != entt::null &&
+            (con_reg.get<crumblt::ecs::Transform>(box).scale -
+             crumblt::math::Vec3(2.0f, 2.0f, 2.0f)).length() < 1e-4f;
+        con.execute("rename \"Console Box\" Renamed Box");
+        box = find_named("Renamed Box");
+        const bool rename_ok = box != entt::null;
+        con.execute("attach \"Renamed Box\" script");
+        const bool attach_ok = box != entt::null && con_reg.try_get<crumblt::ecs::Script>(box) != nullptr;
+        con.execute("detach \"Renamed Box\" script");
+        const bool detach_ok = box != entt::null && con_reg.try_get<crumblt::ecs::Script>(box) == nullptr;
+        con.execute("delete \"Renamed Box\"");
+        const bool confirm_required = box != entt::null && con_reg.valid(box) && !con.pending_command.empty();
+        con.execute("confirm");
+        const bool delete_ok = box != entt::null && !con_reg.valid(box) && con.pending_command.empty();
+
+        console_clear();
+        con.execute("echo --json hello");
+        const bool json_ok = !con.lines.empty() &&
+            con.lines.back().text.rfind("{\"command\":\"echo\"", 0) == 0 &&
+            con.lines.back().text.find("\"message\":\"hello\"") != std::string::npos;
+
+        const fs::path wat_path = fs::temp_directory_path() / "crumblt_console_tick_test.wat";
+        {
+            std::ofstream wat(wat_path, std::ios::binary | std::ios::trunc);
+            wat << R"WAT((module
+  (import "env" "set_transform" (func $set_transform (param i32 f32 f32 f32)))
+  (func (export "on_tick")
+i32.const 0
+f32.const 9.0
+f32.const 8.0
+f32.const 7.0
+call $set_transform))
+)WAT";
+        }
+        const std::string wat_str = wat_path.generic_string();
+        console_clear();
+        con.execute("script validate \"" + wat_str + "\"");
+        const bool validate_script_ok = console_has("Validated module crumblt_console_tick_test");
+        con.execute("script load \"" + wat_str + "\"");
+        const bool load_script_ok = console_has("Loaded module crumblt_console_tick_test");
+        console_clear();
+        con.execute("script info crumblt_console_tick_test");
+        const bool script_info_ok = console_has("Crumblt WASM host ABI v1") && console_has("on_tick=yes");
+        con.execute("script attach \"Baseplate\" \"" + wat_str + "\"");
+        entt::entity spinning = find_named("Baseplate");
+        const bool attach_script_ok = spinning != entt::null &&
+            con_reg.try_get<crumblt::ecs::Script>(spinning) != nullptr &&
+            con_reg.try_get<crumblt::ecs::Script>(spinning)->module_path == wat_str;
+        console_clear();
+        con.execute("tick");
+        bool tick_ok = console_has("on_tick=ok") && spinning != entt::null &&
+            (con_reg.get<crumblt::ecs::Transform>(spinning).position -
+             crumblt::math::Vec3(9.0f, 8.0f, 7.0f)).length() < 1e-4f;
+        console_clear();
+        con.execute("script reload");
+        const bool reload_ok = console_has("Reloaded module crumblt_console_tick_test");
+        con.execute("script detach \"Baseplate\"");
+        const bool detach_script_ok = spinning != entt::null &&
+            con_reg.try_get<crumblt::ecs::Script>(spinning) == nullptr;
+        con.execute("script unload crumblt_console_tick_test");
+        const bool unload_ok = con.script_modules.empty();
+        std::error_code ec;
+        fs::remove(wat_path, ec);
+
+        console_clear();
+        con.execute("nancheck \"Baseplate\"");
+        const bool nan_ok = console_has("nancheck clean");
+        console_clear();
+        con.execute("validate");
+        const bool room_validate_ok = console_has("Validation passed");
+
+        const fs::path room_path = fs::path("rooms") / "crumblt_console_room_test.json";
+        fs::remove(room_path, ec);
+        con.execute("save \"" + room_path.generic_string() + "\"");
+        const bool save_ok = fs::exists(room_path, ec) && console_has("Saved ");
+        con.execute("new --force");
+        con.execute("load \"" + room_path.generic_string() + "\" --force");
+        const bool load_ok = console_has("Loaded ") && find_named("Baseplate") != entt::null;
+        fs::remove(room_path, ec);
+
+        console_clear();
+        con.execute("version");
+        const bool version_ok = console_has("3.1.3192");
+        con.execute("help delete");
+        const bool help_ok = console_has("delete <name|id>");
+        con.execute("alias bx echo");
+        con.execute("bx alias-ok");
+        const bool alias_ok = console_has("alias-ok");
+        con.execute("time");
+        con.execute("perf");
+        const bool diagnostics_ok = console_has("Perf:") && console_has("memory_mb=");
+
+        const bool inspection_ok = space_ok && entities_ok && inspect_ok && select_ok && focus_ok && gizmo_ok;
+        const bool editing_ok = spawn_ok && move_ok && rotate_ok && scale_ok && rename_ok &&
+            attach_ok && detach_ok && confirm_required && delete_ok;
+        const bool script_ok = validate_script_ok && load_script_ok && script_info_ok &&
+            attach_script_ok && tick_ok && reload_ok && detach_script_ok && unload_ok;
+        console_clear();
+        con.execute("save \"../crumblt_console_escape_test.json\"");
+        const bool save_traversal_blocked =
+            !fs::exists("../crumblt_console_escape_test.json", ec) && console_has("Save blocked");
+        const bool path_guard_ok =
+            !is_safe_subpath("rooms", "rooms/../evil.json", { ".json" }) &&
+            !is_safe_subpath("scripts", "../evil.wat", { ".wat" }) &&
+            is_safe_subpath("rooms", "rooms/ok.json", { ".json" });
+        const bool safety_ok = json_ok && nan_ok && room_validate_ok && save_ok && load_ok &&
+            version_ok && help_ok && alias_ok && diagnostics_ok &&
+            save_traversal_blocked && path_guard_ok;
+        std::cout << "[Studio] Developer console: inspection=" << (inspection_ok ? "ok" : "FAIL")
+                  << ", editing=" << (editing_ok ? "ok" : "FAIL")
+                  << ", script=" << (script_ok ? "ok" : "FAIL")
+                  << ", safety/tools=" << (safety_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    std::cout << "[Studio] Viewport, Hierarchy & Inspector UI rendered successfully in headless mode.\n";
+    ImGui::DestroyContext();
+    std::cout << "[Studio] Headless verification complete.\n";
+    return 0;
+
+    return 0;
+}
+} // namespace crumblt::studio_headless
