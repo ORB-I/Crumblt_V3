@@ -535,7 +535,7 @@ void WorldSnapshot::print_summary() const {
                       << "', PeerID=" << e.avatar.peer_id << ", EyeHeight=" << e.avatar.eye_height << "\n";
         }
         if (e.has_script) {
-            std::cout << "   - Script: Module='" << e.script.module_path << "', FuelLimit=" << e.script.fuel_limit
+            std::cout << "   - Script: Module='" << e.script.module_path << "', Context='" << e.script.script_context << "', FuelLimit=" << e.script.fuel_limit
                       << ", Active=" << (e.script.is_active ? "true" : "false") << "\n";
         }
         if (e.has_space) {

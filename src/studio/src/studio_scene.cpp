@@ -347,6 +347,20 @@ bool set_entity_service(crumblt::Registry& registry, entt::entity entity,
     const std::string err = crumblt::ecs::validate_service_placement(
         canon, has_transform, has_mesh, has_avatar, has_script, path);
     if (!err.empty()) { error = err + " (rejected; no fallback applied)"; return false; }
+    // Slice 5: Script.context matrix (Studio moves may carry Editor scripts,
+    // so studio_only=true here; shipped room JSON still rejects Editor).
+    if (const auto* scr = registry.try_get<crumblt::ecs::Script>(entity)) {
+        crumblt::ecs::ScriptContext ctx;
+        const std::string cname = crumblt::ecs::script_context_from_name(scr->script_context, ctx)
+            ? crumblt::ecs::script_context_name(ctx) : scr->script_context;
+        if (!crumblt::ecs::script_context_from_name(scr->script_context, ctx)) {
+            error = path + ".script.context: unknown Script.context \"" + scr->script_context + "\" (rejected; no fallback applied)";
+            return false;
+        }
+        const std::string cerr = crumblt::ecs::validate_script_context_placement(ctx, canon, "entities/" + name, true);
+        if (!cerr.empty()) { error = cerr + " (rejected; no fallback applied)"; return false; }
+        (void)cname;
+    }
     crumblt::ecs::Placement pl;
     if (auto* old = registry.try_get<crumblt::ecs::Placement>(entity)) pl = *old;
     pl.service = canon;

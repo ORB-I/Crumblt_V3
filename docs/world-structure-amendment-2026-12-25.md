@@ -136,3 +136,9 @@ Canonical wire names remain `Workspace`, `Lighting`, `ServerScriptStorage`, `Ser
 - Registry ctx mirror: `apply_to` seeds ctx, `capture()` reads ctx back (single source of truth traversal), so Studio inspector edits persist without a parallel field drifting.
 - Renderers: Studio + Client parameterize ambient/key-ambient and use `lighting_sky` as clear color; pre-world login/menu clears unchanged.
 - Studio: Atmosphere service row offers "Edit Atmosphere"; Inspector edits the singleton via ColorEdit3 x3, writes ctx + `project.dirty`; Lighting takes no children/entities (structural, not serialized).
+
+## 16. Slice 5 Script.context (2026-12-25)
+- `ScriptContext` enum (`Server`/`Client`/`Replicated`/`Editor`) + wire string `script.context`; absent = Server + one deprecation warning per load; unknown values rejected at parse and at upload schema.
+- Matrix enforced in `validate_script_context_placement` (services.cpp): Server -> SSS/ServerStorage/Workspace/ReplicatedStorage, never PlayerStorage; Client -> PlayerStorage/ReplicatedStorage only; Replicated -> ReplicatedStorage only; Editor -> Studio Play only (studio_only), schema rejects in shipped room JSON (no SSS exemption for context).
+- Wired into: snapshot parse/write (+ delta equality), room_schema upload validation, Studio `set_entity_service` moves (studio_only=true), console `attach script` (Server default).
+- Execution stubbed: no runtime dispatch change; forbidden placements are schema-rejected and must never silently run server-side.

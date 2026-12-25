@@ -196,11 +196,40 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         const std::string base = path + ".script";
         if (!script->is_object()) return fail(error, base, "expected object");
         if (!expect_string(*script, "module_path", base, error, 512) ||
+            !expect_string(*script, "context", base, error, 512) ||
             !expect_string(*script, "script_source", base, error, kMaxScriptSourceBytes, true) ||
             !expect_number(*script, "fuel_limit", base, error, true, true, kMaxExactUint) ||
             !expect_bool(*script, "is_active", base, error) ||
             !expect_number(*script, "tick_interval", base, error, true, true, kMaxUint32)) {
             return false;
+        }
+        // Script.context matrix (amendment A-5): legacy absent = Server.
+        // Unknown enums rejected; Editor never ships in room JSON. The
+        // service of this entity decides legality (default Workspace).
+        {
+            crumblt::ecs::ScriptContext parsed_context;
+            std::string context_name = "Server";
+            if (const Value* cv = script->find("context")) {
+                if (!cv->is_string() ||
+                    !crumblt::ecs::script_context_from_name(cv->as_string(), parsed_context)) {
+                    return fail(error, base + ".context", "unknown Script.context enum value");
+                }
+                context_name = cv->as_string();
+                (void)context_name;
+            } else {
+                parsed_context = crumblt::ecs::ScriptContext::Server;
+            }
+            std::string entity_service = "Workspace";
+            if (const Value* svc = entity.find("service")) {
+                if (svc->is_string()) entity_service = crumblt::ecs::canonical_service_name(svc->as_string());
+            }
+            const std::string ctx_error = crumblt::ecs::validate_script_context_placement(
+                parsed_context, entity_service, path, false);
+            // No SSS exemption for context: a Server script in SSS is legal via
+            // the matrix; Client/Editor/Replicated-in-SSS still reject here.
+            if (!ctx_error.empty()) {
+                return fail(error, path + ".script", ctx_error);
+            }
         }
     }
 

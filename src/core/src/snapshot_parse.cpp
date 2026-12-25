@@ -1,6 +1,7 @@
 #include "snapshot_parse.hpp"
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 namespace crumblt::ecs {
 namespace snapshot_parse {
@@ -247,6 +248,21 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             uint64_t interval = e.script.tick_interval;
             if (!read_uint(*script, "tick_interval", 4294967295.0, interval, false)) return false;
             e.script.tick_interval = static_cast<uint32_t>(interval);
+            // Script.context (amendment A-5): legacy absent = Server + one
+            // deprecation warning per load. Present-but-unknown is rejected.
+            {
+                std::string ctx;
+                if (!read_string(*script, "context", ctx, kMaxStringBytes, false)) return false;
+                if (const json::Value* cv = script->find("context")) {
+                    ScriptContext parsed;
+                    if (!cv->is_string() || !script_context_from_name(cv->as_string(), parsed)) return false;
+                    e.script.script_context = script_context_name(parsed);
+                } else {
+                    e.script.script_context = "Server";
+                    static bool warned = false;
+                    if (!warned) { warned = true; std::cerr << "[Crumblt] Script.context absent (legacy); defaulting to Server (deprecation)\n"; }
+                }
+            }
         }
 
         if (const json::Value* space = ent.find("space")) {

@@ -321,6 +321,66 @@ int main() {
         CHECK(err.find("room_settings.lighting_sky") != std::string::npos);
     }
 
+    // --- Slice 5: Script.context enum + placement matrix ---
+    {
+        using crumblt::ecs::ScriptContext;
+        // Name round-trip for every enum value.
+        CHECK(crumblt::ecs::script_context_name(ScriptContext::Server) == "Server");
+        CHECK(crumblt::ecs::script_context_name(ScriptContext::Client) == "Client");
+        CHECK(crumblt::ecs::script_context_name(ScriptContext::Replicated) == "Replicated");
+        CHECK(crumblt::ecs::script_context_name(ScriptContext::Editor) == "Editor");
+        ScriptContext parsed;
+        CHECK(crumblt::ecs::script_context_from_name("Client", parsed) && parsed == ScriptContext::Client);
+        CHECK(!crumblt::ecs::script_context_from_name("Bogus", parsed));
+        CHECK(!crumblt::ecs::script_context_from_name("", parsed));
+        // Matrix unit cases (amendment A-5).
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Server, "ServerScriptStorage", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Server, "Workspace", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Server, "ReplicatedStorage", "e").empty());
+        CHECK(!crumblt::ecs::validate_script_context_placement(ScriptContext::Server, "PlayerStorage[alice]", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Client, "PlayerStorage[alice]", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Client, "ReplicatedStorage", "e").empty());
+        CHECK(!crumblt::ecs::validate_script_context_placement(ScriptContext::Client, "Workspace", "e").empty());
+        CHECK(!crumblt::ecs::validate_script_context_placement(ScriptContext::Client, "ServerScriptStorage", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Replicated, "ReplicatedStorage", "e").empty());
+        CHECK(!crumblt::ecs::validate_script_context_placement(ScriptContext::Replicated, "Workspace", "e").empty());
+        CHECK(!crumblt::ecs::validate_script_context_placement(ScriptContext::Editor, "Workspace", "e").empty());
+        CHECK(crumblt::ecs::validate_script_context_placement(ScriptContext::Editor, "Workspace", "e", true).empty());
+        // Wire round-trip: explicit Client context survives; absent = Server.
+        crumblt::ecs::WorldSnapshot s; s.schema_version = 2; s.room_name = "CtxRoom";
+        crumblt::ecs::EntitySnapshot ent; ent.id = 7; ent.has_name = true;
+        ent.name = crumblt::ecs::Name("mod"); ent.has_script = true;
+        ent.script.module_path = "scripts/m.wat"; ent.script.script_context = "Client";
+        ent.service = "ReplicatedStorage"; s.entities.push_back(ent);
+        const std::string j = s.to_json();
+        CHECK(j.find("\"context\": \"Client\"") != std::string::npos);
+        crumblt::ecs::WorldSnapshot back;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json(j, back));
+        CHECK(back.entities.size() == 1 && back.entities[0].script.script_context == "Client");
+        // Legacy JSON without context parses as Server (deprecation warning once).
+        crumblt::ecs::WorldSnapshot legacy;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json("{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"Old\",\"entities\":[{\"id\":1,\"script\":{\"module_path\":\"scripts/old.wat\"}}]}", legacy));
+        CHECK(legacy.entities.size() == 1 && legacy.entities[0].script.script_context == "Server");
+        // Unknown context in wire JSON is rejected at parse.
+        crumblt::ecs::WorldSnapshot bad_ctx;
+        CHECK(!crumblt::ecs::WorldSnapshot::from_json("{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"Bad\",\"entities\":[{\"id\":1,\"script\":{\"module_path\":\"m.wat\",\"context\":\"Bogus\"}}]}", bad_ctx));
+        // Upload validation: matrix enforced with path, Editor never ships,
+        // unknown enum rejected, Server-in-SSS and legacy absent pass.
+        std::string err;
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"ServerScriptStorage\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Server\"}}]}", err));
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"script\":{\"module_path\":\"m.wat\"}}]}", err));
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"PlayerStorage[alice]\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Client\"}}]}", err));
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"ReplicatedStorage\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Replicated\"}}]}", err));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Workspace\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Client\"}}]}", err));
+        CHECK(err.find("entities[0].script") != std::string::npos);
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"PlayerStorage[alice]\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Server\"}}]}", err));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Workspace\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Editor\"}}]}", err));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":}[{\"id\":1,\"script\":{\"module_path\":\"m.wat\",\"context\":\"Bogus\"}}]}", err));
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Workspace\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Replicated\"}}]}", err) == false);
+        // Display-name services canonicalize before the matrix (Shared = ReplicatedStorage).
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Shared\",\"script\":{\"module_path\":\"m.wat\",\"context\":\"Replicated\"}}]}", err));
+    }
+
     // --- Slice 3 acceptance: Workspace prop owned by a ServerScriptStorage script ---
     // Wire bytes must contain the prop (with NUMERIC owner_entity_id) but never
     // the script entity, its name, its service, or any ServerScriptStorage path.

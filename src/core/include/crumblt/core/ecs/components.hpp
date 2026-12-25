@@ -64,8 +64,13 @@ struct Avatar {
 };
 
 // 4. Script Component: WebAssembly / sandboxed logic attached to entities
+// Execution context (amendment A-5, slice 5). Execution is stubbed this slice:
+// forbidden placements are schema-rejected and must never silently run server-side.
+enum class ScriptContext : uint8_t { Server = 0, Client = 1, Replicated = 2, Editor = 3 };
+
 struct Script {
     std::string module_path;
+    std::string script_context{"Server"};
     std::string script_source;
     uint64_t fuel_limit{10000};
     bool is_active{true};

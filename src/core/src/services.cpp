@@ -56,10 +56,66 @@ std::string validate_service_placement(const std::string& canonical_service,
     if (has_avatar && canonical_service != "Workspace") {
         return where + ".avatar: Avatar is only allowed in Workspace, not " + canonical_service;
     }
-    // Placement only (slice 5 owns the Script.context enum/matrix). A Script
-    // component here must never be treated as silently movable elsewhere.
+    // Script.context matrix is enforced separately via
+    // validate_script_context_placement (slice 5); placement alone only proves
+    // a Script exists here -- its context decides whether that is legal.
     (void)has_script;
     return "";
+}
+
+std::string script_context_name(ScriptContext context) {
+    switch (context) {
+        case ScriptContext::Server: return "Server";
+        case ScriptContext::Client: return "Client";
+        case ScriptContext::Replicated: return "Replicated";
+        case ScriptContext::Editor: return "Editor";
+    }
+    return "Server";
+}
+
+bool script_context_from_name(const std::string& name, ScriptContext& out) {
+    if (name == "Server") { out = ScriptContext::Server; return true; }
+    if (name == "Client") { out = ScriptContext::Client; return true; }
+    if (name == "Replicated") { out = ScriptContext::Replicated; return true; }
+    if (name == "Editor") { out = ScriptContext::Editor; return true; }
+    return false;
+}
+
+std::string validate_script_context_placement(ScriptContext context,
+                                              const std::string& canonical_service,
+                                              const std::string& path, bool studio_only) {
+    const std::string canon = canonical_service_name(canonical_service);
+    const std::string where = path.empty() ? std::string("entity") : path;
+    const std::string cname = script_context_name(context);
+    auto fail = [&](const char* reason) {
+        return where + ".script.context: " + cname + " script is not allowed in " + canon + " (" + reason + ")";
+    };
+    const bool is_player_storage = canon.rfind("PlayerStorage", 0) == 0;
+    switch (context) {
+        case ScriptContext::Server:
+            // Allowed: SSS/ServerStorage/Workspace/ReplicatedStorage(module). Forbidden: PlayerStorage.
+            if (is_player_storage) return fail("Server scripts never run in PlayerStorage");
+            if (canon == "Lighting") return fail("Lighting is a settings singleton");
+            return "";
+        case ScriptContext::Client:
+            // Allowed: PlayerStorage/ReplicatedStorage(module). Forbidden: Workspace/ServerStorage/SSS.
+            if (canon == "Workspace" || canon == "ServerStorage" || canon == "ServerScriptStorage")
+                return fail("Client scripts run on the client only; use PlayerStorage or a ReplicatedStorage module");
+            if (canon == "Lighting") return fail("Lighting is a settings singleton");
+            if (!is_player_storage && canon != "ReplicatedStorage")
+                return fail("unknown service");
+            return "";
+        case ScriptContext::Replicated:
+            // Allowed: ReplicatedStorage only (one independent instance per machine).
+            if (canon != "ReplicatedStorage")
+                return fail("Replicated scripts belong in ReplicatedStorage; no shared memory between instances");
+            return "";
+        case ScriptContext::Editor:
+            if (!studio_only)
+                return fail("Editor scripts run in Studio Play Mode only and never ship in room JSON");
+            return "";
+    }
+    return fail("unknown context");
 }
 
 bool is_replicated_service(const std::string& service) {

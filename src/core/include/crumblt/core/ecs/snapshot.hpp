@@ -51,6 +51,16 @@ std::string validate_service_placement(const std::string& canonical_service,
                                        const std::string& path);
 bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
                           const std::string& owner_user_id);
+// Script.context enum + placement matrix (amendment A-5). Wire form is the
+// string ("Server"/"Client"/"Replicated"/"Editor"); Script.script_context stores
+// it verbatim. Legacy absent = Server. Unknown values are rejected by schema.
+std::string script_context_name(ScriptContext context);
+bool script_context_from_name(const std::string& name, ScriptContext& out);
+// Matrix validation: returns "" when valid, else "<path>.script.context: <reason>".
+// Editor is allowed only when studio_only is true (Studio Play Mode).
+std::string validate_script_context_placement(ScriptContext context,
+                                              const std::string& canonical_service,
+                                              const std::string& path, bool studio_only = false);
 // Per-recipient filtered copy (amendment §2): entities failing is_replicated_entity
 // are dropped, including subtrees whose parent is not replicated. Used by every
 // server wire path (late-join, keyframe, delta) with the recipient session user_id.

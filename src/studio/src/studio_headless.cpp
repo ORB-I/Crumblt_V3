@@ -944,7 +944,7 @@ drop
                 e.has_script && e.script.module_path == "scripts/test.wat" &&
                 e.script.script_source == "(module\n  (func \"hi\"))" &&
                 e.script.fuel_limit == 12345ULL && !e.script.is_active &&
-                e.script.tick_interval == 3 &&
+                e.script.tick_interval == 3 && e.script.script_context == "Server" &&
                 e.has_space && e.space.space_id == "space_custom" && e.space.name == "Custom Zone" &&
                 std::fabs(e.space.gravity.y + 3.5f) < 1e-4f &&
                 std::fabs(e.space.bounds_min.x + 5.0f) < 1e-4f &&
@@ -1337,6 +1337,53 @@ drop
                   << ", flat_to_world=" << (flat_ok ? "ok" : "FAIL")
                   << ", invalid_move_rejected=" << (tree_ok ? "ok" : "FAIL")
                   << (tree_error.empty() ? "" : (" (" + tree_error + ")")) << ".\n";
+    }
+
+    // Verify Script.context (slice 5): moves enforce the matrix, wire round-trip
+    // carries the context, legacy absent = Server, unknown rejected.
+    {
+        crumblt::Registry ctx_reg;
+        const auto ctx_entity = crumblt::studio_scene::create_named_entity(ctx_reg, "CtxScript", crumblt::math::Vec3{0.0f, 1.0f, 0.0f});
+        ctx_reg.emplace<crumblt::ecs::Script>(ctx_entity, crumblt::ecs::Script("scripts/h.wat", 10000ULL));
+        ctx_reg.remove<crumblt::ecs::Transform>(ctx_entity); // storage services take no Transform
+        crumblt::ecs::Script* scr = ctx_reg.try_get<crumblt::ecs::Script>(ctx_entity);
+        crumblt::ecs::Placement ctx_pl;
+        ctx_pl.service = "Workspace";
+        const bool client_to_world_rejected = scr &&
+            (scr->script_context = "Client",
+             !crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "Workspace", ctx_pl.service) &&
+             ctx_pl.service.find("script.context") != std::string::npos);
+        const bool client_to_shared_ok = scr &&
+            (scr->script_context = "Client",
+             crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "ReplicatedStorage", ctx_pl.service));
+        const bool server_to_player_rejected = scr &&
+            (scr->script_context = "Server",
+             !crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "PlayerStorage[alice]", ctx_pl.service));
+        const bool editor_studio_ok = scr &&
+            (scr->script_context = "Editor",
+             crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "Workspace", ctx_pl.service));
+        const bool ctx_ok = client_to_world_rejected && client_to_shared_ok &&
+                            server_to_player_rejected && editor_studio_ok;
+        std::cout << "[Studio] Script context matrix: " << (ctx_ok ? "ok" : "FAIL") << ".\n";
+        if (!ctx_ok) {
+            std::cout << "  client_to_world=" << client_to_world_rejected << " client_to_shared=" << client_to_shared_ok
+                      << " server_to_player=" << server_to_player_rejected << " editor_studio=" << editor_studio_ok << "\n";
+        }
+        // Wire round-trip through snapshot JSON.
+        crumblt::ecs::WorldSnapshot wire_snap;
+        wire_snap.schema_version = 2; wire_snap.room_name = "CtxWire";
+        crumblt::ecs::EntitySnapshot wire_ent; wire_ent.id = 3; wire_ent.has_script = true;
+        wire_ent.script.module_path = "scripts/w.wat"; wire_ent.script.script_context = "Replicated";
+        wire_ent.service = "ReplicatedStorage"; wire_snap.entities.push_back(wire_ent);
+        crumblt::ecs::WorldSnapshot wire_back;
+        const bool wire_ok = crumblt::ecs::WorldSnapshot::from_json(wire_snap.to_json(), wire_back) &&
+            wire_back.entities.size() == 1 && wire_back.entities[0].script.script_context == "Replicated";
+        crumblt::ecs::WorldSnapshot legacy_snap;
+        const bool legacy_ok = crumblt::ecs::WorldSnapshot::from_json(
+            "{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"L\",\"entities\":[{\"id\":1,\"script\":{\"module_path\":\"m.wat\"}}]}", legacy_snap) &&
+            legacy_snap.entities.size() == 1 && legacy_snap.entities[0].script.script_context == "Server";
+        std::cout << "[Studio] Script context wire: surfaced=" << (wire_ok ? "ok" : "FAIL")
+                  << ", legacy_absent=" << (legacy_ok ? "ok" : "FAIL") << ".\n";
     }
 
     // Verify editor-camera Play Mode step: the GUI controller steps
