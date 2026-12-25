@@ -38,6 +38,7 @@ unsigned int client_upload_texture(const crumblt::assets::TextureData& texture) 
 // Fixed-function lights for imported glTF/GLB meshes, defined in eye space so
 // the shading rig follows the camera. Call while modelview is identity.
 void setup_client_lighting(const crumblt::ecs::RoomSettings& rs) {
+    set_ambient_tint(rs);
     const GLfloat model_ambient[4] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z, 1.0f};
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, model_ambient);
 
@@ -146,9 +147,31 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
     glDisable(GL_LIGHTING);
 }
 
+namespace {
+crumblt::ecs::RoomSettings g_ambient_tint{};
+crumblt::math::Vec3 ambient_color() {
+    // Normalize against the locked defaults (ambient+key = 0.30/0.32/0.36) so
+    // the default look is unchanged, while e.g. a saturated blue ambient (0,
+    // 0.33, 1.0) visibly tints primitives blue instead of just darkening.
+    const crumblt::math::Vec3 sum = g_ambient_tint.lighting_ambient + g_ambient_tint.lighting_key_ambient;
+    auto ratio = [](float v, float d) {
+        const float r = v / d;
+        return r < 0.0f ? 0.0f : (r > 4.0f ? 4.0f : r);
+    };
+    return crumblt::math::Vec3(ratio(sum.x, 0.30f), ratio(sum.y, 0.32f), ratio(sum.z, 0.36f));
+}
+void color_tinted(float r, float g, float b) {
+    const crumblt::math::Vec3 a = ambient_color();
+    glColor3f(r * a.x, g * a.y, b * a.z);
+}
+} // namespace
+
+void set_ambient_tint(const crumblt::ecs::RoomSettings& rs) { g_ambient_tint = rs; }
+const crumblt::ecs::RoomSettings& ambient_tint() { return g_ambient_tint; }
+
 void draw_grid(float size, float step) {
     glBegin(GL_LINES);
-    glColor3f(0.22f, 0.25f, 0.32f);
+    color_tinted(0.22f, 0.25f, 0.32f);
     for (float i = -size; i <= size; i += step) {
         glVertex3f(i, 0.0f, -size);
         glVertex3f(i, 0.0f, size);
@@ -162,42 +185,42 @@ void draw_cube(float s, float r, float g, float b) {
     float h = s * 0.5f;
     glBegin(GL_QUADS);
     // Front face
-    glColor3f(r, g, b);
+    color_tinted(r, g, b);
     glVertex3f(-h, -h,  h);
     glVertex3f( h, -h,  h);
     glVertex3f( h,  h,  h);
     glVertex3f(-h,  h,  h);
 
     // Back face
-    glColor3f(r * 0.7f, g * 0.7f, b * 0.7f);
+    color_tinted(r * 0.7f, g * 0.7f, b * 0.7f);
     glVertex3f(-h, -h, -h);
     glVertex3f(-h,  h, -h);
     glVertex3f( h,  h, -h);
     glVertex3f( h, -h, -h);
 
     // Top face
-    glColor3f(r * 1.15f, g * 1.15f, b * 1.15f);
+    color_tinted(r * 1.15f, g * 1.15f, b * 1.15f);
     glVertex3f(-h,  h, -h);
     glVertex3f(-h,  h,  h);
     glVertex3f( h,  h,  h);
     glVertex3f( h,  h, -h);
 
     // Bottom face
-    glColor3f(r * 0.5f, g * 0.5f, b * 0.5f);
+    color_tinted(r * 0.5f, g * 0.5f, b * 0.5f);
     glVertex3f(-h, -h, -h);
     glVertex3f( h, -h, -h);
     glVertex3f( h, -h,  h);
     glVertex3f(-h, -h,  h);
 
     // Right face
-    glColor3f(r * 0.9f, g * 0.9f, b * 0.9f);
+    color_tinted(r * 0.9f, g * 0.9f, b * 0.9f);
     glVertex3f( h, -h, -h);
     glVertex3f( h,  h, -h);
     glVertex3f( h,  h,  h);
     glVertex3f( h, -h,  h);
 
     // Left face
-    glColor3f(r * 0.8f, g * 0.8f, b * 0.8f);
+    color_tinted(r * 0.8f, g * 0.8f, b * 0.8f);
     glVertex3f(-h, -h, -h);
     glVertex3f(-h, -h,  h);
     glVertex3f(-h,  h,  h);
@@ -218,7 +241,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
         float cx = std::cos(theta) * radius;
         float cz = std::sin(theta) * radius;
         float shade = 0.7f + 0.3f * std::cos(theta);
-        glColor3f(r * shade, g * shade, b * shade);
+        color_tinted(r * shade, g * shade, b * shade);
         glVertex3f(cx, half_h, cz);
         glVertex3f(cx, -half_h, cz);
     }
@@ -226,7 +249,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
 
     // Top cap
     glBegin(GL_TRIANGLE_FAN);
-    glColor3f(r * 1.15f, g * 1.15f, b * 1.15f);
+    color_tinted(r * 1.15f, g * 1.15f, b * 1.15f);
     glVertex3f(0.0f, half_h + radius, 0.0f);
     for (int i = 0; i <= segments; ++i) {
         float theta = static_cast<float>(i) * 2.0f * 3.14159265f / static_cast<float>(segments);
@@ -236,7 +259,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
 
     // Bottom cap
     glBegin(GL_TRIANGLE_FAN);
-    glColor3f(r * 0.5f, g * 0.5f, b * 0.5f);
+    color_tinted(r * 0.5f, g * 0.5f, b * 0.5f);
     glVertex3f(0.0f, -half_h - radius, 0.0f);
     for (int i = segments; i >= 0; --i) {
         float theta = static_cast<float>(i) * 2.0f * 3.14159265f / static_cast<float>(segments);
@@ -260,22 +283,22 @@ void draw_pyramid(float size, float r, float g, float b) {
     float top_y = size * 0.7f;
     glBegin(GL_TRIANGLES);
     // Front
-    glColor3f(r, g, b);
+    color_tinted(r, g, b);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(-h, -h, h);
     glVertex3f(h, -h, h);
     // Right
-    glColor3f(r * 0.85f, g * 0.85f, b * 0.85f);
+    color_tinted(r * 0.85f, g * 0.85f, b * 0.85f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(h, -h, h);
     glVertex3f(h, -h, -h);
     // Back
-    glColor3f(r * 0.7f, g * 0.7f, b * 0.7f);
+    color_tinted(r * 0.7f, g * 0.7f, b * 0.7f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(h, -h, -h);
     glVertex3f(-h, -h, -h);
     // Left
-    glColor3f(r * 0.9f, g * 0.9f, b * 0.9f);
+    color_tinted(r * 0.9f, g * 0.9f, b * 0.9f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(-h, -h, -h);
     glVertex3f(-h, -h, h);
@@ -300,7 +323,7 @@ void draw_orb(float radius, float r, float g, float b) {
             float x = std::cos(lng);
             float y = std::sin(lng);
             float shade = 0.7f + 0.3f * x;
-            glColor3f(r * shade, g * shade, b * shade);
+            color_tinted(r * shade, g * shade, b * shade);
             glVertex3f(radius * x * zr0, radius * y * zr0, radius * z0);
             glVertex3f(radius * x * zr1, radius * y * zr1, radius * z1);
         }

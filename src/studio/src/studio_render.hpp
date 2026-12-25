@@ -18,5 +18,10 @@ void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height 
 void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
 void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
 void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{});
+// Built-in primitives (cube/capsule/orb/pyramid) are drawn through the same
+// Atmosphere ambient tint so the Baseplate/grid respond to lighting settings
+// exactly like imported meshes (amber-lit faces were indistinguishable before).
+void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);
+const crumblt::ecs::RoomSettings& ambient_tint();
 void apply_rotation(const crumblt::math::Quat& q);
 } // namespace crumblt::studio_render
