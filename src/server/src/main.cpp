@@ -575,6 +575,55 @@ int main(int argc, char* argv[]) {
 
     populate_runtimes();
     print_runtimes();
+    // Amendment slice 3: every script runtime is materialized as a
+    // ServerScriptStorage entity in the server registry (Script + Placement +
+    // Name). It is NEVER replicated (slice 2 predicate drops the service), so
+    // capturing snapshots only sees it through the registry: capture() iterates
+    // Transform entities, and these script entities carry none -- they are
+    // filtered twice over. Owned Workspace props keep a NUMERIC owner_entity_id
+    // pointing back here; despawn_owned matches on script_id string server-side.
+    // Entities loaded from old flat rooms keep their Script components and now
+    // also get Placement(ServerScriptStorage inherited from their service field
+    // default Workspace -- compat: room Script selection above still works
+    // because populate_runtimes reads ecs_state, not registry service).
+    {
+        uint32_t next_sss_id = 900000;
+        const auto name_of = [](size_t pos) { return "ServerScript_" + std::to_string(pos); };
+        for (size_t i = 0; i < ugc_runtimes.size(); ++i) {
+            auto& rt = ugc_runtimes[i];
+            uint32_t sid = rt.entity_id != 0 ? rt.entity_id : next_sss_id++;
+            if (rt.entity_id == 0) rt.entity_id = sid;
+            while (id_to_entity.count(sid) != 0 && !(rt.entity_id != 0 && sid == rt.entity_id && world_registry.valid(id_to_entity[sid]))) { sid = next_sss_id++; rt.entity_id = sid; }
+            // Room-loaded script entities already exist in the registry: reuse
+            // them (placement upgrade only). Autoloaded scripts get a fresh
+            // ServerScriptStorage entity with no Transform (capture() skips it,
+            // and the slice-2 service filter is the second gate if one appears).
+            entt::entity se;
+            auto existing = id_to_entity.find(sid);
+            if (existing != id_to_entity.end() && world_registry.valid(existing->second)) {
+                se = existing->second;
+            } else {
+                se = world_registry.create(static_cast<entt::entity>(sid));
+                id_to_entity[sid] = se;
+            }
+            crumblt::ecs::Script sc;
+            sc.module_path = rt.inline_script ? std::string{} : rt.path;
+            sc.is_active = true;
+            world_registry.emplace<crumblt::ecs::Script>(se, sc);
+            world_registry.emplace<crumblt::ecs::Name>(se, name_of(i));
+            crumblt::ecs::Placement pl;
+            pl.service = "ServerScriptStorage";
+            pl.has_parent = false;
+            world_registry.emplace<crumblt::ecs::Placement>(se, pl);
+        }
+        if (!ugc_runtimes.empty()) {
+            crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
+                "Materialized " + std::to_string(ugc_runtimes.size()) +
+                " script entit(y/ies) under ServerScriptStorage (amendment slice 3)");
+        }
+    }
+
+
 
     auto load_runtime = [&](ServerScriptRuntime& rt, bool initial_load) -> bool {
         if (!rt.inline_script) {

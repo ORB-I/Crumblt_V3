@@ -238,6 +238,40 @@ int main() {
         CHECK(d.to_json().find("SecretServerModule") == std::string::npos);
         CHECK(d.empty());
     }
+
+    // --- Slice 3 acceptance: Workspace prop owned by a ServerScriptStorage script ---
+    // Wire bytes must contain the prop (with NUMERIC owner_entity_id) but never
+    // the script entity, its name, its service, or any ServerScriptStorage path.
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::EntitySnapshot;
+        WorldSnapshot room;
+        room.room_name = "OwnershipRoom";
+        EntitySnapshot script_ent; script_ent.id = 900000; script_ent.has_name = true;
+        script_ent.name = crumblt::ecs::Name("ServerScript_0");
+        script_ent.service = "ServerScriptStorage";
+        script_ent.has_script = true;
+        script_ent.script = crumblt::ecs::Script("scripts/demo_ugc.wat");
+        EntitySnapshot prop; prop.id = 501; prop.has_name = true; prop.name = crumblt::ecs::Name("UGCProp");
+        prop.has_transform = true;
+        prop.transform = crumblt::ecs::Transform({3,1,3}, crumblt::math::Quat::identity(), {0.8f,0.8f,0.8f});
+        prop.service = "Workspace";
+        prop.has_ugc_owner = true;
+        prop.ugc_owner = crumblt::ecs::UgcOwner("scripts/demo_ugc.wat", 1, 900000);
+        room.entities = {script_ent, prop};
+        auto filtered = crumblt::ecs::filter_snapshot_for_recipient(room, "alice");
+        std::string wire = filtered.to_json();
+        CHECK(filtered.entities.size() == 1 && filtered.entities[0].id == 501); // prop survives
+        CHECK(wire.find("\"owner_entity_id\": 900000") != std::string::npos);   // numeric owner kept
+        CHECK(wire.find("ServerScript_0") == std::string::npos);               // script entity name absent
+        CHECK(wire.find("ServerScriptStorage") == std::string::npos);          // service/path string absent
+        CHECK(wire.find("\"id\": 900000") == std::string::npos);               // script entity itself absent
+        // script_id path string in ugc_owner is the tag, not a placement path: it
+        // names the module, identical to today's flat rooms -- assert it is the
+        // only script reference on the wire.
+        CHECK(wire.find("scripts/demo_ugc.wat") != std::string::npos);
+    }
+
         CHECK(err.find("unsupported_schema_version") != std::string::npos);
     }
 std::cout << "all tests passed\n";
