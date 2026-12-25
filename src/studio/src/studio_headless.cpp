@@ -1339,6 +1339,63 @@ drop
                   << (tree_error.empty() ? "" : (" (" + tree_error + ")")) << ".\n";
     }
 
+    // Verify editor-camera Play Mode step: the GUI controller steps
+    // camera.pos with session.player_body against the EDIT registry
+    // colliders (studio_ui.cpp). Camera starts at the default orbit
+    // (0,7,14) - above the baseplate top (y=0) - so it must fall and land
+    // at capsule ground height, never through the floor. This is the user
+    // reported fall-through path the embedded-server test does not cover.
+    {
+        crumblt::Registry cam_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(cam_reg);
+        const auto cam_colliders = crumblt::physics::collect_static_colliders(cam_reg);
+        const auto cam_gravity = crumblt::physics::world_gravity(cam_reg);
+        bool cam_ok = !cam_colliders.empty();
+        crumblt::physics::PlayerBody cam_body;
+        crumblt::math::Vec3 cam_pos(0.0f, 7.0f, 14.0f);
+        for (int i = 0; i < 240 && cam_ok; ++i) {
+            crumblt::physics::step_player(cam_body, cam_pos, cam_gravity, 1.0f / 60.0f, false, cam_colliders);
+            if (!std::isfinite(cam_pos.y)) cam_ok = false;
+        }
+        cam_ok = cam_ok && cam_body.grounded &&
+                 std::fabs(cam_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f &&
+                 std::fabs(cam_pos.x) < 1e-4f && std::fabs(cam_pos.z - 14.0f) < 1e-4f;
+        std::cout << "[Studio] Play camera lands: " << (cam_ok ? "ok" : "FAIL")
+                  << " (colliders=" << cam_colliders.size()
+                  << ", y=" << cam_pos.y << ", grounded=" << (cam_body.grounded ? 1 : 0) << ").\n";
+    }
+
+    // Verify linked StudioPlayer avatar: start_play_mode seeds the avatar_capsule
+    // entity and sync_local_play_avatar pins its transform to the predicted player
+    // position every frame (it must never sit at origin / fall through the floor).
+    {
+        crumblt::Registry avatar_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(avatar_reg);
+        PlaySession avatar_session;
+        start_play_mode(avatar_session, avatar_reg);
+        const uint32_t avatar_id = avatar_session.my_avatar_id;
+        const crumblt::math::Vec3 predicted(3.0f, crumblt::physics::kPlayerGroundY, -2.0f);
+        crumblt::studio_play::sync_local_play_avatar(avatar_reg, avatar_session, predicted);
+        const entt::entity av_entity = avatar_reg.view<crumblt::ecs::Avatar>().size() == 1
+            ? *avatar_reg.view<crumblt::ecs::Avatar>().begin() : entt::null;
+        bool avatar_ok = av_entity != entt::null &&
+            static_cast<uint32_t>(av_entity) == avatar_id;
+        if (avatar_ok) {
+            const auto* tf = avatar_reg.try_get<crumblt::ecs::Transform>(av_entity);
+            const auto* mesh = avatar_reg.try_get<crumblt::ecs::Mesh>(av_entity);
+            const auto* avatar = avatar_reg.try_get<crumblt::ecs::Avatar>(av_entity);
+            avatar_ok = tf && mesh && avatar &&
+                std::fabs(tf->position.x - predicted.x) < 1e-4f &&
+                std::fabs(tf->position.y - predicted.y) < 1e-4f &&
+                std::fabs(tf->position.z - predicted.z) < 1e-4f &&
+                mesh->mesh_asset.find("avatar") != std::string::npos &&
+                avatar->username == "StudioPlayer";
+        }
+        std::cout << "[Studio] Linked player avatar: " << (avatar_ok ? "ok" : "FAIL")
+                  << " (id=" << avatar_id << ").\n";
+        stop_play_mode(avatar_session, &avatar_reg);
+    }
+
     // Verify slice 4 Lighting round-trip: defaults on absent, explicit on save,
     // ctx mirror apply->capture (inspector edits survive save/load).
     {

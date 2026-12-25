@@ -11,6 +11,11 @@ std::string resolve_script_path_studio(const std::string& raw);
 void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera, int framebuffer_width, int framebuffer_height, int viewport_x, int viewport_y, int viewport_width, int viewport_height, bool hide_local_avatar = false, uint32_t local_avatar_id = 0, entt::entity selected_entity = entt::null, entt::entity hovered_entity = entt::null);
 void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id, crumblt::WorldSnapshot initial_state, PlaySession& session);
 uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap, uint32_t start_id = 888, uint32_t limit = 100000u);
+// Link the local Play Mode avatar entity to the predicted player position:
+// ensures the StudioPlayer entity (Avatar + client avatar_capsule mesh) exists
+// in the edit registry and sits exactly at `pos` (camera.player position).
+void sync_local_play_avatar(crumblt::Registry& registry, const PlaySession& session,
+                            const crumblt::math::Vec3& pos);
 void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg, const std::unordered_set<std::string>& capabilities = {});
 void stop_play_mode(PlaySession& session, crumblt::Registry* registry = nullptr);
 } // namespace crumblt::studio_play

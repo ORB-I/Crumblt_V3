@@ -164,9 +164,21 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         glScalef(tf.scale.x, tf.scale.y, tf.scale.z);
         g_last_draw_calls++;
 
-        if (avatar) {
-            draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
-                         0.1f, 0.9f, 0.8f);
+        // Mirror the client renderer (client_world.cpp): an entity is an avatar
+        // if it has the Avatar component, is the local player id, or carries the
+        // avatar_capsule mesh -- and always draws the client capsule primitive,
+        // never the orange fallback cube. Local teal, remote green (client colors).
+        const bool is_avatar = avatar != nullptr ||
+            static_cast<uint32_t>(entity) == local_avatar_id ||
+            (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
+        if (is_avatar) {
+            if (static_cast<uint32_t>(entity) == local_avatar_id) {
+                draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                             0.1f, 0.9f, 0.8f);
+            } else {
+                draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                             0.2f, 0.85f, 0.4f);
+            }
         } else if (mesh) {
             AssetCache::ModelEntry* imported = nullptr;
             if (crumblt::assets::is_model_path(mesh->mesh_asset)) {
@@ -521,6 +533,12 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                 float pz = std::max(-100.0f, std::min(100.0f, coords[2]));
 
                                 auto av_entity = static_cast<entt::entity>(avatar_id);
+                                // The seeded StudioPlayer entity already exists in srv_reg
+                                // (initial snapshot): adopt it instead of creating a duplicate.
+                                if (server_avatar == entt::null && srv_reg.valid(av_entity) &&
+                                    srv_reg.try_get<crumblt::ecs::Avatar>(av_entity)) {
+                                    server_avatar = av_entity;
+                                }
                                 const bool have_avatar = server_avatar != entt::null &&
                                                          srv_reg.valid(server_avatar);
                                 if (!have_avatar) {
@@ -693,6 +711,32 @@ uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap,
     return start_id;
 }
 
+void sync_local_play_avatar(crumblt::Registry& registry, const PlaySession& session,
+                            const crumblt::math::Vec3& pos) {
+    const uint32_t avatar_id = session.my_avatar_id;
+    entt::entity entity = static_cast<entt::entity>(avatar_id);
+    if (!registry.valid(entity)) {
+        const auto raw_index = entt::entt_traits<entt::entity>::to_entity(entity);
+        if (raw_index < registry.storage<entt::entity>().size()) {
+            const entt::entity live = entt::entt_traits<entt::entity>::construct(
+                raw_index, registry.current(entity));
+            if (live != entity && registry.valid(live)) registry.destroy(live);
+        }
+        entity = registry.create(entity);
+    }
+    registry.emplace_or_replace<crumblt::ecs::Transform>(
+        entity, crumblt::math::Vec3(pos.x, pos.y, pos.z));
+    registry.emplace_or_replace<crumblt::ecs::Mesh>(
+        entity, "models/avatar_capsule.obj", "materials/player.mat");
+    registry.emplace_or_replace<crumblt::ecs::Avatar>(
+        entity, "StudioUser", "StudioPlayer", 1u);
+    registry.emplace_or_replace<crumblt::ecs::Name>(entity, "StudioPlayer");
+    crumblt::ecs::Placement pl;
+    pl.service = "Workspace";
+    pl.has_parent = false;
+    registry.emplace_or_replace<crumblt::ecs::Placement>(entity, pl);
+}
+
 void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
                      const std::unordered_set<std::string>& capabilities) {
     if (session.is_playing) return;
@@ -846,6 +890,24 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
 
     uint32_t avatar_id = choose_avatar_entity_id(initial_snap);
     session.my_avatar_id = avatar_id;
+    // Seed the linked StudioPlayer avatar in the CLIENT-visible snapshot so it ships
+    // in the first authoritative snapshot (client capsule primitive, player ground Y).
+    // The UI syncs its transform to the predicted camera/player position every frame.
+    {
+        crumblt::EntitySnapshot av;
+        av.id = avatar_id;
+        av.has_name = true;
+        av.name = crumblt::ecs::Name("StudioPlayer");
+        av.has_transform = true;
+        av.transform = crumblt::ecs::Transform(
+            crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 4.0f));
+        av.has_mesh = true;
+        av.mesh = crumblt::ecs::Mesh("models/avatar_capsule.obj", "materials/player.mat");
+        av.has_avatar = true;
+        av.avatar = crumblt::ecs::Avatar("StudioUser", "StudioPlayer", 1u);
+        av.service = "Workspace";
+        initial_snap.entities.push_back(av);
+    }
 
     ENetAddress srv_addr;
     enet_address_set_host(&srv_addr, "127.0.0.1");
