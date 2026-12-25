@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <cstring>
 #include "ImGuizmo.h"
+#include "crumblt/core/io.hpp"
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -431,6 +432,24 @@ call $set_transform
         const std::string owner_key = canonical_script_key(lifecycle_path.generic_string());
         const std::string trap_key = canonical_script_key(trap_path.generic_string());
         const std::string manifest_file = (scripts_dir / "script_manifest.json").generic_string();
+        {
+            const std::string stale_backup = manifest_file + ".headless-backup";
+            std::error_code hec;
+            if (fs::exists(stale_backup, hec)) {
+                std::ifstream bin(stale_backup, std::ios::binary);
+                if (bin.is_open()) {
+                    std::string bytes((std::istreambuf_iterator<char>(bin)), std::istreambuf_iterator<char>());
+                    std::string werr;
+                    if (crumblt::io::atomic_write_file(manifest_file, bytes, &werr)) {
+                        std::cout << "[Studio] Recovered script_manifest.json from interrupted headless run backup.\n";
+                        fs::remove(stale_backup, hec);
+                    } else {
+                        std::cerr << "[Studio] WARNING: stale headless backup present but recovery failed: " << werr << "\n";
+                    }
+                }
+            }
+        }
+
         std::string original_manifest;
         bool had_manifest = false;
         {
@@ -440,15 +459,57 @@ call $set_transform
                 original_manifest.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             }
         }
-        auto write_manifest_override = [&](const std::string& persist_path) {
-            std::ofstream mf(manifest_file, std::ios::binary | std::ios::trunc);
-            mf << "{\n  \"script\": \"scripts/demo_ugc.wat\",\n"
-               << "  \"capabilities\": [\"spawn_prop\", \"set_transform\", \"identity\", \"read_transform\"],\n"
-               << "  \"persist_across_reload\": false";
-            if (!persist_path.empty()) {
-                mf << ",\n  \"persist_overrides\": { \"" << persist_path << "\": true }";
+        // Crash/interrupt safety: persist the original manifest bytes to a
+        // sibling backup file (atomically) BEFORE any override is written.
+        // If this process is killed mid-test, the on-disk backup lets the next
+        // run (or a manual restore) recover the real manifest. The backup is
+        // removed only after a successful restore below.
+        const std::string manifest_backup_file = manifest_file + ".headless-backup";
+        {
+            bool backup_ok = false;
+            if (had_manifest) {
+                std::string werr;
+                backup_ok = crumblt::io::atomic_write_file(manifest_backup_file, original_manifest, &werr);
+                if (!backup_ok) {
+                    std::cout << "[Studio] WARNING: could not back up script_manifest.json ("
+                              << werr << "); headless manifest tests will still run but crash recovery is degraded.\n";
+                }
             }
-            mf << "\n}\n";
+            static thread_local std::string tl_manifest_backup;
+            static thread_local std::string tl_manifest_file;
+            static thread_local bool tl_had_manifest = false;
+            tl_manifest_backup = manifest_backup_file;
+            tl_manifest_file = manifest_file;
+            tl_had_manifest = had_manifest;
+            static bool atexit_registered = false;
+            if (!atexit_registered) {
+                atexit_registered = true;
+                std::atexit([]() {
+                    std::error_code aec;
+                    std::ifstream bin(tl_manifest_backup, std::ios::binary);
+                    if (bin.is_open()) {
+                        std::string bytes((std::istreambuf_iterator<char>(bin)), std::istreambuf_iterator<char>());
+                        std::string werr;
+                        (void)crumblt::io::atomic_write_file(tl_manifest_file, bytes, &werr);
+                        std::filesystem::remove(tl_manifest_backup, aec);
+                    } else if (!tl_had_manifest) {
+                        std::filesystem::remove(tl_manifest_file, aec);
+                    }
+                });
+            }
+        }
+        auto write_manifest_override = [&](const std::string& persist_path) {
+            std::string content = "{\n  \"script\": \"scripts/demo_ugc.wat\",\n"
+               "  \"capabilities\": [\"spawn_prop\", \"set_transform\", \"identity\", \"read_transform\"],\n"
+               "  \"persist_across_reload\": false";
+            if (!persist_path.empty()) {
+                content += ",\n  \"persist_overrides\": { \"" + persist_path + "\": true }";
+            }
+            content += "\n}\n";
+            std::string werr;
+            if (!crumblt::io::atomic_write_file(manifest_file, content, &werr)) {
+                std::cout << "[Studio] WARNING: could not write manifest override: " << werr << "\n";
+            }
         };
 
         // 1) Ownership enforcement at the sandbox boundary.
@@ -636,10 +697,16 @@ drop
 
         // Restore manifest + remove temp scripts.
         if (had_manifest) {
-            std::ofstream out(manifest_file, std::ios::binary | std::ios::trunc);
-            out << original_manifest;
+            std::string werr;
+            if (!crumblt::io::atomic_write_file(manifest_file, original_manifest, &werr)) {
+                std::cerr << "[Studio] ERROR: failed to restore script_manifest.json: " << werr
+                          << " (original preserved in " << manifest_backup_file << ")\n";
+            } else {
+                fs::remove(manifest_backup_file, ec);
+            }
         } else {
             fs::remove(manifest_file, ec);
+            fs::remove(manifest_backup_file, ec);
         }
         fs::remove(lifecycle_path, ec);
         fs::remove(trap_path, ec);
