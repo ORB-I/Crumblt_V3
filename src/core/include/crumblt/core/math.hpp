@@ -68,4 +68,11 @@ struct Transform {
 
 void print_transform(const Transform& transform);
 
+// Quaternion product a*b applies b first, then a (matches world = parent * local).
+Quat quat_multiply(const Quat& a, const Quat& b);
+Vec3 quat_rotate(const Quat& q, const Vec3& v);
+// world = parent o (T*R*S): position = parent.pos + parent.rot*(parent.scale .* child.pos);
+// rotation = parent.rot * child.rot; scale = parent.scale .* child.scale.
+Transform compose_transforms(const Transform& parent, const Transform& child);
+
 } // namespace crumblt::math

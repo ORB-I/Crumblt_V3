@@ -682,6 +682,16 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     ImGui::EndDisabled();
     ImGui::Separator();
 
+    // Amendment §1/§3: service spine. Visible, non-deletable, non-reparentable.
+    // Structural only -- not serialized as entities (services are fixed).
+    ImGui::TextDisabled("Services");
+    for (const char* svc : {"Workspace", "Lighting", "ServerScriptStorage", "ServerStorage", "ReplicatedStorage"}) {
+        ImGui::PushID(svc);
+        ImGui::TextDisabled("  %s", svc);
+        ImGui::PopID();
+    }
+    ImGui::Separator();
+
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
         ImGui::PushID(static_cast<int>(static_cast<uint32_t>(entity)));

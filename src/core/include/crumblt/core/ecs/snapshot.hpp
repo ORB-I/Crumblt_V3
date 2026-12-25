@@ -9,6 +9,23 @@
 
 namespace crumblt::ecs {
 
+inline constexpr uint32_t kSupportedSchemaVersion = 2;
+inline constexpr uint32_t kSchemaVersionV1 = 1;
+
+struct RoomSettings {
+    std::string name{"Default Room"};
+    math::Vec3 gravity{0.0f, -9.81f, 0.0f};
+    math::Vec3 bounds_min{-100.0f, -10.0f, -100.0f};
+    math::Vec3 bounds_max{100.0f, 100.0f, 100.0f};
+    uint32_t max_occupants{64};
+};
+
+// Service placement + replication predicate (amendment §1-2). Unknown/future
+// services default to server-only until added to the replicated table.
+bool is_replicated_service(const std::string& service);
+bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
+                          const std::string& owner_user_id);
+
 struct EntitySnapshot {
     uint32_t id{0};
     bool has_name{false};
@@ -27,9 +44,14 @@ struct EntitySnapshot {
     Space space;
     bool has_ugc_owner{false};
     UgcOwner ugc_owner;
+    uint32_t parent_id{0};
+    bool has_parent{false};
+    std::string service{"Workspace"};
 };
 
 struct WorldSnapshot {
+    uint32_t schema_version{kSupportedSchemaVersion};
+    RoomSettings room_settings;
     uint64_t tick{0};
     std::string room_name{"Room-Alpha"};
     std::vector<EntitySnapshot> entities;
@@ -52,6 +74,8 @@ struct WorldSnapshot {
 
 // Authoritative state delta relative to a previous baseline snapshot.
 struct WorldDelta {
+    uint32_t schema_version{kSupportedSchemaVersion};
+    RoomSettings room_settings;
     bool is_delta{true};
     uint64_t base_tick{0};
     uint64_t tick{0};

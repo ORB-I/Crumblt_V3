@@ -116,7 +116,23 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
     if (type) {
         if (!type->is_string() || type->as_string() != "snapshot") return false;
     }
+    {
+        uint64_t sv = kSchemaVersionV1;
+        if (!read_uint(root, "schema_version", 4294967295.0, sv, false)) return false;
+        if (sv > kSupportedSchemaVersion) return false; // unsupported_schema_version: reject newer, never misparse
+        result.schema_version = static_cast<uint32_t>(sv);
+    }
     if (!read_uint(root, "tick", kMaxExactUint, result.tick, false)) return false;
+    if (const json::Value* rs = root.find("room_settings")) {
+        if (!rs->is_object()) return false;
+        if (!read_string(*rs, "name", result.room_settings.name, kMaxStringBytes, false)) return false;
+        if (!read_float_array(*rs, "gravity", 3, &result.room_settings.gravity.x)) return false;
+        if (!read_float_array(*rs, "bounds_min", 3, &result.room_settings.bounds_min.x)) return false;
+        if (!read_float_array(*rs, "bounds_max", 3, &result.room_settings.bounds_max.x)) return false;
+        uint64_t occ = result.room_settings.max_occupants;
+        if (!read_uint(*rs, "max_occupants", 100000.0, occ, false)) return false;
+        result.room_settings.max_occupants = static_cast<uint32_t>(occ);
+    }
     if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
 
     const json::Value* entities = root.find("entities");
@@ -138,6 +154,16 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         }
         e.id = static_cast<uint32_t>(id);
         if (!seen_ids.insert(e.id).second) return false;
+        {
+            uint64_t pid = 0;
+            if (read_uint(ent, "parent_id", static_cast<double>(std::numeric_limits<uint32_t>::max()), pid, false)) {
+                if (ent.find("parent_id")) { e.has_parent = true; e.parent_id = static_cast<uint32_t>(pid); }
+            } else return false;
+            // Topological order: parent must appear earlier in the array.
+            if (e.has_parent && !seen_ids.count(e.parent_id)) return false;
+            std::string svc;
+            if (read_string(ent, "service", svc, kMaxStringBytes, false) && !svc.empty()) e.service = svc;
+        }
 
         if (ent.find("entity_name")) {
             if (!read_string(ent, "entity_name", e.name.value, kMaxStringBytes, true)) return false;

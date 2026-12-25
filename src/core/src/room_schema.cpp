@@ -107,6 +107,11 @@ bool validate_transform(const Value& entity, const std::string& path, std::strin
            expect_number_array(*transform, "scale", 3, base, error);
 }
 
+bool is_known_service(const std::string& s) {
+    return s == "Workspace" || s == "Lighting" || s == "ServerScriptStorage" ||
+           s == "ServerStorage" || s == "ReplicatedStorage" || s.rfind("PlayerStorage", 0) == 0;
+}
+
 bool validate_entity(const Value& entity, size_t index, std::string& error,
                      std::set<uint32_t>& seen_ids, bool& has_space, uint32_t& max_occupants) {
     const std::string path = "entities[" + std::to_string(index) + "]";
@@ -127,6 +132,16 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         return fail(error, path + ".id", "duplicate entity id " + std::to_string(entity_id));
     }
 
+    if (!expect_number(entity, "parent_id", path, error, true, true, kMaxUint32)) return false;
+    if (const Value* pid = entity.find("parent_id")) {
+        const uint32_t parent_id = static_cast<uint32_t>(pid->as_number());
+        if (parent_id == entity_id) return fail(error, path + ".parent_id", "entity cannot parent itself");
+        if (!seen_ids.count(parent_id)) return fail(error, path + ".parent_id", "parent_id must reference an earlier entity (topological order)");
+    }
+    if (const Value* svc = entity.find("service")) {
+        if (!svc->is_string()) return fail(error, path + ".service", "expected string");
+        if (!is_known_service(svc->as_string())) return fail(error, path + ".service", "unknown service \"" + svc->as_string() + "\"");
+    }
     if (!expect_string(entity, "entity_name", path, error)) return false;
     if (!validate_transform(entity, path, error)) return false;
 
@@ -235,6 +250,18 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
     }
     if (!expect_string(root, "room_name", "$", error, 512)) return false;
     if (!expect_number(root, "tick", "$", error, true, true, kMaxExactUint)) return false;
+    if (const Value* sv = root.find("schema_version")) {
+        if (!sv->is_number() || std::floor(sv->as_number()) != sv->as_number() || sv->as_number() > 2.0)
+            return fail(error, "schema_version", "unsupported_schema_version");
+    }
+    if (const Value* rs = root.find("room_settings")) {
+        if (!rs->is_object()) return fail(error, "room_settings", "expected object");
+        if (!expect_string(*rs, "name", "room_settings", error, 512) ||
+            !expect_number_array(*rs, "gravity", 3, "room_settings", error) ||
+            !expect_number_array(*rs, "bounds_min", 3, "room_settings", error) ||
+            !expect_number_array(*rs, "bounds_max", 3, "room_settings", error) ||
+            !expect_number(*rs, "max_occupants", "room_settings", error, true, true, 100000.0)) return false;
+    }
 
     const Value* entities = root.find("entities");
     if (!entities) return fail(error, "entities", "missing required field");

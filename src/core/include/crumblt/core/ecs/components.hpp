@@ -118,4 +118,14 @@ struct UgcOwner {
         : script_id(std::move(id)), instance_generation(generation), owner_entity_id(owner) {}
 };
 
+// 8. Placement Component: hierarchy parent + service container (amendment 2026-12-25).
+// parent_id is only meaningful when has_parent is true (entity 0 is a valid
+// parent, so 0 cannot double as "none"). Absent placement = Workspace root child.
+// Service nodes themselves are structural and never serialized as entities.
+struct Placement {
+    uint32_t parent_id{0};
+    bool has_parent{false};
+    std::string service{"Workspace"};
+};
+
 } // namespace crumblt::ecs

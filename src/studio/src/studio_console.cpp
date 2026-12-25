@@ -44,7 +44,7 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"rotate <name|id> <x> <y> <z>", "Set entity Euler rotation in degrees."},
         {"scale <name|id> <x> <y> <z>", "Set entity scale."},
         {"attach <name|id> <component>", "Attach Name/Transform/Mesh/Avatar/Script/Space."},
-        {"detach <name|id> <component>", "Detach Mesh/Avatar/Script/Space/Name."},
+        {"detach <name|id> <component>", "Detach Mesh/Avatar/Script/Space/Name/Transform (containers only)."},
         {"select <name|id>", "Select an entity."},
         {"deselect", "Clear the current selection."},
         {"selection", "Show current selection."},
@@ -581,7 +581,20 @@ void DeveloperConsole::execute(const std::string& raw_line) {
         if (entity == entt::null) { error("Entity not found: " + tokens[1]); return; }
         const std::string comp = lower_copy(tokens[2]);
         if (comp == "transform") {
-            error("Transform is required by the editor hierarchy and cannot be detached.");
+            // Amendment §4(a): a container (no Mesh, or parent of others) may
+            // drop its Transform and pass its parent's world transform through.
+            // A Workspace leaf prop keeps its Transform.
+            const bool has_mesh = registry->try_get<crumblt::ecs::Mesh>(entity) != nullptr;
+            bool is_parent = false;
+            if (const auto* pl = registry->try_get<crumblt::ecs::Placement>(entity)) (void)pl;
+            registry->view<const crumblt::ecs::Placement>().each([&](const crumblt::ecs::Placement& p){ if (p.has_parent && p.parent_id == static_cast<uint32_t>(entity)) is_parent = true; });
+            if (has_mesh && !is_parent) {
+                error("Transform is required on a Workspace leaf prop; detach Transform is containers only.");
+                return;
+            }
+            if (registry->remove<crumblt::ecs::Transform>(entity) == 0) { warn(entity_display_name(*registry, entity) + " has no Transform component."); return; }
+            project->dirty = true;
+            info("Detached Transform from " + entity_display_name(*registry, entity) + " (container passthrough).");
             return;
         }
         bool removed = false;

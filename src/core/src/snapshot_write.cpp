@@ -30,7 +30,7 @@ std::string json_escape(const std::string& in) {
 }
 
 bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
-    if (a.id != b.id || a.has_name != b.has_name ||
+    if (a.id != b.id || a.has_parent != b.has_parent || (a.has_parent && a.parent_id != b.parent_id) || a.service != b.service || a.has_name != b.has_name ||
         a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
         a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
         a.has_script != b.has_script || a.has_space != b.has_space ||
@@ -99,6 +99,8 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
 void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
     ss << "    {\n";
     ss << "      \"id\": " << e.id;
+    if (e.has_parent) ss << ",\n      \"parent_id\": " << e.parent_id;
+    if (e.service != "Workspace") ss << ",\n      \"service\": \"" << json_escape(e.service) << "\"";
 
     if (e.has_name) {
         ss << ",\n      \"entity_name\": \"" << json_escape(e.name.value) << "\"";

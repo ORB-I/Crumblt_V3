@@ -7,6 +7,8 @@
 #include "crumblt/core/sha256.hpp"
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/room_schema.hpp"
+#include "crumblt/core/ecs/snapshot.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -143,6 +145,56 @@ int main() {
         CHECK(io::kDefaultSupervisorPort == 8080 && io::kDefaultRoomPort == 7777);
     }
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
-    std::cout << "all tests passed\n";
+    
+    // --- Amendment 2026-12-25: structure slice 1 ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::EntitySnapshot;
+        // is_replicated predicate (negative wire-bytes slice 2 gate)
+        CHECK(!crumblt::ecs::is_replicated_entity("ServerScriptStorage", "alice", "alice"));
+        CHECK(!crumblt::ecs::is_replicated_entity("ServerStorage", "alice", "alice"));
+        CHECK(!crumblt::ecs::is_replicated_entity("FuturePhase3Service", "alice", "alice")); // default server-only
+        CHECK(crumblt::ecs::is_replicated_entity("Workspace", "bob", ""));
+        CHECK(crumblt::ecs::is_replicated_entity("Lighting", "bob", ""));
+        CHECK(crumblt::ecs::is_replicated_entity("ReplicatedStorage", "bob", ""));
+        CHECK(crumblt::ecs::is_replicated_entity("PlayerStorage", "alice", "alice"));
+        CHECK(!crumblt::ecs::is_replicated_entity("PlayerStorage", "bob", "alice"));
+        // v2 round-trip: parent rotated 90deg about Y, child offset (1,0,0) -> world (0,0,-1)
+        WorldSnapshot snap;
+        snap.room_name = "TreeRoom";
+        snap.room_settings.name = "Tree Room";
+        EntitySnapshot parent; parent.id = 10; parent.has_name = true; parent.name = crumblt::ecs::Name("Platform");
+        parent.has_transform = true; parent.transform = crumblt::ecs::Transform({5,0,5}, {0, 0.70710678f, 0, 0.70710678f}, {1,1,1});
+        EntitySnapshot child; child.id = 11; child.has_parent = true; child.parent_id = 10; child.has_name = true; child.name = crumblt::ecs::Name("DoorPanel");
+        child.has_transform = true; child.transform = crumblt::ecs::Transform({1,0,0}, crumblt::math::Quat::identity(), {1,1,1});
+        child.service = "Workspace";
+        snap.entities = {parent, child};
+        std::string j = snap.to_json();
+        CHECK(j.find("\"schema_version\": 2") != std::string::npos);
+        CHECK(j.find("\"parent_id\": 10") != std::string::npos);
+        WorldSnapshot back; CHECK(WorldSnapshot::from_json(j, back));
+        CHECK(back.schema_version == 2 && back.entities.size() == 2);
+        CHECK(back.entities[1].has_parent && back.entities[1].parent_id == 10);
+        CHECK(back.room_settings.name == "Tree Room");
+        // composition: rotate (1,0,0) by +90deg about Y -> (0,0,-1); + parent pos -> (5,0,4)
+        auto world = crumblt::math::compose_transforms(parent.transform.to_math(), child.transform.to_math());
+        CHECK(std::fabs(world.position.x - 5.0f) < 1e-4f && std::fabs(world.position.y) < 1e-4f && std::fabs(world.position.z - 4.0f) < 1e-4f);
+        // v1 flat room still loads, defaults to Workspace
+        const char* v1 = "{\"type\":\"snapshot\",\"tick\":3,\"room_name\":\"Room-Alpha\",\"entities\":[{\"id\":0,\"entity_name\":\"Baseplate\",\"transform\":{\"position\":[0,-0.5,0],\"rotation\":[0,0,0,1],\"scale\":[100,1,100]}}]}";
+        WorldSnapshot v1s; CHECK(WorldSnapshot::from_json(v1, v1s));
+        CHECK(v1s.schema_version == 1 && v1s.entities.size() == 1 && v1s.entities[0].service == "Workspace" && !v1s.entities[0].has_parent);
+        // newer-than-supported rejected at parse
+        const char* v3 = "{\"type\":\"snapshot\",\"schema_version\":3,\"tick\":0,\"entities\":[{\"id\":0}]}";
+        WorldSnapshot v3s; CHECK(!WorldSnapshot::from_json(v3, v3s));
+        // schema: unknown service rejected with path; non-topological parent rejected
+        std::string err;
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"NopeService\"}]}", err));
+        CHECK(err.find("service") != std::string::npos);
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":2,\"parent_id\":99}]}", err));
+        CHECK(err.find("parent_id") != std::string::npos);
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":9,\"entities\":[{\"id\":1}]}", err));
+        CHECK(err.find("unsupported_schema_version") != std::string::npos);
+    }
+std::cout << "all tests passed\n";
     return 0;
 }

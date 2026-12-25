@@ -66,6 +66,8 @@ std::string WorldSnapshot::to_json() const {
     std::ostringstream ss;
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
+    ss << "  \"schema_version\": " << schema_version << ",\n";
+    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << " },\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
     ss << "  \"entities\": [\n";
@@ -95,7 +97,8 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
     snap.tick = tick;
     snap.room_name = room_name;
 
-    // Iterate all entities with a Transform component
+    // Placement is captured from Placement components; entities without one
+    // default to Workspace root children (v1 compat).
     auto view = registry.view<const Transform>();
     for (auto [entity, transform] : view.each()) {
         EntitySnapshot e_snap;
@@ -133,6 +136,11 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             e_snap.space = *space;
         }
 
+        if (auto* pl = registry.try_get<Placement>(entity)) {
+            e_snap.has_parent = pl->has_parent;
+            e_snap.parent_id = pl->parent_id;
+            if (!pl->service.empty()) e_snap.service = pl->service;
+        }
         if (auto* owner = registry.try_get<UgcOwner>(entity)) {
             e_snap.has_ugc_owner = true;
             e_snap.ugc_owner = *owner;
@@ -225,6 +233,10 @@ void WorldSnapshot::apply_to(entt::registry& registry) const {
         } else {
             registry.remove<UgcOwner>(entity);
         }
+        {
+            Placement pl; pl.has_parent = e_snap.has_parent; pl.parent_id = e_snap.parent_id; pl.service = e_snap.service.empty() ? "Workspace" : e_snap.service;
+            registry.emplace_or_replace<Placement>(entity, pl);
+        }
     }
 }
 
@@ -232,6 +244,7 @@ std::string WorldDelta::to_json() const {
     std::ostringstream ss;
     ss << "{\n";
     ss << "  \"is_delta\": true,\n";
+    ss << "  \"schema_version\": " << schema_version << ",\n";
     ss << "  \"base_tick\": " << base_tick << ",\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
@@ -266,6 +279,8 @@ bool WorldDelta::from_json(const std::string& json_str, WorldDelta& out_delta) {
     if (!snapshot_parse::parse_snapshot_value(root, base_parse)) return false;
     result.tick = base_parse.tick;
     result.room_name = base_parse.room_name;
+    result.schema_version = base_parse.schema_version;
+    result.room_settings = base_parse.room_settings;
     result.entities = std::move(base_parse.entities);
 
     if (const json::Value* removed = root.find("removed_ids")) {
@@ -284,6 +299,8 @@ bool WorldDelta::from_json(const std::string& json_str, WorldDelta& out_delta) {
 }
 WorldDelta WorldDelta::capture_delta(const WorldSnapshot& baseline, const WorldSnapshot& current) {
     WorldDelta delta;
+    delta.schema_version = current.schema_version;
+    delta.room_settings = current.room_settings;
     delta.base_tick = baseline.tick;
     delta.tick = current.tick;
     delta.room_name = current.room_name;
@@ -339,6 +356,8 @@ void WorldDelta::apply_to_snapshot(WorldSnapshot& snapshot) const {
         );
     }
 
+    snapshot.schema_version = schema_version;
+    snapshot.room_settings = room_settings;
     snapshot.tick = tick;
     if (!room_name.empty()) {
         snapshot.room_name = room_name;

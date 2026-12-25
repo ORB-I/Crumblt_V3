@@ -1,0 +1,120 @@
+# World Structure Amendment — 2026-12-25
+
+Dated amendment per Phased Plan v3.2 amendment protocol (appended, not edited into v3.1/v3.2).
+Ratifies a Roblox-like service hierarchy. Structure locked before further Studio / Phase 2b feature work.
+
+## 0. Root model
+One Room = one Space (Arch §5.6 room-to-space mapping). Room root is structural, never serialized as an entity.
+Services are singleton container entities directly under the Room root: visible in Studio hierarchy,
+non-deletable, non-renameable spine, non-reparentable, no drag-out-of-root.
+
+## 1. Services
+| Service | Use | Replicated | Scripts |
+|---|---|---|---|
+| Workspace | physical/simulated world: props, colliders, avatars | to all recipients | Server ctx attached to entities |
+| Lighting | environment settings singleton; NO children (v1) | settings to all | none |
+| ServerScriptStorage | server modules (today's scripts/ autoload + script_manifest.json) | never | Server only |
+| ServerStorage | server-only data/state | never | Server only |
+| ReplicatedStorage | shared modules/data; template children have NO Transform until instantiated into Workspace | to all (data/code) | module runs in requirer's context; Replicated ctx = per-machine instance |
+| PlayerStorage[<user_id>] | per-player, created on join under Room root | only recipient==uid | Client ctx |
+
+Deferred (not silently dropped): StarterGui/StarterPack, Teams, SoundService, multi-space/portals — Phase 3.
+
+## 2. Visibility predicate (single gate)
+is_replicated(entity, recipient):
+- Workspace -> all
+- Lighting -> all (settings only; no child entities in v1; skybox/light = Workspace entity + Lighting setting)
+- ReplicatedStorage -> all
+- PlayerStorage[uid] -> recipient==uid only
+- ServerScriptStorage, ServerStorage -> none
+- Room root + service nodes themselves -> not serialized as entities; only their settings
+- FUTURE services default to server-only (none) until explicitly added to the replicated table.
+Used identically by late-join snapshot, delta capture, and supervisor public room view.
+Regression: ServerScriptStorage/ServerStorage entity bytes never appear on the wire for any recipient.
+
+## 3. Hierarchy
+- parent_id on every entity. Parents-before-children topological order in snapshot arrays.
+  children[] on parent rejected (duplicate truth).
+- Deleting a parent deletes subtree, server-authoritative, children-before-parent depth-first.
+- Names need not be unique among siblings; identity is entity ID; path lookup is convenience.
+- Clients never reparent replicated/server-only content; cross-boundary moves are server-API only.
+- Service spine: no delete button, no reparent, no drag-out-of-root in Studio.
+
+## 4. Transform rules (leaf definition = option (a))
+Structural rule: Transform allowed on (i) Folder/Model containers and (ii) entities with Mesh that are
+NOT parented to another Mesh-bearing entity (true leaves). Mesh children of a Model carry local
+Transforms relative to the model. Transform-less container passes parent world transform through.
+In storage/UI/services: no Transform. (Breaks old Studio "Transform cannot be detached" — detach
+allowed on containers; leaf props in Workspace retain Transform as before.)
+Composition locked: world = parent.world ∘ (T·R·S), evaluated root-down (parent-first).
+world_pos = parent_world * child_local. Scale composes multiplicatively; non-uniform ancestor scale
++ rotated child shears — documented known behavior; Studio warns on non-uniform scale on a parent
+with rotated descendants (warning, not error; never blocks slice work).
+Wire format: send LOCAL T/R/S + parent_id (delta-compact, preserves hierarchy semantics);
+client composes world by walking tree on apply. Topological order makes this a linear pass,
+also for late-join snapshot. Sending world transforms rejected (loses hierarchy/local edits).
+
+## 5. Script contexts (§4.6) — placement validity matrix (schema-enforced in room_schema.cpp)
+Required field Script.context (enum). Legacy absent -> Server + deprecation warning.
+| Context | Allowed in | Forbidden |
+|---|---|---|
+| Server | ServerScriptStorage, ServerStorage, Workspace (attached), ReplicatedStorage (server-side module) | PlayerStorage |
+| Client | PlayerStorage, ReplicatedStorage (client-side module) | Workspace, ServerStorage, ServerScriptStorage |
+| Replicated | ReplicatedStorage only (one independent instance per machine) | Workspace, ServerStorage, ServerScriptStorage, PlayerStorage |
+| Editor | Studio Play Mode only | any uploaded/shipped room JSON (schema rejects unless studio_only flag) |
+No shared memory between Replicated instances. State sharing ONLY via networked variables /
+server RPCs (the explicit bridge). Replicated may READ Workspace/Lighting clones, never write directly.
+Schema failure = error with offending entity path, in the same pass as traversal/unknown-component checks.
+A Script in a forbidden placement must never silently run server-side.
+
+## 6. Script lifecycle / OnDetach
+Deleting a script entity (directly or via subtree): tick stops, OnDetach/cleanup fires,
+default despawns script-owned entities. Order: children before parent, depth-first.
+Faulted/trapped script (fuel/OOM/quarantine): best-effort OnDetach cleanup; survivors are
+orphaned-owned and removed on next load if persist_across_reload=false.
+persist_across_reload=true means persist across RELOAD only, NOT across script deletion.
+Deletion is an explicit creator action -> default despawn regardless. (persist_on_delete flag: deferred, only if ever needed.)
+
+## 7. Avatars
+Avatar entity spawned into Workspace on join, removed on leave/disconnect (NOT idle timeout).
+Reserved IDs [100,499]; UGC from 500+. Avatar spawns/destroys are server-created only; scripts may
+not spawn/destroy/own avatar entities. Identity usr_<fnv64> unchanged.
+PlayerStorage[<user_id>] created on join as sibling under Room root; removed on leave/disconnect cleanup.
+
+## 8. Room settings (Space -> Room root migration)
+Room root owns for NEW rooms: name, gravity (Vec3), bounds_min/bounds_max (Vec3 AABB, world units),
+max_occupants (uint32, default 64). Space component = read-only legacy alias for ONE version:
+read if present, write root fields, deprecation warning once per load; then removed.
+NOT room settings: idle_timeout (supervisor/server config, stays there), spawn_point (no field in v2;
+today's name-contains-"spawn" entity lookup stays as-is — do not invent a spawn_point field).
+Legacy v1 rooms: entities default into Workspace, Space fields read into root.
+
+## 9. schema_version
+Integer field; v1 = flat model, v2 = tree + services. Absent field reads as v1 (back-compat).
+Client/server/supervisor reject unknown NEWER versions with unsupported_schema_version;
+supervisor rejects at upload validation so a new client cannot upload v3 to an old supervisor.
+Within-version additive: fields may be absent with defined defaults (parent_id absent = Workspace root child(0)).
+
+## 10. Lighting defaults (locked to current renderer values)
+ambient (0.14,0.15,0.17); key-light ambient (0.16,0.17,0.19); clear/sky unified to play value (0.12,0.15,0.22).
+Fresh-room Studio and Client must render identically.
+
+## 11. Build order + Phase 1 re-baseline
+Slice 1: parent_id + service placement + schema_version + Space read-old/write-new + tree UI (services spine) + Transform-on-container detach rule.
+Slice 2: is_replicated() in snapshot/delta/public view + negative wire-bytes test. SHIPS BEFORE slice 3.
+Slice 3: scripts/ autoload + manifest -> ServerScriptStorage (compat preserved underneath).
+Slice 4: Lighting singleton wired to renderers (defaults §10).
+Slice 5: Script.context enum + matrix validation enfored in schema (execution stubbed).
+After slices 1-2: re-baseline Phase 1 numbers (8-client CPU/RSS, cadence, tunnel latency) on v2 schema.
+Do NOT start 2b prediction in the same window as structural migration.
+
+Slice 1 acceptance: v2 JSON validates (unknown service rejected w/ path); v1 flat loads into Workspace w/ deprecation log;
+Studio shows service spine non-deletable/non-reparentable, parenting + detach-on-container work;
+2-level composition test (parent rot90 + child offset -> world pos verified);
+snapshot v2 save/load/apply round-trip world transforms within epsilon, IDs+parent links preserved, topological order;
+is_replicated unit test (SSS false for all, PlayerStorage owner-only, Workspace all);
+ctest green, warning-clean, manifest hash unchanged by headless tests.
+
+## 12. Admin token fail-closed fix (same pass)
+POST /api/v1/admin/token: unparseable/non-object body -> 400; missing tier -> "user" (least privilege);
+unknown tier -> 400. Never default to owner. Valid tiers: user|normal, tester, owner|admin.

@@ -658,8 +658,25 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             }
             std::string uid = "admin";
             int64_t ttl = cfg_.admin_token_ttl_seconds;
-            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object()) { if (!b["user_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["user_id"].as_string(), "admin"); ttl = b["ttl_seconds"].as_int64(ttl); } }
-            std::string want_tier = "owner"; if (!req.body.empty()) { Value b2; std::string pe2; if (Value::parse(req.body, b2, pe2) && b2.is_object() && !b2["tier"].as_string().empty()) want_tier = b2["tier"].as_string(); } std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(want_tier);
+            // Fail-closed (see docs/world-structure-amendment-2026-12-25.md §12):
+            // unparseable/non-object body -> 400; missing tier defaults to
+            // least-privilege "user"; unknown tier -> 400. Never default to owner.
+            std::string want_tier = "user";
+            bool body_ok = true;
+            if (!req.body.empty()) {
+                Value b; std::string pe;
+                if (Value::parse(req.body, b, pe) && b.is_object()) {
+                    if (!b["user_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["user_id"].as_string(), "admin");
+                    ttl = b["ttl_seconds"].as_int64(ttl);
+                    if (!b["tier"].as_string().empty()) want_tier = b["tier"].as_string();
+                } else body_ok = false;
+            }
+            if (!body_ok) { audit("auth_rejected","","admin",req.remote_ip,"reason=admin_token_bad_body"); return HttpResponse::json(400, sup_json_error("invalid JSON body")); }
+            {
+                std::string tlow; for (char ch : want_tier) tlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                if (tlow != "user" && tlow != "normal" && tlow != "tester" && tlow != "owner" && tlow != "admin") { audit("auth_rejected","","admin",req.remote_ip,"reason=admin_token_bad_tier"); return HttpResponse::json(400, sup_json_error("unknown tier")); }
+            }
+            std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(want_tier);
             std::string plain;
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, ttl, crumblt::io::unix_now_seconds()); persist_tokens(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
