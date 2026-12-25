@@ -636,10 +636,13 @@ int main(int argc, char* argv[]) {
             session.phase = crumblt::client_session::SessionState::Phase::Failed;
             session.error = "missing WebSocket join URL";
         } else {
+            // Adopt the login-screen bearer BEFORE dialing: begin_connection
+            // snapshots g_join_bearer onto the WS handshake, so setting it
+            // afterwards sends the stale local token and the tunnel 401s.
+            if (!menu.config().bearer_token.empty()) crumblt::client_session::g_join_bearer = menu.config().bearer_token;
             phase_ok = crumblt::client_session::begin_connection(session, join_request.host, join_request.port,
                                         token, join_request.username, join_request.room_id,
                                         join_request.ws_url, connect_error);
-            if (phase_ok && !menu.config().bearer_token.empty()) crumblt::client_session::g_join_bearer = menu.config().bearer_token;
             if (!phase_ok) {
                 session.phase = crumblt::client_session::SessionState::Phase::Failed;
                 session.error = connect_error;
