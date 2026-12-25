@@ -60,25 +60,13 @@ using crumblt::sup::HttpServer;
 
 namespace {
 
-std::atomic<bool> g_stop{false};
 
 void signal_handler(int) {
     crumblt::supervisor_app::Supervisor::request_stop();
 }
 
-std::string random_hex(size_t bytes) { if(bytes==0) return {}; std::vector<unsigned char> raw(bytes); if(!crumblt::crypto::secure_random_bytes(raw.data(), raw.size())) return {}; static const char digits[] = "0123456789abcdef"; std::string out; out.reserve(bytes*2); for(unsigned char byte: raw){ out.push_back(digits[byte>>4]); out.push_back(digits[byte & 0x0F]); } return out; }
-
-int64_t now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 
-std::string json_error(const std::string& message) {
-    Value root = Value::make_object();
-    root["error"] = Value::make_string(message);
-    return root.dump();
-}
 
 
 

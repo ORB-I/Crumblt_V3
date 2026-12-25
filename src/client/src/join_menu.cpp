@@ -46,9 +46,9 @@ crumblt::http::SecureUrlPolicy join_secure_policy() {
 } // namespace
 
 JoinMenu::JoinMenu(JoinMenuConfig cfg) : cfg_(std::move(cfg)) {
-    std::string host = "127.0.0.1";
-    std::string port = "8080";
-    bool secure = false;
+    std::string host = crumblt::io::kDefaultSupervisorHost;
+    std::string port = "443";
+    bool secure = true;
     crumblt::http::SupervisorEndpoint endpoint;
     std::string endpoint_error;
     if (crumblt::http::resolve_supervisor_endpoint(cfg_.supervisor_url, endpoint, endpoint_error)) {
@@ -68,9 +68,9 @@ JoinMenu::JoinMenu(JoinMenuConfig cfg) : cfg_(std::move(cfg)) {
         if (colon != std::string::npos && base.find(']') == std::string::npos) {
             host = base.substr(0, colon);
             port = base.substr(colon + 1);
-            if (port.empty() || port.size() > 5) port = "8080";
+            if (port.empty() || port.size() > 5) port = secure ? "443" : "80";
         }
-        if (host.empty()) host = "127.0.0.1";
+        if (host.empty()) host = crumblt::io::kDefaultSupervisorHost;
     }
     secure_ = secure;
     host = crumblt::io::bounded_ui_text(host, sizeof(host_buf_) - 1);

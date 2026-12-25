@@ -44,7 +44,8 @@ std::string trim_copy(const std::string& value);
 inline constexpr const char* kLoopbackHost = "127.0.0.1";
 inline constexpr uint16_t kDefaultSupervisorPort = 8080;
 inline constexpr uint16_t kDefaultRoomPort = 7777;
-inline constexpr char kDefaultSupervisorUrl[] = "http://127.0.0.1:8080";
+inline constexpr char kDefaultSupervisorUrl[] = "https://crumblt-dev.tuzy.dev";
+inline constexpr const char* kDefaultSupervisorHost = "crumblt-dev.tuzy.dev";
 
 // --- Shared text helpers (were duplicated across supervisor/server/client) ---
 // Strip control chars, cap at max_bytes, trim; empty -> fallback.

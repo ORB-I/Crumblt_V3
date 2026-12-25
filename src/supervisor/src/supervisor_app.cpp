@@ -628,7 +628,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             // Stage-1 bridge: anonymous per-install token with join scope.
             std::string uid = "device";
             if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object() && !b["install_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["install_id"].as_string(), "device"); }
-            std::string plain; std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin};
+            std::string plain; std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin, crumblt::auth::kScopeUpload};
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
             Value root = Value::make_object(); root["device_token"] = Value::make_string(plain); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid);

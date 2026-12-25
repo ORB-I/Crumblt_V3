@@ -71,12 +71,9 @@ uintptr_t from_socket(ws_socket_t socket) {
     return static_cast<uintptr_t>(socket);
 }
 
-bool has_ctl_ws(const std::string& value, bool allow_tab = false) { for (unsigned char c : value) { if (c == 0x7f) return true; if (c < 0x20 && !(allow_tab && (c == 9))) return true; } return false; }
-int64_t steady_now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-bool socket_valid(uintptr_t handle) {
-    return handle != kInvalidSocketValue;
-}
 
+bool socket_valid(uintptr_t handle) { return handle != kInvalidSocketValue; }
+int64_t steady_now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool ensure_sockets() {
 #ifdef _WIN32
     if (g_socket_refs.fetch_add(1) == 0) {
@@ -195,13 +192,6 @@ std::string lower_ascii(std::string value) {
     return value;
 }
 
-std::string trim_ascii(const std::string& value) {
-    const auto not_space = [](unsigned char c) { return !std::isspace(c); };
-    auto begin = std::find_if(value.begin(), value.end(), not_space);
-    auto end = std::find_if(value.rbegin(), value.rend(), not_space).base();
-    if (begin >= end) return {};
-    return std::string(begin, end);
-}
 
 
 bool read_headers(ws_socket_t socket, std::string& buffer, size_t max_bytes) {

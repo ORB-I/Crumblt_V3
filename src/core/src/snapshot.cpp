@@ -23,64 +23,9 @@ constexpr size_t kMaxAssetBytes = 1024;
 constexpr size_t kMaxScriptSourceBytes = 512u * 1024u;
 constexpr double kMaxNumericValue = 1e30;
 constexpr double kMaxExactUint = 9007199254740992.0;
-bool valid_utf8_no_nul(const std::string& s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c == 0) return false;
-        if (c < 0x80) continue;
-        size_t extra = 0;
-        if ((c & 0xE0) == 0xC0) {
-            if (c < 0xC2) return false;
-            extra = 1;
-        } else if ((c & 0xF0) == 0xE0) {
-            extra = 2;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (c > 0xF4) return false;
-            extra = 3;
-        } else {
-            return false;
-        }
-        if (i + extra >= s.size()) return false;
-        for (size_t j = 1; j <= extra; ++j) {
-            const unsigned char cc = static_cast<unsigned char>(s[i + j]);
-            if ((cc & 0xC0) != 0x80) return false;
-        }
-        i += extra;
-    }
-    return true;
-}
 
-bool read_string(const json::Value& obj, const char* key, std::string& out,
-                 size_t max_bytes, bool required) {
-    const json::Value* v = obj.find(key);
-    if (!v) return !required;
-    if (!v->is_string()) return false;
-    const std::string& s = v->as_string();
-    if (s.size() > max_bytes || !valid_utf8_no_nul(s)) return false;
-    out = s;
-    return true;
-}
 
-bool read_bool(const json::Value& obj, const char* key, bool& out, bool& present) {
-    const json::Value* v = obj.find(key);
-    present = false;
-    if (!v) return true;
-    if (!v->is_bool()) return false;
-    out = v->as_bool();
-    present = true;
-    return true;
-}
 
-bool read_number(const json::Value& obj, const char* key, double& out) {
-    const json::Value* v = obj.find(key);
-    if (!v) return true;
-    if (!v->is_number() || !std::isfinite(v->as_number()) ||
-        std::fabs(v->as_number()) > kMaxNumericValue) {
-        return false;
-    }
-    out = v->as_number();
-    return true;
-}
 
 bool read_uint(const json::Value& obj, const char* key, double max_value, uint64_t& out,
                bool required) {
@@ -93,22 +38,6 @@ bool read_uint(const json::Value& obj, const char* key, double max_value, uint64
     return true;
 }
 
-bool read_float_array(const json::Value& obj, const char* key, size_t expected,
-                      float* out) {
-    const json::Value* v = obj.find(key);
-    if (!v) return true;
-    if (!v->is_array() || v->size() != expected) return false;
-    const auto& arr = v->as_array();
-    for (size_t i = 0; i < expected; ++i) {
-        if (!arr[i].is_number() || !std::isfinite(arr[i].as_number()) ||
-            std::fabs(arr[i].as_number()) > kMaxNumericValue) {
-            return false;
-        }
-        if (!std::isfinite(static_cast<float>(arr[i].as_number()))) return false;
-        out[i] = static_cast<float>(arr[i].as_number());
-    }
-    return true;
-}
 
 std::string json_escape(const std::string& in) {
     std::string out;
