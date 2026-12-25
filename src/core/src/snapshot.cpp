@@ -468,4 +468,33 @@ void WorldSnapshot::print_summary() const {
     std::cout << "=======================================================\n\n";
 }
 
+
+WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src, const std::string& recipient_user_id) {
+    WorldSnapshot out;
+    out.schema_version = src.schema_version;
+    out.room_settings = src.room_settings;
+    out.tick = src.tick;
+    out.room_name = src.room_name;
+    out.entities.reserve(src.entities.size());
+    // Parent closure: a replicated child whose parent is not replicated cannot
+    // be placed on the client tree; drop the whole subtree root (children
+    // pointing at a dropped parent) rather than orphaning them as roots.
+    std::unordered_set<uint32_t> kept;
+    kept.reserve(src.entities.size());
+    for (const auto& e : src.entities) {
+        std::string owner = e.has_avatar ? e.avatar.user_id : std::string{};
+        if (owner.empty() && e.service.rfind("PlayerStorage[", 0) == 0) {
+            const size_t b = e.service.find('[');
+            const size_t epos = e.service.rfind(']');
+            if (b != std::string::npos && epos != std::string::npos && epos > b + 1)
+                owner = e.service.substr(b + 1, epos - b - 1);
+        }
+        if (!is_replicated_entity(e.service, recipient_user_id, owner)) continue;
+        if (e.has_parent && kept.find(e.parent_id) == kept.end()) continue; // parent not replicated -> subtree dropped
+        kept.insert(e.id);
+        out.entities.push_back(e);
+    }
+    return out;
+}
+
 } // namespace crumblt::ecs

@@ -709,7 +709,12 @@ int main(int argc, char* argv[]) {
     };
 
     auto send_full_snapshot_to = [&](ENetPeer* target, PeerSession* session) {
-        auto snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
+        // Amendment §2: every wire snapshot goes through is_replicated_entity.
+        // Pre-join (no user_id yet) the recipient is anonymous: PlayerStorage
+        // is dropped, server-only services are always dropped.
+        const std::string recipient = session ? session->user_id : std::string{};
+        auto snap = crumblt::ecs::filter_snapshot_for_recipient(
+            crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name), recipient);
         send_peer_json(target, snap.to_json(), true, 0);
         if (session) {
             session->rep.has_baseline = true;
@@ -1184,8 +1189,11 @@ int main(int argc, char* argv[]) {
                     crumblt::log::info(room.tick, peer_id, -1, "Network", "Client connected from " + client_addr);
                     status_dirty = true;
 
-                    // Late-join state sync: Immediately send full ECS world snapshot reliably (channel 0)
-                    auto late_join_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
+                    // Late-join state sync: Immediately send full ECS world snapshot reliably (channel 0).
+                    // Anonymous at connect (identity arrives with join_request): filter to
+                    // replicated services only -- PlayerStorage/server-only never leak here.
+                    auto late_join_snap = crumblt::ecs::filter_snapshot_for_recipient(
+                        crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name), "");
                     std::string state_json = late_join_snap.to_json();
                     ENetPacket* packet = enet_packet_create(state_json.data(), state_json.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(event.peer, 0, packet);
@@ -1436,17 +1444,22 @@ int main(int argc, char* argv[]) {
                 if (!session) continue;
                 auto* rep_state = &session->rep;
 
+                // Per-recipient filtered view (amendment §2): baseline stored per-peer
+                // is the FILTERED snapshot, so keyframes/deltas can never carry
+                // server-only or another player's PlayerStorage data.
+                auto recipient_snap = crumblt::ecs::filter_snapshot_for_recipient(snapshot, session->user_id);
+
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
                 if (!rep_state->has_baseline || (room.tick % 100 == 0)) {
-                    std::string snapshot_json = snapshot.to_json();
+                    std::string snapshot_json = recipient_snap.to_json();
                     ENetPacket* keyframe = enet_packet_create(snapshot_json.data(), snapshot_json.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(peer, 0, keyframe);
                     rep_state->has_baseline = true;
-                    rep_state->baseline = snapshot;
+                    rep_state->baseline = recipient_snap;
                     continue;
                 }
 
-                auto delta = crumblt::ecs::WorldDelta::capture_delta(rep_state->baseline, snapshot);
+                auto delta = crumblt::ecs::WorldDelta::capture_delta(rep_state->baseline, recipient_snap);
                 if (delta.empty()) continue;
 
                 std::string delta_json = delta.to_json();
@@ -1457,7 +1470,7 @@ int main(int argc, char* argv[]) {
                 );
                 enet_peer_send(peer, 1, delta_packet);
                 rep_state->has_baseline = true;
-                rep_state->baseline = snapshot;
+                rep_state->baseline = recipient_snap;
             }
             enet_host_flush(server);
         }

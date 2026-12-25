@@ -193,6 +193,51 @@ int main() {
         CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":2,\"parent_id\":99}]}", err));
         CHECK(err.find("parent_id") != std::string::npos);
         CHECK(!crumblt::room::validate_room_json("{\"schema_version\":9,\"entities\":[{\"id\":1}]}", err));
+
+    // --- Slice 2 negative test: server-only bytes never on the wire (amendment §2) ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::EntitySnapshot;
+        WorldSnapshot room;
+        room.room_name = "FilterRoom";
+        auto mk = [](uint32_t id, const char* name, const char* svc){
+            EntitySnapshot e; e.id = id; e.has_name = true; e.name = crumblt::ecs::Name(name);
+            e.has_transform = true; e.transform = crumblt::ecs::Transform({1,2,3}, crumblt::math::Quat::identity(), {1,1,1});
+            e.service = svc; return e;
+        };
+        room.entities = {
+            mk(1, "Baseplate", "Workspace"),
+            mk(2, "SecretServerModule", "ServerScriptStorage"),
+            mk(3, "ServerSecretData", "ServerStorage"),
+            mk(4, "SharedModule", "ReplicatedStorage"),
+            mk(5, "AlicePrivate", "PlayerStorage[alice]"),
+            mk(6, "FutureSvcThing", "FuturePhase3Service"),
+        };
+        // Alice: sees Workspace + ReplicatedStorage + her PlayerStorage only.
+        auto for_alice = crumblt::ecs::filter_snapshot_for_recipient(room, "alice");
+        std::string alice_json = for_alice.to_json();
+        CHECK(for_alice.entities.size() == 3);
+        CHECK(alice_json.find("SecretServerModule") == std::string::npos);
+        CHECK(alice_json.find("ServerSecretData") == std::string::npos);
+        CHECK(alice_json.find("FutureSvcThing") == std::string::npos);
+        CHECK(alice_json.find("AlicePrivate") != std::string::npos);
+        // Bob: alice's PlayerStorage also absent.
+        auto for_bob = crumblt::ecs::filter_snapshot_for_recipient(room, "bob");
+        std::string bob_json = for_bob.to_json();
+        CHECK(for_bob.entities.size() == 2);
+        CHECK(bob_json.find("AlicePrivate") == std::string::npos);
+        CHECK(bob_json.find("SecretServerModule") == std::string::npos);
+        // Anonymous (late-join pre-auth): same as bob for PlayerStorage; server-only still absent.
+        auto anon = crumblt::ecs::filter_snapshot_for_recipient(room, "");
+        CHECK(anon.entities.size() == 2);
+        CHECK(anon.to_json().find("ServerScriptStorage") == std::string::npos);
+        // Delta from filtered baseline also cannot reintroduce server-only entities.
+        auto changed = room; changed.entities[1].transform.position.x = 9.0f; // secret moves
+        auto changed_f = crumblt::ecs::filter_snapshot_for_recipient(changed, "alice");
+        auto d = crumblt::ecs::WorldDelta::capture_delta(for_alice, changed_f);
+        CHECK(d.to_json().find("SecretServerModule") == std::string::npos);
+        CHECK(d.empty());
+    }
         CHECK(err.find("unsupported_schema_version") != std::string::npos);
     }
 std::cout << "all tests passed\n";

@@ -25,6 +25,12 @@ struct RoomSettings {
 bool is_replicated_service(const std::string& service);
 bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
                           const std::string& owner_user_id);
+// Per-recipient filtered copy (amendment §2): entities failing is_replicated_entity
+// are dropped, including subtrees whose parent is not replicated. Used by every
+// server wire path (late-join, keyframe, delta) with the recipient session user_id.
+struct WorldSnapshot;
+WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src,
+                                            const std::string& recipient_user_id);
 
 struct EntitySnapshot {
     uint32_t id{0};
