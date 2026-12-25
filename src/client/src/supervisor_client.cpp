@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <map>
 #include <system_error>
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -269,6 +270,62 @@ bool upload_room_file(const std::string& supervisor_url,
         error = "upload response is missing a valid room id";
         return false;
     }
+    return true;
+}
+
+
+bool crumblt::supervisor_client::validate_bearer_token(const std::string& supervisor_url, const std::string& token, crumblt::supervisor_client::BearerLogin& out) {
+    out = crumblt::supervisor_client::BearerLogin{};
+    const std::string tok = crumblt::io::trim_copy(token);
+    if (tok.empty()) { out.error = "enter a bearer token"; return false; }
+    crumblt::http::Options opts;
+    opts.timeout_ms = 10000;
+    std::map<std::string, std::string> hdrs;
+    hdrs["Authorization"] = "Bearer " + tok;
+    auto resp = crumblt::http::request("GET",
+        crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/me"), {}, hdrs, opts);
+    out.status = resp.status;
+    if (!resp.ok()) {
+        out.error = (resp.status == 401 || resp.status == 403)
+            ? "invalid" : response_error(resp);
+        return false;
+    }
+    Value root; std::string parse_error;
+    if (!Value::parse(resp.body, root, parse_error) || !root.is_object()) {
+        out.error = "login returned invalid JSON";
+        return false;
+    }
+    out.user_id = root["user_id"].as_string();
+    if (out.user_id.empty()) out.user_id = root["username"].as_string();
+    out.tier = root["tier"].as_string();
+    if (const Value* roles = root.find("roles")) {
+        for (const auto& r : roles->as_array()) out.scopes.push_back(r.as_string());
+    }
+    if (out.tier.empty()) {
+        bool admin = false, inspect = false;
+        for (const auto& s : out.scopes) {
+            if (s == "room:admin") admin = true;
+            if (s == "room:inspect") inspect = true;
+        }
+        out.tier = admin ? "owner" : (inspect ? "tester" : "user");
+    }
+    out.ok = true;
+    return true;
+}
+
+bool crumblt::supervisor_client::supervisor_room_action(const std::string& supervisor_url, const std::string& room_id,
+                            const std::string& action, const std::string& bearer_token, std::string& error) {
+    if (!crumblt::supervisor_client::room_id_is_valid(room_id)) { error = "invalid room id"; return false; }
+    if (action != "stop" && action != "delete" && action != "spawn") { error = "invalid room action"; return false; }
+    crumblt::http::Options opts;
+    opts.timeout_ms = 15000;
+    std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
+    if (!bearer_token.empty()) hdrs["Authorization"] = "Bearer " + bearer_token;
+    auto resp = crumblt::http::request("POST",
+        crumblt::http::join_url(http_base(supervisor_url),
+            "/rooms/" + crumblt::http::url_encode_component(room_id) + "/" + action),
+        "{}", hdrs, opts);
+    if (!resp.ok()) { error = response_error(resp); return false; }
     return true;
 }
 

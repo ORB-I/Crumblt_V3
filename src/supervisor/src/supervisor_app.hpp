@@ -71,6 +71,11 @@ private:
         bool require_scope(const HttpRequest& req, const std::string& scope, HttpResponse& out,
                        crumblt::auth::TokenRecord* matched = nullptr) ;
         bool require_any_valid(const HttpRequest& req, HttpResponse& out, crumblt::auth::TokenRecord* matched = nullptr) ;
+        // Validates any non-empty scope presence (empty scope) and returns the
+        // matched record; used by spawn/takedown/inspect gates.
+        bool require_valid_token(const HttpRequest& req, HttpResponse& out, crumblt::auth::TokenRecord& matched) ;
+        bool can_take_down(const HttpRequest& req, const std::string& room_id, HttpResponse& out) ;
+        HttpResponse room_action(const HttpRequest& req, const std::string& id, const std::string& action) ;
         Value room_public_json(const crumblt::sup_main::RoomRecord& room) const ;
         HttpResponse handle_health_redacted() const ;
         HttpResponse handle_delete_room(const std::string& id) ;

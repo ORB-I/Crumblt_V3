@@ -7,6 +7,7 @@ inline constexpr const char* kScopeRead = "room:read";
 inline constexpr const char* kScopeJoin = "room:join";
 inline constexpr const char* kScopeUpload = "room:upload";
 inline constexpr const char* kScopeAdmin = "room:admin";
+inline constexpr const char* kScopeInspect = "room:inspect";
 struct TokenRecord {
     std::string token_hash;
     std::string user_id;
@@ -27,4 +28,21 @@ bool has_scope(const TokenRecord& rec, const std::string& scope);
 std::string tokens_to_json(const TokenStore& store);
 bool tokens_from_json(const std::string& text, TokenStore& store);
 std::string bearer_from_header(const std::string& authorization_header);
+
+// Bearer-token tiers. A tier is derived from scopes, never stored separately:
+//   owner  - room:admin (all permissions, any room)
+//   tester - room:inspect (join + upload + see any room's internal state)
+//   user   - read/join/upload (join + upload; may take down only own rooms)
+enum class Tier { User, Tester, Owner };
+Tier tier_of(const TokenRecord& rec);
+const char* tier_name(Tier tier);
+// Scopes issued for a tier name ("user"/"normal", "tester", "owner"; anything
+// else falls back to "user").
+std::vector<std::string> scopes_for_tier(const std::string& tier);
+// True when the token may see a room's full internal state: owners and
+// testers for any room, normal users only for rooms they uploaded.
+bool can_inspect_room(const TokenRecord& rec, const std::string& uploaded_by);
+// True when the token may stop/delete a room: owners for any room, everyone
+// else only for rooms whose uploaded_by matches the token's user_id.
+bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by);
 } // namespace crumblt::auth

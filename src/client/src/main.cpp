@@ -317,6 +317,7 @@ int main(int argc, char* argv[]) {
     std::string token_path;
     const std::string token = load_or_create_token(opts.token, opts.token_file, token_path);
     crumblt::client_session::g_join_bearer = !opts.bearer_token.empty() ? opts.bearer_token : (!opts.admin_token.empty() ? opts.admin_token : token);
+    // GUI replaces this with the login-screen bearer on JoinRoom; headless keeps the CLI bearer above.
     if (token.empty()) {
         std::cerr << "[Client] Invalid client token or could not create token file\n";
         return 1;
@@ -561,7 +562,8 @@ int main(int argc, char* argv[]) {
     menu_cfg.supervisor_url = opts.supervisor;
     menu_cfg.display_name = opts.client_name;
     menu_cfg.token = token;
-    menu_cfg.bearer_token = crumblt::client_session::g_join_bearer;
+    menu_cfg.bearer_token = !opts.admin_token.empty() ? opts.admin_token : opts.bearer_token;
+    menu_cfg.skip_login = false;
     menu_cfg.upload_path = opts.upload_path;
     menu_cfg.selected_room = opts.room_id;
     JoinMenu menu(menu_cfg);
@@ -637,6 +639,7 @@ int main(int argc, char* argv[]) {
             phase_ok = crumblt::client_session::begin_connection(session, join_request.host, join_request.port,
                                         token, join_request.username, join_request.room_id,
                                         join_request.ws_url, connect_error);
+            if (phase_ok && !menu.config().bearer_token.empty()) crumblt::client_session::g_join_bearer = menu.config().bearer_token;
             if (!phase_ok) {
                 session.phase = crumblt::client_session::SessionState::Phase::Failed;
                 session.error = connect_error;

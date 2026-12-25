@@ -47,6 +47,39 @@ bool tokens_from_json(const std::string& text, TokenStore& store){
     for(const auto& o: arr->as_array()){ if(!o.is_object()) continue; TokenRecord r; r.token_hash=o["token_hash"].as_string(); r.user_id=o["user_id"].as_string(); if(const Value* sc=o.find("scopes")) for(const auto& s: sc->as_array()) r.scopes.push_back(s.as_string()); r.issued_at=o["issued_at"].as_int64(0); r.expires_at=o["expires_at"].as_int64(0); r.revoked_at=o["revoked_at"].as_int64(0); if(!r.token_hash.empty()) store.records.push_back(std::move(r)); }
     return true;
 }
+
+Tier tier_of(const TokenRecord& rec){
+    if (has_scope(rec, kScopeAdmin)) return Tier::Owner;
+    if (has_scope(rec, kScopeInspect)) return Tier::Tester;
+    return Tier::User;
+}
+const char* tier_name(Tier tier){
+    switch (tier) {
+        case Tier::Owner: return "owner";
+        case Tier::Tester: return "tester";
+        case Tier::User: return "user";
+    }
+    return "user";
+}
+std::vector<std::string> scopes_for_tier(const std::string& tier){
+    std::string t;
+    for (char ch : tier) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (t == "owner" || t == "admin")
+        return {kScopeRead, kScopeJoin, kScopeUpload, kScopeInspect, kScopeAdmin};
+    if (t == "tester")
+        return {kScopeRead, kScopeJoin, kScopeUpload, kScopeInspect};
+    return {kScopeRead, kScopeJoin, kScopeUpload};
+}
+bool can_inspect_room(const TokenRecord& rec, const std::string& uploaded_by){
+    const Tier tier = tier_of(rec);
+    if (tier == Tier::Owner || tier == Tier::Tester) return true;
+    return !rec.user_id.empty() && rec.user_id == uploaded_by;
+}
+bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by){
+    if (tier_of(rec) == Tier::Owner) return true;
+    return !rec.user_id.empty() && rec.user_id == uploaded_by;
+}
+
 std::string bearer_from_header(const std::string& h){
     size_t i=0; while(i<h.size() && std::isspace(static_cast<unsigned char>(h[i]))) i++;
     if(h.size()-i < 7) return {};

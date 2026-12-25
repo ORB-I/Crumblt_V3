@@ -82,6 +82,19 @@ JoinMenu::JoinMenu(JoinMenuConfig cfg) : cfg_(std::move(cfg)) {
         : crumblt::io::bounded_ui_text(cfg_.display_name, kMaxDisplayNameBytes);
     if (name_buf_.empty()) name_buf_ = "Player";
     upload_path_buf_ = crumblt::io::bounded_ui_text(cfg_.upload_path, 4096);
+    token_buf_ = cfg_.bearer_token;
+    // The GUI always gates on the login screen (a CLI-supplied bearer is
+    // prefilled into the token field and validated the same way). skip_login
+    // is for tests/headless callers that already hold a validated session.
+    logged_in_ = cfg_.skip_login;
+    if (logged_in_ && cfg_.login_tier.empty()) {
+        bool admin = false, inspect = false;
+        for (const auto& s : cfg_.login_scopes) {
+            if (s == "room:admin") admin = true;
+            if (s == "room:inspect") inspect = true;
+        }
+        if (!cfg_.login_scopes.empty()) cfg_.login_tier = admin ? "owner" : (inspect ? "tester" : "user");
+    }
     selected_room_ = crumblt::supervisor_client::room_id_is_valid(cfg_.selected_room) ? cfg_.selected_room : std::string();
 }
 
@@ -129,6 +142,77 @@ std::string JoinMenu::uploader_name() const {
                                       kMaxDisplayNameBytes);
     if (name.empty()) name = "anonymous";
     return name;
+}
+
+
+bool JoinMenu::has_scope(const std::string& scope) const {
+    if (cfg_.skip_login && cfg_.bearer_token.empty()) return false;
+    for (const auto& s : cfg_.login_scopes) if (s == scope) return true;
+    return false;
+}
+bool JoinMenu::can_inspect(const SupervisorRoom& room) const {
+    if (cfg_.login_tier == "owner" || cfg_.login_tier == "tester") return true;
+    return !cfg_.login_user_id.empty() && cfg_.login_user_id == room.uploaded_by;
+}
+bool JoinMenu::can_take_down(const SupervisorRoom& room) const {
+    if (cfg_.login_tier == "owner") return true;
+    return !cfg_.login_user_id.empty() && cfg_.login_user_id == room.uploaded_by;
+}
+bool JoinMenu::can_spawn(const SupervisorRoom& room) const {
+    return cfg_.login_tier == "owner" || cfg_.login_tier == "tester" || can_inspect(room);
+}
+void JoinMenu::start_login() {
+    if (logging_in_ || fetching_ || uploading_ || spawning_) return;
+    const std::string tok = crumblt::io::trim_copy(token_buf_);
+    if (tok.empty()) { login_error_ = "invalid"; return; }
+    if (worker_.joinable()) worker_.join();
+    logging_in_ = true;
+    login_error_.clear();
+    auto state = std::make_shared<WorkState>();
+    state->action = "login";
+    state->login_token = tok;
+    work_ = state;
+    const std::string base = current_base_url();
+    worker_ = std::thread([state, base, tok]() {
+        crumblt::supervisor_client::BearerLogin login;
+        const bool ok = validate_bearer_token(base, tok, login);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->ok = ok;
+            state->error = ok ? std::string() : (login.error.empty() ? "invalid" : login.error);
+            if (ok) {
+                state->login_user_id = login.user_id;
+                state->login_tier = login.tier;
+                state->login_scopes = login.scopes;
+            }
+        }
+        state->done.store(true);
+    });
+}
+void JoinMenu::start_take_down(const std::string& room_id, const std::string& action) {
+    if (fetching_ || uploading_ || spawning_ || logging_in_) return;
+    if (!crumblt::supervisor_client::room_id_is_valid(room_id)) { error_ = "invalid room id"; return; }
+    if (worker_.joinable()) worker_.join();
+    spawning_ = true; // reuse busy flag so join/upload stay disabled
+    work_error_.clear();
+    error_.clear();
+    auto state = std::make_shared<WorkState>();
+    state->action = "takedown";
+    state->uploaded_room_id = action;
+    work_ = state;
+    const std::string base = current_base_url();
+    const std::string bearer = cfg_.bearer_token;
+    state->room.id = room_id;
+    worker_ = std::thread([state, base, room_id, action, bearer]() {
+        std::string error;
+        const bool ok = crumblt::supervisor_client::supervisor_room_action(base, room_id, action, bearer, error);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->ok = ok;
+            state->error = error;
+        }
+        state->done.store(true);
+    });
 }
 
 void JoinMenu::start_fetch() {
@@ -242,6 +326,10 @@ void JoinMenu::poll_work() {
     std::string error;
     std::vector<SupervisorRoom> rooms;
     std::string uploaded_id;
+    std::string login_token;
+    std::string login_user_id;
+    std::string login_tier;
+    std::vector<std::string> login_scopes;
     uint16_t spawned_port = 0;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -250,10 +338,38 @@ void JoinMenu::poll_work() {
         error = state->error;
         rooms = state->rooms;
         uploaded_id = state->uploaded_room_id;
+        login_token = state->login_token;
+        login_user_id = state->login_user_id;
+        login_tier = state->login_tier;
+        login_scopes = state->login_scopes;
         spawned_port = state->room.port;
     }
 
-    if (action == "fetch") {
+    if (action == "login") {
+        logging_in_ = false;
+        if (ok) {
+            cfg_.bearer_token = login_token;
+            cfg_.login_user_id = login_user_id;
+            cfg_.login_tier = login_tier;
+            cfg_.login_scopes = login_scopes;
+            logged_in_ = true;
+            login_error_.clear();
+            // jump straight into the room list
+            fetched_once_ = false;
+            last_fetch_time_ = -1000.0;
+        } else {
+            login_error_ = error.empty() ? "invalid" : error;
+        }
+    } else if (action == "takedown") {
+        spawning_ = false;
+        if (ok) {
+            message_ = "Room " + uploaded_id + " complete";
+            error_.clear();
+            last_fetch_time_ = -1000.0;
+        } else {
+            error_ = (uploaded_id == "delete" ? "Could not delete room: " : "Could not stop room: ") + error;
+        }
+    } else if (action == "fetch") {
         fetching_ = false;
         fetched_once_ = true;
         if (ok) {
@@ -319,8 +435,53 @@ void JoinMenu::poll_work() {
     }
 }
 
+
+JoinMenuResult JoinMenu::draw_login() {
+    poll_work();
+    JoinMenuResult result;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 center = viewport->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(460, 300), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Crumblt - Login", nullptr, ImGuiWindowFlags_NoCollapse);
+    ImGui::TextUnformatted("Sign in with your bearer token to continue to the room list.");
+    ImGui::Separator();
+    ImGui::TextUnformatted("Supervisor");
+    ImGui::SetNextItemWidth(240);
+    ImGui::InputText("Host", host_buf_, sizeof(host_buf_));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90);
+    ImGui::InputText("Port", port_buf_, sizeof(port_buf_));
+    ImGui::SameLine();
+    ImGui::Checkbox("TLS (https + wss)", &secure_);
+    ImGui::Separator();
+    ImGui::TextUnformatted("Bearer token");
+    ImGui::SetNextItemWidth(-1);
+    const bool enter = ImGui::InputText("##bearer_token", &token_buf_, ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::BeginDisabled(logging_in_);
+    if (ImGui::Button(logging_in_ ? "Checking..." : "Log in", ImVec2(140, 0)) || enter) {
+        start_login();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Quit", ImVec2(100, 0))) {
+        result.action = JoinMenuResult::Action::Quit;
+        ImGui::End();
+        return result;
+    }
+    if (!login_error_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
+        ImGui::TextWrapped("%s", login_error_.c_str());
+        ImGui::PopStyleColor();
+    }
+    ImGui::TextDisabled("Tokens: user (join/upload, own rooms), tester (+ inspect any room), owner (all).");
+    ImGui::End();
+    return result;
+}
+
 JoinMenuResult JoinMenu::draw(float dt) {
     (void)dt;
+    if (!logged_in_) return draw_login();
     if (ready_result_) {
         JoinMenuResult result = std::move(*ready_result_);
         ready_result_.reset();
@@ -387,6 +548,10 @@ JoinMenuResult JoinMenu::draw(float dt) {
     }
     ImGui::SameLine();
     ImGui::TextDisabled("id: %s", cfg_.token.empty() ? "(pending)" : crumblt::identity::token_tag(cfg_.token).substr(0, 8).c_str());
+    if (logged_in_ && !cfg_.login_user_id.empty()) {
+        ImGui::SameLine();
+        ImGui::Text("Signed in as %s (%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str());
+    }
     if (!error_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
         ImGui::TextWrapped("%s", error_.c_str());
@@ -453,7 +618,8 @@ JoinMenuResult JoinMenu::draw(float dt) {
         if (room.id == selected_room_) { selected = &room; break; }
     }
     bool join_disabled = !selected || spawning_ || fetching_ || uploading_ ||
-                         selected->quarantined || (selected->active && selected->port == 0);
+                         selected->quarantined || (selected->active && selected->port == 0) ||
+                         (selected && !selected->active && !can_spawn(*selected));
     if (selected && selected->active && selected->port != 0) {
         join_disabled = spawning_ || fetching_ || uploading_;
     }
@@ -513,6 +679,21 @@ JoinMenuResult JoinMenu::draw(float dt) {
         }
     }
 
+    if (selected && can_inspect(*selected)) {
+        ImGui::TextDisabled("Internal: status=%s port=%u players=%u/%u uploaded_by=%s last_active=%s",
+            selected->status.c_str(), selected->port, selected->players, selected->max_occupants,
+            selected->uploaded_by.c_str(), selected->last_active.c_str());
+    }
+    if (selected && can_take_down(*selected)) {
+        ImGui::BeginDisabled(spawning_ || fetching_ || uploading_);
+        if (ImGui::Button("Stop room", ImVec2(120, 0))) start_take_down(selected->id, "stop");
+        ImGui::SameLine();
+        if (ImGui::Button("Delete room", ImVec2(120, 0))) start_take_down(selected->id, "delete");
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled("owner takedown");
+    }
+
     ImGui::Separator();
     // --- Local room upload ---
     ImGui::TextUnformatted("Upload a local room JSON");
@@ -526,7 +707,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
         upload_path_buf_ = crumblt::io::bounded_ui_text(upload_path_buf_, 4096);
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(uploading_ || fetching_ || spawning_ || crumblt::io::trim_copy(upload_path_buf_).empty());
+    ImGui::BeginDisabled(uploading_ || fetching_ || spawning_ || crumblt::io::trim_copy(upload_path_buf_).empty() || (logged_in_ && !cfg_.login_scopes.empty() && !has_scope("room:upload")));
     if (ImGui::Button(uploading_ ? "Uploading..." : "Upload", ImVec2(120, 0))) {
         start_upload();
     }

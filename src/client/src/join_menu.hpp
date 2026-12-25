@@ -31,6 +31,10 @@ struct JoinMenuConfig {
     std::string display_name{"Player"};
     std::string token;
     std::string bearer_token; // Stage-1 admin/device bearer for supervisor calls
+    std::string login_user_id; // set after a successful login screen validation
+    std::string login_tier;    // user | tester | owner
+    std::vector<std::string> login_scopes;
+    bool skip_login{false}; // CLI/headless already supplied a bearer: no login gate
     std::string upload_path;
     std::string selected_room;
 };
@@ -94,12 +98,28 @@ private:
         std::atomic<uint64_t> total_bytes{0};
         bool ok{false};
         std::string error;
-        std::string action; // fetch | upload | spawn
+        std::string action; // fetch | upload | spawn | login | takedown
         std::vector<SupervisorRoom> rooms;
         SupervisorRoom room;
         std::string uploaded_room_id;
+        std::string login_token;
+        std::string login_user_id;
+        std::string login_tier;
+        std::vector<std::string> login_scopes;
     };
 
+    bool auth_ready_{false};
+    std::string token_buf_;
+    std::string login_error_;
+    bool logging_in_{false};
+    bool logged_in_{false};
+    void start_login();
+    bool has_scope(const std::string& scope) const;
+    bool can_inspect(const SupervisorRoom& room) const;
+    bool can_take_down(const SupervisorRoom& room) const;
+    bool can_spawn(const SupervisorRoom& room) const;
+    void start_take_down(const std::string& room_id, const std::string& action);
+    JoinMenuResult draw_login();
     void start_fetch();
     void start_upload();
     void start_spawn(const std::string& room_id);
