@@ -1,0 +1,82 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <string>
+
+namespace crumblt::http {
+
+struct Response {
+    int status{0};
+    std::string reason;
+    std::map<std::string, std::string> headers;
+    std::string body;
+    std::string error;
+
+    bool ok() const { return error.empty() && status >= 200 && status < 300; }
+
+    // Returns the server-provided "error" JSON field when present, otherwise
+    // a compact status/body summary.
+    std::string error_message() const;
+
+    std::string header(const std::string& name) const;
+};
+
+struct Options {
+    int timeout_ms{10000};
+    size_t max_response_bytes{16u * 1024u * 1024u};
+};
+
+// Performs a blocking HTTP/1.1 request against an http:// or https:// URL
+// (https uses SChannel with system certificate + hostname validation).
+Response request(const std::string& method,
+                 const std::string& url,
+                 const std::string& body = {},
+                 const std::map<std::string, std::string>& headers = {},
+                 const Options& options = {});
+
+// Uploads a local file as the request body, streaming it in chunks so the UI
+// can display progress. The file size is declared via Content-Length.
+Response upload_file(const std::string& url,
+                     const std::filesystem::path& file,
+                     const std::map<std::string, std::string>& headers = {},
+                     const std::function<void(uint64_t, uint64_t)>& progress = {},
+                     const Options& options = {});
+
+std::string url_encode_component(const std::string& value);
+std::string url_decode_component(const std::string& value);
+std::string join_url(const std::string& base, const std::string& path);
+
+// Splits an http://host:port/path base into host and port. When tls_out is
+// non-null it receives whether the URL uses https:// / wss://.
+bool parse_base_url(const std::string& base, std::string& host, uint16_t& port,
+                    std::string& error, bool* tls_out = nullptr);
+
+// Shared scheme rule (single source of truth for the client):
+//   http://  (or a bare host:port) -> HTTP API + ws:// join URLs
+//   https://                       -> HTTPS API + wss:// join URLs
+//   ws:// is treated as http://, wss:// as https:// for supervisor input.
+// An https:// or wss:// supervisor never yields plaintext http:// or ws://;
+// TLS schemes are never silently downgraded.
+struct SupervisorEndpoint {
+    bool tls{false};
+    std::string host;
+    uint16_t port{0};
+    std::string base_url;   // normalized http:// or https:// base
+    std::string ws_scheme;  // "ws" or "wss"
+};
+
+bool resolve_supervisor_endpoint(const std::string& raw,
+                                 SupervisorEndpoint& out,
+                                 std::string& error);
+
+// Builds the actual WebSocket join URL through the supervisor, e.g.
+// https://host -> wss://host/room/<id>, http://host:8080 -> ws://host:8080/room/<id>.
+bool derive_ws_url(const std::string& supervisor_raw,
+                   const std::string& path,
+                   std::string& ws_url_out,
+                   std::string& error);
+
+} // namespace crumblt::http

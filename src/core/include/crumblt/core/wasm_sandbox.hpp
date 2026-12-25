@@ -1,0 +1,125 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <optional>
+
+#include <wasmtime.h>
+
+#include "crumblt/core/room_state.hpp"
+#include "crumblt/core/ecs.hpp"
+
+namespace crumblt::wasm {
+
+// Host context passed into WASM caller env
+struct HostContext {
+    crumblt::RoomState* room{nullptr};
+    crumblt::Registry* registry{nullptr};
+    std::unordered_map<uint32_t, entt::entity>* id_to_entity{nullptr};
+    uint32_t* next_ugc_id{nullptr};
+    const std::unordered_set<std::string>* capabilities{nullptr};
+    std::vector<uint32_t>* online_user_ids{nullptr};
+    uint32_t local_user_entity_id{0};
+
+    // Owning script instance identity. script_id is stable across reloads
+    // (a file path or inline module key); instance_generation distinguishes
+    // each compiled/instantiated model of that script.
+    std::string script_id;
+    uint64_t instance_generation{0};
+    uint32_t owner_entity_id{0};
+    bool persist_across_reload{false};
+    uint32_t spawn_limit{256};
+    std::vector<uint32_t>* owned_entity_ids{nullptr};
+
+    bool has_capability(const char* cap) const {
+        if (!capabilities) return true; // Used by internal Spike A self-tests.
+        return capabilities->find(cap) != capabilities->end();
+    }
+
+    entt::entity resolve_entity(uint32_t entity_id) const;
+    crumblt::ecs::Transform* find_transform(uint32_t entity_id) const;
+    // Sets the transform only when the entity is unowned or owned by this
+    // instance (same script and generation, or an adopted persisted entity).
+    bool set_entity_transform(uint32_t entity_id, const crumblt::math::Vec3& position) const;
+};
+
+// Sandbox Module Runner with Fuel & Memory Limits
+struct WasmSandbox {
+    wasm_engine_t* engine{nullptr};
+    wasmtime_store_t* store{nullptr};
+    wasmtime_context_t* context{nullptr};
+    wasmtime_linker_t* linker{nullptr};
+    wasmtime_instance_t instance{};
+    wasmtime_func_t on_tick_fn{};
+    wasmtime_func_t on_user_enter_fn{};
+    wasmtime_func_t on_user_leave_fn{};
+    bool has_on_tick{false};
+    bool has_on_user_enter{false};
+    bool has_on_user_leave{false};
+    bool has_init{false};
+    HostContext host_ctx;
+    std::vector<uint32_t> owned_entity_ids;
+    uint32_t spawn_limit{256};
+
+    // Metadata for console inspection / validation.
+    std::string last_error;
+    std::string loaded_path;
+    std::string module_name;
+    size_t module_byte_size{0};
+    uint64_t fuel_limit{10000};
+    size_t memory_limit{16 * 1024 * 1024};
+
+    WasmSandbox() = default;
+    ~WasmSandbox();
+    WasmSandbox(const WasmSandbox&) = delete;
+    WasmSandbox& operator=(const WasmSandbox&) = delete;
+
+    bool init(crumblt::RoomState* room, uint64_t fuel_limit = 10000, size_t max_memory_bytes = 16 * 1024 * 1024,
+              crumblt::Registry* registry = nullptr, std::unordered_map<uint32_t, entt::entity>* id_to_entity = nullptr,
+              uint32_t* next_ugc_id = nullptr,
+              const std::unordered_set<std::string>* capabilities = nullptr,
+              std::vector<uint32_t>* online_user_ids = nullptr,
+              const std::string& script_id = "",
+              uint64_t instance_generation = 0,
+              bool persist_across_reload = false,
+              uint32_t owner_entity_id = 0,
+              uint32_t spawn_limit = 256);
+
+    bool load_wat(const std::string& wat_str, const std::string& module_name, bool run_init = true);
+    bool load_wasm(const uint8_t* wasm_data, size_t wasm_size, const std::string& module_name, bool run_init = true);
+    bool load_file(const std::string& path, const std::string& module_name, bool run_init = true);
+
+    bool call_export(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs,
+                     uint64_t fuel_to_grant, const char* label);
+    bool execute_on_tick(uint64_t fuel_to_grant = 10000);
+    bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = 10000);
+    bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = 10000);
+
+    void cleanup();
+
+    // Despawn every entity spawned by this concrete script instance. Only
+    // entities still tagged with this instance's script ID + generation are
+    // destroyed; anything adopted by a newer generation is left alone.
+    size_t despawn_owned_entities();
+
+    // Registry-level cleanup used on startup/reload before a fresh instance
+    // is created. When generation is nullopt, matches every generation of the
+    // script (default non-persistent reload behavior).
+    static size_t despawn_owned(crumblt::Registry& registry,
+                                std::unordered_map<uint32_t, entt::entity>& id_to_entity,
+                                const std::string& script_id,
+                                std::optional<uint64_t> generation = std::nullopt);
+
+    std::vector<std::string> export_names() const;
+
+    static void print_and_free_error(wasmtime_error_t* error, const char* context_name);
+    static void print_and_free_trap(wasm_trap_t* trap);
+    static std::string format_error(wasmtime_error_t* error, const char* context_name);
+    static std::string format_trap(wasm_trap_t* trap);
+};
+
+} // namespace crumblt::wasm

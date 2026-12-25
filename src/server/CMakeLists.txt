@@ -5,7 +5,7 @@ add_executable(crumblt-server
 target_link_libraries(crumblt-server
     PRIVATE
         crumblt-core
-        enet
+        crumblt-net
         wasmtime
         ws2_32
         winmm

@@ -1,0 +1,167 @@
+# run_soak_test.ps1 v2
+# Phase 1: 24-Hour Soak Test Script for Crumblt Engine & Server
+# Fixes: error resilience, CPU sampling, server liveness check, child process cleanup
+
+param (
+    [int]$TotalIterations = 288,
+    [int]$CycleDurationSeconds = 300,
+    [int]$ClientActiveSeconds = 10,
+    [int]$ClientCount = 8,               # bumped to 8 per spec
+    [string]$LogPath = "soak_test.log",
+    [string]$ServerBinary = ".\build\src\server\crumblt-server.exe",
+    [string]$ClientBinary = ".\build\src\client\crumblt-client.exe"
+)
+
+$ErrorActionPreference = "Continue"   # don't die on transient errors
+
+if (-not (Test-Path $ServerBinary)) { Write-Error "Server binary not found at $ServerBinary"; exit 1 }
+if (-not (Test-Path $ClientBinary)) { Write-Error "Client binary not found at $ClientBinary"; exit 1 }
+
+$startTime = Get-Date
+$header = "========================================================================`n" +
+          " CRUMBLT 24-HOUR SOAK TEST RUNNER v2`n" +
+          " Start Time: $($startTime.ToString("yyyy-MM-dd HH:mm:ss"))`n" +
+          " Target Iterations: $TotalIterations`n" +
+          " Cycle Duration: $CycleDurationSeconds s`n" +
+          " Client Active Duration: $ClientActiveSeconds s`n" +
+          " Client Count per Cycle: $ClientCount (Headless)`n" +
+          "========================================================================"
+
+Write-Host $header
+Set-Content -Path $LogPath -Value $header
+
+Write-Host "[SoakTest] Launching crumblt-server in background..."
+$serverProc = Start-Process -FilePath $ServerBinary -ArgumentList "--skip-spike-a" -PassThru -NoNewWindow `
+    -RedirectStandardOutput "$env:TEMP\crumblt_server_soak.log" `
+    -RedirectStandardError  "$env:TEMP\crumblt_server_err.log"
+Start-Sleep -Seconds 2
+
+if ($serverProc.HasExited) { Write-Error "[SoakTest] crumblt-server failed to start!"; exit 1 }
+Write-Host "[SoakTest] crumblt-server running (PID: $($serverProc.Id))."
+
+$initialRss = 0
+$peakRss    = 0
+$samples    = @()
+$rssBytes   = 0
+$lastCpu    = $serverProc.TotalProcessorTime
+$failedIters = 0
+
+try {
+    for ($iter = 1; $iter -le $TotalIterations; $iter++) {
+        $cycleStart = Get-Date
+
+        # Liveness check — bail if server died
+        $serverProc.Refresh()
+        if ($serverProc.HasExited) {
+            $msg = "[FATAL] Server exited at iteration $iter (exit code $($serverProc.ExitCode)). Aborting."
+            Write-Host $msg
+            Add-Content -Path $LogPath -Value $msg
+            break
+        }
+
+        Write-Host "`n--- Iteration $iter of $TotalIterations [$($cycleStart.ToString("HH:mm:ss"))] ---"
+
+        $clients = @()
+        try {
+            for ($c = 1; $c -le $ClientCount; $c++) {
+                $clientName = "SoakAvatar_$c"
+                $chatMsg = "Soak test from $clientName (Iter $iter)"
+                $cargs = "--headless --name $clientName --chat `"$chatMsg`""
+                $proc = Start-Process -FilePath $ClientBinary -ArgumentList $cargs -PassThru -NoNewWindow `
+                    -RedirectStandardOutput "$env:TEMP\crumblt_client_$c.log" `
+                    -RedirectStandardError  "$env:TEMP\crumblt_client_err_$c.log"
+                $clients += $proc
+            }
+
+            Write-Host "[SoakTest] $ClientCount clients connected. Running $ClientActiveSeconds s..."
+            Start-Sleep -Seconds $ClientActiveSeconds
+        } catch {
+            $failedIters++
+            $msg = "[WARN] Iter $iter client spawn failed: $_"
+            Write-Host $msg
+            Add-Content -Path $LogPath -Value $msg
+        }
+
+        # Kill clients (including children)
+        foreach ($cl in $clients) {
+            try {
+                if (-not $cl.HasExited) {
+                    & taskkill /PID $cl.Id /T /F 2>$null | Out-Null
+                }
+            } catch {}
+        }
+        Start-Sleep -Seconds 1
+
+        # Sample server
+        $serverProc.Refresh()
+        if ($serverProc.HasExited) {
+            $msg = "[FATAL] Server exited during iteration $iter cleanup. Aborting."
+            Write-Host $msg
+            Add-Content -Path $LogPath -Value $msg
+            break
+        }
+
+        $rssBytes  = $serverProc.WorkingSet64
+        $rssMB     = [math]::Round($rssBytes / 1MB, 2)
+        $rssKB     = [math]::Round($rssBytes / 1KB, 2)
+        $handles   = $serverProc.HandleCount
+        $threads   = $serverProc.Threads.Count
+
+        # CPU % of one core across this iteration
+        $nowCpu = $serverProc.TotalProcessorTime
+        $cpuDelta = ($nowCpu - $lastCpu).TotalMilliseconds
+        $wallDelta = ((Get-Date) - $cycleStart).TotalMilliseconds
+        $cpuPct = if ($wallDelta -gt 0) { [math]::Round(($cpuDelta / $wallDelta) * 100.0, 2) } else { 0 }
+        $lastCpu = $nowCpu
+
+        if ($initialRss -eq 0) { $initialRss = $rssBytes }
+        if ($rssBytes -gt $peakRss) { $peakRss = $rssBytes }
+        $samples += $rssBytes
+
+        $deltaBytes = $rssBytes - $initialRss
+        $deltaPct   = [math]::Round(($deltaBytes / [math]::Max($initialRss,1)) * 100.0, 2)
+        $deltaStr   = if ($deltaPct -ge 0) { "+$deltaPct%" } else { "$deltaPct%" }
+
+        $timestamp = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+        $logLine = "[$timestamp] Iter $iter/$TotalIterations | PID $($serverProc.Id) | RSS $rssMB MB ($rssKB KB) | Delta $deltaStr | CPU $cpuPct% | Handles $handles | Threads $threads"
+        Write-Host $logLine
+        Add-Content -Path $LogPath -Value $logLine
+
+        $elapsedSeconds = [int]((Get-Date) - $cycleStart).TotalSeconds
+        $remainingSleep = $CycleDurationSeconds - $elapsedSeconds
+        if ($remainingSleep -gt 0 -and $iter -lt $TotalIterations) {
+            Write-Host "[SoakTest] Sleeping $remainingSleep s until next cycle..."
+            Start-Sleep -Seconds $remainingSleep
+        }
+    }
+
+    $summaryTime = Get-Date
+    $initialMB = [math]::Round($initialRss / 1MB, 2)
+    $finalMB   = [math]::Round($rssBytes / 1MB, 2)
+    $peakMB    = [math]::Round($peakRss / 1MB, 2)
+    $totalDeltaPct = if ($initialRss -gt 0) { [math]::Round((($rssBytes - $initialRss) / $initialRss) * 100.0, 2) } else { 0 }
+    $passStr = if ([math]::Abs($totalDeltaPct) -le 10) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
+
+    $summary = "`n========================================================================`n" +
+               " SOAK TEST RUN COMPLETED`n" +
+               " Completion Time: $($summaryTime.ToString("yyyy-MM-dd HH:mm:ss"))`n" +
+               " Total Iterations Executed: $($samples.Count) / $TotalIterations`n" +
+               " Failed Iterations: $failedIters`n" +
+               " Client Count: $ClientCount`n" +
+               " Initial RSS: $initialMB MB`n" +
+               " Final RSS:   $finalMB MB`n" +
+               " Peak RSS:    $peakMB MB`n" +
+               " Total Delta: $totalDeltaPct% (Target: <= 10%)`n" +
+               " Memory Status: $passStr`n" +
+               "========================================================================"
+
+    Write-Host $summary
+    Add-Content -Path $LogPath -Value $summary
+
+} finally {
+    Write-Host "`n[SoakTest] Cleaning up processes..."
+    if ($serverProc -and -not $serverProc.HasExited) {
+        & taskkill /PID $serverProc.Id /T /F 2>$null | Out-Null
+        Write-Host "[SoakTest] crumblt-server stopped."
+    }
+}

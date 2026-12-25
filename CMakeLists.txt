@@ -79,6 +79,32 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(imgui)
 
+# Dear ImGui static library shared by Studio and the Client join menu.
+find_package(OpenGL REQUIRED)
+if(NOT TARGET imgui)
+    add_library(imgui STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_demo.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+        ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imguizmo/ImGuizmo.cpp
+    )
+    target_include_directories(imgui PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imguizmo
+    )
+    target_link_libraries(imgui PUBLIC
+        SDL3::SDL3
+        OpenGL::GL
+    )
+    target_compile_features(imgui PUBLIC cxx_std_20)
+endif()
+
 # Copy wasmtime.dll to binary output directory on build
 if(WIN32)
     add_custom_target(copy_wasmtime_dll ALL
@@ -106,3 +132,6 @@ add_subdirectory(src/client)
 
 # Studio Target
 add_subdirectory(src/studio)
+
+# Room Supervisor Target
+add_subdirectory(src/supervisor)

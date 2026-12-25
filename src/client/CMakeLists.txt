@@ -1,5 +1,7 @@
 add_executable(crumblt-client
     src/main.cpp
+    src/join_menu.cpp
+    src/join_menu.hpp
 )
 
 find_package(OpenGL REQUIRED)
@@ -7,7 +9,8 @@ find_package(OpenGL REQUIRED)
 target_link_libraries(crumblt-client
     PRIVATE
         crumblt-core
-        enet
+        crumblt-net
+        imgui
         SDL3::SDL3
         OpenGL::GL
         glu32

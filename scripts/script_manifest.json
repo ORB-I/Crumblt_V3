@@ -1,0 +1,11 @@
+{
+  "script": "scripts/demo_ugc.wat",
+  "capabilities": [
+    "spawn_prop",
+    "set_transform",
+    "identity",
+    "read_transform"
+  ],
+  "persist_across_reload": false,
+  "persist_overrides": {}
+}

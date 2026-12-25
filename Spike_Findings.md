@@ -1,0 +1,809 @@
+# Room Hosting & Join Flow — Spike Findings
+
+Date: 2026-12-21 (Windows host, MinGW `g++` via `build-local`)
+Scope: `crumblt-supervisor`, room-ID mode in `crumblt-server`, client join
+menu/handshake/world entry, and end-to-end verification against the existing
+shared physics (`BoxCollider` static AABBs + player capsule).
+
+All changes are uncommitted. User room files (`build/src/studio/rooms/Demo_Room.json`,
+`Test_Room.json`) were only read, never rewritten. Release archive
+`build/src/studio/Release Zips/Crumblt_Studio_V3.3_Public_Release.zip` was not
+modified (SHA-256 still `6330271B68DD639EF4A9DE29AD0EB80E86CC21256E305DD08B664FE425A0B1D2`).
+
+---
+
+## 1. Architecture amendments
+
+### Shared core (`crumblt-core`)
+- Added strict JSON parser/serializer (`json.hpp/.cpp`), atomic file/IO/duration
+  helpers (`io.hpp/.cpp`), deterministic identity helpers (`identity.hpp/.cpp`),
+  ECS room-schema validator (`room_schema.hpp/.cpp`), and a blocking HTTP
+  client/upload implementation (`http_client.hpp/.cpp`).
+- `http_client` adds an `Expect: 100-continue` upload handshake so the supervisor
+  can reject oversized uploads (413) before the body is streamed, and the client
+  surfaces the supervisor's JSON error text instead of a broken-pipe error.
+- `room_schema` now also rejects an empty `entities` array and a `Space` with
+  `max_occupants <= 0` (matching Studio's validation rule).
+
+### WebSocket transport (`crumblt-net`)
+- Added `net_ws.hpp/.cpp`: an ENet-API-compatible transport shim backed by
+  RFC 6455 WebSocket binary frames over TCP. The client and room server keep
+  their existing snapshot/delta/join protocol and channel semantics; each
+  WebSocket message carries a 1-byte channel prefix followed by the original
+  payload bytes. `crumblt-client` and `crumblt-server` now link `crumblt-net`
+  instead of `enet`; Studio Play Mode still links real ENet for local loopback.
+- `ENetHost`/`ENetPeer`/`ENetPacket`/`ENetEvent` shims implement only the
+  subset used by the remote client/server (connect, accept, service, send,
+  broadcast, disconnect, packet create/destroy, host resolve). Server accepts
+  upgrades on its TCP `--port`; client connects to the supervisor at
+  `ws://<supervisor-host>:<port>/room/<id>` (direct `--ip/--port` uses path `/`).
+- TLS: the C++ client has its own SChannel TLS client (`src/core/src/tls.cpp`),
+  so `https://` supervisor APIs and `wss://` room tunnels work directly without
+  relying on a plaintext-only client. TLS can still be terminated at a public
+  tunnel edge (Cloudflare/tuzy/ngrok) that forwards HTTP/WebSocket bytes to the
+  supervisor's single port; no per-room tunnel or router rule is required.
+- **Join URL scheme rule** (implemented in `resolve_supervisor_endpoint` /
+  `derive_ws_url` in `src/core/src/http_client.cpp` and documented in
+  `http_client.hpp`):
+  - supervisor `https://host` -> HTTPS API + `wss://host/room/<id>`
+  - supervisor `http://host:port` -> HTTP API + `ws://host:port/room/<id>`
+  - supervisor `wss://host` -> treated as HTTPS + `wss://` join URL
+  - supervisor `ws://host` -> treated as HTTP + `ws://` join URL
+  - bare `host[:port]` -> `http://` + `ws://` (local development default)
+  - an `https://` or `wss://` address never yields plaintext `http://`/`ws://`;
+    a TLS/certificate failure is surfaced as an error, never a silent downgrade.
+  - The Join menu derives and displays this actual join URL (`Join URL:
+    ws://.../room/<id>` or `wss://.../room/<id>`) for the selected/active room
+    instead of showing the informational raw room port.
+
+### `crumblt-supervisor` (new binary, `src/supervisor/`)
+- Minimal HTTP API on `127.0.0.1:8080` by default:
+  - `GET /rooms` → JSON array with `id, name, active, players, port, uploaded_by,
+    last_active, active_tunnels, connected_tunnels` plus `status, faulted,
+    quarantined, max_occupants, pid, uploaded_at, uploaded_ip,
+    last_player_left_at` when relevant.
+  - `POST /rooms/upload` → validated room JSON (raw `application/json` or
+    `multipart/form-data`), generates `room_<unix>_<8hex>` IDs server-side,
+    never uses the supplied filename as a path.
+  - `POST /rooms/<id>/spawn` → spawns
+    `crumblt-server --room <id> --rooms-dir <dir> --port <auto> --idle-timeout <n>`.
+  - `POST /rooms/<id>/stop` → graceful stop (stdin `quit`, forced terminate fallback).
+  - Extra helpers used by the client/tests: `GET /`, `GET /rooms/<id>`,
+    `GET /rooms/<id>/status`.
+  - WebSocket tunnel: `GET /room/<id>` with a WebSocket upgrade hijacks the
+    client socket, validates the room is active/non-faulted/non-quarantined,
+    connects to `127.0.0.1:<roomPort>`, replays the upgrade request, and
+    forwards TCP bytes bidirectionally on a detached thread so the single
+    supervisor HTTP loop (API, idle watchdog, spawn/stop) stays responsive.
+    Non-upgrade requests get `426`; invalid/unknown/inactive rooms get
+    `400`/`404`/`409`; unreachable room processes get `502`.
+    Concurrent tunnels are capped by `--max-tunnels` (default `64`) and silent
+    tunnels are closed after `--tunnel-idle-timeout` (default `300s`); hitting
+    the cap returns `503 {"error":"tunnel capacity reached"}` and logs
+    `event=tunnel_cap`. `GET /health` exposes `active_tunnels`, `max_tunnels`,
+    and `tunnel_idle_timeout_seconds`. Detached tunnel threads use a
+    mutex-protected audit sink and log `tunnel_open`, `tunnel_close`, and
+    `tunnel_timeout` with byte counts and duration; each forwarded socket has a
+    send timeout so a stalled reader can close its tunnel rather than leak a
+    thread. Room idle enforcement is skipped while either supervisor or
+    room-server tunnel counts are non-zero.
+- Limits/defaults: `MAX_ROOMS=32`, upload cap `100 MiB` (`--max-upload-mb` /
+  `--max-upload-bytes`; test override 1 MiB used below), disk quota `1024 MiB`,
+  upload rate limit `10` per IP per `60s`, empty-room timeout `30m`
+  (`--idle-timeout`), child memory cap `512 MiB`, CPU cap `50%`,
+  `--max-tunnels 64`, `--tunnel-idle-timeout 300s`.
+- Storage: `rooms/<id>/room.json`, `rooms/<id>/state.json`,
+  `rooms/<id>/status.json`, `rooms/<id>/server.log`, `rooms/supervisor.log`
+  audit log, `rooms/registry.json`; atomic writes go through `state.tmp`/rename
+  helpers. Invalid/crashing room files are copied/moved to `quarantine/` with a
+  `reason.txt`.
+- Child isolation: Windows Job Objects (`KILL_ON_JOB_CLOSE`,
+  `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, CPU hard cap) in `process.cpp`; POSIX path
+  uses `setrlimit` for memory/CPU. No cgroup/systemd integration was added or
+  tested on this Windows host.
+- Crash policy: first unexpected exit marks room `faulted`, copies files to
+  `quarantine/<id>_<unix>_copy`, and does **not** auto-respawn. Manual spawn of a
+  non-quarantined faulted room is allowed; a second crash within 300 s moves
+  files into `quarantine/` and sets `quarantined=true`, blocking later spawns
+  (409). Invalid `room.json` discovered at spawn is quarantined immediately (422).
+- HTTP server improvements: checks `Content-Length` before sending
+  `100 Continue`; rejects oversized requests with 413 directly; drains a bounded
+  amount of already-sent body before closing to avoid a TCP reset hiding the 413
+  from clients that do not wait for `100 Continue`.
+- Supervisor removes stale `status.json` on spawn so a new child cannot inherit
+  a previous process's `last_player_left_at` and be stopped immediately.
+
+### `crumblt-server`
+- `--room <id>` / `--room-id <id>` selects room mode under `--rooms-dir`;
+  loads `rooms/<id>/room.json` and `rooms/<id>/state.json` (validates schema),
+  seeds `state.json` from `room.json` when needed, and persists the full ECS
+  state atomically (5 s periodic autosave + graceful shutdown flush).
+- WebSocket-framed handshake (over `crumblt-net`): client sends `join_request {token, username}`; server derives
+  `user_id = usr_<FNV64(room_id + 0x1f + token)>` and `player_slot`
+  server-side (never trusts a raw client ID), rejects duplicate live identity
+  and full rooms (`room is full (<n> max occupants)`), assigns deterministic
+  per-room entity slot IDs, replies `join_accepted` then a fresh snapshot.
+- Tracks `players`, `last_player_left_at`, and writes `status.json` (~250 ms or
+  on change). Standalone/server-side idle check stays alive for the timeout
+  then flushes and exits cleanly with 0; supervisor also enforces the same
+  timeout and marks the room inactive.
+- Avatars are connection-scoped: removed from registry and broadcast on
+  disconnect/rejection; persistent `state.json` excludes avatars.
+
+### Client (`src/client/`)
+- New `join_menu.hpp/.cpp` using Dear ImGui + SDL3:
+  - Supervisor host/port fields defaulting to `127.0.0.1` + `8080`; display
+    name; room list auto-refreshing every 3 s; active/players/port/uploader
+    badges; Join / Start & Join; Refresh. Join connects through the supervisor
+    tunnel (`ws://<supervisor>/room/<id>`); the displayed room port is
+    informational and is not required to be reachable from the client.
+  - Local room JSON upload with progress bar (`sent / total bytes`) and server
+    schema/validation errors shown in red; upload spawns no server until Join.
+  - `Play Local / Studio` launches the Studio executable (found next to client,
+    `../studio`, env `CRUMBLT_STUDIO_BIN`, or `build/src/studio`) and exits the
+    client; `Quit`.
+  - Persistent client token in `%LOCALAPPDATA%/Crumblt/client_token.txt`
+    (override `--token` / `--token-file`), never sent as the final identity.
+- `main.cpp` rewritten around the menu → handshake screen → world loop:
+  - Handshake phases printed/shown as `connecting → connected; waiting for join
+    acceptance → accepted as ...; waiting for snapshot → joined space ...
+    entities=N`, with `Retry` / `Back to Menu` / `Cancel` / `Quit` and explicit
+    `teardown_connection` on every failure/cancel/leave path (closes the
+    transport host/peer and WebSocket socket, so no leaked socket/ghost avatar).
+  - Headless/automation path supports `--supervisor`, `--room`, `--upload`,
+    `--ip/--port`, `--play-local`, `--simulate-wasd` (logs 3-decimal
+    `[WASD Physics]` positions), `--self-test-gravity`.
+- World loop still uses shared `step_player` capsule/collider physics for local
+  prediction and accepts server-authoritative avatar transforms.
+
+---
+
+## 2. Build
+
+```
+cmake --build build-local --target crumblt-supervisor crumblt-server crumblt-client -j 4
+```
+
+Final rebuild after the upload/413 changes:
+
+```
+[1/6] Building CXX object src/supervisor/CMakeFiles/crumblt-supervisor.dir/src/http_server.cpp.obj
+[2/6] Building CXX object src/core/CMakeFiles/crumblt-core.dir/src/http_client.cpp.obj
+[3/6] Linking CXX static library src\core\libcrumblt-core.a
+[4/6] Linking CXX executable src\supervisor\crumblt-supervisor.exe
+[5/6] Linking CXX executable src\server\crumblt-server.exe
+[6/6] Linking CXX executable src\client\crumblt-client.exe
+```
+
+Test artifacts/logs are under
+`C:\Users\User\AppData\Local\Temp\opencode\crumblt_e2e\final\`.
+Test fixture: `final\crate_wall.json` (baseplate collider `half_extents
+[0.5,0.5,0.5]`, scale `[100,1,100]` at `(0,-0.5,0)`, spawn point `(0,1,4)`,
+long crate wall `id=2` at `(0.5,0.5,1.625)` scale `[9,1,1.25]` with static
+collider, return wall `id=3` at `(2.9,0.5,3.5)` scale `[1,1,2.5]`, max
+occupants 8). The wall's near face at `z=2.25` + capsule radius `0.4` = `2.65`
+when approaching from `z=4` after stepping right to `x=2.0`.
+
+---
+
+## 3. Supervisor API / upload validation
+
+Supervisor start command (port 18090, temp rooms dir, 1 MiB test upload cap):
+
+```
+crumblt-supervisor --port 18090 --rooms-dir "...\final\rooms_main" \
+  --server-bin "...\build-local\src\server\crumblt-server.exe" \
+  --idle-timeout 30m --max-upload-bytes 1048576 --upload-rate-limit 50
+```
+
+`GET /`:
+```json
+{"idle_timeout_seconds":1800,"max_upload_bytes":1048576,"rooms_dir":"C:/Users/User/AppData/Local/Temp/opencode/crumblt_e2e/final/rooms_main","service":"crumblt-supervisor","status":"ok"}
+```
+
+`GET /rooms` initially: `[]`.
+
+Rejected uploads (`curl.exe`, recorded in `upload_validation.ps1` output):
+
+| Case | Request | Result |
+|---|---|---|
+| Malformed JSON | `{"type":"snapshot", bad` | `400 {"error":"invalid room JSON: invalid JSON: expected object key string at byte 20"}` |
+| Path traversal filename | valid fixture + `X-Room-Filename: ../evil.json` | `400 {"error":"unsafe filename: path traversal or invalid characters are not allowed"}` |
+| Empty entities schema | `{"type":"snapshot","entities":[]}` | `400 {"error":"invalid room JSON: entities: room must contain at least one entity"}` |
+| Zero max occupants | Space `max_occupants: 0` | `400 {"error":"invalid room JSON: entities[0].space.max_occupants: expected a positive integer"}` |
+| Oversized + `Expect: 100-continue` (1.2 MiB) | raw headers captured | `HTTP/1.1 413 Payload Too Large` + `{"error":"upload exceeds 1048576 byte limit"}` (no `100 Continue` sent) |
+
+`GET /rooms` after all rejected uploads: `[]`.
+
+Valid raw upload with `Expect: 100-continue` and `X-Uploader: alice-uploader`
+(201):
+
+```json
+{
+  "active": false, "faulted": false, "id": "room_1797895713_5149bbc1",
+  "last_active": "2026-12-21T23:28:33Z", "last_player_left_at": 0,
+  "max_occupants": 8, "name": "Crate Wall Test", "players": 0, "port": 0,
+  "quarantined": false, "room_id": "room_1797895713_5149bbc1",
+  "status": "uploaded", "uploaded": true,
+  "uploaded_at": "2026-12-21T23:28:33Z", "uploaded_by": "alice-uploader",
+  "uploaded_ip": "127.0.0.1"
+}
+```
+
+Multipart upload (`curl -F file=@crate_wall.json;filename=crate_wall.json`) also
+returned 201 with `uploaded_by=multipart-tester`, `max=8`. Audit log
+(`rooms_main\supervisor.log`) records uploader, IP, filename, bytes, entity
+count, and UTC timestamp; rejected uploads are logged with reasons, e.g.:
+
+```
+2026-12-21T23:28:11Z event=upload_rejected uploader="anonymous" ip=127.0.0.1 reason=unsafe_filename filename="../evil.json"
+2026-12-21T23:28:33Z event=upload room=room_1797895713_5149bbc1 uploader="alice-uploader" ip=127.0.0.1 filename="crate_wall.json" bytes=2084 entities=4 name="Crate Wall Test"
+```
+
+Spawn of room A returned `active=true`, `port=50790`, `pid=39032`,
+`max_occupants=8`; `GET /rooms` then listed all three spawned test rooms as
+`active=true`, `status=idle`, `players=0` with their assigned ports and
+`last_active`/`last_player_left_at` values.
+
+### Limits (`limits_test.ps1`)
+- `--max-rooms 1`: first upload (multipart) → `201`; second raw upload →
+  `507 {"error":"room limit reached (1)"}`.
+- `--upload-rate-limit 2 --upload-rate-window 60`: uploads #1/#2 → `201`;
+  #3 → `429 {"error":"upload rate limit exceeded for this IP"}`.
+- `--disk-quota-mb 0`: upload → `507 {"error":"disk quota exceeded"}`.
+- Audit log recorded `reason=max_rooms`, `reason=rate_limited`, and
+  `reason=disk_quota` respectively.
+
+---
+
+## 4. Two-client capsule visibility & crate-wall collision baseline
+
+Two headless clients joined the same room A (`room_1797895713_5149bbc1`,
+port 50790) via the supervisor: Alice (`alice_token_1234`, `--simulate-wasd`,
+duration 10 s) and Bob (`bob_token_5678`, duration 8 s, started 3 s later).
+
+Alice log (key lines):
+
+```
+[Alice] Join state: connecting to 127.0.0.1:50790
+[Alice] Join state: connected to 127.0.0.1:50790; waiting for join acceptance
+[Alice] Join state: accepted as usr_693d3ae1f3f2375c (entity 113, room room_1797895713_5149bbc1, players 1/8); waiting for snapshot
+[Alice] Join state: joined space room=room_1797895713_5149bbc1 user_id=usr_693d3ae1f3f2375c entity_id=113 entities=5
+[Alice] Spawned Local Player Avatar Entity ID 113 at initial position [0, 1, 4]
+[Alice] [WASD Physics] Step 1 -> Local Player Pos: [0.500, 1.000, 3.250]
+[Alice] [WASD Physics] Step 2 -> Local Player Pos: [1.000, 1.000, 2.650]
+[Alice] [WASD Physics] Step 3 -> Local Player Pos: [1.500, 1.000, 2.650]
+[Alice] [WASD Physics] Step 4 -> Local Player Pos: [2.000, 1.000, 2.650]
+[Alice] [WASD Physics] Step 5 -> Local Player Pos: [2.000, 1.000, 2.650]
+  -> [Entity ID 480] Transform Pos: [1.000, 1.000, 4.000] | Mesh: models/avatar_capsule.obj | Avatar: Bob
+  -> [Entity ID 480] Transform Pos: [1.000, 1.000, 4.000] Rot: [0.000, 0.000, 0.000, 1.000] | Mesh: models/avatar_capsule.obj | Avatar: Bob
+```
+
+Server-authoritative echo of Alice in her client log:
+
+```
+  -> [Entity ID 113] Transform Pos: [2.000, 1.000, 2.650] | Mesh: models/avatar_capsule.obj | Avatar: Alice
+```
+
+Bob log (key lines):
+
+```
+[Bob] Join state: accepted as usr_84fb92fb53a2dab5 (entity 480, room room_1797895713_5149bbc1, players 2/8); waiting for snapshot
+[Bob] Join state: joined space room=room_1797895713_5149bbc1 user_id=usr_84fb92fb53a2dab5 entity_id=480 entities=6
+[Bob] Spawned Local Player Avatar Entity ID 480 at initial position [1, 1, 4]
+[Bob] [LATE-JOIN ECS SYNC] Tick  100 | Entities (6):
+  -> [Entity ID 113] Transform Pos: [2.000, 1.000, 2.650] Rot: [0.000, 0.000, 0.000, 1.000] | Mesh: models/avatar_capsule.obj | Avatar: Alice
+  -> [Entity ID 480] Transform Pos: [1.000, 1.000, 4.000] Rot: [0.000, 0.000, 0.000, 1.000] | Mesh: models/avatar_capsule.obj | Avatar: Bob
+[Bob] [ECS Delta] Tick  176 | Changed (0), Removed (1), Total Entities (5):
+```
+
+Both clients see each other's `models/avatar_capsule.obj` avatars. Alice's local
+prediction AND the server-authoritative replicated position stop at exactly
+`[2.000, 1.000, 2.650]`, matching the required static crate-wall baseline.
+
+Server log for room A:
+
+```
+[17:28:34] [INFO] [Join] ... Accepted usr_693d3ae1f3f2375c (Alice) token_tag=315fee5ea3bf17da ... players=1
+[17:28:37] [INFO] [Join] ... Accepted usr_84fb92fb53a2dab5 (Bob) token_tag=1cf5226c5079d18b ... players=2
+[17:28:39] [INFO] [Persistence] ... Periodic ECS auto-save completed -> .../room_1797895713_5149bbc1/state.json
+[17:28:44] [INFO] [AvatarCleanup] ... Removed avatar entity ID 113 ...
+[17:28:46] [INFO] [AvatarCleanup] ... Removed avatar entity ID 480 ...
+[17:28:46] [INFO] [Join] ... Last player left (usr_84fb92fb53a2dab5); last_player_left_at=1797895726
+```
+
+### Deterministic per-room identity
+- Room A, Alice token `alice_token_1234`: `usr_693d3ae1f3f2375c`, entity 113,
+  both on first join and rejoin (fresh client process, duration 2 s):
+  `[Alice] Join state: accepted as usr_693d3ae1f3f2375c (entity 113, ... players 1/8)`.
+- Same room, Carol token `carol_token_9999`: `usr_64cf6c1f1c09953f`, entity
+  202 (different token → different ID).
+- Same Alice token in room B (`room_1797895713_05f7c278`):
+  `usr_6f3e37947eabb2f1`, entity 208 (room ID is part of the derivation, so
+  identity is per-room).
+- Server log records only token tag (`token_tag=315fee5ea3bf17da`), not the raw
+  token.
+
+### Max occupants from Space
+`full_room.json` had `max_occupants: 1`. First client: `accepted ... players
+1/1`. Second client:
+
+```
+[Second] Join state: connected to 127.0.0.1:50792; waiting for join acceptance
+[Second] Join rejected: room is full (1 max occupants)
+[Second] Join failed: join rejected: room is full (1 max occupants)
+```
+
+Server log:
+```
+[17:28:51] [INFO] [Join] ... Accepted usr_609b3f7533c0b65f (First) ... players=1
+[17:28:53] [WARN] [Join] ... Rejected join: room is full (1 max occupants)
+```
+
+---
+
+## 5. Idle timeout 5s, atomic flush, reload, stop endpoint
+
+Dedicated supervisor: port 18091, `--idle-timeout 5s`, room
+`room_1797895750_1e1a4d06`. Client joined with `--simulate-wasd --duration 3`,
+then exited at `17:29:14.685`. Supervisor `/rooms/<id>/status` samples:
+
+```
+t+0.96s status=idle active=True faulted=False port=55312 players=0
+t+1.49s status=idle active=True faulted=False port=55312 players=0
+t+1.99s status=idle active=True faulted=False port=55312 players=0
+t+2.5s  status=idle active=True faulted=False port=55312 players=0
+t+3.01s status=idle active=True faulted=False port=55312 players=0
+t+3.51s status=idle active=True faulted=False port=55312 players=0
+t+4.02s status=idle active=True faulted=False port=55312 players=0
+t+4.53s status=inactive active=False faulted=False port=0 players=0
+```
+
+Room directory after idle exit:
+
+```
+room.json    bytes=2084  mtimeUtc=2026-12-21T23:29:10.7482014Z
+server.log   bytes=3760  mtimeUtc=2026-12-21T23:29:19.0339982Z
+state.json   bytes=2086  mtimeUtc=2026-12-21T23:29:19.0319773Z
+status.json  bytes=295   mtimeUtc=2026-12-21T23:29:19.0330098Z
+state.json after idle exit: tick=131 entities=4 state.tmp exists=False
+```
+
+Server log:
+
+```
+[17:29:10] ... Existing ECS registry state loaded from .../state.json
+[17:29:14] [Join] [Tick=60 ...] Last player left (usr_c952abfd18f3b730); last_player_left_at=1797895754
+[17:29:15] [Persistence] [Tick=82 ...] Periodic ECS auto-save completed -> .../state.json
+[17:29:19] [Persistence] [Tick=131 ...] Executing graceful shutdown ECS state persistence...
+[17:29:19] [Persistence] [Tick=131 ...] Authoritative ECS registry successfully persisted to .../state.json
+[17:29:19] [Server] [Tick=131 ...] Server stopped cleanly.
+```
+
+Supervisor audit log:
+
+```
+2026-12-21T23:29:14Z event=room_empty room=room_1797895750_1e1a4d06 players=0
+2026-12-21T23:29:19Z event=stop_requested room=room_1797895750_1e1a4d06 uploader="idle-tester" reason=idle_timeout stdin=ok pid=31920
+2026-12-21T23:29:19Z event=stopped room=room_1797895750_1e1a4d06 uploader="idle-tester" exit_code=0
+```
+
+Re-spawn after idle exit reloaded persisted state and continued from tick 131:
+
+```
+[17:29:19] ... Existing ECS registry state loaded from .../state.json
+ ECS REGISTRY SNAPSHOT: Room 'Crate Wall Test' @ Tick 131
+```
+
+`POST /rooms/<id>/stop` returned `status=stopping active=true`; after 1.2 s
+status was `inactive active=False faulted=False port=0` with audit events
+`stop_requested reason=manual_stop` and `stopped exit_code=0`. No `state.tmp`
+remained after any graceful save.
+
+---
+
+## 6. Forced crash, faulted state, quarantine
+
+Script `crash_test.ps1` (supervisor port 18092, 30 m idle timeout) run against
+the final rebuilt binaries. Room `room_1797896069_8e64ef68` uploaded from
+fixture (`crash_test.out.txt`).
+
+- Spawn #1 (`pid=42096 port=54745`), forced kill after 0.8 s:
+  `status=faulted active=False faulted=True quarantined=False
+  qdir=.../quarantine/room_1797896069_8e64ef68_1797896070_copy`.
+  After 4.3 s still `faulted active=False` and `crumblt-server-processes=0`
+  (no infinite respawn); audit shows only `event=faulted ... exit_code=-1
+  crash_count=1`, no automatic follow-up spawn.
+- Manual spawn #2 (`pid=43924 port=60555`) succeeded from the faulted state;
+  forced kill after 0.8 s within 300 s:
+  `status=faulted active=False faulted=True quarantined=True
+  qdir=.../quarantine/room_1797896069_8e64ef68_1797896075`.
+- Spawn after quarantine: `HTTP 409 body={"error":"room is quarantined"}`.
+- Corrupt-on-disk room `room_1797896076_a9ff4e68`:
+  `POST spawn` → `HTTP 422 body={"error":"invalid room JSON: invalid JSON:
+  expected object key string at byte 2"}`; status `faulted=True quarantined=True`.
+- Remaining room directories under `rooms/`: none (only `registry.json` and
+  `supervisor.log`); files were moved to `quarantine/` with originals, state,
+  server log and `reason.txt`:
+
+```
+[room_1797896069_8e64ef68_1797896070_copy]
+reason: room process exited unexpectedly with code -1 (crash #1)
+[room_1797896069_8e64ef68_1797896075]
+reason: room process exited unexpectedly with code -1 (crash #2)
+[room_1797896076_a9ff4e68_1797896076]
+reason: invalid room.json at spawn: invalid JSON: expected object key string at byte 2
+```
+
+Audit log excerpts:
+
+```
+2026-12-21T23:34:30Z event=faulted room=room_1797896069_8e64ef68 uploader="crash-tester" exit_code=-1 crash_count=1 quarantine=".../quarantine/room_1797896069_8e64ef68_1797896070_copy"
+2026-12-21T23:34:35Z event=faulted room=room_1797896069_8e64ef68 uploader="crash-tester" exit_code=-1 crash_count=2 quarantine=".../quarantine/room_1797896069_8e64ef68_1797896075"
+2026-12-21T23:34:36Z event=quarantine room=room_1797896076_a9ff4e68 uploader="corrupt-tester" ip=127.0.0.1 reason=invalid_room_json detail="invalid JSON: expected object key string at byte 2"
+```
+
+---
+
+## 7. Client upload errors, Play Local, GUI smoke
+
+Headless client upload tests (`client_upload_test.ps1`, supervisor port 18096):
+
+```
+--- invalid_json ---
+ERR: [Client] Upload failed: invalid room JSON: invalid JSON: expected object key string at byte 20
+--- schema_error ---
+ERR: [Client] Upload failed: invalid room JSON: entities: room must contain at least one entity
+--- oversized ---
+ERR: [Client] Upload failed: upload exceeds 1048576 byte limit
+--- valid_upload ---
+[Client] Uploaded room room_1797895942_19bda4c8 via supervisor
+[Client] Supervisor resolved room room_1797895942_19bda4c8 -> 127.0.0.1:64386
+[UploadTester] Join state: accepted as usr_661fa2da6f62a373 ... players 1/8); waiting for snapshot
+[UploadTester] Join state: joined space room=room_1797895942_19bda4c8 ... entities=5
+[UploadTester] Spawned Local Player Avatar Entity ID 220 at initial position [0, 1, 4]
+```
+
+The first three exited with failure and created no room; supervisor audit shows
+the two schema rejections (reason `invalid_json`) and the valid upload owned by
+`UploadTester` at `127.0.0.1`.
+
+Play Local launch: a stub executable was compiled to
+`final\stub_studio.exe`, selected via `CRUMBLT_STUDIO_BIN`, and invoked with
+`crumblt-client --play-local`:
+
+```
+client_exit=0
+[Client] Launched Crumblt Studio (Play Local).
+marker_exists=True
+crumblt-studio stub launched
+```
+
+A second invocation without the override located the real
+`build/src/studio/crumblt-studio.exe` and printed
+`[Client] Launched Crumblt Studio (Play Local).` confirming executable
+auto-discovery (process was cleaned up after the smoke test).
+
+GUI smoke test (supervisor port 18097): `crumblt-client --supervisor
+http://127.0.0.1:18097 --name GuiTester --token gui_token_1234 ...` remained
+running and responding after 2 s with window title
+`Crumblt Spatial Client - GuiTester` (no stderr output). The same process was
+force-stopped after the smoke check.
+
+Failure/cancel cleanup: on a rejected join the client tears down the ENet peer
+and host (`teardown_connection`), and server logs show rejected peers never
+receive an avatar entity / are not counted; normal disconnects remove the
+avatar (`Removed avatar entity ID ...`). Cancel from the handshake screen calls
+the same teardown path before returning to the menu.
+
+---
+
+## 8. Gravity/collision/Studio headless regression
+
+Client self-test:
+
+```
+[Client] Gravity self-test: fall=ok, land=ok, jump=ok, wall=ok, ceiling=ok, crate=ok, space_gravity=ok.
+client_selftest_exit=0
+```
+
+Studio headless (`build/src/studio/crumblt-studio.exe --headless`, run from its
+directory so SDL/wasm DLLs resolve; `WaitForExit` returned true):
+
+```
+[Studio] Play Mode gravity: edit_unchanged=ok, prop_static=ok, player_fell=ok, player_landed=ok, restored=ok.
+[Studio] Capsule physics: fall=ok, land=ok, grounded=ok, wall=ok, ceiling=ok.
+...
+[Studio] Viewport, Hierarchy & Inspector UI rendered successfully in headless mode.
+[Studio] Headless verification complete.
+```
+
+---
+
+## 9. WebSocket transport and `/room/<id>` tunnel verification
+
+Final rebuild after switching client/server to `crumblt-net` and adding the
+supervisor tunnel:
+
+```
+cmake --build build-local --target crumblt-supervisor crumblt-server crumblt-client -j 4
+[1/4] Building CXX object src/core/CMakeFiles/crumblt-net.dir/src/net_ws.cpp.obj
+[2/4] Linking CXX static library src\core\libcrumblt-net.a
+[3/4] Linking CXX executable src\server\crumblt-server.exe
+[4/4] Linking CXX executable src\client\crumblt-client.exe
+```
+
+(Note: the first reconfigure after editing the SDL3 CMake source caused
+`windres` to fail on the workspace path containing spaces; the RC object was
+built using the 8.3 short path `CRUMBL~1` and the cached SDL3 build, then the
+normal build succeeded. The source tree was not changed for that workaround.)
+
+### Two clients through the supervisor tunnel
+
+Script `crumblt_ws_e2e.ps1` (supervisor port 18095, 5 s idle timeout, temp
+rooms under `%LOCALAPPDATA%\Temp\opencode\crumblt_e2e\ws\`):
+
+```
+GET /room/<id> without upgrade -> status=426 body={"error":"upgrade required: connect with WebSocket to /room/<id>"}
+GET /room/unknown with upgrade -> status=404 body={"error":"room not found"}
+GET /room/bad.id -> status=400
+```
+
+Alice (`--simulate-wasd`) and Bob joined the same room via
+`ws://127.0.0.1:18095/room/<id>`:
+
+```
+[Alice] Supervisor resolved room room_1797899049_867c6ce8 -> 127.0.0.1:51971 (tunnel 127.0.0.1:18095/room/room_1797899049_867c6ce8)
+[Alice] Join state: accepted as usr_0e5bcb95ef3d0f33 (entity 482, room room_1797899049_867c6ce8, players 1/8); waiting for snapshot
+[Alice] Join state: joined space room=room_1797899049_867c6ce8 user_id=usr_0e5bcb95ef3d0f33 entity_id=482 entities=5
+[Alice] [WASD Physics] Step 4 -> Local Player Pos: [2.000, 1.000, 2.650]
+  -> [Entity ID 482] Transform Pos: [2.000, 1.000, 2.650] | Mesh: models/avatar_capsule.obj | Avatar: Alice
+  -> [Entity ID 347] Transform Pos: [1.000, 1.000, 4.000] | Mesh: models/avatar_capsule.obj | Avatar: Bob
+[Bob] Join state: accepted as usr_098962833de9b48a (entity 347, room room_1797899049_867c6ce8, players 2/8); waiting for snapshot
+[Bob] Join state: joined space room=room_1797899049_867c6ce8 user_id=usr_098962833de9b48a entity_id=347 entities=6
+  -> [Entity ID 482] Transform Pos: [2.000, 1.000, 2.650] ... | Avatar: Alice
+```
+
+Deterministic identity rejoin through the tunnel gave `usr_0e5bcb95ef3d0f33`
+again; a different token produced `usr_0077213383ccb5e4`. Server log lines
+still include `token_tag` only. Supervisor audit recorded `tunnel_open` entries
+with room id, uploader, IP, upstream port and path. After all clients left, the
+5 s idle timeout stopped the room cleanly (`Server stopped cleanly`,
+`state.tmp exists=False`, `active=False status=inactive faulted=False`).
+
+### Occupancy/duplicate rejections via tunnel
+
+Script `crumblt_ws_limits.ps1` (supervisor port 18096, `full_room.json` max=1):
+
+```
+[First] Join state: joined space room=room_... user_id=usr_dd35956521ddebdc entity_id=317 entities=5
+[Second] Join rejected: room is full (1 max occupants)
+[DupOne] Join state: joined space room=room_... user_id=usr_9e0e1323a87c1f29 entity_id=438 entities=5
+[DupTwo] Join rejected: identity is already connected to this room
+```
+
+### Standard WebSocket client interop + API responsiveness
+
+Script `crumblt_ws_raw.ps1` used .NET `ClientWebSocket` against a spawned room
+through supervisor port 18097:
+
+```
+websocket state=Open connect_ms=52
+health while tunnel open: ok= ms=1
+first frame bytes=2087 channel=0 opcode=Binary recv_ms=18
+payload starts: {   "type": "snapshot",   "tick": 12,   "room_name": "Crate Wall Test", ...
+websocket closed state=Closed
+room after raw ws close: active=True players=0
+state.tmp exists=False
+```
+
+This confirms the supervisor tunnel is a transparent WebSocket/TCP proxy (any
+standard WS client or TCP tunnel can terminate/forward it), the initial
+snapshot arrives as a binary WebSocket frame with channel byte `0x00`, and the
+HTTP API remains responsive while a tunnel is open. Direct client fallback
+`--ip 127.0.0.1 --port <roomPort>` also succeeded through the room server's TCP
+WebSocket listener in the first run (the later script's direct test was skipped
+only because that room had already hit its 5 s idle timeout).
+
+### Regression after transport switch
+
+- Client gravity self-test: `fall=ok, land=ok, jump=ok, wall=ok, ceiling=ok,
+  crate=ok, space_gravity=ok`, exit 0.
+- Studio (`build-local/src/studio/crumblt-studio.exe --headless`, with
+  `wasmtime.dll` copied next to it): `Play Mode gravity` ok, `Capsule physics`
+  ok, `Viewport, Hierarchy & Inspector UI rendered successfully`,
+  `Headless verification complete`.
+- GUI client startup smoke test stayed alive in the join menu with empty
+  stderr and no ImGui assertion errors.
+
+---
+
+## 10. Final verification: hardening, TLS/WSS, and latency under loss
+
+All runs below used the final rebuilt `crumblt-supervisor.exe`,
+`crumblt-server.exe`, and `crumblt-client.exe` (debug instrumentation removed).
+
+### Tunnel handshake race fix + stress
+
+The intermittent handshake failure (`could not open WebSocket connection`;
+supervisor tunnel `client_to_upstream=0 upstream_to_client=0`, room server
+never logging `Client connected`) was an accepted-socket mode race on Windows:
+accepted sockets inherited the listener's non-blocking mode, so the server's
+handshake `recv()` could return `WSAEWOULDBLOCK` before the first bytes arrived
+and the handshake was treated as failed. `accept_connection` in
+`src/core/src/net_ws.cpp` now forces the accepted socket back to blocking for
+the handshake read (with `SO_RCVTIMEO`) and switches to non-blocking after the
+`101` response. Script `crumblt_handshake_stress.ps1` (12 direct, 12 sequential
+via supervisor, 12 concurrent via supervisor) now reports:
+
+```
+direct fails=0/12
+supervisor fails=0/12
+concurrent fails=0/12
+```
+
+### Regression rerun after transport/hardening changes
+
+- `crumblt_ws_e2e.ps1`: negative checks `426`/`404`/`400`; Alice and Bob both
+  joined via `ws://127.0.0.1:18095/room/<id>` (`players 2/8`), deterministic
+  identity rejoin same `usr_` ID, max-occupants `room is full (1 max
+  occupants)` via direct `--ip/--port`, and idle timeout exited cleanly with
+  `state.tmp` absent.
+- `crumblt_ws_limits.ps1`: full-room rejection and duplicate-identity rejection
+  via tunnel.
+- `crumblt_ws_raw.ps1`: .NET `ClientWebSocket` upgraded through the supervisor,
+  received binary frame `channel=0` snapshot with payload starting
+  `{"type":"snapshot"...}`, API responsive while tunnel open, clean stop.
+- `crash_test.ps1`: first crash -> `faulted` + quarantine copy; manual respawn
+  crash within 300 s -> `quarantined=true`, spawn returns `409`; corrupt
+  `room.json` at spawn returns `422` and quarantines with `reason.txt`.
+- `idle_test.ps1`: disconnect-driven idle timer stopped room ~5 s after last
+  client left, persisted state atomically (`state.tmp` absent), respawn loaded
+  saved state; `limits_test.ps1`, `client_upload_test.ps1`,
+  `main_flow.ps1`, and `upload_validation.ps1` all passed.
+
+### Tunnel cap / idle timeout / audit verification
+
+Script `crumblt_tunnel_hardening_test.ps1` (supervisor port 18099,
+`--idle-timeout 4s --max-tunnels 2 --tunnel-idle-timeout 4s`):
+
+```
+ws1 status=HTTP/1.1 101 Switching Protocols
+ws2 status=HTTP/1.1 101 Switching Protocols
+ws3 over cap status=HTTP/1.1 503 Service Unavailable body={"error":"tunnel capacity reached"}
+health after seed: active_tunnels=0 max_tunnels=2 tunnel_idle=4
+health with 2 tunnels: active_tunnels=2 max_tunnels=2
+server status while tunnels open: connected_tunnels=2 players=0 last_player_left_at=...
+supervisor room: active_tunnels=2 connected_tunnels=2 active=True
+after 5.2s (room idle 4s): active=True status=idle active_tunnels=2
+health after tunnel idle timeout: active_tunnels=0
+audit: ... event=tunnel_cap ... active=2 max=2
+audit: ... event=tunnel_timeout ... duration_ms=7466 client_to_upstream=0
+       upstream_to_client=4312 idle_timeout=4s ... reason=idle_timeout
+server: Transport disconnected with 0 players; last_player_left_at=...
+server: Room idle for 4s with 0 players; flushing and exiting cleanly.
+server: Server stopped cleanly.
+supervisor: ... event=idle_exit ... exit_code=0 ...
+```
+
+This confirms cap enforcement with audit, `/health` counts, no idle exit while
+tunnels exist, idle tunnel reaping, disconnect-driven room timer, and clean
+flush after tunnels close.
+
+### Phase 1 latency metric under 10% simulated packet loss
+
+Metric: the client stamps wall-clock `sent_ms` and monotonic `seq` on each
+`player_input`; the server copies them to the avatar; every remote client logs
+`[Latency] remote_avatar=... seq=... sent_ms=... recv_ms=... latency_ms=...`
+and a summary (`min/avg/p95/max`). `--latency-probe` drives a continuous 100 ms
+movement oscillation. All runs went through the supervisor tunnel at
+`ws://127.0.0.1:<port>/room/<id>`; Alice sent probes for 12 s, Bob joined 2.5 s
+later and observed for 8 s.
+
+```
+baseline (0% loss, Bob direct tunnel, --drop-rate 0):
+  samples=67 min_ms=30.0 avg_ms=68.3 p95_ms=93.0 max_ms=94.0
+
+10% lossy TCP relay in front of Bob (1 KB segments, 10% loss, 200 ms RTO,
+head-of-line queue until retransmit):
+  proxy t2c: segments=80 lost=4 retransmits=4 stalls=4 bytes=60464
+  samples=68 min_ms=47.0 avg_ms=93.2 p95_ms=139.0 max_ms=308.0
+  latency spikes: 171, 246, 295, 308 ms (4 HOL/RTO stalls; each ~+200 ms)
+  [Note: the relay is a userspace TCP-loss emulator because this host has no
+   admin rights for WinDivert/netem. It faithfully reproduces TCP RTO +
+   head-of-line blocking: later segments are held until the missing head
+   segment is retransmitted. The real socket underneath remains TCP.]
+
+app-level --drop-rate 0.10 (existing client-side simulated-loss path):
+  Summary: Total Packets: 76, Processed: 61, Dropped: 8
+  samples=59 min_ms=16.0 avg_ms=64.5 p95_ms=124.0 max_ms=155.0
+```
+
+Behavior: actual TCP loss does not drop WebSocket application frames; it
+causes TCP retransmission and head-of-line blocking, which shows up as ~RTO
+latency spikes (max 308 ms vs 94 ms baseline) while ordered later frames wait
+behind the missing segment. The app-level `--drop-rate` path discards whole
+decoded delta frames after delivery, so it shows missing samples/no retransmit
+spikes and is not a substitute for network-loss measurement.
+
+### TLS / scheme / public WSS edge verification
+
+- HTTPS API + certificate validation (Windows SChannel):
+  - `crumblt-client --headless --supervisor https://example.com --room foo`
+    -> `Supervisor error: HTTP 404 Not Found` (TLS handshake succeeded;
+    no plaintext downgrade).
+  - `crumblt-client --headless --supervisor https://expired.badssl.com --room foo`
+    -> `TLS handshake failed (0x80090328)` (certificate failure surfaced, no
+    plaintext fallback).
+- Scheme rule exercises: `https://` supervisor runs print
+  `Supervisor resolved ... (tunnel wss://<host>/room/<id>)` and
+  `Connecting to wss://<host>/room/<id>`; `http://` runs print `ws://...`.
+  Join menu derives displayed `Join URL:` with `derive_ws_url` in
+  `join_menu.cpp` (unit-level `http_client` rule documented in section 1).
+- Public WSS edge via Cloudflare quick tunnel (TLS terminates at Cloudflare,
+  plain WS forwards to the supervisor on one local port):
+  - Short run (`https://impression-attempt-russia-most.trycloudflare.com`):
+    HTTPS `/health` 200, upload `201`, spawn OK, Alice and Bob joined via
+    `wss://.../room/<id>` (`players 2/8`), binary snapshots rendered, clean
+    duration-limit exits.
+  - Long-lived run (`https://singh-projector-accessing-bronze.trycloudflare.com`):
+    Alice stayed connected via `wss://` for 72 s (duration limit reached at
+    72 s, no 60 s edge timeout, no error), Bob joined 5 s after Alice via
+    `wss://` for 10 s; Bob's WSS latency summary was
+    `samples=83 min_ms=107.0 avg_ms=171.1 p95_ms=205.0 max_ms=248.0`.
+    Supervisor audit logged `tunnel_open`/`tunnel_close` with the upstream
+    room port and byte counts. This verifies WebSocket upgrade preservation,
+    binary frames, and long-lived connections through a real TLS edge.
+- **tuzy caveat**: `https://crumblt-dev.tuzy.dev/health` still returns HTTP
+  `502` with body `tuzy: could not reach http://localhost:8080
+  (TUZY-502-LOCAL-UNREACHABLE)` (Cloudflare edge + TLS reachable, no local
+  tuzy tunnel/backend active, no tuzy credentials/config found on this host).
+  Therefore the exact `wss://crumblt-dev.tuzy.dev/room/<id>` endpoint has NOT
+  been externally verified end-to-end; the Cloudflare quick-tunnel run above
+  verifies the same edge/protocol behavior. Do not tell testers the tuzy URL
+  works until the tuzy tunnel backend is running and the long-lived WSS check
+  is repeated against it.
+
+---
+
+## 11. Notes, limitations, and remaining manual checks
+
+- Ordering note: the two-client visibility/collision run (section 4), the
+  deterministic-identity and max-occupant checks were captured immediately
+  before the final `http_client`/`http_server` `Expect: 100-continue` +
+  early-413 drain patch. That patch only touches upload/413 paths; the
+  supervisor upload-error, idle-timeout, crash/quarantine, limits, and client
+  self-test runs (sections 3, 5, 6, 7, 8) were rerun with the final rebuilt
+  binaries, and the idle-timeout run also re-confirmed the
+  `[2.000, 1.000, 2.650]` crate-wall baseline with the final client. The
+  WebSocket transport/tunnel runs in section 9 were captured after the switch
+  and used the final rebuilt supervisor/server/client binaries.
+- TLS is implemented in the client (`crumblt::tls::Client`, SChannel on
+  Windows) with `SCH_CRED_AUTO_CRED_VALIDATION`; non-Windows builds return an
+  explanatory TLS-unavailable error. Explicit `https://`/`wss://` never falls
+  back to plaintext. Public `wss://crumblt-dev.tuzy.dev/room/<id>` still needs
+  its tunnel backend reachable (currently 502); a TLS edge or direct TLS
+  supervisor can terminate/forward to the supervisor port. No per-room tunnel
+  or router rule is required, and only the single supervisor port needs
+  exposing. See section 10 for the scheme rule (`https -> wss`, `http -> ws`),
+  Cloudflare WSS edge evidence, and the tuzy 502 caveat.
+- Local loopback gameplay/Studio Play Mode still uses real ENet; only the
+  remote client/server room transport uses `crumblt-net` WebSocket framing.
+- The oversized upload test used `--max-upload-bytes 1048576` for speed; the
+  shipping default remains `100 MiB` (`--max-upload-mb 100`). Code path is the
+  same `Content-Length > limit` check.
+- GUI flows that require mouse interaction (room upload progress bar animation,
+  Cancel/Back/Retry clicks, Leave Room button, Play Local button click) were
+  verified by code-path inspection, headless equivalents, and a live window
+  smoke test, not by an automated UI clicker. A human should still click
+  through the menu once on a desktop session.
+- Linux cgroup/systemd isolation was not exercised on this Windows host;
+  POSIX process limits use `setrlimit` only. The `/room/<id>` tunnel uses
+  POSIX sockets/select and is intended to be portable, but was only run on
+  Windows.
+- `docs/friction-log.md` and non-team human tester metrics remain pending and
+  were not fabricated.
+- Test temp dirs were kept under
+  `%LOCALAPPDATA%\Temp\opencode\crumblt_e2e\final\` and
+  `%LOCALAPPDATA%\Temp\opencode\crumblt_e2e\ws\`; repository root has no
+  generated `imgui.ini`, `state.json`, or token files left behind.

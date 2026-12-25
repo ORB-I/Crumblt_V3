@@ -1,0 +1,11 @@
+# Never CRLF-convert binaries
+*.pdf binary
+*.png binary
+*.bin binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.zip binary

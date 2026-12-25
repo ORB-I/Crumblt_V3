@@ -1,0 +1,271 @@
+#include "crumblt/core/room_schema.hpp"
+#include "crumblt/core/json.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <set>
+#include <sstream>
+
+namespace crumblt::room {
+
+namespace {
+
+using json::Value;
+
+constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxEntities = 10000;
+constexpr size_t kMaxScriptSourceBytes = 512u * 1024u;
+constexpr double kMaxExactUint = 9007199254740992.0;
+constexpr double kMaxUint32 = 4294967295.0;
+
+bool fail(std::string& error, const std::string& path, const std::string& message) {
+    error = path + ": " + message;
+    return false;
+}
+
+bool string_value_valid(const std::string& s, size_t max_bytes, bool allow_whitespace_controls) {
+    if (s.size() > max_bytes) return false;
+    for (unsigned char c : s) {
+        if (c == 0) return false;
+        if (allow_whitespace_controls && (c == '\n' || c == '\r' || c == '\t')) continue;
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+bool expect_string(const Value& object, const char* key, const std::string& path,
+                   std::string& error, size_t max_bytes = 512,
+                   bool allow_whitespace_controls = false) {
+    const Value* value = object.find(key);
+    if (!value) return true;
+    if (!value->is_string()) return fail(error, path + "." + key, "expected string");
+    if (!string_value_valid(value->as_string(), max_bytes, allow_whitespace_controls)) {
+        return fail(error, path + "." + key, "string is too long or contains invalid characters");
+    }
+    return true;
+}
+
+bool expect_bool(const Value& object, const char* key, const std::string& path,
+                 std::string& error) {
+    const Value* value = object.find(key);
+    if (!value) return true;
+    if (!value->is_bool()) return fail(error, path + "." + key, "expected boolean");
+    return true;
+}
+
+bool expect_number(const Value& object, const char* key, const std::string& path,
+                   std::string& error, bool integer = false, bool non_negative = false,
+                   double max_value = 1e30) {
+    const Value* value = object.find(key);
+    if (!value) return true;
+    if (!value->is_number()) return fail(error, path + "." + key, "expected number");
+    const double number = value->as_number();
+    if (!std::isfinite(number)) return fail(error, path + "." + key, "expected finite number");
+    if (integer && std::floor(number) != number) {
+        return fail(error, path + "." + key, "expected integer");
+    }
+    if (non_negative && number < 0.0) {
+        return fail(error, path + "." + key, "expected non-negative number");
+    }
+    if (number > max_value || number < -max_value) {
+        return fail(error, path + "." + key, "number is out of range");
+    }
+    return true;
+}
+
+bool expect_number_array(const Value& object, const char* key, size_t expected_size,
+                         const std::string& path, std::string& error) {
+    const Value* value = object.find(key);
+    if (!value) return true;
+    if (!value->is_array()) return fail(error, path + "." + key, "expected array");
+    if (value->size() != expected_size) {
+        return fail(error, path + "." + key,
+                    "expected " + std::to_string(expected_size) + " numbers");
+    }
+    for (size_t i = 0; i < value->size(); ++i) {
+        const Value& item = value->as_array()[i];
+        if (!item.is_number() || !std::isfinite(item.as_number())) {
+            return fail(error, path + "." + key + "[" + std::to_string(i) + "]",
+                        "expected finite number");
+        }
+        if (std::fabs(item.as_number()) > 1e30) {
+            return fail(error, path + "." + key + "[" + std::to_string(i) + "]",
+                        "number is out of range");
+        }
+    }
+    return true;
+}
+
+bool validate_transform(const Value& entity, const std::string& path, std::string& error) {
+    const Value* transform = entity.find("transform");
+    if (!transform) return true;
+    const std::string base = path + ".transform";
+    if (!transform->is_object()) return fail(error, base, "expected object");
+    return expect_number_array(*transform, "position", 3, base, error) &&
+           expect_number_array(*transform, "rotation", 4, base, error) &&
+           expect_number_array(*transform, "scale", 3, base, error);
+}
+
+bool validate_entity(const Value& entity, size_t index, std::string& error,
+                     std::set<uint32_t>& seen_ids, bool& has_space, uint32_t& max_occupants) {
+    const std::string path = "entities[" + std::to_string(index) + "]";
+    if (!entity.is_object()) return fail(error, path, "expected object");
+
+    const Value* id = entity.find("id");
+    if (!id) return fail(error, path + ".id", "missing required field");
+    if (!id->is_number() || !std::isfinite(id->as_number())) {
+        return fail(error, path + ".id", "expected number");
+    }
+    const double id_number = id->as_number();
+    if (std::floor(id_number) != id_number || id_number < 0.0 ||
+        id_number > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        return fail(error, path + ".id", "expected unsigned 32-bit integer");
+    }
+    const uint32_t entity_id = static_cast<uint32_t>(id_number);
+    if (!seen_ids.insert(entity_id).second) {
+        return fail(error, path + ".id", "duplicate entity id " + std::to_string(entity_id));
+    }
+
+    if (!expect_string(entity, "entity_name", path, error)) return false;
+    if (!validate_transform(entity, path, error)) return false;
+
+    if (const Value* mesh = entity.find("mesh")) {
+        const std::string base = path + ".mesh";
+        if (!mesh->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*mesh, "asset", base, error, 1024) ||
+            !expect_string(*mesh, "material", base, error, 1024) ||
+            !expect_number_array(*mesh, "tint", 3, base, error) ||
+            !expect_bool(*mesh, "visible", base, error) ||
+            !expect_bool(*mesh, "cast_shadows", base, error)) {
+            return false;
+        }
+    }
+
+    if (const Value* collider = entity.find("collider")) {
+        const std::string base = path + ".collider";
+        if (!collider->is_object()) return fail(error, base, "expected object");
+        if (!expect_number_array(*collider, "center", 3, base, error) ||
+            !expect_number_array(*collider, "half_extents", 3, base, error) ||
+            !expect_bool(*collider, "static", base, error)) {
+            return false;
+        }
+    }
+
+    if (const Value* avatar = entity.find("avatar")) {
+        const std::string base = path + ".avatar";
+        if (!avatar->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*avatar, "user_id", base, error, 128) ||
+            !expect_string(*avatar, "username", base, error, 64) ||
+            !expect_number(*avatar, "peer_id", base, error, true, true, kMaxUint32) ||
+            !expect_number(*avatar, "eye_height", base, error, false, false, 1e9) ||
+            !expect_number(*avatar, "last_input_sent_ms", base, error, false, false, kMaxExactUint) ||
+            !expect_number(*avatar, "last_input_seq", base, error, true, true, kMaxExactUint) ||
+            !expect_bool(*avatar, "is_grounded", base, error)) {
+            return false;
+        }
+    }
+
+    if (const Value* script = entity.find("script")) {
+        const std::string base = path + ".script";
+        if (!script->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*script, "module_path", base, error, 512) ||
+            !expect_string(*script, "script_source", base, error, kMaxScriptSourceBytes, true) ||
+            !expect_number(*script, "fuel_limit", base, error, true, true, kMaxExactUint) ||
+            !expect_bool(*script, "is_active", base, error) ||
+            !expect_number(*script, "tick_interval", base, error, true, true, kMaxUint32)) {
+            return false;
+        }
+    }
+
+    if (const Value* space = entity.find("space")) {
+        const std::string base = path + ".space";
+        if (!space->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*space, "space_id", base, error, 256) ||
+            !expect_string(*space, "name", base, error, 256) ||
+            !expect_number_array(*space, "gravity", 3, base, error) ||
+            !expect_number_array(*space, "bounds_min", 3, base, error) ||
+            !expect_number_array(*space, "bounds_max", 3, base, error) ||
+            !expect_number(*space, "max_occupants", base, error, true, true, 1024.0)) {
+            return false;
+        }
+        if (const Value* occupants = space->find("max_occupants")) {
+            if (occupants->is_number() && occupants->as_number() <= 0.0) {
+                return fail(error, base + ".max_occupants", "expected a positive integer");
+            }
+        }
+        if (!has_space) {
+            has_space = true;
+            if (const Value* occupants = space->find("max_occupants")) {
+                max_occupants = static_cast<uint32_t>(occupants->as_number());
+            }
+        }
+    }
+
+    if (const Value* owner = entity.find("ugc_owner")) {
+        const std::string base = path + ".ugc_owner";
+        if (!owner->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*owner, "script_id", base, error, 1024) ||
+            !expect_number(*owner, "instance_generation", base, error, true, true, kMaxExactUint) ||
+            !expect_number(*owner, "owner_entity_id", base, error, true, true, kMaxUint32)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+bool validate_room_json(const std::string& text, std::string& error, RoomSummary* summary) {
+    if (text.empty() || text.size() > kMaxRoomJsonBytes) {
+        return fail(error, "$", "room JSON is empty or exceeds the 16 MiB limit");
+    }
+    json::Value root;
+    if (!json::Value::parse(text, root, error)) {
+        error = "invalid JSON: " + error;
+        return false;
+    }
+    if (!root.is_object()) return fail(error, "$", "expected a JSON object");
+
+    if (const Value* type = root.find("type")) {
+        if (!type->is_string() || type->as_string() != "snapshot") {
+            return fail(error, "type", "expected \"snapshot\"");
+        }
+    }
+    if (!expect_string(root, "room_name", "$", error, 512)) return false;
+    if (!expect_number(root, "tick", "$", error, true, true, kMaxExactUint)) return false;
+
+    const Value* entities = root.find("entities");
+    if (!entities) return fail(error, "entities", "missing required field");
+    if (!entities->is_array()) return fail(error, "entities", "expected array");
+    if (entities->size() == 0) {
+        return fail(error, "entities", "room must contain at least one entity");
+    }
+    if (entities->size() > kMaxEntities) {
+        return fail(error, "entities", "too many entities (maximum " + std::to_string(kMaxEntities) + ")");
+    }
+
+    std::set<uint32_t> seen_ids;
+    bool has_space = false;
+    uint32_t max_occupants = 64;
+    for (size_t i = 0; i < entities->size(); ++i) {
+        if (!validate_entity(entities->as_array()[i], i, error, seen_ids,
+                             has_space, max_occupants)) {
+            return false;
+        }
+    }
+
+    if (summary) {
+        summary->entity_count = entities->size();
+        summary->max_occupants = max_occupants;
+        if (const Value* name = root.find("room_name")) {
+            if (name->is_string() && !name->as_string().empty()) {
+                summary->room_name = name->as_string();
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace crumblt::room

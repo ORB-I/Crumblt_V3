@@ -6,6 +6,14 @@
 
 namespace crumblt::ecs {
 
+// 0. Name Component: Creator-facing display name used by the Hierarchy panel and saved rooms
+struct Name {
+    std::string value;
+
+    Name() = default;
+    explicit Name(std::string name) : value(std::move(name)) {}
+};
+
 // 1. Transform Component: Spatial coordinates, orientation, and scale
 struct Transform {
     math::Vec3 position{0.0f, 0.0f, 0.0f};
@@ -45,6 +53,10 @@ struct Avatar {
     uint32_t peer_id{0};
     float eye_height{1.6f};
     bool is_grounded{true};
+    // Carried in replication only: last client movement input applied to this
+    // avatar, used to measure input-to-remote-render latency.
+    int64_t last_input_sent_ms{0};
+    uint64_t last_input_seq{0};
 
     Avatar() = default;
     Avatar(std::string uid, std::string uname, uint32_t peer = 0)
@@ -76,6 +88,34 @@ struct Space {
     Space() = default;
     Space(std::string id, std::string space_name)
         : space_id(std::move(id)), name(std::move(space_name)) {}
+};
+
+// 6. BoxCollider Component: local-space area of a static box/AABB collider.
+// The final world AABB is derived from the entity's Transform scale/rotation.
+// Player capsules are the only dynamic body and are not stored in the ECS.
+struct BoxCollider {
+    math::Vec3 center{0.0f, 0.0f, 0.0f};
+    math::Vec3 half_extents{0.5f, 0.5f, 0.5f};
+    bool is_static{true};
+
+    BoxCollider() = default;
+    BoxCollider(const math::Vec3& c, const math::Vec3& h, bool stat = true)
+        : center(c), half_extents(h), is_static(stat) {}
+};
+
+// 7. UGC Ownership Component: identifies the script instance that spawned an
+// entity. Ownership is keyed by a stable script ID plus a monotonically
+// increasing instance generation so a reloaded script can distinguish its new
+// instance from entities left behind by an older one. Persisted with the room
+// so a crashed script's props are always orphaned-but-tagged, never untracked.
+struct UgcOwner {
+    std::string script_id;
+    uint64_t instance_generation{0};
+    uint32_t owner_entity_id{0}; // Script component entity ID; 0 for autoloaded modules.
+
+    UgcOwner() = default;
+    UgcOwner(std::string id, uint64_t generation, uint32_t owner = 0)
+        : script_id(std::move(id)), instance_generation(generation), owner_entity_id(owner) {}
 };
 
 } // namespace crumblt::ecs

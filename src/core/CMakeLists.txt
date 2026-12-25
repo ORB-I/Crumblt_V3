@@ -2,23 +2,69 @@ add_library(crumblt-core STATIC
     src/math.cpp
     src/room_state.cpp
     src/snapshot.cpp
+    src/assets.cpp
+    src/wasm_sandbox.cpp
+    src/physics.cpp
+    src/json.cpp
+    src/io.cpp
+    src/identity.cpp
+    src/room_schema.cpp
+    src/http_client.cpp
+    src/tls.cpp
     include/crumblt/core/math.hpp
     include/crumblt/core/room_state.hpp
     include/crumblt/core/logger.hpp
     include/crumblt/core/ecs.hpp
     include/crumblt/core/ecs/components.hpp
     include/crumblt/core/ecs/snapshot.hpp
+    include/crumblt/core/assets.hpp
+    include/crumblt/core/wasm_sandbox.hpp
+    include/crumblt/core/physics.hpp
+    include/crumblt/core/json.hpp
+    include/crumblt/core/io.hpp
+    include/crumblt/core/identity.hpp
+    include/crumblt/core/room_schema.hpp
+    include/crumblt/core/http_client.hpp
+    include/crumblt/core/tls.hpp
 )
 
 target_link_libraries(crumblt-core
     PUBLIC
         EnTT::EnTT
+        wasmtime
 )
+
+if(WIN32)
+    target_link_libraries(crumblt-core PUBLIC secur32 crypt32)
+endif()
 
 target_include_directories(crumblt-core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/stb
 )
 
 target_compile_features(crumblt-core PUBLIC cxx_std_20)
+
+# ENet-compatible WebSocket transport used by the remote client/server. Kept
+# separate from crumblt-core so Studio Play Mode can keep using real ENet
+# without duplicate transport symbols.
+add_library(crumblt-net STATIC
+    src/net_ws.cpp
+    include/crumblt/core/net_ws.hpp
+)
+
+target_include_directories(crumblt-net
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_compile_features(crumblt-net PUBLIC cxx_std_20)
+
+if(WIN32)
+    target_link_libraries(crumblt-net PUBLIC ws2_32 bcrypt)
+endif()
+
+target_link_libraries(crumblt-net PUBLIC crumblt-core)

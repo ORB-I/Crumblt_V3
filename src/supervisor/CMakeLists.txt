@@ -1,0 +1,18 @@
+add_executable(crumblt-supervisor
+    src/main.cpp
+    src/http_server.cpp
+    src/http_server.hpp
+    src/process.cpp
+    src/process.hpp
+)
+
+target_link_libraries(crumblt-supervisor
+    PRIVATE
+        crumblt-core
+)
+
+if(WIN32)
+    target_link_libraries(crumblt-supervisor PRIVATE ws2_32 winmm bcrypt)
+endif()
+
+target_compile_features(crumblt-supervisor PRIVATE cxx_std_20)

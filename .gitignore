@@ -1,5 +1,6 @@
 # CMake Build Directories
 build/
+build-local/
 out/
 cmake-build-*/
 CMakeFiles/
@@ -22,9 +23,6 @@ build.ninja
 *.pdb
 *.ilk
 *.exp
-*.md
-*.pdf
-*.ps1
 crumblt-server
 crumblt-client
 
@@ -40,6 +38,9 @@ Logs/
 soak_test.txt
 phase1_soak.txt
 room_state.json
+imgui.ini
+client_token*
+/state.json
 
 # OS Specific
 .DS_Store

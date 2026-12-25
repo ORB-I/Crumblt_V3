@@ -1,0 +1,181 @@
+#include "crumblt/core/io.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <system_error>
+
+namespace crumblt::io {
+
+bool read_file(const std::filesystem::path& path, std::string& out, std::string* error,
+               size_t max_bytes) {
+    std::error_code ec;
+    if (max_bytes > 0) {
+        const auto size = std::filesystem::file_size(path, ec);
+        if (!ec && size > static_cast<std::uintmax_t>(max_bytes)) {
+            if (error) *error = "file is too large: " + path.generic_string();
+            return false;
+        }
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        if (error) *error = "could not open " + path.generic_string();
+        return false;
+    }
+    std::ostringstream buffer;
+    if (max_bytes > 0) {
+        // Read at most max_bytes + 1 so growth between stat and read is caught.
+        std::string data;
+        data.resize(max_bytes + 1);
+        file.read(data.data(), static_cast<std::streamsize>(data.size()));
+        const std::streamsize got = file.gcount();
+        if (file.bad()) {
+            if (error) *error = "failed while reading " + path.generic_string();
+            return false;
+        }
+        if (static_cast<size_t>(got) > max_bytes) {
+            if (error) *error = "file is too large: " + path.generic_string();
+            return false;
+        }
+        data.resize(static_cast<size_t>(got));
+        out = std::move(data);
+        return true;
+    }
+    buffer << file.rdbuf();
+    if (file.bad()) {
+        if (error) *error = "failed while reading " + path.generic_string();
+        return false;
+    }
+    out = buffer.str();
+    return true;
+}
+
+bool ensure_directory(const std::filesystem::path& path, std::string* error) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) return true;
+    std::filesystem::create_directories(path, ec);
+    if (ec) {
+        if (error) *error = "could not create " + path.generic_string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool atomic_write_file(const std::filesystem::path& path, const std::string& content,
+                       std::string* error) {
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (error) *error = "could not create parent directory: " + ec.message();
+            return false;
+        }
+    }
+
+    std::filesystem::path tmp = path;
+    tmp.replace_extension(".tmp");
+    if (tmp == path) tmp = path.string() + ".tmp";
+
+    {
+        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) {
+            if (error) *error = "could not open temporary file " + tmp.generic_string();
+            return false;
+        }
+        file.write(content.data(), static_cast<std::streamsize>(content.size()));
+        file.flush();
+        if (!file.good()) {
+            if (error) *error = "failed while writing " + tmp.generic_string();
+            file.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        // Windows refuses to replace an existing file through rename in some
+        // configurations. Remove the destination and retry once.
+        std::filesystem::remove(path, ec);
+        ec.clear();
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            if (error) *error = "could not replace " + path.generic_string() + ": " + ec.message();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string utc_now_iso8601() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &time);
+#else
+    gmtime_r(&time, &tm);
+#endif
+    std::ostringstream ss;
+    ss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
+    return ss.str();
+}
+
+int64_t unix_now_seconds() {
+    return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+bool parse_duration(const std::string& text, int64_t& out_seconds) {
+    std::string value = trim_copy(text);
+    if (value.empty()) return false;
+    int64_t multiplier = 1;
+    const char suffix = static_cast<char>(std::tolower(static_cast<unsigned char>(value.back())));
+    if (suffix == 's' || suffix == 'm' || suffix == 'h' || suffix == 'd') {
+        value.pop_back();
+        if (suffix == 's') multiplier = 1;
+        else if (suffix == 'm') multiplier = 60;
+        else if (suffix == 'h') multiplier = 3600;
+        else multiplier = 86400;
+    }
+    value = trim_copy(value);
+    if (value.empty()) return false;
+    int64_t amount = 0;
+    for (char c : value) {
+        if (c < '0' || c > '9') return false;
+        if (amount > (INT64_MAX - (c - '0')) / 10) return false;
+        amount = amount * 10 + (c - '0');
+    }
+    if (amount < 0) return false;
+    if (amount > INT64_MAX / multiplier) return false;
+    out_seconds = amount * multiplier;
+    return true;
+}
+
+std::string format_duration(int64_t seconds) {
+    if (seconds <= 0) return "0s";
+    if (seconds % 86400 == 0) return std::to_string(seconds / 86400) + "d";
+    if (seconds % 3600 == 0) return std::to_string(seconds / 3600) + "h";
+    if (seconds % 60 == 0) return std::to_string(seconds / 60) + "m";
+    return std::to_string(seconds) + "s";
+}
+
+std::string ascii_lower(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+std::string trim_copy(const std::string& value) {
+    const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    auto begin = std::find_if(value.begin(), value.end(), not_space);
+    auto end = std::find_if(value.rbegin(), value.rend(), not_space).base();
+    if (begin >= end) return {};
+    return std::string(begin, end);
+}
+
+} // namespace crumblt::io
