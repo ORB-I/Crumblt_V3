@@ -68,15 +68,29 @@ struct SupervisorEndpoint {
     std::string ws_scheme;  // "ws" or "wss"
 };
 
+// True for 127.0.0.0/8, ::1 and localhost (case-insensitive).
+bool host_is_loopback(const std::string& host);
+
+// Plaintext http/ws is refused for non-loopback hosts unless
+// allow_plaintext_remote is true (CRUMBLT_ALLOW_PLAINTEXT_REMOTE).
+struct SecureUrlPolicy {
+    bool allow_plaintext_remote{false};
+};
+
+bool validate_secure_url(const std::string& url_or_host, bool tls,
+                         const SecureUrlPolicy& policy, std::string& error);
+
 bool resolve_supervisor_endpoint(const std::string& raw,
                                  SupervisorEndpoint& out,
-                                 std::string& error);
+                                 std::string& error,
+                                 const SecureUrlPolicy& policy = {});
 
 // Builds the actual WebSocket join URL through the supervisor, e.g.
 // https://host -> wss://host/room/<id>, http://host:8080 -> ws://host:8080/room/<id>.
 bool derive_ws_url(const std::string& supervisor_raw,
                    const std::string& path,
                    std::string& ws_url_out,
-                   std::string& error);
+                   std::string& error,
+                   const SecureUrlPolicy& policy = {});
 
 } // namespace crumblt::http

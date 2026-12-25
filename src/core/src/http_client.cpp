@@ -1012,8 +1012,46 @@ bool parse_base_url(const std::string& base, std::string& host, uint16_t& port,
     return true;
 }
 
+
+bool host_is_loopback(const std::string& raw_host) {
+    std::string host = lower_ascii(trim_ascii(raw_host));
+    while (!host.empty() && (host.front() == '[' || host.front() == '"')) host.erase(host.begin());
+    while (!host.empty() && (host.back() == ']' || host.back() == '"')) host.pop_back();
+    if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true;
+    if (host.rfind("127.", 0) == 0) {
+        int parts = 0; size_t start = 0;
+        while (start < host.size()) {
+            size_t dot = host.find('.', start);
+            std::string part = host.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+            if (part.empty() || part.size() > 3) return false;
+            for (char c : part) if (c < '0' || c > '9') return false;
+            ++parts;
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+        }
+        return parts == 4;
+    }
+    return false;
+}
+
+bool validate_secure_url(const std::string& url_or_host, bool tls,
+                         const SecureUrlPolicy& policy, std::string& error) {
+    if (tls) return true;
+    std::string host = url_or_host;
+    std::string parsed_error;
+    ParsedUrl parsed;
+    if (parse_url(url_or_host, parsed, parsed_error)) host = parsed.host;
+    if (host_is_loopback(host)) return true;
+    if (policy.allow_plaintext_remote) return true;
+    error = "refusing plaintext connection to non-loopback host '" + host +
+            "': a client token would be sent unencrypted. Use https:// (wss://) "
+            "or rebuild with CRUMBLT_ALLOW_PLAINTEXT_REMOTE=ON for local dev.";
+    return false;
+}
+
 bool resolve_supervisor_endpoint(const std::string& raw, SupervisorEndpoint& out,
-                                 std::string& error) {
+                                 std::string& error,
+                                 const SecureUrlPolicy& policy) {
     std::string text = trim_ascii(raw);
     if (text.empty()) text = "http://127.0.0.1:8080";
     const std::string lower = lower_ascii(text);
@@ -1032,15 +1070,18 @@ bool resolve_supervisor_endpoint(const std::string& raw, SupervisorEndpoint& out
     out.port = parsed.port;
     out.ws_scheme = out.tls ? "wss" : "ws";
     const uint16_t default_port = out.tls ? 443 : 80;
+    if (!validate_secure_url(text, out.tls, policy, error)) return false;
     out.base_url = std::string(out.tls ? "https://" : "http://") +
                    format_authority(out.host, out.port, default_port);
     return true;
 }
 
 bool derive_ws_url(const std::string& supervisor_raw, const std::string& path,
-                   std::string& ws_url_out, std::string& error) {
+                   std::string& ws_url_out, std::string& error,
+                   const SecureUrlPolicy& policy) {
     SupervisorEndpoint endpoint;
-    if (!resolve_supervisor_endpoint(supervisor_raw, endpoint, error)) return false;
+    if (!resolve_supervisor_endpoint(supervisor_raw, endpoint, error, policy)) return false;
+    if (!validate_secure_url(supervisor_raw, endpoint.tls, policy, error)) return false;
     const uint16_t default_port = endpoint.tls ? 443 : 80;
     std::string clean_path = trim_ascii(path);
     if (clean_path.empty()) clean_path = "/";

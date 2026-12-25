@@ -1,0 +1,14 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure (MSVC, warnings-as-errors)
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCRUMBLT_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --config Release -j
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure

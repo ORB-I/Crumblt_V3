@@ -18,6 +18,11 @@ bool read_file(const std::filesystem::path& path, std::string& out, std::string*
 bool atomic_write_file(const std::filesystem::path& path, const std::string& content,
                        std::string* error = nullptr);
 
+// Writes content then restricts the file to the current user only
+// (POSIX 0600; Windows: DACL granting only the current user). Use for secrets.
+bool write_file_owner_only(const std::filesystem::path& path, const std::string& content,
+                           std::string* error = nullptr);
+
 // Creates a directory (and parents) when missing.
 bool ensure_directory(const std::filesystem::path& path, std::string* error = nullptr);
 

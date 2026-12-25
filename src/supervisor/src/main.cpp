@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "crumblt/core/auth.hpp"
 #include "process.hpp"
 
 #include "crumblt/core/http_client.hpp"
@@ -1066,6 +1067,13 @@ private:
     }
 
     HttpResponse handle_request(const HttpRequest& req) {
+        {
+            std::string auth_error;
+            if (!crumblt::auth::supervisor_allowed(req.remote_ip, req.method, req.path, auth_error)) {
+                audit("auth_rejected", "", "", req.remote_ip, "reason=auth_hook");
+                return HttpResponse::json(401, json_error(auth_error.empty() ? "unauthorized" : auth_error));
+            }
+        }
         std::string path = req.path;
         while (path.size() > 1 && path.back() == '/') path.pop_back();
 
@@ -1704,6 +1712,12 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (!crumblt::http::host_is_loopback(cfg.bind_host)) {
+        std::cerr << "[Supervisor] WARNING: binding " << cfg.bind_host
+                  << " exposes unauthenticated room upload/spawn/stop APIs to the network.\n"
+                  << "[Supervisor] Keep this on loopback behind a reverse proxy / tunnel, "
+                  << "or install crumblt::auth hooks.\n";
+    }
     Supervisor supervisor(cfg);
     std::string error;
     if (!supervisor.initialize(error)) {

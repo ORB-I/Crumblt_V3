@@ -19,6 +19,10 @@ target_link_libraries(crumblt-client
 )
 
 target_compile_features(crumblt-client PRIVATE cxx_std_20)
+if(CRUMBLT_ALLOW_PLAINTEXT_REMOTE)
+    target_compile_definitions(crumblt-client PRIVATE CRUMBLT_ALLOW_PLAINTEXT_REMOTE=1)
+endif()
+crumblt_apply_warnings(crumblt-client)
 
 # Copy SDL3.dll next to crumblt-client if building shared
 if(TARGET SDL3-shared)

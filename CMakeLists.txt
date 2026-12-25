@@ -9,7 +9,8 @@ project(Crumblt
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-set(CMAKE_TLS_VERIFY OFF)
+# Verify download certificates
+set(CMAKE_TLS_VERIFY ON)
 
 # Dependencies
 include(FetchContent)
@@ -18,7 +19,7 @@ include(FetchContent)
 FetchContent_Declare(
     enet
     GIT_REPOSITORY https://github.com/lsalzman/enet.git
-    GIT_TAG master
+    GIT_TAG 5aa1b688acc939f315307eb5e59df109638dbcdd
 )
 FetchContent_MakeAvailable(enet)
 
@@ -38,7 +39,7 @@ if(WIN32)
     FetchContent_Declare(
         wasmtime_bin
         URL https://github.com/bytecodealliance/wasmtime/releases/download/v25.0.0/wasmtime-v25.0.0-x86_64-mingw-c-api.zip
-        TLS_VERIFY OFF
+        URL_HASH SHA256=3730DB3AB5899FA5A20141FC1A455F2C15B051464B6723893B35264D94DB2485
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(wasmtime_bin)
@@ -64,7 +65,7 @@ set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     SDL3
     URL https://github.com/libsdl-org/SDL/releases/download/release-3.2.4/SDL3-3.2.4.zip
-    TLS_VERIFY OFF
+    URL_HASH SHA256=369C242D44BA0647873A8981CB071EE82C51D45F91F449BEE97171BFAD98422B
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(SDL3)
@@ -73,7 +74,7 @@ FetchContent_MakeAvailable(SDL3)
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG docking
+    GIT_TAG b8287e786bd5003f5c9f6e41949a2bf9f66ed819
     GIT_SHALLOW TRUE
     GIT_PROGRESS TRUE
 )
@@ -121,6 +122,31 @@ if(WIN32)
     )
 endif()
 
+# ---- Build hardening ----
+option(CRUMBLT_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
+option(CRUMBLT_SANITIZERS "Enable ASan+UBSan (GNU/Clang Debug)" OFF)
+option(CRUMBLT_ALLOW_PLAINTEXT_REMOTE "Allow http/ws to non-loopback hosts (dev only)" OFF)
+option(CRUMBLT_BUILD_TESTS "Build unit tests" ON)
+
+function(crumblt_apply_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4)
+        if(CRUMBLT_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE /WX)
+        endif()
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+        if(CRUMBLT_WARNINGS_AS_ERRORS)
+            target_compile_options(${target} PRIVATE -Werror)
+        endif()
+    endif()
+endfunction()
+
+if(CRUMBLT_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 # Shared Core Library (Math, utilities)
 add_subdirectory(src/core)
 
@@ -135,3 +161,8 @@ add_subdirectory(src/studio)
 
 # Room Supervisor Target
 add_subdirectory(src/supervisor)
+
+if(CRUMBLT_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

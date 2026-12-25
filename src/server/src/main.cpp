@@ -37,6 +37,7 @@
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/identity.hpp"
+#include "crumblt/core/auth.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/room_schema.hpp"
@@ -1352,6 +1353,13 @@ int main(int argc, char* argv[]) {
         if (token_ok.empty()) {
             reject_join(target, session, "invalid client token (must be 8-256 printable non-space characters)");
             return;
+        }
+        {
+            std::string auth_error;
+            if (!crumblt::auth::join_allowed(active_room_key, token, auth_error)) {
+                reject_join(target, session, auth_error.empty() ? "join rejected by auth hook" : auth_error);
+                return;
+            }
         }
         const std::string username = sanitize_username_value(root["username"].as_string(), "Player");
         const std::string user_id = crumblt::identity::player_user_id(active_room_key, token);

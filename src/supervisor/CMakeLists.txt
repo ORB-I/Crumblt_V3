@@ -16,3 +16,4 @@ if(WIN32)
 endif()
 
 target_compile_features(crumblt-supervisor PRIVATE cxx_std_20)
+crumblt_apply_warnings(crumblt-supervisor)

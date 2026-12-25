@@ -7,6 +7,15 @@
 #include <iomanip>
 #include <sstream>
 #include <system_error>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <sddl.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace crumblt::io {
 
@@ -51,6 +60,38 @@ bool read_file(const std::filesystem::path& path, std::string& out, std::string*
     }
     out = buffer.str();
     return true;
+}
+
+
+bool write_file_owner_only(const std::filesystem::path& path, const std::string& content,
+                           std::string* error) {
+#ifdef _WIN32
+    // Write via atomic_write_file, then set an explicit DACL for the
+    // current user only (no inheritance from a permissive parent dir).
+    if (!atomic_write_file(path, content, error)) return false;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    // D:P = protected DACL, (A;;FA;;;owner) = full access for owner SID string.
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            "D:P(A;;FA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) {
+        if (error) *error = "could not build owner-only DACL";
+        LocalFree(sd);
+        return false;
+    }
+    if (!SetFileSecurityA(path.generic_string().c_str(), DACL_SECURITY_INFORMATION, sd)) {
+        if (error) *error = "could not restrict token file ACL: " + path.generic_string();
+        LocalFree(sd);
+        return false;
+    }
+    LocalFree(sd);
+    return true;
+#else
+    // Create 0600 from the start so there is no permissive window.
+    mode_t old_umask = ::umask(0077);
+    bool ok = atomic_write_file(path, content, error);
+    ::umask(old_umask);
+    if (ok) ::chmod(path.c_str(), 0600);
+    return ok;
+#endif
 }
 
 bool ensure_directory(const std::filesystem::path& path, std::string* error) {

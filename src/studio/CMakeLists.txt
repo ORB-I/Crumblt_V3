@@ -33,3 +33,4 @@ if(TARGET SDL3-shared)
             $<TARGET_FILE_DIR:crumblt-studio>
     )
 endif()
+crumblt_apply_warnings(crumblt-studio)

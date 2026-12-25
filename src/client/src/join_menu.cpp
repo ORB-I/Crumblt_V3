@@ -80,7 +80,9 @@ std::string default_token_path() {
         return (fs::path(home) / ".config" / "crumblt" / "client_token.txt").generic_string();
     }
 #endif
-    return "client_token.txt";
+    // No CWD fallback: a token in the working directory is world-readable
+    // and can be planted by other local users. Fail closed (empty path).
+    return std::string();
 }
 
 bool parse_room_json(const Value& obj, SupervisorRoom& room) {
@@ -290,6 +292,7 @@ std::string load_or_create_token(const std::string& explicit_token,
                                  std::string& token_path_out) {
     const std::string token_path = token_file_override.empty()
         ? default_token_path() : token_file_override;
+    if (token_path.empty()) return std::string(); // no safe default location
     token_path_out = token_path;
     if (!explicit_token.empty()) {
         // An explicitly supplied malformed token is rejected instead of being
@@ -309,12 +312,8 @@ std::string load_or_create_token(const std::string& explicit_token,
     if (p.has_parent_path()) {
         (void)crumblt::io::ensure_directory(p.parent_path(), &ignored);
     }
-    const bool wrote = crumblt::io::atomic_write_file(p, generated + "\n", &ignored);
-#ifndef _WIN32
-    if (wrote) (void)::chmod(p.c_str(), 0600);
-#else
-    (void)wrote;
-#endif
+    const bool wrote = crumblt::io::write_file_owner_only(p, generated + "\n", &ignored);
+    if (!wrote) return std::string();
     return generated;
 }
 
@@ -374,6 +373,17 @@ bool launch_studio_process(const std::string& client_exe_dir, std::string& error
     return true;
 }
 
+
+namespace {
+crumblt::http::SecureUrlPolicy join_secure_policy() {
+    crumblt::http::SecureUrlPolicy policy;
+#ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
+    policy.allow_plaintext_remote = true;
+#endif
+    return policy;
+}
+} // namespace
+
 JoinMenu::JoinMenu(JoinMenuConfig cfg) : cfg_(std::move(cfg)) {
     std::string host = "127.0.0.1";
     std::string port = "8080";
@@ -425,6 +435,8 @@ void JoinMenu::shutdown() {
 }
 
 std::string JoinMenu::current_base_url() const {
+    // SecureUrlPolicy enforced by resolve/derive callers; plaintext remote
+    // hosts are refused there with a clear error.
     std::string host = crumblt::io::trim_copy(host_buf_);
     bool secure = secure_;
     const std::string lower_host = crumblt::io::ascii_lower(host);
@@ -622,8 +634,9 @@ void JoinMenu::poll_work() {
                 result.port = sup_port;
                 result.ws_path = "/room/" + pending_join_room_;
                 std::string ws_error;
-                (void)crumblt::http::derive_ws_url(
-                    base, result.ws_path, result.ws_url, ws_error);
+                if (!crumblt::http::derive_ws_url(
+                        base, result.ws_path, result.ws_url, ws_error, join_secure_policy()))
+                    result.error = ws_error;
             } else {
                 // Never guess a ws:// fallback from an unparsable supervisor
                 // address; leave ws_url empty so the join fails visibly instead
@@ -762,7 +775,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
                 std::string room_join_url;
                 std::string url_error;
                 if (crumblt::http::derive_ws_url(current_base_url(),
-                        "/room/" + room.id, room_join_url, url_error)) {
+                        "/room/" + room.id, room_join_url, url_error, join_secure_policy())) {
                     ImGui::TextDisabled("  %s", room_join_url.c_str());
                 }
             }
@@ -797,8 +810,9 @@ JoinMenuResult JoinMenu::draw(float dt) {
                     result.port = sup_port;
                     result.ws_path = "/room/" + selected->id;
                     std::string ws_error;
-                    (void)crumblt::http::derive_ws_url(
-                        current_base_url(), result.ws_path, result.ws_url, ws_error);
+                    if (!crumblt::http::derive_ws_url(
+                            current_base_url(), result.ws_path, result.ws_url, ws_error, join_secure_policy()))
+                        result.error = ws_error;
                 } else {
                     result.host = crumblt::io::trim_copy(host_buf_);
                     result.port = 0;
@@ -827,7 +841,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
         std::string selected_url;
         std::string url_error;
         if (crumblt::http::derive_ws_url(current_base_url(),
-                "/room/" + selected->id, selected_url, url_error)) {
+                "/room/" + selected->id, selected_url, url_error, join_secure_policy())) {
             ImGui::Text("Join URL: %s", selected_url.c_str());
         } else {
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f),

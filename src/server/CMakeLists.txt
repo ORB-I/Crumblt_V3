@@ -12,3 +12,4 @@ target_link_libraries(crumblt-server
 )
 
 target_compile_features(crumblt-server PRIVATE cxx_std_20)
+crumblt_apply_warnings(crumblt-server)

@@ -26,6 +26,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/room_schema.hpp
     include/crumblt/core/http_client.hpp
     include/crumblt/core/tls.hpp
+    include/crumblt/core/auth.hpp
 )
 
 target_link_libraries(crumblt-core
@@ -35,7 +36,7 @@ target_link_libraries(crumblt-core
 )
 
 if(WIN32)
-    target_link_libraries(crumblt-core PUBLIC secur32 crypt32)
+    target_link_libraries(crumblt-core PUBLIC secur32 crypt32 advapi32)
 endif()
 
 target_include_directories(crumblt-core
@@ -68,3 +69,6 @@ if(WIN32)
 endif()
 
 target_link_libraries(crumblt-net PUBLIC crumblt-core)
+
+crumblt_apply_warnings(crumblt-core)
+crumblt_apply_warnings(crumblt-net)

@@ -41,6 +41,7 @@
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
+#include "crumblt/core/auth.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/http_client.hpp"
 
@@ -605,6 +606,17 @@ static bool begin_connection(SessionState& session,
     }
     const bool ws_scheme = target_url.rfind("ws://", 0) == 0;
     const bool wss_scheme = target_url.rfind("wss://", 0) == 0;
+    {
+        std::string url_error;
+        crumblt::http::SecureUrlPolicy policy;
+#ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
+        policy.allow_plaintext_remote = true;
+#endif
+        if (ws_scheme && !crumblt::http::validate_secure_url(target_url, false, policy, url_error)) {
+            error = url_error;
+            return false;
+        }
+    }
     if (!ws_scheme && !wss_scheme) {
         error = "invalid WebSocket join URL: " + target_url;
         return false;
@@ -2004,7 +2016,11 @@ int main(int argc, char* argv[]) {
             // https:// -> wss://, http:// -> ws://. Never downgrade.
             ws_path = "/room/" + room;
             std::string ws_error;
-            if (!crumblt::http::derive_ws_url(base, ws_path, ws_url, ws_error)) {
+            crumblt::http::SecureUrlPolicy sup_policy;
+#ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
+            sup_policy.allow_plaintext_remote = true;
+#endif
+            if (!crumblt::http::derive_ws_url(base, ws_path, ws_url, ws_error, sup_policy)) {
                 std::cerr << "[Client] Invalid supervisor URL: " << ws_error << "\n";
                 shutdown_platform();
                 return 1;
@@ -2016,6 +2032,11 @@ int main(int argc, char* argv[]) {
                       << " (tunnel " << ws_url << ")\n";
         } else {
             ws_url = "ws://" + ip + ":" + std::to_string(port) + ws_path;
+            { std::string e; crumblt::http::SecureUrlPolicy pol;
+#ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
+              pol.allow_plaintext_remote = true;
+#endif
+              if (!crumblt::http::validate_secure_url(ws_url, false, pol, e)) { std::cerr << "[Client] " << e << "\n"; shutdown_platform(); return 1; } }
         }
 
         std::cout << "========================================\n";
