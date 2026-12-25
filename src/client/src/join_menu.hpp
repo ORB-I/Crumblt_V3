@@ -28,6 +28,7 @@ struct JoinMenuConfig {
     std::string supervisor_url{"http://127.0.0.1:8080"};
     std::string display_name{"Player"};
     std::string token;
+    std::string bearer_token; // Stage-1 admin/device bearer for supervisor calls
     std::string upload_path;
     std::string selected_room;
 };
@@ -52,19 +53,22 @@ struct JoinMenuResult {
 // Blocking helpers shared by the headless CLI path and the join menu.
 bool fetch_rooms_once(const std::string& supervisor_url,
                       std::vector<SupervisorRoom>& rooms,
-                      std::string& error);
+                      std::string& error,
+                      const std::string& bearer_token = {});
 bool supervisor_prepare_room(const std::string& supervisor_url,
                              const std::string& room_id,
                              bool allow_spawn,
                              std::string& host_out,
                              uint16_t& port_out,
-                             std::string& error);
+                             std::string& error,
+                             const std::string& bearer_token = {});
 bool upload_room_file(const std::string& supervisor_url,
                       const std::string& file_path,
                       const std::string& uploader,
                       std::string& room_id_out,
                       std::string& error,
-                      const std::function<void(uint64_t, uint64_t)>& progress = {});
+                      const std::function<void(uint64_t, uint64_t)>& progress = {},
+                      const std::string& bearer_token = {});
 std::string load_or_create_token(const std::string& explicit_token,
                                  const std::string& token_file_override,
                                  std::string& token_path_out);

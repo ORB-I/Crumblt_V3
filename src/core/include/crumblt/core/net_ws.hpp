@@ -146,3 +146,6 @@ void enet_ws_set_path(const std::string& path);
 // hostname for SNI/Host and TLS via SChannel for wss://). An explicit wss://
 // URL never falls back to plaintext if the TLS handshake fails.
 void enet_ws_set_url(const std::string& url);
+
+// Optional bearer token sent as Authorization on the next WS handshake(s).
+void enet_ws_set_bearer_token(const std::string& token);

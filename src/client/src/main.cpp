@@ -589,6 +589,8 @@ static void teardown_connection(SessionState& session, bool graceful) {
     session.connected = false;
 }
 
+static std::string g_join_bearer;
+
 static bool begin_connection(SessionState& session,
                              const std::string& ip,
                              uint16_t port,
@@ -632,6 +634,7 @@ static bool begin_connection(SessionState& session,
     address.host = 0x7f000001u;
     address.port = port;
     enet_ws_set_url(target_url);
+    enet_ws_set_bearer_token(g_join_bearer.empty() ? token : g_join_bearer);
     ENetPeer* peer = enet_host_connect(host, &address, 2, 0);
     if (!peer) {
         enet_host_destroy(host);
@@ -658,6 +661,7 @@ static void send_join_request(ENetPeer* peer, ENetHost* host,
     Value req = Value::make_object();
     req["type"] = Value::make_string("join_request");
     req["token"] = Value::make_string(token);
+    if (!g_join_bearer.empty()) req["bearer_token"] = Value::make_string(g_join_bearer);
     req["username"] = Value::make_string(username);
     const std::string out = req.dump();
     ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
@@ -1613,6 +1617,8 @@ struct ClientOptions {
     bool room_explicit{false};
     std::string token;
     std::string token_file;
+    std::string admin_token;
+    std::string bearer_token; // join bearer (device/admin) sent on WS + join
     std::string upload_path;
     bool play_local{false};
     bool latency_probe{false};
@@ -1699,6 +1705,10 @@ int main(int argc, char* argv[]) {
             opts.room_explicit = true;
         } else if (arg == "--token" && i + 1 < argc) {
             opts.token = argv[++i];
+        } else if (arg == "--admin-token" && i + 1 < argc) {
+            opts.admin_token = argv[++i];
+        } else if (arg == "--bearer" && i + 1 < argc) {
+            opts.bearer_token = argv[++i];
         } else if (arg == "--token-file" && i + 1 < argc) {
             opts.token_file = argv[++i];
         } else if (arg == "--upload" && i + 1 < argc) {
@@ -1725,7 +1735,7 @@ int main(int argc, char* argv[]) {
     if (opts.client_name.empty()) opts.client_name = "Player";
     opts.initial_chat = bounded_arg(opts.initial_chat, 512);
     if (opts.supervisor.size() > 4096 || opts.upload_path.size() > 4096 ||
-        opts.token.size() > 256 || opts.token_file.size() > 4096 ||
+        opts.token.size() > 256 || opts.admin_token.size() > 512 || opts.bearer_token.size() > 512 || opts.token_file.size() > 4096 ||
         opts.server_ip.size() > 255 || opts.room_id.size() > 64) {
         std::cerr << "[Client] Argument is too long\n";
         return 2;
@@ -1832,6 +1842,7 @@ int main(int argc, char* argv[]) {
 
     std::string token_path;
     const std::string token = load_or_create_token(opts.token, opts.token_file, token_path);
+    g_join_bearer = !opts.bearer_token.empty() ? opts.bearer_token : (!opts.admin_token.empty() ? opts.admin_token : token);
     if (token.empty()) {
         std::cerr << "[Client] Invalid client token or could not create token file\n";
         return 1;
@@ -1982,7 +1993,8 @@ int main(int argc, char* argv[]) {
                 std::string uploaded_id;
                 std::string upload_error;
                 if (!upload_room_file(base, opts.upload_path, opts.client_name,
-                                      uploaded_id, upload_error)) {
+                                      uploaded_id, upload_error, {},
+                                      !opts.admin_token.empty() ? opts.admin_token : opts.bearer_token)) {
                     std::cerr << "[Client] Upload failed: " << upload_error << "\n";
                     shutdown_platform();
                     return 1;
@@ -1998,7 +2010,8 @@ int main(int argc, char* argv[]) {
             std::string resolve_error;
             std::string resolved_host;
             uint16_t resolved_port = 0;
-            if (!supervisor_prepare_room(base, room, true, resolved_host, resolved_port, resolve_error)) {
+            if (!supervisor_prepare_room(base, room, true, resolved_host, resolved_port, resolve_error,
+                                         !opts.admin_token.empty() ? opts.admin_token : opts.bearer_token)) {
                 std::cerr << "[Client] Supervisor error: " << resolve_error << "\n";
                 shutdown_platform();
                 return 1;
@@ -2074,6 +2087,7 @@ int main(int argc, char* argv[]) {
     menu_cfg.supervisor_url = opts.supervisor;
     menu_cfg.display_name = opts.client_name;
     menu_cfg.token = token;
+    menu_cfg.bearer_token = g_join_bearer;
     menu_cfg.upload_path = opts.upload_path;
     menu_cfg.selected_room = opts.room_id;
     JoinMenu menu(menu_cfg);

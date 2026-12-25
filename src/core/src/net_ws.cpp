@@ -56,6 +56,8 @@ bool g_ws_url_tls{false};
 std::string g_ws_url_host;
 uint16_t g_ws_url_port{80};
 std::string g_ws_url_path{"/"};
+std::string g_ws_bearer;
+bool g_ws_bearer_valid{true};
 
 ws_socket_t to_socket(uintptr_t handle) {
     return static_cast<ws_socket_t>(handle);
@@ -1136,7 +1138,9 @@ ENetPeer* enet_host_connect(ENetHost* host,
             << "Upgrade: websocket\r\n"
             << "Connection: Upgrade\r\n"
             << "Sec-WebSocket-Key: " << key << "\r\n"
-            << "Sec-WebSocket-Version: 13\r\n\r\n";
+            << "Sec-WebSocket-Version: 13\r\n";
+    { std::string b; { std::lock_guard<std::mutex> lk(g_path_mutex); b = g_ws_bearer_valid ? g_ws_bearer : std::string{}; } if (!b.empty()) request << "Authorization: Bearer " << b << "\r\n"; }
+    request << "\r\n";
     const std::string request_text = request.str();
 
     std::string response;
@@ -1423,6 +1427,14 @@ void enet_ws_set_path(const std::string& path) {
     g_ws_url_set = false;
     g_ws_url_valid = false;
     g_ws_url_host.clear();
+}
+
+void enet_ws_set_bearer_token(const std::string& token) {
+    std::lock_guard<std::mutex> lock(g_path_mutex);
+    bool valid = token.size() <= 512;
+    for (unsigned char c : token) if (c < 0x21 || c > 0x7e) valid = false;
+    g_ws_bearer = valid ? token : std::string{};
+    g_ws_bearer_valid = valid;
 }
 
 void enet_ws_set_url(const std::string& url) {

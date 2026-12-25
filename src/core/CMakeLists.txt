@@ -10,6 +10,8 @@ add_library(crumblt-core STATIC
     src/identity.cpp
     src/room_schema.cpp
     src/http_client.cpp
+    src/sha256.cpp
+    src/tokens.cpp
     src/tls.cpp
     include/crumblt/core/math.hpp
     include/crumblt/core/room_state.hpp
@@ -27,6 +29,8 @@ add_library(crumblt-core STATIC
     include/crumblt/core/http_client.hpp
     include/crumblt/core/tls.hpp
     include/crumblt/core/auth.hpp
+    include/crumblt/core/sha256.hpp
+    include/crumblt/core/tokens.hpp
 )
 
 target_link_libraries(crumblt-core

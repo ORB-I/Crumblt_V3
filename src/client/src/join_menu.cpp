@@ -128,14 +128,17 @@ std::string http_base(const std::string& raw) {
 
 bool fetch_rooms_once(const std::string& supervisor_url,
                       std::vector<SupervisorRoom>& rooms,
-                      std::string& error) {
+                      std::string& error,
+                      const std::string& bearer_token) {
     rooms.clear();
     crumblt::http::Options opts;
     opts.timeout_ms = 8000;
     // Listing rooms may include a large registry, allow a generous response.
     opts.max_response_bytes = 64u * 1024u * 1024u;
+    std::map<std::string, std::string> hdrs;
+    if (!bearer_token.empty()) hdrs["Authorization"] = "Bearer " + bearer_token;
     auto resp = crumblt::http::request("GET",
-        crumblt::http::join_url(http_base(supervisor_url), "/rooms"), {}, {}, opts);
+        crumblt::http::join_url(http_base(supervisor_url), "/rooms"), {}, hdrs, opts);
     if (!resp.ok()) {
         error = response_error(resp);
         return false;
@@ -162,7 +165,8 @@ bool supervisor_prepare_room(const std::string& supervisor_url,
                              bool allow_spawn,
                              std::string& host_out,
                              uint16_t& port_out,
-                             std::string& error) {
+                             std::string& error,
+                             const std::string& bearer_token) {
     if (!room_id_is_valid(room_id)) {
         error = "invalid room id";
         return false;
@@ -175,7 +179,7 @@ bool supervisor_prepare_room(const std::string& supervisor_url,
     port_out = 0;
 
     std::vector<SupervisorRoom> rooms;
-    if (!fetch_rooms_once(base, rooms, error)) return false;
+    if (!fetch_rooms_once(base, rooms, error, bearer_token)) return false;
     const SupervisorRoom* found = nullptr;
     for (const auto& room : rooms) {
         if (room.id == room_id) { found = &room; break; }
@@ -198,14 +202,16 @@ bool supervisor_prepare_room(const std::string& supervisor_url,
     }
     crumblt::http::Options opts;
     opts.timeout_ms = 10000;
+    std::map<std::string, std::string> spawn_hdrs{{"Content-Type", "application/json"}};
+    if (!bearer_token.empty()) spawn_hdrs["Authorization"] = "Bearer " + bearer_token;
     auto resp = crumblt::http::request("POST",
         crumblt::http::join_url(base, "/rooms/" + crumblt::http::url_encode_component(room_id) + "/spawn"),
-        "{}", {{"Content-Type", "application/json"}}, opts);
+        "{}", spawn_hdrs, opts);
     if (!resp.ok()) {
         // Concurrent spawn by another client may report 409; re-check listing.
         std::vector<SupervisorRoom> again;
         std::string ignored;
-        if (fetch_rooms_once(base, again, ignored)) {
+        if (fetch_rooms_once(base, again, ignored, bearer_token)) {
             for (const auto& room : again) {
                 if (room.id == room_id && room.active && room.port != 0) {
                     port_out = room.port;
@@ -236,7 +242,8 @@ bool upload_room_file(const std::string& supervisor_url,
                       const std::string& uploader,
                       std::string& room_id_out,
                       std::string& error,
-                      const std::function<void(uint64_t, uint64_t)>& progress) {
+                      const std::function<void(uint64_t, uint64_t)>& progress,
+                      const std::string& bearer_token) {
     room_id_out.clear();
     std::error_code ec;
     fs::path path(file_path);
@@ -264,6 +271,7 @@ bool upload_room_file(const std::string& supervisor_url,
     headers["Content-Type"] = "application/json";
     headers["X-Room-Filename"] = filename;
     headers["X-Uploader"] = clean_uploader.empty() ? std::string("anonymous") : clean_uploader;
+    if (!bearer_token.empty()) headers["Authorization"] = "Bearer " + bearer_token;
     auto resp = crumblt::http::upload_file(
         crumblt::http::join_url(http_base(supervisor_url), "/rooms/upload"),
         path, headers, progress, opts);
@@ -479,10 +487,11 @@ void JoinMenu::start_fetch() {
     state->action = "fetch";
     work_ = state;
     const std::string base = current_base_url();
-    worker_ = std::thread([state, base]() {
+    const std::string bearer = cfg_.bearer_token;
+    worker_ = std::thread([state, base, bearer]() {
         std::vector<SupervisorRoom> rooms;
         std::string error;
-        const bool ok = fetch_rooms_once(base, rooms, error);
+        const bool ok = fetch_rooms_once(base, rooms, error, bearer);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;
@@ -510,14 +519,15 @@ void JoinMenu::start_upload() {
     work_ = state;
     const std::string base = current_base_url();
     const std::string uploader = uploader_name();
-    worker_ = std::thread([state, base, path, uploader]() {
+    const std::string bearer = cfg_.bearer_token;
+    worker_ = std::thread([state, base, path, uploader, bearer]() {
         std::string room_id;
         std::string error;
         const bool ok = upload_room_file(base, path, uploader, room_id, error,
             [state](uint64_t sent, uint64_t total) {
                 state->progress_bytes.store(sent);
                 state->total_bytes.store(total);
-            });
+            }, bearer);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;
@@ -550,11 +560,12 @@ void JoinMenu::start_spawn(const std::string& room_id) {
     auto state = std::make_shared<WorkState>();
     state->action = "spawn";
     work_ = state;
-    worker_ = std::thread([state, base, host, room_id]() {
+    const std::string bearer = cfg_.bearer_token;
+    worker_ = std::thread([state, base, host, room_id, bearer]() {
         std::string error;
         uint16_t port = 0;
         std::string resolved_host;
-        const bool ok = supervisor_prepare_room(base, room_id, true, resolved_host, port, error);
+        const bool ok = supervisor_prepare_room(base, room_id, true, resolved_host, port, error, bearer);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;

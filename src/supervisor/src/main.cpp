@@ -1,5 +1,7 @@
 #include "http_server.hpp"
 #include "crumblt/core/auth.hpp"
+#include "crumblt/core/tokens.hpp"
+#include "crumblt/core/sha256.hpp"
 #include "process.hpp"
 
 #include "crumblt/core/http_client.hpp"
@@ -365,6 +367,9 @@ struct Config {
     size_t max_tunnels_per_room{16};
     int64_t tunnel_idle_timeout_seconds{300};
     bool show_help{false};
+    bool auth_enabled{true};
+    int64_t admin_token_ttl_seconds{0};
+    int64_t join_token_ttl_seconds{3600};
 };
 
 struct RoomRecord {
@@ -611,7 +616,9 @@ void print_usage() {
         << "  --max-tunnels <n>            Max concurrent /room/<id> tunnel threads (default 64)\n"
         << "  --max-tunnels-per-ip <n>     Max concurrent tunnels per client IP (default 8)\n"
         << "  --max-tunnels-per-room <n>   Max concurrent tunnels per room (default 16)\n"
-        << "  --tunnel-idle-timeout <dur>  Close a tunnel with no traffic for this long (default 300s)\n"
+        << "  --tunnel-idle-timeout <dur>  Close a tunnel with no traffic for this long (default 300s)" << std::endl
+        << "  --no-auth                    Disable Stage-1 bearer auth (dev only)" << std::endl
+        << "  --admin-token-ttl <dur>      Admin token expiry, e.g. 24h (default: never)" << std::endl
         << "  --help                       Show this help\n";
 }
 
@@ -634,6 +641,7 @@ public:
         if (ec) rooms_dir_ = cfg_.rooms_dir;
         quarantine_dir_ = rooms_dir_.parent_path() / "quarantine";
         registry_path_ = rooms_dir_ / "registry.json";
+        tokens_path_ = rooms_dir_ / "tokens.json";
         log_path_ = rooms_dir_ / "supervisor.log";
         if (!crumblt::io::ensure_directory(rooms_dir_, &error)) return false;
         if (!crumblt::io::ensure_directory(quarantine_dir_, &error)) return false;
@@ -642,6 +650,7 @@ public:
             fs::remove_all(rooms_dir_ / ".uploads", ec2);
         }
         audit_sink_->file.open(log_path_, std::ios::app);
+        if (cfg_.auth_enabled) { if (!init_tokens(error)) return false; }
         server_bin_ = discover_server_binary(cfg_, exe_dir_);
         crumblt::sup::HttpServer::Handler handler = [this](const HttpRequest& req) {
             return handle_request(req);
@@ -693,6 +702,9 @@ private:
     std::shared_ptr<std::atomic<size_t>> active_tunnels_{std::make_shared<std::atomic<size_t>>(0)};
     std::shared_ptr<TunnelIpTracker> ip_tunnels_{std::make_shared<TunnelIpTracker>()};
     bool registry_dirty_{false};
+    crumblt::auth::TokenStore tokens_;
+    fs::path tokens_path_;
+    std::mutex tokens_mutex_;
     static inline const char* g_exe_argv0{"crumblt-supervisor"};
 
 public:
@@ -933,6 +945,99 @@ private:
         return total;
     }
 
+    // ---- Stage 1 auth helpers ----
+    bool init_tokens(std::string& error) {
+        std::string text;
+        if (crumblt::io::read_file(tokens_path_, text)) {
+            if (!crumblt::auth::tokens_from_json(text, tokens_)) {
+                std::cerr << "[Supervisor] WARNING: tokens.json unreadable; starting with empty store\n";
+            }
+        }
+        persist_tokens();
+        const int64_t now = crumblt::io::unix_now_seconds();
+        bool have_admin = false;
+        for (const auto& r : tokens_.records) {
+            if (r.user_id == "admin" && r.revoked_at == 0 && (r.expires_at == 0 || now < r.expires_at)
+                && crumblt::auth::has_scope(r, crumblt::auth::kScopeAdmin)) { have_admin = true; break; }
+        }
+        if (!have_admin) {
+            std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin,
+                                            crumblt::auth::kScopeUpload, crumblt::auth::kScopeAdmin};
+            const std::string plain = crumblt::auth::issue_token(tokens_, "admin", scopes, cfg_.admin_token_ttl_seconds, now);
+            if (plain.empty()) { error = "CSPRNG failure issuing admin token"; return false; }
+            persist_tokens();
+            std::cout << "[Supervisor] Stage-1 admin token (shown once; save it now):\n"
+                      << "[Supervisor]   " << plain << "\n" << std::flush;
+            audit("admin_token_issued", "", "admin", "", "token_hash=" + crumblt::crypto::sha256_hex(plain).substr(0,12));
+        }
+        return true;
+    }
+    void persist_tokens() {
+        std::string error;
+        if (!crumblt::io::write_file_owner_only(tokens_path_, crumblt::auth::tokens_to_json(tokens_), &error)) {
+            std::cerr << "[Supervisor] Failed to persist tokens: " << error << "\n";
+        }
+    }
+    std::string presented_bearer(const HttpRequest& req) const {
+        std::string tok = crumblt::auth::bearer_from_header(req.header("authorization"));
+        if (tok.empty()) tok = req.query_param("token");
+        return tok;
+    }
+    bool require_scope(const HttpRequest& req, const std::string& scope, HttpResponse& out,
+                       crumblt::auth::TokenRecord* matched = nullptr) {
+        if (!cfg_.auth_enabled) return true;
+        std::string tok = presented_bearer(req);
+        if (tok.empty()) { out = HttpResponse::json(401, json_error("missing bearer token")); return false; }
+        bool ok = false;
+        { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, scope, crumblt::io::unix_now_seconds(), matched); }
+        if (!ok) { out = HttpResponse::json(403, json_error("bearer token lacks required scope: " + scope)); audit("auth_rejected","","",req.remote_ip,"missing_scope=" + scope); return false; }
+        return true;
+    }
+    bool require_any_valid(const HttpRequest& req, HttpResponse& out, crumblt::auth::TokenRecord* matched = nullptr) {
+        if (!cfg_.auth_enabled) return true;
+        std::string tok = presented_bearer(req);
+        if (tok.empty()) { out = HttpResponse::json(401, json_error("missing bearer token")); return false; }
+        bool ok = false;
+        { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, "", crumblt::io::unix_now_seconds(), matched); }
+        if (!ok) { out = HttpResponse::json(401, json_error("invalid or expired token")); return false; }
+        return true;
+    }
+    Value room_public_json(const RoomRecord& room) const {
+        Value obj = Value::make_object();
+        obj["id"] = Value::make_string(room.id);
+        obj["name"] = Value::make_string(room.name);
+        obj["status"] = Value::make_string(room.faulted ? "faulted" : room.status);
+        obj["players"] = Value::make_unsigned(room.players);
+        obj["max_occupants"] = Value::make_unsigned(room.max_occupants);
+        obj["join_path"] = Value::make_string("/room/" + room.id);
+        return obj;
+    }
+    HttpResponse handle_health_redacted() const {
+        Value root = Value::make_object();
+        root["status"] = Value::make_string("ok");
+        size_t active_rooms = 0; for (const auto& kv : rooms_) if (kv.second.child.running) active_rooms++;
+        root["active_rooms"] = Value::make_unsigned(active_rooms);
+        root["active_tunnels"] = Value::make_unsigned(static_cast<uint64_t>(active_tunnels_->load()));
+        return HttpResponse::json(200, root.dump());
+    }
+    HttpResponse handle_delete_room(const std::string& id) {
+        auto it = rooms_.find(id); if (it == rooms_.end()) return HttpResponse::json(404, json_error("room not found"));
+        RoomRecord& room = it->second;
+        if (room.child.running) request_stop(room, "admin_delete");
+        const fs::path dir = room_dir(id);
+        std::error_code ec; fs::remove_all(dir, ec);
+        if (ec) { audit("delete_failed", id, room.uploaded_by, "", "reason=remove_failed"); return HttpResponse::json(500, json_error("could not delete room directory")); }
+        if (fs::is_directory(quarantine_dir_, ec)) {
+            for (auto& e : fs::directory_iterator(quarantine_dir_, ec)) {
+                const std::string name = e.path().filename().generic_string();
+                if (name.rfind(id + "_", 0) == 0) { std::error_code ec2; fs::remove_all(e.path(), ec2); }
+            }
+        }
+        audit("room_deleted", id, room.uploaded_by, "", "by=admin");
+        rooms_.erase(it); mark_dirty(); persist_registry();
+        Value root = Value::make_object(); root["deleted"] = Value::make_bool(true); root["room_id"] = Value::make_string(id);
+        return HttpResponse::json(200, root.dump());
+    }
     bool handle_tunnel(const HttpRequest& req, uintptr_t socket_handle,
                        const std::string& initial_bytes, HttpResponse& error) {
         if (req.method != "GET") {
@@ -983,6 +1088,18 @@ private:
         if (!is_valid_ws_key(req.header("sec-websocket-key"))) {
             error = HttpResponse::json(400, json_error("invalid Sec-WebSocket-Key"));
             return false;
+        }
+        if (cfg_.auth_enabled) {
+            // Strip any ?token= from the forwarded upgrade so the room server
+            // sees a clean path; the client also sends Bearer + join token.
+            std::string tok = presented_bearer(req);
+            bool ok = false; crumblt::auth::TokenRecord rec;
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, crumblt::auth::kScopeJoin, crumblt::io::unix_now_seconds(), &rec); }
+            if (!ok) {
+                audit("tunnel_rejected", id, room.uploaded_by, req.remote_ip, "reason=missing_scope room:join");
+                error = HttpResponse::json(401, json_error("bearer token with room:join scope required"));
+                return false;
+            }
         }
 
         const std::string remote_ip = req.remote_ip.empty() ? std::string("unknown") : req.remote_ip;
@@ -1077,6 +1194,94 @@ private:
         std::string path = req.path;
         while (path.size() > 1 && path.back() == '/') path.pop_back();
 
+        // ---- /api/v1 (Stage 1) ----
+        if (path == "/api/v1/health" && req.method == "GET") return handle_health_redacted();
+        if (path == "/api/v1/rooms" && req.method == "GET") {
+            Value arr = Value::make_array();
+            for (const auto& kv : rooms_) arr.push_back(room_public_json(kv.second));
+            return HttpResponse::json(200, arr.dump());
+        }
+        if (path == "/api/v1/admin/rooms" && req.method == "GET") {
+            HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny;
+            Value arr = Value::make_array();
+            for (const auto& kv : rooms_) arr.push_back(room_to_json(kv.second));
+            return HttpResponse::json(200, arr.dump());
+        }
+        if (path == "/api/v1/admin/token" && req.method == "POST") {
+            if (cfg_.auth_enabled && !crumblt::http::host_is_loopback(req.remote_ip)) {
+                audit("auth_rejected","","",req.remote_ip,"reason=admin_token_not_loopback");
+                return HttpResponse::json(403, json_error("admin token issuance is host-local only"));
+            }
+            std::string uid = "admin";
+            int64_t ttl = cfg_.admin_token_ttl_seconds;
+            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object()) { if (!b["user_id"].as_string().empty()) uid = sanitize_display_name(b["user_id"].as_string(), "admin"); ttl = b["ttl_seconds"].as_int64(ttl); } }
+            std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin, crumblt::auth::kScopeUpload, crumblt::auth::kScopeAdmin};
+            std::string plain;
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, ttl, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            if (plain.empty()) return HttpResponse::json(500, json_error("token issuance failed"));
+            audit("admin_token_issued","","admin",req.remote_ip,"via=api");
+            Value root = Value::make_object(); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid);
+            return HttpResponse::json(201, root.dump());
+        }
+        if (path == "/api/v1/auth/logout" && req.method == "POST") {
+            std::string tok = presented_bearer(req); bool ok = false;
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::revoke_token(tokens_, tok, crumblt::io::unix_now_seconds()); if (ok) persist_tokens(); }
+            if (!ok) return HttpResponse::json(401, json_error("invalid token"));
+            return HttpResponse::json(204, "");
+        }
+        if (path == "/api/v1/auth/me" && req.method == "GET") {
+            HttpResponse deny; crumblt::auth::TokenRecord rec;
+            if (!require_any_valid(req, deny, &rec)) return deny;
+            Value root = Value::make_object(); root["user_id"] = Value::make_string(rec.user_id); root["username"] = Value::make_string(rec.user_id);
+            Value roles = Value::make_array(); for (const auto& s : rec.scopes) roles.push_back(Value::make_string(s));
+            root["roles"] = std::move(roles); root["created_at"] = Value::make_integer(rec.issued_at);
+            if (rec.expires_at) root["expires_at"] = Value::make_integer(rec.expires_at);
+            return HttpResponse::json(200, root.dump());
+        }
+        if (path == "/api/v1/auth/device" && req.method == "POST") {
+            // Stage-1 bridge: anonymous per-install token with join scope.
+            std::string uid = "device";
+            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object() && !b["install_id"].as_string().empty()) uid = sanitize_display_name(b["install_id"].as_string(), "device"); }
+            std::string plain; std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin};
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            if (plain.empty()) return HttpResponse::json(500, json_error("token issuance failed"));
+            Value root = Value::make_object(); root["device_token"] = Value::make_string(plain); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid);
+            return HttpResponse::json(201, root.dump());
+        }
+        if ((path == "/api/v1/auth/register" || path == "/api/v1/auth/login" || path == "/api/v1/auth/refresh") && req.method == "POST") {
+            return HttpResponse::json(501, json_error("accounts arrive in Phase 3; use /api/v1/auth/device or the admin token for now"));
+        }
+        if (path == "/api/v1/rooms/upload" && req.method == "POST") {
+            HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeUpload, deny)) return deny;
+            return handle_upload(req);
+        }
+        {
+            const std::string v1pre = "/api/v1/rooms/"; const std::string apre = "/api/v1/admin/rooms/";
+            std::string rest; bool admin_route = false;
+            if (path.rfind(apre, 0) == 0) { rest = path.substr(apre.size()); admin_route = true; }
+            else if (path.rfind(v1pre, 0) == 0) { rest = path.substr(v1pre.size()); }
+            if (!rest.empty()) {
+                const size_t slash = rest.find('/');
+                const std::string id = slash == std::string::npos ? rest : rest.substr(0, slash);
+                const std::string action = slash == std::string::npos ? "" : rest.substr(slash + 1);
+                if (!is_valid_room_id(id)) return HttpResponse::json(400, json_error("invalid room id"));
+                if (admin_route) {
+                    HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny;
+                    auto it = rooms_.find(id); if (it == rooms_.end()) return HttpResponse::json(404, json_error("room not found"));
+                    if (action == "spawn" && req.method == "POST") return handle_spawn(id);
+                    if (action == "stop" && req.method == "POST") return handle_stop(id);
+                    if (action == "delete" && req.method == "POST") return handle_delete_room(id);
+                    if (action.empty() && req.method == "GET") return HttpResponse::json(200, room_to_json(it->second).dump());
+                    return HttpResponse::json(405, json_error("method or action not allowed"));
+                }
+                if (action.empty() && req.method == "GET") {
+                    auto it = rooms_.find(id); if (it == rooms_.end()) return HttpResponse::json(404, json_error("room not found"));
+                    return HttpResponse::json(200, room_public_json(it->second).dump());
+                }
+                return HttpResponse::json(405, json_error("method or action not allowed"));
+            }
+        }
+
         if (req.method == "GET" && (path == "/" || path == "/health")) {
             Value root = Value::make_object();
             root["service"] = Value::make_string("crumblt-supervisor");
@@ -1092,15 +1297,16 @@ private:
 
         if (path == "/rooms") {
             if (req.method != "GET") return HttpResponse::json(405, json_error("method not allowed"));
+            HttpResponse deny2; crumblt::auth::TokenRecord rec2; bool authed = !cfg_.auth_enabled || require_scope(req, crumblt::auth::kScopeRead, deny2, &rec2);
+            (void)deny2;
             Value arr = Value::make_array();
-            for (const auto& [id, room] : rooms_) {
-                arr.push_back(room_to_json(room));
-            }
+            for (const auto& [id, room] : rooms_) arr.push_back(authed ? room_to_json(room) : room_public_json(room));
             return HttpResponse::json(200, arr.dump());
         }
 
         if (path == "/rooms/upload") {
             if (req.method != "POST") return HttpResponse::json(405, json_error("method not allowed"));
+            HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeUpload, deny)) return deny;
             return handle_upload(req);
         }
 
@@ -1116,17 +1322,18 @@ private:
                 if (!path_is_inside_rooms(room_dir(id))) {
                     return HttpResponse::json(400, json_error("invalid room path"));
                 }
-                if (action == "spawn" && req.method == "POST") {
+                if (action == "spawn" && req.method == "POST") { HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny;
                     return handle_spawn(id);
                 }
-                if (action == "stop" && req.method == "POST") {
+                if (action == "stop" && req.method == "POST") { HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny;
                     return handle_stop(id);
                 }
                 if (action == "status" && req.method == "GET") {
                     auto it = rooms_.find(id);
                     if (it == rooms_.end()) return HttpResponse::json(404, json_error("room not found"));
-                    return HttpResponse::json(200, room_to_json(it->second).dump());
+                    HttpResponse deny4; crumblt::auth::TokenRecord rec4; bool authed4 = !cfg_.auth_enabled || require_scope(req, crumblt::auth::kScopeRead, deny4, &rec4); (void)deny4; return HttpResponse::json(200, (authed4 ? room_to_json(it->second) : room_public_json(it->second)).dump());
                 }
+                if (action == "delete" && req.method == "POST") { HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny; return handle_delete_room(id); }
                 return HttpResponse::json(405, json_error("method or action not allowed"));
             }
             const std::string id = rest;
@@ -1136,7 +1343,7 @@ private:
             if (req.method != "GET") return HttpResponse::json(405, json_error("method not allowed"));
             auto it = rooms_.find(id);
             if (it == rooms_.end()) return HttpResponse::json(404, json_error("room not found"));
-            return HttpResponse::json(200, room_to_json(it->second).dump());
+            HttpResponse deny5; crumblt::auth::TokenRecord rec5; bool authed5 = !cfg_.auth_enabled || require_scope(req, crumblt::auth::kScopeRead, deny5, &rec5); (void)deny5; return HttpResponse::json(200, (authed5 ? room_to_json(it->second) : room_public_json(it->second)).dump());
         }
 
         return HttpResponse::json(404, json_error("not found"));
@@ -1144,7 +1351,8 @@ private:
 
     HttpResponse handle_upload(const HttpRequest& req) {
         const std::string ip = req.remote_ip.empty() ? "unknown" : req.remote_ip;
-        const std::string uploader = uploader_from_request(req);
+        std::string uploader = uploader_from_request(req);
+        { crumblt::auth::TokenRecord rec; std::string tok = presented_bearer(req); bool ok=false; { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, crumblt::auth::kScopeUpload, crumblt::io::unix_now_seconds(), &rec); } if (ok && !rec.user_id.empty()) uploader = sanitize_display_name(rec.user_id, "anonymous"); }
         const std::string content_type = req.header("content-type");
         const std::string lower_ct = crumblt::io::ascii_lower(content_type);
 
@@ -1399,7 +1607,8 @@ private:
             "--rooms-dir", rooms_dir_.generic_string(),
             "--bind", "127.0.0.1",
             "--port", std::to_string(port),
-            "--idle-timeout", std::to_string(cfg_.idle_timeout_seconds)
+            "--idle-timeout", std::to_string(cfg_.idle_timeout_seconds),
+            "--tokens-file", tokens_path_.generic_string()
         };
         const fs::path log_path = dir / "server.log";
         std::string spawn_error;
@@ -1693,7 +1902,8 @@ int main(int argc, char* argv[]) {
             cfg.max_tunnels_per_ip = static_cast<size_t>(std::stoull(next()));
         } else if (arg == "--max-tunnels-per-room") {
             cfg.max_tunnels_per_room = static_cast<size_t>(std::stoull(next()));
-        } else if (arg == "--tunnel-idle-timeout") {
+        } else if (arg == "--no-auth") { cfg.auth_enabled = false; } else if (arg == "--admin-token-ttl") { int64_t s=0; if (!crumblt::io::parse_duration(next(), s)) { std::cerr << "[Supervisor] Invalid --admin-token-ttl\n"; return 2; } cfg.admin_token_ttl_seconds = s;
+                } else if (arg == "--tunnel-idle-timeout") {
             int64_t seconds = 0;
             if (!crumblt::io::parse_duration(next(), seconds)) {
                 std::cerr << "[Supervisor] Invalid --tunnel-idle-timeout value\n";

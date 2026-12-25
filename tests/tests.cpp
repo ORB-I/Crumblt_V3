@@ -3,6 +3,8 @@
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/auth.hpp"
+#include "crumblt/core/tokens.hpp"
+#include "crumblt/core/sha256.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -74,6 +76,44 @@ int main() {
         CHECK(!auth::join_allowed("r", "tok", e) && e == "nope");
         auth::set_hooks({});
         CHECK(auth::join_allowed("r", "tok", e));
+    }
+    // Stage-1 token store: SHA-256 vectors, issue/authorize/revoke, scopes, JSON round-trip
+    {
+        CHECK(crypto::sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        CHECK(crypto::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        CHECK(crypto::sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        CHECK(crypto::constant_time_equal("a","a") && !crypto::constant_time_equal("a","b"));
+        auth::TokenStore store;
+        const int64_t now = 1700000000;
+        std::string admin_tok = auth::issue_token(store, "admin", {auth::kScopeRead, auth::kScopeJoin, auth::kScopeUpload, auth::kScopeAdmin}, 0, now);
+        CHECK(admin_tok.size() == 43);
+        CHECK(store.records.size() == 1 && store.records[0].token_hash.size() == 64);
+        CHECK(store.records[0].token_hash != admin_tok);
+        auth::TokenRecord m;
+        CHECK(auth::authorize(store, admin_tok, auth::kScopeAdmin, now, &m) && m.user_id == "admin");
+        CHECK(!auth::authorize(store, admin_tok + "x", auth::kScopeAdmin, now));
+        CHECK(!auth::authorize(store, "", auth::kScopeAdmin, now));
+        std::string dev_tok = auth::issue_token(store, "device-1", {auth::kScopeRead, auth::kScopeJoin}, 3600, now);
+        CHECK(auth::authorize(store, dev_tok, auth::kScopeJoin, now));
+        CHECK(!auth::authorize(store, dev_tok, auth::kScopeAdmin, now));
+        CHECK(!auth::authorize(store, dev_tok, auth::kScopeJoin, now + 3600)); // expired at boundary
+        CHECK(auth::authorize(store, admin_tok, auth::kScopeAdmin, now + 99999999)); // no expiry
+        // JSON round-trip must not contain plaintext
+        std::string json = auth::tokens_to_json(store);
+        CHECK(json.find(admin_tok) == std::string::npos);
+        auth::TokenStore store2;
+        CHECK(auth::tokens_from_json(json, store2) && store2.records.size() == 2);
+        CHECK(auth::authorize(store2, admin_tok, auth::kScopeUpload, now));
+        // Revocation
+        CHECK(auth::revoke_token(store, dev_tok, now + 10));
+        CHECK(!auth::authorize(store, dev_tok, auth::kScopeJoin, now + 11));
+        // Bearer parsing
+        CHECK(auth::bearer_from_header("Bearer abc123") == "abc123");
+        CHECK(auth::bearer_from_header("bearer  xyz") == "xyz");
+        CHECK(auth::bearer_from_header("Basic abc").empty());
+        CHECK(auth::bearer_from_header("Bearer").empty());
+        // Opaque token uniqueness (CSPRNG)
+        CHECK(auth::issue_token(store, "u", {}, 0, now) != auth::issue_token(store, "u", {}, 0, now));
     }
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "all tests passed\n";

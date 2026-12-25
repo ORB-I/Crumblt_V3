@@ -38,6 +38,7 @@
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/auth.hpp"
+#include "crumblt/core/tokens.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/room_schema.hpp"
@@ -643,6 +644,7 @@ int main(int argc, char* argv[]) {
     std::string room_id_arg;
     std::string rooms_dir_arg;
     std::string status_file_arg;
+    std::string tokens_file_arg;
     int64_t idle_timeout_seconds = 30 * 60;
     bool idle_timeout_explicit = false;
     std::string bind_arg = "127.0.0.1";
@@ -679,6 +681,8 @@ int main(int argc, char* argv[]) {
             room_id_arg = argv[++i];
         } else if (arg == "--rooms-dir" && i + 1 < argc) {
             rooms_dir_arg = argv[++i];
+        } else if (arg == "--tokens-file" && i + 1 < argc) {
+            tokens_file_arg = argv[++i];
         } else if (arg == "--status-file" && i + 1 < argc) {
             status_file_arg = argv[++i];
         } else if (arg == "--idle-timeout" && i + 1 < argc) {
@@ -694,6 +698,21 @@ int main(int argc, char* argv[]) {
         }
     }
     (void)idle_timeout_explicit;
+    // Stage 1: if supervisor passed --tokens-file, require room:join scope.
+    // Identity: usr_<fnv64(user_id + "\0" + room_id)> when bearer present,
+    // legacy token-derived identity otherwise (dev/direct runs).
+    crumblt::auth::TokenStore join_tokens;
+    bool join_tokens_loaded = false;
+    if (!tokens_file_arg.empty()) {
+        std::string text;
+        if (crumblt::io::read_file(tokens_file_arg, text) && crumblt::auth::tokens_from_json(text, join_tokens)) {
+            join_tokens_loaded = true;
+        } else {
+            std::cerr << "[Server] WARNING: could not load tokens file; joins use legacy token only\n";
+        }
+    }
+    // resolved user_id per peer is filled in handle_join_request below via this map keyed by pointer.
+    std::unordered_map<ENetPeer*, std::string> bearer_user_by_peer;
 
     // Room-ID mode: --room <id> (or --room-id <id>) loads
     // rooms/<id>/room.json and rooms/<id>/state.json. A --room value that
@@ -1362,7 +1381,25 @@ int main(int argc, char* argv[]) {
             }
         }
         const std::string username = sanitize_username_value(root["username"].as_string(), "Player");
-        const std::string user_id = crumblt::identity::player_user_id(active_room_key, token);
+        std::string identity_secret = token;
+        {
+            const std::string bearer = root["bearer_token"].as_string();
+            if (join_tokens_loaded) {
+                crumblt::auth::TokenRecord rec;
+                if (!bearer.empty() && crumblt::auth::authorize(join_tokens, bearer, crumblt::auth::kScopeJoin, crumblt::io::unix_now_seconds(), &rec)) {
+                    identity_secret = rec.user_id;
+                    bearer_user_by_peer[target] = rec.user_id;
+                } else if (!bearer.empty()) {
+                    reject_join(target, session, "invalid bearer token");
+                    return;
+                }
+                // No bearer: legacy fallback (direct/dev connection to room server).
+            } else if (!bearer.empty()) {
+                // No store configured: treat bearer presence as opaque identity secret.
+                identity_secret = bearer;
+            }
+        }
+        const std::string user_id = crumblt::identity::player_user_id(active_room_key, identity_secret);
 
         // The same deterministic identity cannot be present twice at once.
         for (size_t i = 0; i < server->peerCount; ++i) {
