@@ -40,4 +40,27 @@ std::string ascii_lower(std::string value);
 // Trims ASCII whitespace.
 std::string trim_copy(const std::string& value);
 
+// --- Shared defaults (single source; was literals scattered everywhere) ---
+inline constexpr const char* kLoopbackHost = "127.0.0.1";
+inline constexpr uint16_t kDefaultSupervisorPort = 8080;
+inline constexpr uint16_t kDefaultRoomPort = 7777;
+inline constexpr char kDefaultSupervisorUrl[] = "http://127.0.0.1:8080";
+
+// --- Shared text helpers (were duplicated across supervisor/server/client) ---
+// Strip control chars, cap at max_bytes, trim; empty -> fallback.
+std::string sanitize_display_name(const std::string& raw, size_t max_len, const std::string& fallback);
+std::string sanitize_display_name(const std::string& raw, const std::string& fallback); // 48-byte cap
+std::string sanitize_username(const std::string& raw, const std::string& fallback); // 32-byte cap
+// Bounded single-line text for logs/audit/chat: control chars become spaces
+// (log/chat) or are dropped, then trimmed for chat variant.
+std::string sanitize_log_text(const std::string& raw, size_t max_len = 256);
+std::string sanitize_chat_text(const std::string& raw, size_t max_len);
+std::string sanitize_audit_field(const std::string& raw, size_t max_len);
+// Drop control chars and cap length (UI fields, CLI args).
+std::string bounded_ui_text(const std::string& raw, size_t max_bytes);
+// Header value: drop CR/LF/NUL/DEL and other controls except tab.
+std::string sanitize_header_value(const std::string& value);
+// Case-insensitive comma-list token check for HTTP headers (e.g. Connection).
+bool header_has_token(const std::string& value, const std::string& token);
+
 } // namespace crumblt::io

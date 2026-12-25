@@ -12,6 +12,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Verify download certificates
 set(CMAKE_TLS_VERIFY ON)
 
+# Platform: TLS is Windows SChannel and the Wasmtime fetch is Windows-only.
+if(NOT WIN32)
+    message(WARNING "Crumblt is currently Windows-only (SChannel TLS, Wasmtime MinGW build). Configure will likely fail on this platform; proceeding anyway.")
+endif()
+
 # Dependencies
 include(FetchContent)
 
@@ -166,3 +171,15 @@ if(CRUMBLT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
 endif()
+
+# ---- Install ----
+include(GNUInstallDirs)
+install(TARGETS crumblt-server crumblt-supervisor crumblt-client
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET crumblt-studio)
+    install(TARGETS crumblt-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(WIN32 AND TARGET copy_wasmtime_dll)
+    install(FILES ${wasmtime_bin_SOURCE_DIR}/lib/wasmtime.dll DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/README.md ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/crumblt)

@@ -106,20 +106,7 @@ namespace {
         }
     };
 
-    Mat4 mat4_multiply(const Mat4& a, const Mat4& b) {
-        Mat4 out;
-        for (int col = 0; col < 4; ++col) {
-            for (int row = 0; row < 4; ++row) {
-                float sum = 0.0f;
-                for (int k = 0; k < 4; ++k) {
-                    sum += a.m[k * 4 + row] * b.m[col * 4 + k];
-                }
-                out.m[col * 4 + row] = sum;
-            }
-        }
-        return out;
-    }
-
+    
     // Mirrors setup_perspective() so gizmos line up with the fixed-function render.
     Mat4 mat4_perspective(float fov_deg, float aspect, float near_z, float far_z) {
         Mat4 out;
@@ -1670,7 +1657,6 @@ namespace {
         crumblt::Registry srv_reg;
         initial_state.apply_to(srv_reg);
         uint64_t tick = 0;
-        float angle = 0.0f;
         entt::entity server_avatar = entt::null;
         std::unordered_map<uint32_t, entt::entity> id_to_entity;
         struct EmbeddedPlayerSim {

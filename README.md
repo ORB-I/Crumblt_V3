@@ -1,0 +1,74 @@
+# Crumblt
+
+A small spatial game engine: a Studio editor, a WASM-sandboxed room server,
+a supervisor that spawns/proxies rooms over HTTP+WebSocket, and a client.
+WASM scripts run in a fuel- and memory-limited Wasmtime sandbox.
+
+## Layout
+
+- `src/studio` — editor (ImGui/GL, Play Mode)
+- `src/server` — room server (ENet/WebSocket, ECS, WASM scripts)
+- `src/supervisor` — HTTP API + `/room/<id>` tunnel proxy; owns rooms, tokens, audit log
+- `src/client` — join menu + game client
+- `src/core` — shared math/ECS/JSON/IO/identity/crypto/WASM sandbox
+- `tests` — unit tests (`ctest`)
+
+## Build (Windows, primary target)
+
+Requires CMake 3.20+, a C++20 compiler (MinGW-w64 or MSVC), and network access
+on first configure (dependencies are fetched and pinned in the root
+`CMakeLists.txt`). TLS (`https`/`wss`) uses Windows SChannel, and the Wasmtime
+binary download is Windows-only, so **Windows is the supported platform**;
+Linux/macOS builds are not currently supported.
+
+```powershell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build -C Release
+```
+
+MinGW CMake may lack a CA bundle; if downloads fail certificate verification:
+
+```powershell
+$env:SSL_CERT_FILE = 'C:\Program Files\Git\usr\ssl\certs\ca-bundle.crt'
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+```
+
+Avoid spaces in the build path — SDL's `windres` step breaks on them.
+
+Options: `CRUMBLT_WARNINGS_AS_ERRORS=ON`, `CRUMBLT_SANITIZERS=ON` (GCC/Clang
+Debug), `CRUMBLT_BUILD_TESTS=OFF`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE=ON` (dev
+only; normally plaintext `http`/`ws` to non-loopback hosts is refused).
+
+## Run
+
+```powershell
+# 1. Supervisor (prints a one-time Stage-1 admin token)
+.\build\src\supervisor\crumblt-supervisor.exe --port 8080
+
+# 2. Client with that token (upload needs room:upload; join needs room:join)
+.\build\src\client\crumblt-client.exe --supervisor http://127.0.0.1:8080 --admin-token <token>
+```
+
+Supervisor flags (`--help` for all): `--rooms-dir`, `--max-upload-mb`,
+`--idle-timeout`, `--no-auth` (**dev only — disables bearer auth**),
+`--admin-token-ttl`.
+
+## Auth (Stage 1)
+
+Opaque CSPRNG bearer tokens; only SHA-256 hashes are stored (`rooms/tokens.json`,
+owner-only). Scopes: `room:read`, `room:join`, `room:upload`, `room:admin`.
+Public routes (`GET /api/v1/rooms`, redacted `/health`) need no token; mutations
+need the matching scope. `POST /api/v1/auth/device` issues a join-scoped token;
+`GET /api/v1/auth/me`, `POST /api/v1/auth/logout` (revokes). Register/login/
+refresh return 501 until the user database lands (Phase 3).
+
+## Logging
+
+Set `CRUMBLT_LOG_LEVEL=debug|info|warn|error` to filter core structured logs
+(default `info`).
+
+## Install
+
+`cmake --install build --prefix <dir>` copies the executables (and
+`wasmtime.dll` on Windows) to `<dir>/bin`.

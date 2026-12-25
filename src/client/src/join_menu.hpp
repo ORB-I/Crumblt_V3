@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include "crumblt/core/io.hpp"
+
 struct SupervisorRoom {
     std::string id;
     std::string name;
@@ -25,7 +27,7 @@ struct SupervisorRoom {
 };
 
 struct JoinMenuConfig {
-    std::string supervisor_url{"http://127.0.0.1:8080"};
+    std::string supervisor_url{crumblt::io::kDefaultSupervisorUrl};
     std::string display_name{"Player"};
     std::string token;
     std::string bearer_token; // Stage-1 admin/device bearer for supervisor calls

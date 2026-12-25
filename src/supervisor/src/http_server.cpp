@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "crumblt/core/io.hpp"
 #include "crumblt/core/http_client.hpp"
 #include "crumblt/core/json.hpp"
 
@@ -81,9 +82,6 @@ bool has_ctl(const std::string& value, bool allow_tab = false) {
     return false;
 }
 
-bool has_crlf(const std::string& value) {
-    return value.find('\r') != std::string::npos || value.find('\n') != std::string::npos;
-}
 
 void close_sup_socket(sup_socket_t s) {
     if (s == kSupInvalid) return;
@@ -435,16 +433,6 @@ int parse_request_headers(const std::string& header_block, HttpRequest& request,
     return 0;
 }
 
-std::string sanitize_header_value(const std::string& value) {
-    std::string out;
-    out.reserve(value.size());
-    for (unsigned char c : value) {
-        if (c == '\r' || c == '\n' || c == 0 || c == 0x7f) continue;
-        if (c < 0x20 && c != '\t') continue;
-        out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
 
 bool valid_header_name(const std::string& name) {
     if (name.empty()) return false;
@@ -457,7 +445,7 @@ bool valid_header_name(const std::string& name) {
 std::string serialize_response(const HttpResponse& response) {
     std::ostringstream ss;
     ss << "HTTP/1.1 " << response.status << " " << status_text(response.status) << "\r\n";
-    ss << "Content-Type: " << sanitize_header_value(response.content_type) << "\r\n";
+    ss << "Content-Type: " << crumblt::io::sanitize_header_value(response.content_type) << "\r\n";
     ss << "Content-Length: " << response.body.size() << "\r\n";
     ss << "Connection: close\r\n";
     ss << "Cache-Control: no-store\r\n";
@@ -465,7 +453,7 @@ std::string serialize_response(const HttpResponse& response) {
     ss << "Referrer-Policy: no-referrer\r\n";
     for (const auto& [key, value] : response.headers) {
         if (!valid_header_name(key)) continue;
-        ss << key << ": " << sanitize_header_value(value) << "\r\n";
+        ss << key << ": " << crumblt::io::sanitize_header_value(value) << "\r\n";
     }
     ss << "\r\n";
     ss << response.body;
@@ -873,7 +861,6 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                 if (conn.phase == Connection::Phase::Chunked) {
                     bool complete = false;
                     bool failed = false;
-                    bool too_large = false;
                     while (!complete && !failed) {
                         if (conn.chunk_phase == 0) {
                             const size_t eol = conn.input.find("\r\n");
@@ -928,7 +915,6 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                             } else if (chunk_size > static_cast<uint64_t>(conn.limit) ||
                                        chunk_size > static_cast<uint64_t>(conn.limit - conn.request.body.size())) {
                                 failed = true;
-                                too_large = true;
                                 queue_error(conn, 413, "upload exceeds size limit");
                             } else {
                                 conn.chunk_remaining = static_cast<size_t>(chunk_size);
@@ -984,7 +970,7 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                             const std::string line = conn.input.substr(0, eol);
                             conn.input.erase(0, eol + 2);
                             conn.trailer_bytes += line.size() + 2;
-                            if (conn.trailer_bytes > 8192 || ++conn.trailer_count > kMaxHeaderCount) {
+                            if (conn.trailer_bytes > 8192 || ++conn.trailer_count > static_cast<int>(kMaxHeaderCount)) {
                                 failed = true;
                                 queue_error(conn, 400, "chunk trailers too large");
                                 break;

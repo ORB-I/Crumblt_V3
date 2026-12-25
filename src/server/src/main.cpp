@@ -42,11 +42,12 @@
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/room_schema.hpp"
+#include "self_tests.hpp"
 
 namespace {
     std::atomic<bool> g_running{true};
     const std::string DEFAULT_STATE_FILE = "room_state.json";
-    constexpr enet_uint16 SERVER_PORT = 7777;
+    constexpr enet_uint16 SERVER_PORT = crumblt::io::kDefaultRoomPort;
 
     void signal_handler(int signal) {
         if (signal == SIGINT || signal == SIGTERM) {
@@ -90,16 +91,6 @@ static bool is_valid_room_id_value(const std::string& id) {
     return true;
 }
 
-static std::string sanitize_username_value(const std::string& raw, const std::string& fallback) {
-    std::string out;
-    for (unsigned char c : raw) {
-        if (c >= 0x20 && c != 0x7f) out.push_back(static_cast<char>(c));
-        if (out.size() >= 32) break;
-    }
-    out = crumblt::io::trim_copy(out);
-    if (out.empty()) return fallback;
-    return out;
-}
 
 namespace {
 constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
@@ -113,27 +104,7 @@ constexpr size_t kMaxInputPayloadBytes = 8u * 1024u;
 constexpr size_t kMaxChatSenderBytes = 32;
 constexpr size_t kMaxChatTextBytes = 512;
 
-std::string sanitize_log_text(const std::string& raw, size_t max_len = 256) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_len));
-    for (unsigned char c : raw) {
-        if (out.size() >= max_len) break;
-        if (c < 0x20 || c == 0x7f) out.push_back(' ');
-        else out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
 
-std::string sanitize_chat_text(const std::string& raw, size_t max_len) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_len));
-    for (unsigned char c : raw) {
-        if (out.size() >= max_len) break;
-        if (c < 0x20 || c == 0x7f) out.push_back(' ');
-        else out.push_back(static_cast<char>(c));
-    }
-    return crumblt::io::trim_copy(out);
-}
 
 bool parse_uint_strict(const std::string& text, uint64_t max_value, uint64_t& out) {
     if (text.empty()) return false;
@@ -225,220 +196,6 @@ static crumblt::math::Vec3 world_spawn_position(const crumblt::Registry& registr
     return base;
 }
 
-static std::string build_json(const crumblt::json::Value& value) {
-    return value.dump();
-}
-
-// Execute Spike A Host Sandbox & Malicious Module Tests
-void run_spike_a_tests(crumblt::RoomState& room) {
-    std::cout << "\n=======================================================\n";
-    std::cout << " EXECUTING PHASE 0: SPIKE A (WASM Host ABI & Sandbox)\n";
-    std::cout << "=======================================================\n";
-
-    // 1. Valid Script Test: sets transform on SpinningCube (entity_id = 5)
-    std::cout << "\n--- [Spike A - Normal Script Test] ---\n";
-    std::string valid_wat = R"(
-        (module
-            (import "env" "set_transform" (func $set_transform (param i32 f32 f32 f32)))
-            (func (export "on_tick")
-                ;; Move SpinningCube (id 5) to (1.5, 3.5, -2.0)
-                i32.const 5
-                f32.const 1.5
-                f32.const 3.5
-                f32.const -2.0
-                call $set_transform
-            )
-        )
-    )";
-
-    {
-        WasmSandbox valid_sandbox;
-        if (valid_sandbox.init(&room)) {
-            if (valid_sandbox.load_wat(valid_wat, "ValidScript")) {
-                std::cout << "[Test 0 - Normal Script] Calling on_tick()...\n";
-                bool ok = valid_sandbox.execute_on_tick();
-                std::cout << "[Test 0 - Normal Script] Execution success: " << (ok ? "TRUE" : "FALSE") << "\n";
-                // Verify SpinningCube was moved by WASM script
-                for (const auto& e : room.entities) {
-                    if (e.id == 5) {
-                        std::cout << "[Test 0 - Normal Script] Entity 5 (" << e.name << ") Transform is now: ["
-                                  << e.transform.position.x << ", "
-                                  << e.transform.position.y << ", "
-                                  << e.transform.position.z << "]\n";
-                    }
-                }
-            }
-            valid_sandbox.cleanup();
-        }
-    }
-
-    // 2. Malicious Test 1: Infinite Loop (Fuel Exhaustion)
-    std::cout << "\n--- [Spike A - Malicious Test 1: Infinite Loop] ---\n";
-    std::string infinite_loop_wat = R"(
-        (module
-            (func (export "on_tick")
-                (loop $infinite_loop
-                    br $infinite_loop
-                )
-            )
-        )
-    )";
-
-    {
-        WasmSandbox loop_sandbox;
-        // Limit fuel to 5000 units
-        if (loop_sandbox.init(&room, 5000)) {
-            if (loop_sandbox.load_wat(infinite_loop_wat, "Hostile_InfiniteLoop")) {
-                std::cout << "[Test 1 - Infinite Loop] Invoking hostile infinite loop with fuel metering...\n";
-                auto start_time = std::chrono::steady_clock::now();
-                bool ok = loop_sandbox.execute_on_tick(5000);
-                auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_time).count();
-                std::cout << "[Test 1 - Infinite Loop] Sandbox contained loop! Elapsed time: " << elapsed_us << " us, Result: "
-                          << (ok ? "UNCAUGHT (BAD)" : "TRAPPED & TERMINATED (PASS)") << "\n";
-            }
-            loop_sandbox.cleanup();
-        }
-    }
-
-    // 3. Malicious Test 2: Memory Bomb (Exceeding Host Sandbox Memory Limit)
-    std::cout << "\n--- [Spike A - Malicious Test 2: Memory Bomb] ---\n";
-    // 1 WASM page = 64KB. 100GB = ~1,638,400 pages. Requesting 1,600,000 pages:
-    std::string memory_bomb_wat = R"(
-        (module
-            (memory (export "memory") 1)
-            (func (export "on_tick") (result i32)
-                ;; Attempt to grow memory by 1,600,000 pages (~100 GB)
-                i32.const 1600000
-                memory.grow
-            )
-        )
-    )";
-
-    {
-        WasmSandbox mem_sandbox;
-        // Max memory limit: 16 MB (256 pages)
-        if (mem_sandbox.init(&room, 100000, 16 * 1024 * 1024)) {
-            if (mem_sandbox.load_wat(memory_bomb_wat, "Hostile_MemoryBomb")) {
-                std::cout << "[Test 2 - Memory Bomb] Invoking hostile 100GB memory allocation...\n";
-                std::vector<wasmtime_val_t> results(1);
-                // Grant fuel for this tick
-                wasmtime_context_set_fuel(mem_sandbox.context, 100000);
-                wasm_trap_t* trap = nullptr;
-                wasmtime_error_t* err = wasmtime_func_call(mem_sandbox.context, &mem_sandbox.on_tick_fn, nullptr, 0, results.data(), results.size(), &trap);
-                if (err) {
-                    std::cout << "[Test 2 - Memory Bomb] Host memory error caught:\n";
-                    WasmSandbox::print_and_free_error(err, "wasmtime_func_call");
-                } else if (trap) {
-                    std::cout << "[Test 2 - Memory Bomb] Host memory trap caught:\n";
-                    WasmSandbox::print_and_free_trap(trap);
-                } else {
-                    int32_t grow_result = results[0].of.i32;
-                    std::cout << "[Test 2 - Memory Bomb] memory.grow returned: " << grow_result
-                              << (grow_result == -1 ? " (FAILED / REJECTED AS EXPECTED)" : " (UNEXPECTED SUCCESS)") << "\n";
-                }
-                std::cout << "[Test 2 - Memory Bomb] Host memory protection active. Allocation rejected safely without OOM. Result: PASS\n";
-            }
-            mem_sandbox.cleanup();
-        }
-    }
-
-    // 4. Malicious Test 3: Host Escape (Illegal / Missing Host Imports)
-    std::cout << "\n--- [Spike A - Malicious Test 3: Host Escape] ---\n";
-    std::string host_escape_wat = R"(
-        (module
-            (import "sys" "open_file" (func $open_file (param i32) (result i32)))
-            (import "net" "socket" (func $socket (param i32) (result i32)))
-            (func (export "on_tick")
-                i32.const 0
-                call $open_file
-                drop
-            )
-        )
-    )";
-
-    {
-        WasmSandbox escape_sandbox;
-        if (escape_sandbox.init(&room)) {
-            std::cout << "[Test 3 - Host Escape] Attempting to instantiate module requesting 'open_file' and 'socket'...\n";
-            bool instantiated = escape_sandbox.load_wat(host_escape_wat, "Hostile_HostEscape");
-            std::cout << "[Test 3 - Host Escape] Instantiation result: "
-                      << (instantiated ? "SECURITY FAILURE: HOST ESCAPED (BAD)" : "REJECTED BY HOST LINKER (PASS)") << "\n";
-            escape_sandbox.cleanup();
-        }
-    }
-
-    std::cout << "\n=======================================================\n";
-    std::cout << " SPIKE A SANDBOX VERIFICATION COMPLETED SUCCESSFULLY\n";
-    std::cout << " Server will now continue to normal tick loop.\n";
-    std::cout << "=======================================================\n\n";
-}
-
-// Phase 1 ECS Test Loop: Spawns entities with 5 components, updates transforms, and prints output
-void run_phase1_ecs_test() {
-    std::cout << "\n=======================================================\n";
-    std::cout << " EXECUTING PHASE 1: ECS CORE & 5 COMPONENTS TEST LOOP\n";
-    std::cout << "=======================================================\n";
-
-    crumblt::Registry registry;
-
-    // 1. Spawn entity and attach Transform & Mesh
-    auto entity1 = registry.create();
-    registry.emplace<crumblt::ecs::Transform>(entity1, crumblt::math::Vec3(0.0f, 1.0f, 0.0f));
-    registry.emplace<crumblt::ecs::Mesh>(entity1, "models/avatar_mesh.obj", "materials/avatar.mat");
-    std::cout << "[Phase 1 ECS] Spawned Entity " << static_cast<uint32_t>(entity1)
-              << " with Transform and Mesh components.\n";
-
-    // 2. Spawn entity with Transform, Avatar, and Space components
-    auto entity2 = registry.create();
-    registry.emplace<crumblt::ecs::Transform>(entity2, crumblt::math::Vec3(10.0f, 0.0f, 5.0f));
-    registry.emplace<crumblt::ecs::Avatar>(entity2, "usr_1001", "Alice", 1);
-    registry.emplace<crumblt::ecs::Space>(entity2, "space_lobby", "Main Plaza");
-    std::cout << "[Phase 1 ECS] Spawned Entity " << static_cast<uint32_t>(entity2)
-              << " with Transform, Avatar (Alice), and Space (Main Plaza) components.\n";
-
-    // 3. Spawn entity with Transform and Script component
-    auto entity3 = registry.create();
-    registry.emplace<crumblt::ecs::Transform>(entity3, crumblt::math::Vec3(-5.0f, 2.0f, -5.0f));
-    registry.emplace<crumblt::ecs::Script>(entity3, "scripts/spinner.wasm", 50000ULL);
-    std::cout << "[Phase 1 ECS] Spawned Entity " << static_cast<uint32_t>(entity3)
-              << " with Transform and Script (spinner.wasm) components.\n";
-
-    // 4. Test loop: Iterate and mutate Transform data across multiple ticks
-    std::cout << "\n[Phase 1 ECS] Starting ECS mutation loop (5 ticks)...\n";
-    for (int tick = 1; tick <= 5; ++tick) {
-        std::cout << "--- Tick " << tick << " ---\n";
-
-        // View and update all entities with a Transform
-        auto view = registry.view<crumblt::ecs::Transform>();
-        for (auto [entity, transform] : view.each()) {
-            // Apply translation delta
-            transform.position.x += 0.5f * static_cast<float>(tick);
-            transform.position.y += 0.25f;
-            transform.position.z += 1.0f;
-
-            // Rotate around Y axis
-            float angle = 0.1f * static_cast<float>(tick);
-            transform.rotation = crumblt::math::Quat(0.0f, std::sin(angle * 0.5f), 0.0f, std::cos(angle * 0.5f));
-
-            std::cout << "  Entity " << static_cast<uint32_t>(entity) << " Transform -> Pos: ("
-                      << transform.position.x << ", "
-                      << transform.position.y << ", "
-                      << transform.position.z << ") | Scale: ("
-                      << transform.scale.x << ", "
-                      << transform.scale.y << ", "
-                      << transform.scale.z << ")\n";
-        }
-    }
-
-    // Verify entity1 transformed position after 5 ticks
-    auto& final_tf = registry.get<crumblt::ecs::Transform>(entity1);
-    std::cout << "\n[Phase 1 ECS] Final state for Entity " << static_cast<uint32_t>(entity1)
-              << ": Pos=(" << final_tf.position.x << ", " << final_tf.position.y << ", " << final_tf.position.z << ")\n";
-    std::cout << "[Phase 1 ECS] 5 Components defined & verified: Transform, Mesh, Avatar, Script, Space.\n";
-    std::cout << "=======================================================\n";
-    std::cout << " PHASE 1 ECS CORE TEST COMPLETED SUCCESSFULLY\n";
-    std::cout << "=======================================================\n\n";
-}
 
 struct PeerReplicationState {
     bool has_baseline{false};
@@ -555,7 +312,7 @@ static ScriptManifest load_script_manifest(const std::string& manifest_path) {
     std::string read_error;
     if (!crumblt::io::read_file(manifest_path, json, &read_error, kMaxManifestBytes)) {
         crumblt::log::warn(0, -1, -1, "ScriptManifest",
-            "Manifest unavailable: " + sanitize_log_text(manifest_path) + " (" +
+            "Manifest unavailable: " + crumblt::io::sanitize_log_text(manifest_path) + " (" +
             read_error + "); all capabilities denied");
         return manifest;
     }
@@ -587,7 +344,7 @@ static ScriptManifest load_script_manifest(const std::string& manifest_path) {
                     manifest.capabilities.insert(item.as_string());
                 } else {
                     crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                        "Ignoring unknown capability: " + sanitize_log_text(item.as_string(), 64));
+                        "Ignoring unknown capability: " + crumblt::io::sanitize_log_text(item.as_string(), 64));
                 }
             }
         }
@@ -647,47 +404,49 @@ int main(int argc, char* argv[]) {
     std::string tokens_file_arg;
     int64_t idle_timeout_seconds = 30 * 60;
     bool idle_timeout_explicit = false;
-    std::string bind_arg = "127.0.0.1";
+    std::string bind_arg = crumblt::io::kLoopbackHost;
 
+    auto print_server_usage = []() { std::cout << "Usage: crumblt-server [options]\n  --port <n>  --bind <addr>  --room <id|path>  --room-id <id>  --rooms-dir <p>\n  --tokens-file <p>  --status-file <p>  --manifest <p>  --script <p>\n  --idle-timeout <d>  --ticks <n>  --run-self-tests  --dump-state  --help\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--ticks" && i + 1 < argc) {
+        auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Server] Missing value for " << flag << "\n"; print_server_usage(); std::exit(2); } return argv[++i]; };
+        if (arg == "--help" || arg == "-h") { print_server_usage(); return 0; } else if (arg == "--ticks") {
             uint64_t parsed = 0;
-            if (!parse_uint_strict(argv[++i], 1000000000ull, parsed)) {
+            if (!parse_uint_strict(need_value("--ticks"), 1000000000ull, parsed)) {
                 std::cerr << "[Server] Invalid --ticks value\n";
                 return 2;
             }
             max_ticks = static_cast<int>(parsed);
-        } else if (arg == "--port" && i + 1 < argc) {
+        } else if (arg == "--port") {
             uint64_t parsed = 0;
-            if (!parse_uint_strict(argv[++i], 65535ull, parsed) || parsed == 0) {
+            if (!parse_uint_strict(need_value("--port"), 65535ull, parsed) || parsed == 0) {
                 std::cerr << "[Server] Invalid --port value\n";
                 return 2;
             }
             port = static_cast<enet_uint16>(parsed);
-        } else if (arg == "--bind" && i + 1 < argc) {
-            bind_arg = argv[++i];
+        } else if (arg == "--bind") {
+            bind_arg = need_value("--bind");
         } else if (arg == "--run-spikes" || arg == "--run-self-tests") {
             run_self_tests = true;
         } else if (arg == "--skip-spike-a") {
             // Backwards-compatible no-op: self-tests are opt-in now.
-        } else if (arg == "--manifest" && i + 1 < argc) {
-            manifest_override = argv[++i];
-        } else if (arg == "--script" && i + 1 < argc) {
-            script_override = argv[++i];
-        } else if (arg == "--room" && i + 1 < argc) {
-            room_arg = argv[++i];
-        } else if (arg == "--room-id" && i + 1 < argc) {
-            room_id_arg = argv[++i];
-        } else if (arg == "--rooms-dir" && i + 1 < argc) {
-            rooms_dir_arg = argv[++i];
-        } else if (arg == "--tokens-file" && i + 1 < argc) {
-            tokens_file_arg = argv[++i];
-        } else if (arg == "--status-file" && i + 1 < argc) {
-            status_file_arg = argv[++i];
-        } else if (arg == "--idle-timeout" && i + 1 < argc) {
+        } else if (arg == "--manifest") {
+            manifest_override = need_value("--manifest");
+        } else if (arg == "--script") {
+            script_override = need_value("--script");
+        } else if (arg == "--room") {
+            room_arg = need_value("--room");
+        } else if (arg == "--room-id") {
+            room_id_arg = need_value("--room-id");
+        } else if (arg == "--rooms-dir") {
+            rooms_dir_arg = need_value("--rooms-dir");
+        } else if (arg == "--tokens-file") {
+            tokens_file_arg = need_value("--tokens-file");
+        } else if (arg == "--status-file") {
+            status_file_arg = need_value("--status-file");
+        } else if (arg == "--idle-timeout") {
             int64_t seconds = 0;
-            if (!crumblt::io::parse_duration(argv[++i], seconds)) {
+            if (!crumblt::io::parse_duration(need_value("--idle-timeout"), seconds)) {
                 std::cerr << "[Server] Invalid --idle-timeout value\n";
                 return 2;
             }
@@ -695,7 +454,7 @@ int main(int argc, char* argv[]) {
             idle_timeout_explicit = true;
         } else if (arg == "-dump-state" || arg == "--dump-state") {
             dump_state_flag = true;
-        }
+        } else { std::cerr << "[Server] Unknown argument: " << arg << "\n"; print_server_usage(); return 2; }
     }
     (void)idle_timeout_explicit;
     // Stage 1: if supervisor passed --tokens-file, require room:join scope.
@@ -769,8 +528,8 @@ int main(int argc, char* argv[]) {
         std::string validation_error;
         if (!crumblt::io::read_file(room_path, raw, &validation_error, kMaxRoomJsonBytes) ||
             !crumblt::room::validate_room_json(raw, validation_error)) {
-            std::cerr << "[Server] Invalid room JSON (" << sanitize_log_text(room_path, 512) << "): "
-                      << sanitize_log_text(validation_error, 512) << "\n";
+            std::cerr << "[Server] Invalid room JSON (" << crumblt::io::sanitize_log_text(room_path, 512) << "): "
+                      << crumblt::io::sanitize_log_text(validation_error, 512) << "\n";
             return 3;
         }
     }
@@ -815,7 +574,7 @@ int main(int argc, char* argv[]) {
     address.host = ENET_HOST_ANY;
     address.port = port;
     if (enet_address_set_host(&address, bind_arg.c_str()) != 0) {
-        std::cerr << "[Server] Could not resolve bind address: " << sanitize_log_text(bind_arg, 64) << "\n";
+        std::cerr << "[Server] Could not resolve bind address: " << crumblt::io::sanitize_log_text(bind_arg, 64) << "\n";
         enet_deinitialize();
         return 2;
     }
@@ -823,7 +582,7 @@ int main(int argc, char* argv[]) {
     bind_in.s_addr = address.host == ENET_HOST_ANY ? htonl(INADDR_LOOPBACK) : address.host;
     char bind_text[INET_ADDRSTRLEN]{};
     if (!inet_ntop(AF_INET, &bind_in, bind_text, sizeof(bind_text))) {
-        std::strncpy(bind_text, "127.0.0.1", sizeof(bind_text) - 1);
+        std::strncpy(bind_text, crumblt::io::kLoopbackHost, sizeof(bind_text) - 1);
     }
 
     // Create server host (max 64 clients, 2 channels, 0 bandwith limits)
@@ -875,7 +634,7 @@ int main(int argc, char* argv[]) {
 
     // Run Phase 1 ECS Core Verification (opt-in self-test)
     if (run_self_tests) {
-        run_phase1_ecs_test();
+        crumblt::server_selftests::run_phase1_ecs_test();
     }
 
     // Initialize Authoritative ECS Registry
@@ -928,7 +687,7 @@ int main(int argc, char* argv[]) {
 
     // Run Spike A Sandbox verification only when explicitly requested
     if (run_self_tests) {
-        run_spike_a_tests(room);
+        crumblt::server_selftests::run_spike_a_tests(room);
     }
 
     // Resolve UGC scripts + capability manifest.
@@ -994,7 +753,7 @@ int main(int argc, char* argv[]) {
         std::string inline_source;
         std::string module_name;
         uint32_t entity_id{0};
-        uint64_t fuel_limit{50000};
+        uint64_t fuel_limit{crumblt::wasm::kDefaultTickFuel};
         uint64_t generation{0};
         bool persist_across_reload{false};
         std::filesystem::file_time_type mtime{};
@@ -1150,7 +909,7 @@ int main(int argc, char* argv[]) {
         }
         rt.generation++;
         auto candidate = std::make_unique<WasmSandbox>();
-        if (!candidate->init(&room, rt.fuel_limit, 16 * 1024 * 1024,
+        if (!candidate->init(&room, rt.fuel_limit, crumblt::wasm::kDefaultMemoryLimitBytes,
                              &world_registry, &id_to_entity, &next_ugc_id,
                              &script_capabilities, &online_user_ids,
                              rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id, 256)) {
@@ -1380,7 +1139,7 @@ int main(int argc, char* argv[]) {
                 return;
             }
         }
-        const std::string username = sanitize_username_value(root["username"].as_string(), "Player");
+        const std::string username = crumblt::io::sanitize_username(root["username"].as_string(), "Player");
         std::string identity_secret = token;
         {
             const std::string bearer = root["bearer_token"].as_string();
@@ -1779,11 +1538,11 @@ int main(int argc, char* argv[]) {
                         crumblt::json::Value msg;
                         std::string parse_error;
                         if (crumblt::json::Value::parse(payload, msg, parse_error) && msg.is_object()) {
-                            text = sanitize_chat_text(msg["text"].as_string(), kMaxChatTextBytes);
+                            text = crumblt::io::sanitize_chat_text(msg["text"].as_string(), kMaxChatTextBytes);
                         }
                         if (text.empty()) break;
                         crumblt::log::info(room.tick, peer_id, -1, "ChatRelay",
-                            "[" + sanitize_log_text(sender, kMaxChatSenderBytes) + "]: " + text);
+                            "[" + crumblt::io::sanitize_log_text(sender, kMaxChatSenderBytes) + "]: " + text);
                         crumblt::json::Value broadcast = crumblt::json::Value::make_object();
                         broadcast["type"] = crumblt::json::Value::make_string("chat_message");
                         broadcast["sender"] = crumblt::json::Value::make_string(sender);

@@ -1,4 +1,5 @@
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,278 +20,22 @@ namespace crumblt::assets {
 namespace {
 
 namespace fs = std::filesystem;
+using Json = crumblt::json::Value;
+namespace gltf_json {
+inline const crumblt::json::Value* get(const crumblt::json::Value& v, const char* key) { return v.find(key); }
+inline std::string string_or(const crumblt::json::Value& v, const char* key, const std::string& fb = {}) { const auto* f = v.find(key); return (f && f->is_string()) ? f->as_string() : fb; }
+inline double number_or(const crumblt::json::Value& v, const char* key, double fb = 0.0) { const auto* f = v.find(key); return f ? f->as_number(fb) : fb; }
+inline int int_or(const crumblt::json::Value& v, const char* key, int fb = 0) { const auto* f = v.find(key); return f ? static_cast<int>(f->as_number(static_cast<double>(fb))) : fb; }
+inline bool bool_or(const crumblt::json::Value& v, const char* key, bool fb = false) { const auto* f = v.find(key); return (f && f->is_bool()) ? f->as_bool() : fb; }
+inline bool parse_doc(const std::string& text, crumblt::json::Value& out) { std::string e; return crumblt::json::Value::parse(text, out, e) && out.is_object(); }
+} // namespace gltf_json
+
 
 // ---------------------------------------------------------------------------
 // Minimal JSON parser (enough for glTF documents)
 // ---------------------------------------------------------------------------
 
-struct Json {
-    enum class Type { Null, Bool, Number, String, Array, Object };
-    Type type{Type::Null};
-    bool boolean{false};
-    double number{0.0};
-    std::string string;
-    std::vector<Json> array;
-    std::vector<std::pair<std::string, Json>> object;
 
-    const Json* get(const char* key) const {
-        if (type != Type::Object) return nullptr;
-        for (const auto& kv : object) {
-            if (kv.first == key) return &kv.second;
-        }
-        return nullptr;
-    }
-
-    const Json* at(size_t index) const {
-        if (type != Type::Array || index >= array.size()) return nullptr;
-        return &array[index];
-    }
-
-    std::string string_or(const char* key, const std::string& fallback = {}) const {
-        const Json* v = get(key);
-        return (v && v->type == Type::String) ? v->string : fallback;
-    }
-
-    double number_or(const char* key, double fallback = 0.0) const {
-        const Json* v = get(key);
-        return (v && v->type == Type::Number) ? v->number : fallback;
-    }
-
-    int int_or(const char* key, int fallback = 0) const {
-        const Json* v = get(key);
-        return (v && v->type == Type::Number) ? static_cast<int>(v->number) : fallback;
-    }
-
-    bool bool_or(const char* key, bool fallback = false) const {
-        const Json* v = get(key);
-        return (v && v->type == Type::Bool) ? v->boolean : fallback;
-    }
-
-    double as_number(double fallback = 0.0) const {
-        return (type == Type::Number) ? number : fallback;
-    }
-};
-
-class JsonParser {
-public:
-    explicit JsonParser(const std::string& text) : text_(text) {}
-
-    bool parse(Json& out) {
-        skip_ws();
-        if (!parse_value(out)) return false;
-        skip_ws();
-        return pos_ == text_.size();
-    }
-
-private:
-    const std::string& text_;
-    size_t pos_{0};
-
-    void skip_ws() {
-        while (pos_ < text_.size() &&
-               (text_[pos_] == ' ' || text_[pos_] == '\t' || text_[pos_] == '\n' || text_[pos_] == '\r')) {
-            ++pos_;
-        }
-    }
-
-    bool parse_value(Json& out) {
-        skip_ws();
-        if (pos_ >= text_.size()) return false;
-        const char c = text_[pos_];
-        if (c == '{') return parse_object(out);
-        if (c == '[') return parse_array(out);
-        if (c == '"') {
-            out.type = Json::Type::String;
-            return parse_string(out.string);
-        }
-        if (c == 't' && text_.compare(pos_, 4, "true") == 0) {
-            pos_ += 4;
-            out.type = Json::Type::Bool;
-            out.boolean = true;
-            return true;
-        }
-        if (c == 'f' && text_.compare(pos_, 5, "false") == 0) {
-            pos_ += 5;
-            out.type = Json::Type::Bool;
-            out.boolean = false;
-            return true;
-        }
-        if (c == 'n' && text_.compare(pos_, 4, "null") == 0) {
-            pos_ += 4;
-            out.type = Json::Type::Null;
-            return true;
-        }
-        return parse_number(out);
-    }
-
-    bool parse_object(Json& out) {
-        out.type = Json::Type::Object;
-        ++pos_; // '{'
-        skip_ws();
-        if (pos_ < text_.size() && text_[pos_] == '}') {
-            ++pos_;
-            return true;
-        }
-        while (pos_ < text_.size()) {
-            skip_ws();
-            if (pos_ >= text_.size() || text_[pos_] != '"') return false;
-            std::string key;
-            if (!parse_string(key)) return false;
-            skip_ws();
-            if (pos_ >= text_.size() || text_[pos_] != ':') return false;
-            ++pos_;
-            Json value;
-            if (!parse_value(value)) return false;
-            out.object.emplace_back(std::move(key), std::move(value));
-            skip_ws();
-            if (pos_ < text_.size() && text_[pos_] == ',') {
-                ++pos_;
-                continue;
-            }
-            if (pos_ < text_.size() && text_[pos_] == '}') {
-                ++pos_;
-                return true;
-            }
-            return false;
-        }
-        return false;
-    }
-
-    bool parse_array(Json& out) {
-        out.type = Json::Type::Array;
-        ++pos_; // '['
-        skip_ws();
-        if (pos_ < text_.size() && text_[pos_] == ']') {
-            ++pos_;
-            return true;
-        }
-        while (pos_ < text_.size()) {
-            Json value;
-            if (!parse_value(value)) return false;
-            out.array.push_back(std::move(value));
-            skip_ws();
-            if (pos_ < text_.size() && text_[pos_] == ',') {
-                ++pos_;
-                continue;
-            }
-            if (pos_ < text_.size() && text_[pos_] == ']') {
-                ++pos_;
-                return true;
-            }
-            return false;
-        }
-        return false;
-    }
-
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7F) {
-            out += static_cast<char>(cp);
-        } else if (cp <= 0x7FF) {
-            out += static_cast<char>(0xC0 | (cp >> 6));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else if (cp <= 0xFFFF) {
-            out += static_cast<char>(0xE0 | (cp >> 12));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        } else {
-            out += static_cast<char>(0xF0 | (cp >> 18));
-            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-            out += static_cast<char>(0x80 | (cp & 0x3F));
-        }
-    }
-
-    bool parse_hex4(uint32_t& out) {
-        if (pos_ + 4 > text_.size()) return false;
-        uint32_t value = 0;
-        for (int i = 0; i < 4; ++i) {
-            const char c = text_[pos_++];
-            value <<= 4;
-            if (c >= '0' && c <= '9') value |= static_cast<uint32_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') value |= static_cast<uint32_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') value |= static_cast<uint32_t>(c - 'A' + 10);
-            else return false;
-        }
-        out = value;
-        return true;
-    }
-
-    bool parse_string(std::string& out) {
-        out.clear();
-        if (pos_ >= text_.size() || text_[pos_] != '"') return false;
-        ++pos_;
-        while (pos_ < text_.size()) {
-            const char c = text_[pos_++];
-            if (c == '"') return true;
-            if (c != '\\') {
-                out += c;
-                continue;
-            }
-            if (pos_ >= text_.size()) return false;
-            const char esc = text_[pos_++];
-            switch (esc) {
-                case '"': out += '"'; break;
-                case '\\': out += '\\'; break;
-                case '/': out += '/'; break;
-                case 'b': out += '\b'; break;
-                case 'f': out += '\f'; break;
-                case 'n': out += '\n'; break;
-                case 'r': out += '\r'; break;
-                case 't': out += '\t'; break;
-                case 'u': {
-                    uint32_t cp = 0;
-                    if (!parse_hex4(cp)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF) {
-                        if (pos_ + 1 < text_.size() && text_[pos_] == '\\' && text_[pos_ + 1] == 'u') {
-                            pos_ += 2;
-                            uint32_t low = 0;
-                            if (!parse_hex4(low)) return false;
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-                        }
-                    }
-                    append_utf8(out, cp);
-                    break;
-                }
-                default:
-                    return false;
-            }
-        }
-        return false;
-    }
-
-    bool parse_number(Json& out) {
-        const size_t start = pos_;
-        if (pos_ < text_.size() && (text_[pos_] == '-' || text_[pos_] == '+')) ++pos_;
-        bool any = false;
-        while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-            ++pos_;
-            any = true;
-        }
-        if (pos_ < text_.size() && text_[pos_] == '.') {
-            ++pos_;
-            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) {
-                ++pos_;
-                any = true;
-            }
-        }
-        if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
-            ++pos_;
-            if (pos_ < text_.size() && (text_[pos_] == '-' || text_[pos_] == '+')) ++pos_;
-            while (pos_ < text_.size() && std::isdigit(static_cast<unsigned char>(text_[pos_]))) ++pos_;
-        }
-        if (!any) return false;
-        const std::string token = text_.substr(start, pos_ - start);
-        char* end = nullptr;
-        const double value = std::strtod(token.c_str(), &end);
-        if (!end || *end != '\0') return false;
-        out.type = Json::Type::Number;
-        out.number = value;
-        return true;
-    }
-};
-
-// ---------------------------------------------------------------------------
-// Small helpers
 // ---------------------------------------------------------------------------
 
 std::string lowercase_extension(const fs::path& path) {
@@ -620,7 +365,7 @@ bool read_accessor_raw(const GltfContext& ctx, int accessor_index,
 
 bool read_gltf_image_bytes(const Json& root, const GltfContext& ctx, const Json& image,
                            std::vector<uint8_t>& out, std::string& error) {
-    const std::string uri = image.string_or("uri");
+    const std::string uri = gltf_json::string_or(image,"uri");
     if (!uri.empty()) {
         if (uri.rfind("data:", 0) == 0) {
             if (!decode_data_uri(uri, out)) {
@@ -636,7 +381,7 @@ bool read_gltf_image_bytes(const Json& root, const GltfContext& ctx, const Json&
         }
         return read_file_bytes(ctx.base_dir / rel, out, error);
     }
-    const int buffer_view_index = image.int_or("bufferView", -1);
+    const int buffer_view_index = gltf_json::int_or(image,"bufferView", -1);
     if (buffer_view_index >= 0 && static_cast<size_t>(buffer_view_index) < ctx.bufferViews.size()) {
         const BufferViewInfo& view = ctx.bufferViews[static_cast<size_t>(buffer_view_index)];
         if (view.buffer >= 0 && static_cast<size_t>(view.buffer) < ctx.buffers.size()) {
@@ -655,11 +400,11 @@ bool read_gltf_image_bytes(const Json& root, const GltfContext& ctx, const Json&
 
 bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
                                   const std::vector<uint8_t>& glb_bin, std::string& error) {
-    const Json* buffers = root.get("buffers");
-    if (buffers && buffers->type == Json::Type::Array) {
-        for (size_t i = 0; i < buffers->array.size(); ++i) {
-            const Json& buf = buffers->array[i];
-            const std::string uri = buf.string_or("uri");
+    const Json* buffers = root.find("buffers");
+    if (buffers && buffers->is_array()) {
+        for (size_t i = 0; i < buffers->as_array().size(); ++i) {
+            const Json& buf = buffers->as_array()[i];
+            const std::string uri = gltf_json::string_or(buf,"uri");
             std::vector<uint8_t> bytes;
             if (uri.empty()) {
                 if (i == 0 && !glb_bin.empty()) {
@@ -685,37 +430,37 @@ bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
         }
     }
 
-    const Json* bufferViews = root.get("bufferViews");
-    if (bufferViews && bufferViews->type == Json::Type::Array) {
-        for (const Json& bv : bufferViews->array) {
+    const Json* bufferViews = root.find("bufferViews");
+    if (bufferViews && bufferViews->is_array()) {
+        for (const Json& bv : bufferViews->as_array()) {
             BufferViewInfo info;
-            info.buffer = bv.int_or("buffer", -1);
-            info.byteOffset = static_cast<size_t>(std::max(0.0, bv.number_or("byteOffset", 0.0)));
-            info.byteLength = static_cast<size_t>(std::max(0.0, bv.number_or("byteLength", 0.0)));
-            info.byteStride = static_cast<size_t>(std::max(0.0, bv.number_or("byteStride", 0.0)));
+            info.buffer = gltf_json::int_or(bv,"buffer", -1);
+            info.byteOffset = static_cast<size_t>(std::max(0.0, gltf_json::number_or(bv,"byteOffset", 0.0)));
+            info.byteLength = static_cast<size_t>(std::max(0.0, gltf_json::number_or(bv,"byteLength", 0.0)));
+            info.byteStride = static_cast<size_t>(std::max(0.0, gltf_json::number_or(bv,"byteStride", 0.0)));
             ctx.bufferViews.push_back(info);
         }
     }
 
-    const Json* accessors = root.get("accessors");
-    if (accessors && accessors->type == Json::Type::Array) {
-        for (const Json& acc : accessors->array) {
+    const Json* accessors = root.find("accessors");
+    if (accessors && accessors->is_array()) {
+        for (const Json& acc : accessors->as_array()) {
             AccessorInfo info;
-            info.bufferView = acc.int_or("bufferView", -1);
-            info.byteOffset = static_cast<size_t>(std::max(0.0, acc.number_or("byteOffset", 0.0)));
-            info.componentType = acc.int_or("componentType", 0);
-            info.count = static_cast<size_t>(std::max(0.0, acc.number_or("count", 0.0)));
-            info.components = type_components(acc.string_or("type"));
-            info.normalized = acc.bool_or("normalized", false);
+            info.bufferView = gltf_json::int_or(acc,"bufferView", -1);
+            info.byteOffset = static_cast<size_t>(std::max(0.0, gltf_json::number_or(acc,"byteOffset", 0.0)));
+            info.componentType = gltf_json::int_or(acc,"componentType", 0);
+            info.count = static_cast<size_t>(std::max(0.0, gltf_json::number_or(acc,"count", 0.0)));
+            info.components = type_components(gltf_json::string_or(acc,"type"));
+            info.normalized = gltf_json::bool_or(acc,"normalized", false);
             ctx.accessors.push_back(info);
         }
     }
 
     // Decode images into textures.
-    const Json* images = root.get("images");
-    if (images && images->type == Json::Type::Array) {
-        for (size_t i = 0; i < images->array.size(); ++i) {
-            const Json& image = images->array[i];
+    const Json* images = root.find("images");
+    if (images && images->is_array()) {
+        for (size_t i = 0; i < images->as_array().size(); ++i) {
+            const Json& image = images->as_array()[i];
             std::vector<uint8_t> bytes;
             std::string image_error;
             if (!read_gltf_image_bytes(root, ctx, image, bytes, image_error)) {
@@ -729,35 +474,35 @@ bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
                 ctx.imageTextureIndex.push_back(-1);
                 continue;
             }
-            texture.source = image.string_or("uri", image.string_or("name", "embedded"));
+            texture.source = gltf_json::string_or(image,"uri", gltf_json::string_or(image,"name", "embedded"));
             ctx.textures.push_back(std::move(texture));
             ctx.imageTextureIndex.push_back(static_cast<int>(ctx.textures.size() - 1));
         }
     }
 
     // Materials.
-    const Json* materials = root.get("materials");
-    if (materials && materials->type == Json::Type::Array) {
-        for (const Json& mat : materials->array) {
+    const Json* materials = root.find("materials");
+    if (materials && materials->is_array()) {
+        for (const Json& mat : materials->as_array()) {
             MaterialData data;
-            data.name = mat.string_or("name", "material");
-            const Json* pbr = mat.get("pbrMetallicRoughness");
-            if (pbr && pbr->type == Json::Type::Object) {
-                const Json* factor = pbr->get("baseColorFactor");
-                if (factor && factor->type == Json::Type::Array && factor->array.size() >= 3) {
+            data.name = gltf_json::string_or(mat,"name", "material");
+            const Json* pbr = mat.find("pbrMetallicRoughness");
+            if (pbr && pbr->is_object()) {
+                const Json* factor = pbr->find("baseColorFactor");
+                if (factor && factor->is_array() && factor->as_array().size() >= 3) {
                     data.base_color = math::Vec3(
-                        static_cast<float>(factor->array[0].as_number(1.0)),
-                        static_cast<float>(factor->array[1].as_number(1.0)),
-                        static_cast<float>(factor->array[2].as_number(1.0)));
+                        static_cast<float>(factor->as_array()[0].as_number(1.0)),
+                        static_cast<float>(factor->as_array()[1].as_number(1.0)),
+                        static_cast<float>(factor->as_array()[2].as_number(1.0)));
                 }
-                const Json* tex_info = pbr->get("baseColorTexture");
-                if (tex_info && tex_info->type == Json::Type::Object) {
-                    const int tex_index = tex_info->int_or("index", -1);
-                    const Json* textures = root.get("textures");
-                    if (textures && textures->type == Json::Type::Array &&
-                        tex_index >= 0 && static_cast<size_t>(tex_index) < textures->array.size()) {
-                        const Json& tex = textures->array[static_cast<size_t>(tex_index)];
-                        const int source = tex.int_or("source", -1);
+                const Json* tex_info = pbr->find("baseColorTexture");
+                if (tex_info && tex_info->is_object()) {
+                    const int tex_index = gltf_json::int_or(*tex_info,"index", -1);
+                    const Json* textures = root.find("textures");
+                    if (textures && textures->is_array() &&
+                        tex_index >= 0 && static_cast<size_t>(tex_index) < textures->as_array().size()) {
+                        const Json& tex = textures->as_array()[static_cast<size_t>(tex_index)];
+                        const int source = gltf_json::int_or(tex,"source", -1);
                         if (source >= 0 && static_cast<size_t>(source) < ctx.imageTextureIndex.size()) {
                             data.texture_index = ctx.imageTextureIndex[static_cast<size_t>(source)];
                         }
@@ -770,15 +515,15 @@ bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
     return true;
 }
 
-bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primitive_index,
+bool build_primitive_mesh(const GltfContext& ctx, int /*mesh_index*/, size_t primitive_index,
                           const Json& primitive, const Mat4f& world,
                           const std::string& mesh_name, MeshData& out_mesh, std::string& error) {
-    const Json* attributes = primitive.get("attributes");
-    if (!attributes || attributes->type != Json::Type::Object) {
+    const Json* attributes = primitive.find("attributes");
+    if (!attributes || !attributes->is_object()) {
         error = "glTF primitive missing attributes";
         return false;
     }
-    const int position_index = attributes->int_or("POSITION", -1);
+    const int position_index = gltf_json::int_or(*attributes,"POSITION", -1);
     if (position_index < 0) {
         error = "glTF primitive missing POSITION";
         return false;
@@ -796,7 +541,7 @@ bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primiti
 
     std::vector<double> normals;
     size_t normal_comps = 0;
-    const int normal_index = attributes->int_or("NORMAL", -1);
+    const int normal_index = gltf_json::int_or(*attributes,"NORMAL", -1);
     bool has_normals = false;
     if (normal_index >= 0 && read_accessor_raw(ctx, normal_index, normals, normal_comps, error) &&
         normal_comps == 3 && normals.size() == vertex_count * 3) {
@@ -805,7 +550,7 @@ bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primiti
 
     std::vector<double> uvs;
     size_t uv_comps = 0;
-    const int uv_index = attributes->int_or("TEXCOORD_0", -1);
+    const int uv_index = gltf_json::int_or(*attributes,"TEXCOORD_0", -1);
     bool has_uvs = false;
     if (uv_index >= 0 && read_accessor_raw(ctx, uv_index, uvs, uv_comps, error) &&
         uv_comps == 2 && uvs.size() == vertex_count * 2) {
@@ -813,7 +558,7 @@ bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primiti
     }
 
     std::vector<uint32_t> indices;
-    const int indices_index = primitive.int_or("indices", -1);
+    const int indices_index = gltf_json::int_or(primitive,"indices", -1);
     if (indices_index >= 0) {
         std::vector<double> raw_indices;
         size_t idx_comps = 0;
@@ -872,7 +617,7 @@ bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primiti
     out_mesh.indices = std::move(indices);
     out_mesh.bounds_min = bmin;
     out_mesh.bounds_max = bmax;
-    out_mesh.material_index = primitive.int_or("material", -1);
+    out_mesh.material_index = gltf_json::int_or(primitive,"material", -1);
 
     if (!has_normals) {
         // Accumulate area-weighted face normals per vertex.
@@ -896,60 +641,60 @@ bool build_primitive_mesh(const GltfContext& ctx, int mesh_index, size_t primiti
 void traverse_gltf_node(const Json& root, const GltfContext& ctx, int node_index,
                         const Mat4f& parent, std::vector<bool>& visiting,
                         ModelData& out_model, bool& ok, std::string& error) {
-    const Json* nodes = root.get("nodes");
-    if (!ok || !nodes || nodes->type != Json::Type::Array) return;
-    if (node_index < 0 || static_cast<size_t>(node_index) >= nodes->array.size()) return;
+    const Json* nodes = root.find("nodes");
+    if (!ok || !nodes || !nodes->is_array()) return;
+    if (node_index < 0 || static_cast<size_t>(node_index) >= nodes->as_array().size()) return;
     if (visiting[static_cast<size_t>(node_index)]) {
         error = "glTF node hierarchy contains a cycle";
         ok = false;
         return;
     }
     visiting[static_cast<size_t>(node_index)] = true;
-    const Json& node = nodes->array[static_cast<size_t>(node_index)];
+    const Json& node = nodes->as_array()[static_cast<size_t>(node_index)];
 
     Mat4f local;
-    const Json* matrix = node.get("matrix");
-    if (matrix && matrix->type == Json::Type::Array && matrix->array.size() == 16) {
+    const Json* matrix = node.find("matrix");
+    if (matrix && matrix->is_array() && matrix->as_array().size() == 16) {
         for (size_t i = 0; i < 16; ++i) {
-            local.m[i] = static_cast<float>(matrix->array[i].as_number(0.0));
+            local.m[i] = static_cast<float>(matrix->as_array()[i].as_number(0.0));
         }
     } else {
         math::Vec3 translation(0.0f, 0.0f, 0.0f);
         math::Quat rotation = math::Quat::identity();
         math::Vec3 scale(1.0f, 1.0f, 1.0f);
-        if (const Json* t = node.get("translation"); t && t->type == Json::Type::Array && t->array.size() >= 3) {
+        if (const Json* t = node.find("translation"); t && t->is_array() && t->as_array().size() >= 3) {
             translation = math::Vec3(
-                static_cast<float>(t->array[0].as_number(0.0)),
-                static_cast<float>(t->array[1].as_number(0.0)),
-                static_cast<float>(t->array[2].as_number(0.0)));
+                static_cast<float>(t->as_array()[0].as_number(0.0)),
+                static_cast<float>(t->as_array()[1].as_number(0.0)),
+                static_cast<float>(t->as_array()[2].as_number(0.0)));
         }
-        if (const Json* r = node.get("rotation"); r && r->type == Json::Type::Array && r->array.size() >= 4) {
+        if (const Json* r = node.find("rotation"); r && r->is_array() && r->as_array().size() >= 4) {
             rotation = math::Quat(
-                static_cast<float>(r->array[0].as_number(0.0)),
-                static_cast<float>(r->array[1].as_number(0.0)),
-                static_cast<float>(r->array[2].as_number(0.0)),
-                static_cast<float>(r->array[3].as_number(1.0)));
+                static_cast<float>(r->as_array()[0].as_number(0.0)),
+                static_cast<float>(r->as_array()[1].as_number(0.0)),
+                static_cast<float>(r->as_array()[2].as_number(0.0)),
+                static_cast<float>(r->as_array()[3].as_number(1.0)));
         }
-        if (const Json* s = node.get("scale"); s && s->type == Json::Type::Array && s->array.size() >= 3) {
+        if (const Json* s = node.find("scale"); s && s->is_array() && s->as_array().size() >= 3) {
             scale = math::Vec3(
-                static_cast<float>(s->array[0].as_number(1.0)),
-                static_cast<float>(s->array[1].as_number(1.0)),
-                static_cast<float>(s->array[2].as_number(1.0)));
+                static_cast<float>(s->as_array()[0].as_number(1.0)),
+                static_cast<float>(s->as_array()[1].as_number(1.0)),
+                static_cast<float>(s->as_array()[2].as_number(1.0)));
         }
         local = mat4_from_trs(translation, rotation, scale);
     }
 
     const Mat4f world = mat4_mul(parent, local);
 
-    const int mesh_index = node.int_or("mesh", -1);
+    const int mesh_index = gltf_json::int_or(node,"mesh", -1);
     if (mesh_index >= 0 && static_cast<size_t>(mesh_index) < ctx.meshes.size()) {
         const Json& mesh = ctx.meshes[static_cast<size_t>(mesh_index)];
-        const Json* primitives = mesh.get("primitives");
-        if (primitives && primitives->type == Json::Type::Array) {
-            const std::string mesh_name = mesh.string_or("name", "mesh_" + std::to_string(mesh_index));
-            for (size_t p = 0; p < primitives->array.size(); ++p) {
-                const Json& primitive = primitives->array[p];
-                if (primitive.int_or("mode", 4) != 4) continue; // triangles only
+        const Json* primitives = mesh.find("primitives");
+        if (primitives && primitives->is_array()) {
+            const std::string mesh_name = gltf_json::string_or(mesh,"name", "mesh_" + std::to_string(mesh_index));
+            for (size_t p = 0; p < primitives->as_array().size(); ++p) {
+                const Json& primitive = primitives->as_array()[p];
+                if (gltf_json::int_or(primitive,"mode", 4) != 4) continue; // triangles only
                 MeshData mesh_data;
                 if (!build_primitive_mesh(ctx, mesh_index, p, primitive, world, mesh_name, mesh_data, error)) {
                     ok = false;
@@ -960,8 +705,8 @@ void traverse_gltf_node(const Json& root, const GltfContext& ctx, int node_index
         }
     }
 
-    if (const Json* children = node.get("children"); children && children->type == Json::Type::Array) {
-        for (const Json& child : children->array) {
+    if (const Json* children = node.find("children"); children && children->is_array()) {
+        for (const Json& child : children->as_array()) {
             traverse_gltf_node(root, ctx, static_cast<int>(child.as_number(-1.0)), world,
                                visiting, out_model, ok, error);
             if (!ok) return;
@@ -1060,15 +805,14 @@ bool load_gltf(const std::string& path, ModelData& out_model, std::string& out_e
     }
 
     Json root;
-    JsonParser parser(json_text);
-    if (!parser.parse(root) || root.type != Json::Type::Object) {
+    if (!gltf_json::parse_doc(json_text, root)) {
         out_error = "Invalid glTF JSON: " + path;
         return false;
     }
 
-    const Json* asset = root.get("asset");
-    if (asset && asset->type == Json::Type::Object) {
-        const std::string version = asset->string_or("version");
+    const Json* asset = root.find("asset");
+    if (asset && asset->is_object()) {
+        const std::string version = gltf_json::string_or(*asset,"version");
         if (!version.empty() && version.rfind("2.", 0) != 0) {
             out_error = "Unsupported glTF version '" + version + "' (expected 2.x): " + path;
             return false;
@@ -1079,34 +823,34 @@ bool load_gltf(const std::string& path, ModelData& out_model, std::string& out_e
     ctx.base_dir = gltf_path.has_parent_path() ? gltf_path.parent_path() : fs::path(".");
     if (!load_gltf_buffers_and_images(root, ctx, glb_bin, out_error)) return false;
 
-    const Json* meshes = root.get("meshes");
-    if (meshes && meshes->type == Json::Type::Array) {
-        ctx.meshes = meshes->array;
+    const Json* meshes = root.find("meshes");
+    if (meshes && meshes->is_array()) {
+        ctx.meshes = meshes->as_array();
     }
 
     out_model.name = gltf_path.stem().string();
 
     // Traverse the (first) scene so node transforms are baked into vertices.
-    const Json* scenes = root.get("scenes");
-    const Json* nodes = root.get("nodes");
+    const Json* scenes = root.find("scenes");
+    const Json* nodes = root.find("nodes");
     bool ok = true;
-    if (nodes && nodes->type == Json::Type::Array && !nodes->array.empty()) {
-        std::vector<bool> visiting(nodes->array.size(), false);
+    if (nodes && nodes->is_array() && !nodes->as_array().empty()) {
+        std::vector<bool> visiting(nodes->as_array().size(), false);
         const Json* scene = nullptr;
-        if (scenes && scenes->type == Json::Type::Array && !scenes->array.empty()) {
-            const size_t scene_index = static_cast<size_t>(std::max(0, root.int_or("scene", 0)));
-            if (scene_index < scenes->array.size()) scene = &scenes->array[scene_index];
+        if (scenes && scenes->is_array() && !scenes->as_array().empty()) {
+            const size_t scene_index = static_cast<size_t>(std::max(0, gltf_json::int_or(root,"scene", 0)));
+            if (scene_index < scenes->as_array().size()) scene = &scenes->as_array()[scene_index];
         }
-        const Json* scene_nodes = scene ? scene->get("nodes") : nullptr;
+        const Json* scene_nodes = scene ? scene->find("nodes") : nullptr;
         const Mat4f identity = mat4_identity();
-        if (scene_nodes && scene_nodes->type == Json::Type::Array) {
-            for (const Json& node_ref : scene_nodes->array) {
+        if (scene_nodes && scene_nodes->is_array()) {
+            for (const Json& node_ref : scene_nodes->as_array()) {
                 traverse_gltf_node(root, ctx, static_cast<int>(node_ref.as_number(-1.0)), identity,
                                    visiting, out_model, ok, out_error);
                 if (!ok) return false;
             }
         } else {
-            for (size_t i = 0; i < nodes->array.size(); ++i) {
+            for (size_t i = 0; i < nodes->as_array().size(); ++i) {
                 traverse_gltf_node(root, ctx, static_cast<int>(i), identity, visiting,
                                    out_model, ok, out_error);
                 if (!ok) return false;
@@ -1116,12 +860,12 @@ bool load_gltf(const std::string& path, ModelData& out_model, std::string& out_e
         // No node hierarchy: emit each mesh directly.
         for (size_t m = 0; m < ctx.meshes.size(); ++m) {
             const Json& mesh = ctx.meshes[m];
-            const Json* primitives = mesh.get("primitives");
-            if (!primitives || primitives->type != Json::Type::Array) continue;
-            const std::string mesh_name = mesh.string_or("name", "mesh_" + std::to_string(m));
-            for (size_t p = 0; p < primitives->array.size(); ++p) {
-                const Json& primitive = primitives->array[p];
-                if (primitive.int_or("mode", 4) != 4) continue;
+            const Json* primitives = mesh.find("primitives");
+            if (!primitives || !primitives->is_array()) continue;
+            const std::string mesh_name = gltf_json::string_or(mesh,"name", "mesh_" + std::to_string(m));
+            for (size_t p = 0; p < primitives->as_array().size(); ++p) {
+                const Json& primitive = primitives->as_array()[p];
+                if (gltf_json::int_or(primitive,"mode", 4) != 4) continue;
                 MeshData mesh_data;
                 if (!build_primitive_mesh(ctx, static_cast<int>(m), p, primitive, mat4_identity(),
                                           mesh_name, mesh_data, out_error)) {
@@ -1258,8 +1002,7 @@ bool import_model_to_assets(const std::string& source_path, const std::string& a
         std::string text;
         if (!read_file_text(source, text, out_error)) return false;
         Json root_json;
-        JsonParser parser(text);
-        if (!parser.parse(root_json) || root_json.type != Json::Type::Object) {
+        if (!gltf_json::parse_doc(text, root_json)) {
             out_error = "Invalid glTF JSON: " + source_path;
             return false;
         }
@@ -1270,10 +1013,10 @@ bool import_model_to_assets(const std::string& source_path, const std::string& a
         }
         const fs::path source_dir = source.has_parent_path() ? source.parent_path() : fs::path(".");
         auto copy_dependencies = [&](const char* array_key, bool required) -> bool {
-            const Json* arr = root_json.get(array_key);
-            if (!arr || arr->type != Json::Type::Array) return true;
-            for (const Json& item : arr->array) {
-                const std::string uri = item.string_or("uri");
+            const Json* arr = root_json.find(array_key);
+            if (!arr || !arr->is_array()) return true;
+            for (const Json& item : arr->as_array()) {
+                const std::string uri = gltf_json::string_or(item,"uri");
                 if (uri.empty() || uri.rfind("data:", 0) == 0) continue;
                 const fs::path rel = uri_to_relative_path(uri);
                 if (!is_safe_relative_path(rel)) {

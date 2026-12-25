@@ -45,3 +45,7 @@ client_token*
 # OS Specific
 .DS_Store
 Thumbs.db
+rooms/
+tokens.json
+tunnel-*
+quarantine/

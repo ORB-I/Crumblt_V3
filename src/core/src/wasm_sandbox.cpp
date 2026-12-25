@@ -453,8 +453,8 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
         loaded_path.clear();
         module_name.clear();
         module_byte_size = 0;
-        if (max_memory_bytes < 64u * 1024u) max_memory_bytes = 64u * 1024u;
-        if (max_memory_bytes > 256u * 1024u * 1024u) max_memory_bytes = 256u * 1024u * 1024u;
+        if (max_memory_bytes < kMinMemoryLimitBytes) max_memory_bytes = kMinMemoryLimitBytes;
+        if (max_memory_bytes > kMaxMemoryLimitBytes) max_memory_bytes = kMaxMemoryLimitBytes;
         this->fuel_limit = fuel_limit;
         this->memory_limit = max_memory_bytes;
         this->spawn_limit = spawn_limit;

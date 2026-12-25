@@ -219,4 +219,82 @@ std::string trim_copy(const std::string& value) {
     return std::string(begin, end);
 }
 
+
+// --- Shared text helpers ---
+std::string sanitize_display_name(const std::string& raw, size_t max_len, const std::string& fallback) {
+    std::string out;
+    for (unsigned char c : raw) {
+        if (c >= 0x20 && c != 0x7f) out.push_back(static_cast<char>(c));
+        if (out.size() >= max_len) break;
+    }
+    out = trim_copy(out);
+    if (out.empty()) return fallback;
+    return out;
+}
+std::string sanitize_display_name(const std::string& raw, const std::string& fallback) {
+    return sanitize_display_name(raw, 48, fallback);
+}
+std::string sanitize_username(const std::string& raw, const std::string& fallback) {
+    return sanitize_display_name(raw, 32, fallback);
+}
+std::string sanitize_log_text(const std::string& raw, size_t max_len) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_len));
+    for (unsigned char c : raw) {
+        if (out.size() >= max_len) break;
+        if (c < 0x20 || c == 0x7f) out.push_back(' ');
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+std::string sanitize_chat_text(const std::string& raw, size_t max_len) {
+    return trim_copy(sanitize_log_text(raw, max_len));
+}
+std::string sanitize_audit_field(const std::string& raw, size_t max_len) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_len));
+    for (unsigned char c : raw) {
+        if (out.size() >= max_len) break;
+        if (c < 0x20 || c == 0x7f) out.push_back(' ');
+        else if (c == '"') out.push_back('\'');
+        else if (c == '\\') out.push_back('/');
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+std::string bounded_ui_text(const std::string& raw, size_t max_bytes) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_bytes));
+    for (unsigned char c : raw) {
+        if (c < 0x20 || c == 0x7f) continue;
+        if (out.size() >= max_bytes) break;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+std::string sanitize_header_value(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (unsigned char c : value) {
+        if (c == '\r' || c == '\n' || c == 0 || c == 0x7f) continue;
+        if (c < 0x20 && c != '\t') continue;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+bool header_has_token(const std::string& value, const std::string& token) {
+    const std::string lowered = ascii_lower(value);
+    const std::string want = ascii_lower(token);
+    size_t pos = 0;
+    while (pos <= lowered.size()) {
+        const size_t comma = lowered.find(',', pos);
+        const std::string part = trim_copy(
+            comma == std::string::npos ? lowered.substr(pos) : lowered.substr(pos, comma - pos));
+        if (part == want) return true;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
 } // namespace crumblt::io

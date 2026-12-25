@@ -12,6 +12,7 @@ add_library(crumblt-core STATIC
     src/http_client.cpp
     src/sha256.cpp
     src/tokens.cpp
+    src/logger.cpp
     src/tls.cpp
     include/crumblt/core/math.hpp
     include/crumblt/core/room_state.hpp
@@ -58,6 +59,8 @@ target_compile_features(crumblt-core PUBLIC cxx_std_20)
 # without duplicate transport symbols.
 add_library(crumblt-net STATIC
     src/net_ws.cpp
+    src/ws_url.cpp
+    include/crumblt/core/ws_url.hpp
     include/crumblt/core/net_ws.hpp
 )
 

@@ -14,6 +14,11 @@
 #include "crumblt/core/ecs.hpp"
 
 namespace crumblt::wasm {
+inline constexpr uint64_t kDefaultFuelLimit = 10000;
+inline constexpr uint64_t kDefaultTickFuel = 50000;
+inline constexpr size_t kDefaultMemoryLimitBytes = 16u * 1024u * 1024u;
+inline constexpr size_t kMaxMemoryLimitBytes = 256u * 1024u * 1024u;
+inline constexpr size_t kMinMemoryLimitBytes = 64u * 1024u;
 
 // Host context passed into WASM caller env
 struct HostContext {
@@ -70,15 +75,15 @@ struct WasmSandbox {
     std::string loaded_path;
     std::string module_name;
     size_t module_byte_size{0};
-    uint64_t fuel_limit{10000};
-    size_t memory_limit{16 * 1024 * 1024};
+    uint64_t fuel_limit{kDefaultFuelLimit};
+    size_t memory_limit{kDefaultMemoryLimitBytes};
 
     WasmSandbox() = default;
     ~WasmSandbox();
     WasmSandbox(const WasmSandbox&) = delete;
     WasmSandbox& operator=(const WasmSandbox&) = delete;
 
-    bool init(crumblt::RoomState* room, uint64_t fuel_limit = 10000, size_t max_memory_bytes = 16 * 1024 * 1024,
+    bool init(crumblt::RoomState* room, uint64_t fuel_limit = kDefaultFuelLimit, size_t max_memory_bytes = kDefaultMemoryLimitBytes,
               crumblt::Registry* registry = nullptr, std::unordered_map<uint32_t, entt::entity>* id_to_entity = nullptr,
               uint32_t* next_ugc_id = nullptr,
               const std::unordered_set<std::string>* capabilities = nullptr,
@@ -95,9 +100,9 @@ struct WasmSandbox {
 
     bool call_export(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs,
                      uint64_t fuel_to_grant, const char* label);
-    bool execute_on_tick(uint64_t fuel_to_grant = 10000);
-    bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = 10000);
-    bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = 10000);
+    bool execute_on_tick(uint64_t fuel_to_grant = kDefaultFuelLimit);
+    bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
+    bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
 
     void cleanup();
 

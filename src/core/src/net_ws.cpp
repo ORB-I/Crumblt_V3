@@ -1,5 +1,8 @@
 #include "crumblt/core/net_ws.hpp"
+#include "crumblt/core/ws_url.hpp"
 #include "crumblt/core/tls.hpp"
+#include "crumblt/core/sha256.hpp"
+#include "crumblt/core/io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -156,15 +159,6 @@ bool wait_writable(ws_socket_t socket, int timeout_ms) {
     return select(static_cast<int>(socket) + 1, nullptr, &write_set, nullptr, &tv) > 0;
 }
 
-bool wait_readable(ws_socket_t socket, int timeout_ms) {
-    fd_set read_set;
-    FD_ZERO(&read_set);
-    FD_SET(socket, &read_set);
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    return select(static_cast<int>(socket) + 1, &read_set, nullptr, nullptr, &tv) > 0;
-}
 
 bool send_all(ws_socket_t socket, const void* data, size_t size, int timeout_ms) {
     const auto deadline = std::chrono::steady_clock::now() +
@@ -206,20 +200,6 @@ std::string trim_ascii(const std::string& value) {
     return std::string(begin, end);
 }
 
-std::string header_value(const std::string& headers, const std::string& name) {
-    std::istringstream stream(headers);
-    std::string line;
-    const std::string wanted = lower_ascii(name);
-    while (std::getline(stream, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const size_t colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        if (lower_ascii(trim_ascii(line.substr(0, colon))) == wanted) {
-            return trim_ascii(line.substr(colon + 1));
-        }
-    }
-    return {};
-}
 
 int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -246,19 +226,6 @@ bool has_ws_ctl(const std::string& value, bool allow_tab = false) {
     return false;
 }
 
-bool ws_header_has_token(const std::string& value, const std::string& token) {
-    const std::string lowered = lower_ascii(value);
-    size_t pos = 0;
-    while (pos <= lowered.size()) {
-        const size_t comma = lowered.find(',', pos);
-        const std::string part = trim_ascii(
-            comma == std::string::npos ? lowered.substr(pos) : lowered.substr(pos, comma - pos));
-        if (part == token) return true;
-        if (comma == std::string::npos) break;
-        pos = comma + 1;
-    }
-    return false;
-}
 
 bool valid_ws_key(const std::string& key) {
     if (key.size() != 24 || key[22] != '=' || key[23] != '=') return false;
@@ -506,22 +473,10 @@ std::string base64_encode(const uint8_t* data, size_t length) {
     return out;
 }
 
-bool secure_random_bytes(void* buffer, size_t size) {
-    if (!buffer || size == 0) return true;
-#ifdef _WIN32
-    return BCryptGenRandom(nullptr, static_cast<PUCHAR>(buffer), static_cast<ULONG>(size),
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-#else
-    std::ifstream urandom("/dev/urandom", std::ios::binary);
-    if (!urandom) return false;
-    return static_cast<bool>(urandom.read(static_cast<char*>(buffer),
-                                          static_cast<std::streamsize>(size)));
-#endif
-}
 
 std::string make_ws_key() {
     std::array<uint8_t, 16> nonce{};
-    if (!secure_random_bytes(nonce.data(), nonce.size())) return {};
+    if (!crumblt::crypto::secure_random_bytes(nonce.data(), nonce.size())) return {};
     return base64_encode(nonce.data(), nonce.size());
 }
 
@@ -553,7 +508,7 @@ bool ws_send_frame(ENetPeer* peer, uint8_t opcode, const std::string& payload) {
     }
     if (peer->mask_frames) {
         std::array<uint8_t, 4> mask{};
-        if (!secure_random_bytes(mask.data(), mask.size())) return false;
+        if (!crumblt::crypto::secure_random_bytes(mask.data(), mask.size())) return false;
         frame.append(reinterpret_cast<const char*>(mask.data()), mask.size());
         const size_t payload_offset = frame.size();
         frame.append(payload);
@@ -938,7 +893,7 @@ void service_pending_handshakes(ENetHost* host) {
         const std::string ws_version = ws_header_get(parsed_headers, "sec-websocket-version");
         const std::string key = ws_header_get(parsed_headers, "sec-websocket-key");
         if (!valid_ws_host_header(host_header) || upgrade != "websocket" ||
-            !ws_header_has_token(connection, "upgrade") || ws_version != "13" ||
+            !crumblt::io::header_has_token(connection, "upgrade") || ws_version != "13" ||
             !valid_ws_key(key)) {
             reject_pending(host, i, "400 Bad Request");
             continue;
@@ -1209,7 +1164,7 @@ ENetPeer* enet_host_connect(ENetHost* host,
             const std::string upgrade = lower_ascii(ws_header_get(parsed, "upgrade"));
             const std::string connection = ws_header_get(parsed, "connection");
             response_ok = upgrade == "websocket" &&
-                          ws_header_has_token(connection, "upgrade") &&
+                          crumblt::io::header_has_token(connection, "upgrade") &&
                           ws_header_get(parsed, "sec-websocket-accept") == expected_accept;
         }
     }
@@ -1439,91 +1394,9 @@ void enet_ws_set_bearer_token(const std::string& token) {
 
 void enet_ws_set_url(const std::string& url) {
     std::lock_guard<std::mutex> lock(g_path_mutex);
-    g_ws_url_set = true;
-    g_ws_url_valid = false;
-    g_ws_url_host.clear();
-    g_ws_url_port = 0;
-    g_ws_url_tls = false;
-    g_ws_url_path = "/";
-    if (url.empty() || url.size() > 2048) return;
-    const std::string text = trim_ascii(url);
-    if (text.empty() || has_ws_ctl(text) || text.find(' ') != std::string::npos ||
-        text.find('#') != std::string::npos) {
-        return;
-    }
-    const std::string lower = lower_ascii(text);
-    size_t offset = 0;
-    bool tls = false;
-    if (lower.rfind("wss://", 0) == 0) {
-        offset = 6;
-        tls = true;
-    } else if (lower.rfind("ws://", 0) == 0) {
-        offset = 5;
-        tls = false;
-    } else {
-        return; // Only ws:// and wss:// are accepted for client connections.
-    }
-    std::string rest = text.substr(offset);
-    const size_t slash = rest.find('/');
-    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    std::string path = slash == std::string::npos ? "/" : rest.substr(slash);
-    if (authority.empty() || authority.size() > 255 ||
-        authority.find_first_of("@\\?#") != std::string::npos) {
-        return;
-    }
-    if (path.empty() || path[0] != '/' || path.size() > 2048 ||
-        has_ws_ctl(path) || path.find(' ') != std::string::npos) {
-        return;
-    }
-    std::string host = authority;
-    uint16_t port = tls ? 443 : 80;
-    bool ipv6_literal = false;
-    if (authority.front() == '[') {
-        const size_t close = authority.find(']');
-        if (close == std::string::npos || close <= 1) return;
-        host = authority.substr(1, close - 1);
-        ipv6_literal = true;
-        for (unsigned char c : host) {
-            if (!(std::isxdigit(c) || c == ':' || c == '.')) return;
-        }
-        const std::string tail = authority.substr(close + 1);
-        if (!tail.empty()) {
-            if (tail[0] != ':' || tail.size() < 2 || tail.size() > 6) return;
-            for (size_t i = 1; i < tail.size(); ++i) {
-                if (!std::isdigit(static_cast<unsigned char>(tail[i]))) return;
-            }
-            const long value = std::stol(tail.substr(1));
-            if (value <= 0 || value > 65535) return;
-            port = static_cast<uint16_t>(value);
-        }
-    } else {
-        const size_t colon = authority.rfind(':');
-        if (colon != std::string::npos) {
-            if (authority.find(':') != colon) return;
-            host = authority.substr(0, colon);
-            const std::string port_text = authority.substr(colon + 1);
-            if (port_text.empty() || port_text.size() > 5) return;
-            long value = 0;
-            for (char c : port_text) {
-                if (c < '0' || c > '9') return;
-                value = value * 10 + (c - '0');
-                if (value > 65535) return;
-            }
-            if (value <= 0) return;
-            port = static_cast<uint16_t>(value);
-        }
-        if (host.empty() || host.size() > 255) return;
-        for (unsigned char c : host) {
-            if (!(std::isalnum(c) || c == '.' || c == '-')) return;
-        }
-        if (host.front() == '.' || host.front() == '-') return;
-    }
-    if (host.empty()) return;
-    (void)ipv6_literal;
-    g_ws_url_tls = tls;
-    g_ws_url_host = host;
-    g_ws_url_port = port;
-    g_ws_url_path = path.empty() ? "/" : path;
-    g_ws_path = g_ws_url_path;
-    g_ws_url_valid = true;
+    g_ws_url_set = true; g_ws_url_valid = false; g_ws_url_host.clear(); g_ws_url_port = 0; g_ws_url_tls = false; g_ws_url_path = "/";
+    const auto parsed = crumblt::ws_url::parse_ws_url(url);
+    if (!parsed.valid) return;
+    g_ws_url_tls = parsed.tls; g_ws_url_host = parsed.host; g_ws_url_port = parsed.port; g_ws_url_path = parsed.path;
+    g_ws_path = g_ws_url_path; g_ws_url_valid = true;
 }

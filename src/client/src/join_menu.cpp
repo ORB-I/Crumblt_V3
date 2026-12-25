@@ -50,19 +50,9 @@ bool room_id_is_valid(const std::string& id) {
     return true;
 }
 
-std::string bounded_ui_text(const std::string& raw, size_t max_bytes) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_bytes));
-    for (unsigned char c : raw) {
-        if (c < 0x20 || c == 0x7f) continue;
-        if (out.size() >= max_bytes) break;
-        out.push_back(static_cast<char>(c));
-    }
-    return out;
-}
 
 std::string clean_room_text(const std::string& raw, size_t max_bytes, const char* fallback) {
-    std::string cleaned = bounded_ui_text(raw, max_bytes);
+    std::string cleaned = crumblt::io::bounded_ui_text(raw, max_bytes);
     if (cleaned.empty() && fallback) return fallback;
     return cleaned;
 }
@@ -264,7 +254,7 @@ bool upload_room_file(const std::string& supervisor_url,
     }
     const std::string clean_uploader = uploader.empty()
         ? std::string("anonymous")
-        : bounded_ui_text(uploader, kMaxUploaderBytes);
+        : crumblt::io::bounded_ui_text(uploader, kMaxUploaderBytes);
     crumblt::http::Options opts;
     opts.timeout_ms = 120000;
     std::map<std::string, std::string> headers;
@@ -420,15 +410,15 @@ JoinMenu::JoinMenu(JoinMenuConfig cfg) : cfg_(std::move(cfg)) {
         if (host.empty()) host = "127.0.0.1";
     }
     secure_ = secure;
-    host = bounded_ui_text(host, sizeof(host_buf_) - 1);
-    port = bounded_ui_text(port, sizeof(port_buf_) - 1);
+    host = crumblt::io::bounded_ui_text(host, sizeof(host_buf_) - 1);
+    port = crumblt::io::bounded_ui_text(port, sizeof(port_buf_) - 1);
     std::snprintf(host_buf_, sizeof(host_buf_), "%s", host.c_str());
     std::snprintf(port_buf_, sizeof(port_buf_), "%s", port.c_str());
     name_buf_ = cfg_.display_name.empty()
         ? "Player"
-        : bounded_ui_text(cfg_.display_name, kMaxDisplayNameBytes);
+        : crumblt::io::bounded_ui_text(cfg_.display_name, kMaxDisplayNameBytes);
     if (name_buf_.empty()) name_buf_ = "Player";
-    upload_path_buf_ = bounded_ui_text(cfg_.upload_path, 4096);
+    upload_path_buf_ = crumblt::io::bounded_ui_text(cfg_.upload_path, 4096);
     selected_room_ = room_id_is_valid(cfg_.selected_room) ? cfg_.selected_room : std::string();
 }
 
@@ -472,7 +462,7 @@ std::string JoinMenu::current_base_url() const {
 }
 
 std::string JoinMenu::uploader_name() const {
-    std::string name = bounded_ui_text(crumblt::io::trim_copy(name_buf_),
+    std::string name = crumblt::io::bounded_ui_text(crumblt::io::trim_copy(name_buf_),
                                       kMaxDisplayNameBytes);
     if (name.empty()) name = "anonymous";
     return name;
@@ -504,7 +494,7 @@ void JoinMenu::start_fetch() {
 
 void JoinMenu::start_upload() {
     if (fetching_ || uploading_ || spawning_) return;
-    const std::string path = bounded_ui_text(crumblt::io::trim_copy(upload_path_buf_), 4096);
+    const std::string path = crumblt::io::bounded_ui_text(crumblt::io::trim_copy(upload_path_buf_), 4096);
     if (path.empty()) {
         error_ = "choose a room JSON file to upload";
         return;
@@ -728,9 +718,9 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::EndDisabled();
     ImGui::SetNextItemWidth(240);
     if (ImGui::InputText("Display name", &name_buf_)) {
-        name_buf_ = bounded_ui_text(name_buf_, kMaxDisplayNameBytes);
+        name_buf_ = crumblt::io::bounded_ui_text(name_buf_, kMaxDisplayNameBytes);
     } else if (name_buf_.size() > kMaxDisplayNameBytes) {
-        name_buf_ = bounded_ui_text(name_buf_, kMaxDisplayNameBytes);
+        name_buf_ = crumblt::io::bounded_ui_text(name_buf_, kMaxDisplayNameBytes);
     }
     ImGui::SameLine();
     ImGui::TextDisabled("id: %s", cfg_.token.empty() ? "(pending)" : crumblt::identity::token_tag(cfg_.token).substr(0, 8).c_str());
@@ -868,9 +858,9 @@ JoinMenuResult JoinMenu::draw(float dt) {
     }
     ImGui::SetNextItemWidth(-150);
     if (ImGui::InputTextWithHint("##room_json_path", "path to room.json (e.g. rooms/Test_Room.json)", &upload_path_buf_)) {
-        upload_path_buf_ = bounded_ui_text(upload_path_buf_, 4096);
+        upload_path_buf_ = crumblt::io::bounded_ui_text(upload_path_buf_, 4096);
     } else if (upload_path_buf_.size() > 4096) {
-        upload_path_buf_ = bounded_ui_text(upload_path_buf_, 4096);
+        upload_path_buf_ = crumblt::io::bounded_ui_text(upload_path_buf_, 4096);
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(uploading_ || fetching_ || spawning_ || crumblt::io::trim_copy(upload_path_buf_).empty());

@@ -603,7 +603,7 @@ static bool begin_connection(SessionState& session,
     session = SessionState{};
     std::string target_url = ws_url;
     if (target_url.empty()) {
-        target_url = "ws://" + (ip.empty() ? std::string("127.0.0.1") : ip) + ":" +
+        target_url = "ws://" + (ip.empty() ? std::string(crumblt::io::kLoopbackHost) : ip) + ":" +
                      std::to_string(port) + "/";
     }
     const bool ws_scheme = target_url.rfind("ws://", 0) == 0;
@@ -1377,6 +1377,7 @@ static WorldExit run_world_loop(SessionState& session, WorldParams& params) {
         crumblt::math::Vec3 diag_render_pos = player_pos;
         bool diag_have_server_pos = false;
         bool diag_have_render_pos = false;
+        (void)diag_have_server_pos; (void)diag_have_render_pos;
         for (const auto& entity : current_snapshot.entities) {
             if (entity.id == my_entity_id && entity.has_transform) {
                 diag_server_pos = entity.transform.position;
@@ -1599,8 +1600,8 @@ static WorldExit run_world_loop(SessionState& session, WorldParams& params) {
 }
 
 struct ClientOptions {
-    std::string server_ip{"127.0.0.1"};
-    enet_uint16 server_port{7777};
+    std::string server_ip{crumblt::io::kLoopbackHost};
+    enet_uint16 server_port{crumblt::io::kDefaultRoomPort};
     bool ip_explicit{false};
     bool port_explicit{false};
     int max_packets{-1};
@@ -1611,7 +1612,7 @@ struct ClientOptions {
     bool headless{false};
     bool self_test_gravity{false};
     int duration_seconds{-1};
-    std::string supervisor{"http://127.0.0.1:8080"};
+    std::string supervisor{crumblt::io::kDefaultSupervisorUrl};
     bool supervisor_explicit{false};
     std::string room_id;
     bool room_explicit{false};
@@ -1653,40 +1654,43 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--ip" && i + 1 < argc) {
-            opts.server_ip = argv[++i];
+        auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
+        if (arg == "--help" || arg == "-h") { print_client_usage(); return 0;
+        } else if (arg == "--ip") {
+            opts.server_ip = need_value(arg.c_str());
             opts.ip_explicit = true;
-        } else if (arg == "--port" && i + 1 < argc) {
+        } else if (arg == "--port") {
             long long parsed = 0;
-            if (!parse_ll_arg(argv[++i], 1, 65535, parsed)) {
+            if (!parse_ll_arg(need_value(arg.c_str()).c_str(), 1, 65535, parsed)) {
                 std::cerr << "[Client] Invalid --port value\n";
                 return 2;
             }
             opts.server_port = static_cast<enet_uint16>(parsed);
             opts.port_explicit = true;
-        } else if (arg == "--max-packets" && i + 1 < argc) {
+        } else if (arg == "--max-packets") {
             long long parsed = 0;
-            if (!parse_ll_arg(argv[++i], -1, 1000000000LL, parsed)) {
+            if (!parse_ll_arg(need_value(arg.c_str()).c_str(), -1, 1000000000LL, parsed)) {
                 std::cerr << "[Client] Invalid --max-packets value\n";
                 return 2;
             }
             opts.max_packets = static_cast<int>(parsed);
-        } else if (arg == "--drop-rate" && i + 1 < argc) {
+        } else if (arg == "--drop-rate") {
             float parsed = 0.0f;
-            if (!parse_float_arg(argv[++i], 0.0f, 1.0f, parsed)) {
+            if (!parse_float_arg(need_value(arg.c_str()).c_str(), 0.0f, 1.0f, parsed)) {
                 std::cerr << "[Client] Invalid --drop-rate value\n";
                 return 2;
             }
             opts.simulated_loss_rate = parsed;
-        } else if (arg == "--name" && i + 1 < argc) {
-            opts.client_name = argv[++i];
-        } else if (arg == "--chat" && i + 1 < argc) {
-            opts.initial_chat = argv[++i];
-        } else if (arg == "--duration" && i + 1 < argc) {
+        } else if (arg == "--name") {
+            opts.client_name = need_value(arg.c_str());
+        } else if (arg == "--chat") {
+            opts.initial_chat = need_value(arg.c_str());
+        } else if (arg == "--duration") {
             long long parsed = 0;
-            if (!parse_ll_arg(argv[++i], 0, 86400, parsed)) {
+            if (!parse_ll_arg(need_value(arg.c_str()).c_str(), 0, 86400, parsed)) {
                 std::cerr << "[Client] Invalid --duration value\n";
                 return 2;
             }
@@ -1697,43 +1701,36 @@ int main(int argc, char* argv[]) {
             opts.headless = true;
         } else if (arg == "--self-test-gravity") {
             opts.self_test_gravity = true;
-        } else if (arg == "--supervisor" && i + 1 < argc) {
-            opts.supervisor = argv[++i];
+        } else if (arg == "--supervisor") {
+            opts.supervisor = need_value(arg.c_str());
             opts.supervisor_explicit = true;
-        } else if (arg == "--room" && i + 1 < argc) {
-            opts.room_id = argv[++i];
+        } else if (arg == "--room") {
+            opts.room_id = need_value(arg.c_str());
             opts.room_explicit = true;
-        } else if (arg == "--token" && i + 1 < argc) {
-            opts.token = argv[++i];
-        } else if (arg == "--admin-token" && i + 1 < argc) {
-            opts.admin_token = argv[++i];
-        } else if (arg == "--bearer" && i + 1 < argc) {
-            opts.bearer_token = argv[++i];
-        } else if (arg == "--token-file" && i + 1 < argc) {
-            opts.token_file = argv[++i];
-        } else if (arg == "--upload" && i + 1 < argc) {
-            opts.upload_path = argv[++i];
+        } else if (arg == "--token") {
+            opts.token = need_value(arg.c_str());
+        } else if (arg == "--admin-token") {
+            opts.admin_token = need_value(arg.c_str());
+        } else if (arg == "--bearer") {
+            opts.bearer_token = need_value(arg.c_str());
+        } else if (arg == "--token-file") {
+            opts.token_file = need_value(arg.c_str());
+        } else if (arg == "--upload") {
+            opts.upload_path = need_value(arg.c_str());
         } else if (arg == "--play-local" || arg == "--studio") {
             opts.play_local = true;
         } else if (arg == "--latency-probe") {
             opts.latency_probe = true;
+        } else {
+            std::cerr << "[Client] Unknown argument: " << arg << "\n"; print_client_usage(); return 2;
         }
     }
 
-    auto bounded_arg = [](const std::string& value, size_t max_bytes) {
-        std::string out;
-        out.reserve(std::min(value.size(), max_bytes));
-        for (unsigned char c : value) {
-            if (c < 0x20 || c == 0x7f) continue;
-            if (out.size() >= max_bytes) break;
-            out.push_back(static_cast<char>(c));
-        }
-        return out;
-    };
+    ;
     if (opts.client_name.empty()) opts.client_name = "Player";
-    opts.client_name = bounded_arg(opts.client_name, 64);
+    opts.client_name = crumblt::io::bounded_ui_text(opts.client_name, 64);
     if (opts.client_name.empty()) opts.client_name = "Player";
-    opts.initial_chat = bounded_arg(opts.initial_chat, 512);
+    opts.initial_chat = crumblt::io::bounded_ui_text(opts.initial_chat, 512);
     if (opts.supervisor.size() > 4096 || opts.upload_path.size() > 4096 ||
         opts.token.size() > 256 || opts.admin_token.size() > 512 || opts.bearer_token.size() > 512 || opts.token_file.size() > 4096 ||
         opts.server_ip.size() > 255 || opts.room_id.size() > 64) {

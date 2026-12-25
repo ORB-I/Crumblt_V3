@@ -3,6 +3,8 @@ add_executable(crumblt-supervisor
     src/http_server.cpp
     src/http_server.hpp
     src/process.cpp
+    src/tunnel.cpp
+    src/tunnel.hpp
     src/process.hpp
 )
 

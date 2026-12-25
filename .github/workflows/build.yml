@@ -1,3 +1,4 @@
+# Windows-only: TLS uses SChannel and Wasmtime fetch is WIN32-only (see README).
 name: build
 on: [push, pull_request]
 jobs:

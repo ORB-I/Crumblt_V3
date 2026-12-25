@@ -3,6 +3,7 @@
 #include "crumblt/core/tokens.hpp"
 #include "crumblt/core/sha256.hpp"
 #include "process.hpp"
+#include "tunnel.hpp"
 
 #include "crumblt/core/http_client.hpp"
 #include "crumblt/core/identity.hpp"
@@ -62,34 +63,13 @@ void signal_handler(int) {
     g_stop = true;
 }
 
+std::string random_hex(size_t bytes) { if(bytes==0) return {}; std::vector<unsigned char> raw(bytes); if(!crumblt::crypto::secure_random_bytes(raw.data(), raw.size())) return {}; static const char digits[] = "0123456789abcdef"; std::string out; out.reserve(bytes*2); for(unsigned char byte: raw){ out.push_back(digits[byte>>4]); out.push_back(digits[byte & 0x0F]); } return out; }
+
 int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-std::string random_hex(size_t bytes) {
-    if (bytes == 0) return {};
-    std::vector<unsigned char> raw(bytes);
-#ifdef _WIN32
-    if (BCryptGenRandom(nullptr, raw.data(), static_cast<ULONG>(raw.size()),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-        return {};
-    }
-#else
-    std::ifstream urandom("/dev/urandom", std::ios::binary);
-    if (!urandom.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
-        return {};
-    }
-#endif
-    static const char digits[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(bytes * 2);
-    for (unsigned char byte : raw) {
-        out.push_back(digits[byte >> 4]);
-        out.push_back(digits[byte & 0x0F]);
-    }
-    return out;
-}
 
 std::string json_error(const std::string& message) {
     Value root = Value::make_object();
@@ -97,261 +77,10 @@ std::string json_error(const std::string& message) {
     return root.dump();
 }
 
-std::string json_ok() {
-    return "{\"ok\":true}";
-}
-
-#ifdef _WIN32
-using sys_socket_t = SOCKET;
-constexpr sys_socket_t kSysInvalidSocket = INVALID_SOCKET;
-#else
-using sys_socket_t = int;
-constexpr sys_socket_t kSysInvalidSocket = -1;
-#endif
-
-void sys_close_socket(sys_socket_t sock) {
-    if (sock == kSysInvalidSocket) return;
-#ifdef _WIN32
-    closesocket(sock);
-#else
-    close(sock);
-#endif
-}
-
-bool sys_send_all(sys_socket_t sock, const char* data, size_t size) {
-    size_t sent = 0;
-    while (sent < size) {
-        const int chunk = static_cast<int>(std::min<size_t>(size - sent, 64 * 1024));
-        const int n = send(sock, data + sent, chunk, 0);
-        if (n <= 0) return false;
-        sent += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-void sys_set_nodelay(sys_socket_t sock) {
-    int yes = 1;
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY,
-               reinterpret_cast<const char*>(&yes), sizeof(yes));
-}
-
-sys_socket_t sys_connect_loopback(uint16_t port, int timeout_ms) {
-    sys_socket_t sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == kSysInvalidSocket) return kSysInvalidSocket;
-#ifdef _WIN32
-    u_long mode = 1;
-    ioctlsocket(sock, FIONBIO, &mode);
-#else
-    int flags = fcntl(sock, F_GETFL, 0);
-    if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
-#endif
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(port);
-    int rc = connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-    bool connected = rc == 0;
-    if (!connected) {
-        fd_set write_set;
-        FD_ZERO(&write_set);
-        FD_SET(sock, &write_set);
-        timeval tv{};
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-        if (select(static_cast<int>(sock) + 1, nullptr, &write_set, nullptr, &tv) > 0) {
-            int error = 0;
-            socklen_t length = sizeof(error);
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &length);
-            connected = error == 0;
-        }
-    }
-    if (!connected) {
-        sys_close_socket(sock);
-        return kSysInvalidSocket;
-    }
-    sys_set_nodelay(sock); // Forwarded WebSocket frames must not wait on Nagle.
-#ifdef _WIN32
-    mode = 0;
-    ioctlsocket(sock, FIONBIO, &mode);
-#else
-    if (flags >= 0) fcntl(sock, F_SETFL, flags);
-#endif
-    return sock;
-}
-
-void sys_shutdown_send(sys_socket_t sock) {
-#ifdef _WIN32
-    shutdown(sock, SD_SEND);
-#else
-    shutdown(sock, SHUT_WR);
-#endif
-}
-
-void sys_set_send_timeout(sys_socket_t sock, int timeout_ms) {
-#ifdef _WIN32
-    DWORD timeout = static_cast<DWORD>(std::max(1, timeout_ms));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO,
-               reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-#else
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#endif
-}
-
-struct TunnelResult {
-    bool timed_out{false};
-    int64_t duration_ms{0};
-    uint64_t client_to_upstream{0};
-    uint64_t upstream_to_client{0};
-};
-
-TunnelResult sys_forward_tunnel(sys_socket_t client, sys_socket_t upstream,
-                                int64_t idle_timeout_seconds) {
-    TunnelResult result;
-    const auto started = std::chrono::steady_clock::now();
-    auto last_activity = started;
-    // A blocked send must never pin a tunnel thread forever when the peer
-    // stops reading. Bounded send + bounded select wait below give every
-    // tunnel a hard idle lifetime.
-    sys_set_send_timeout(client, 5000);
-    sys_set_send_timeout(upstream, 5000);
-    char buffer[16 * 1024];
-    bool client_open = true;
-    bool upstream_open = true;
-    while (client_open || upstream_open) {
-        fd_set read_set;
-        FD_ZERO(&read_set);
-        if (client_open) FD_SET(client, &read_set);
-        if (upstream_open) FD_SET(upstream, &read_set);
-        const int max_socket = static_cast<int>(std::max(client, upstream)) + 1;
-        timeval tv{};
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
-        const int ready = select(max_socket, &read_set, nullptr, nullptr, &tv);
-        if (ready < 0) break;
-        if (ready == 0) {
-            if (idle_timeout_seconds > 0) {
-                const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - last_activity).count();
-                if (idle_ms >= idle_timeout_seconds * 1000) {
-                    result.timed_out = true;
-                    break;
-                }
-            }
-            continue;
-        }
-        if (client_open && FD_ISSET(client, &read_set)) {
-            const int n = recv(client, buffer, sizeof(buffer), 0);
-            if (n <= 0) {
-                client_open = false;
-                if (upstream_open) sys_shutdown_send(upstream);
-            } else if (upstream_open) {
-                if (!sys_send_all(upstream, buffer, static_cast<size_t>(n))) {
-                    upstream_open = false;
-                    sys_shutdown_send(client);
-                    continue;
-                }
-                result.client_to_upstream += static_cast<uint64_t>(n);
-                last_activity = std::chrono::steady_clock::now();
-            }
-        }
-        if (upstream_open && FD_ISSET(upstream, &read_set)) {
-            const int n = recv(upstream, buffer, sizeof(buffer), 0);
-            if (n <= 0) {
-                upstream_open = false;
-                if (client_open) sys_shutdown_send(client);
-            } else if (client_open) {
-                if (!sys_send_all(client, buffer, static_cast<size_t>(n))) {
-                    client_open = false;
-                    sys_shutdown_send(upstream);
-                    continue;
-                }
-                result.upstream_to_client += static_cast<uint64_t>(n);
-                last_activity = std::chrono::steady_clock::now();
-            }
-        }
-    }
-    result.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count();
-    sys_close_socket(client);
-    sys_close_socket(upstream);
-    return result;
-}
-
-std::string sanitize_audit_field(const std::string& raw, size_t max_len) {
-    std::string out;
-    out.reserve(std::min(raw.size(), max_len));
-    for (unsigned char c : raw) {
-        if (out.size() >= max_len) break;
-        if (c < 0x20 || c == 0x7f) {
-            out.push_back(' ');
-        } else if (c == '"') {
-            out.push_back('\'');
-        } else if (c == '\\') {
-            out.push_back('/');
-        } else {
-            out.push_back(static_cast<char>(c));
-        }
-    }
-    return out;
-}
-
-std::string make_audit_line(const std::string& event, const std::string& room_id,
-                            const std::string& uploader, const std::string& ip,
-                            const std::string& detail) {
-    std::ostringstream ss;
-    ss << crumblt::io::utc_now_iso8601()
-       << " event=" << sanitize_audit_field(event, 64);
-    const std::string clean_room = sanitize_audit_field(room_id, 64);
-    if (!clean_room.empty()) ss << " room=" << clean_room;
-    const std::string clean_uploader = sanitize_audit_field(uploader, 96);
-    if (!clean_uploader.empty()) ss << " uploader=\"" << clean_uploader << "\"";
-    const std::string clean_ip = sanitize_audit_field(ip, 64);
-    if (!clean_ip.empty()) ss << " ip=" << clean_ip;
-    const std::string clean_detail = sanitize_audit_field(detail, 1024);
-    if (!clean_detail.empty()) ss << " " << clean_detail;
-    return ss.str();
-}
-
-struct TunnelIpTracker {
-    std::mutex mutex;
-    std::map<std::string, size_t> counts;
-
-    bool try_acquire(const std::string& ip, size_t max_per_ip) {
-        std::lock_guard<std::mutex> lock(mutex);
-        size_t& count = counts[ip];
-        if (max_per_ip > 0 && count >= max_per_ip) return false;
-        ++count;
-        return true;
-    }
-
-    void release(const std::string& ip) {
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = counts.find(ip);
-        if (it == counts.end()) return;
-        if (it->second <= 1) counts.erase(it);
-        else --it->second;
-    }
-};
-
-// Thread-safe audit file sink shared with detached tunnel threads.
-struct AuditSink {
-    std::mutex mutex;
-    std::ofstream file;
-    void write(const std::string& line) {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (file.is_open()) {
-            file << line << "\n";
-            file.flush();
-        }
-    }
-};
 
 struct Config {
-    std::string bind_host{"127.0.0.1"};
-    uint16_t port{8080};
+    std::string bind_host{crumblt::io::kLoopbackHost};
+    uint16_t port{crumblt::io::kDefaultSupervisorPort};
     fs::path rooms_dir{"rooms"};
     fs::path server_bin;
     size_t max_rooms{32};
@@ -423,30 +152,7 @@ bool is_safe_filename(const std::string& name) {
     return true;
 }
 
-std::string sanitize_display_name(const std::string& raw, const std::string& fallback) {
-    std::string out;
-    for (unsigned char c : raw) {
-        if (c >= 0x20 && c != 0x7f) out.push_back(static_cast<char>(c));
-        if (out.size() >= 48) break;
-    }
-    out = crumblt::io::trim_copy(out);
-    if (out.empty()) return fallback;
-    return out;
-}
 
-bool header_has_token(const std::string& value, const std::string& token) {
-    const std::string lowered = crumblt::io::ascii_lower(value);
-    size_t pos = 0;
-    while (pos <= lowered.size()) {
-        const size_t comma = lowered.find(',', pos);
-        const std::string part = crumblt::io::trim_copy(
-            comma == std::string::npos ? lowered.substr(pos) : lowered.substr(pos, comma - pos));
-        if (part == token) return true;
-        if (comma == std::string::npos) break;
-        pos = comma + 1;
-    }
-    return false;
-}
 
 bool is_valid_ws_key(const std::string& key) {
     if (key.size() != 24 || key[22] != '=' || key[23] != '=') return false;
@@ -461,9 +167,6 @@ bool is_valid_ws_key(const std::string& key) {
     return index != std::string::npos && (index & 0x0F) == 0;
 }
 
-std::string base64_or_plain(const std::string& value) {
-    return value;
-}
 
 struct MultipartPart {
     std::string name;
@@ -698,9 +401,9 @@ private:
     HttpServer server_;
     std::map<std::string, RoomRecord> rooms_;
     std::map<std::string, std::deque<int64_t>> upload_history_;
-    std::shared_ptr<AuditSink> audit_sink_{std::make_shared<AuditSink>()};
+    std::shared_ptr<crumblt::sup_tunnel::AuditSink> audit_sink_{std::make_shared<crumblt::sup_tunnel::AuditSink>()};
     std::shared_ptr<std::atomic<size_t>> active_tunnels_{std::make_shared<std::atomic<size_t>>(0)};
-    std::shared_ptr<TunnelIpTracker> ip_tunnels_{std::make_shared<TunnelIpTracker>()};
+    std::shared_ptr<crumblt::sup_tunnel::TunnelIpTracker> ip_tunnels_{std::make_shared<crumblt::sup_tunnel::TunnelIpTracker>()};
     bool registry_dirty_{false};
     crumblt::auth::TokenStore tokens_;
     fs::path tokens_path_;
@@ -714,7 +417,7 @@ private:
     void audit(const std::string& event, const std::string& room_id,
                const std::string& uploader, const std::string& ip,
                const std::string& detail) {
-        const std::string line = make_audit_line(event, room_id, uploader, ip, detail);
+        const std::string line = crumblt::sup_tunnel::make_audit_line(event, room_id, uploader, ip, detail);
         audit_sink_->write(line);
         std::cout << "[Supervisor] " << line << "\n" << std::flush;
     }
@@ -792,9 +495,9 @@ private:
         RoomRecord room;
         room.id = obj["id"].as_string();
         if (!is_valid_room_id(room.id)) return;
-        room.name = sanitize_display_name(obj["name"].as_string(), "Untitled Room");
-        room.uploaded_by = sanitize_display_name(obj["uploaded_by"].as_string(), "anonymous");
-        room.uploaded_ip = sanitize_display_name(obj["uploaded_ip"].as_string(), "");
+        room.name = crumblt::io::sanitize_display_name(obj["name"].as_string(), "Untitled Room");
+        room.uploaded_by = crumblt::io::sanitize_display_name(obj["uploaded_by"].as_string(), "anonymous");
+        room.uploaded_ip = crumblt::io::sanitize_display_name(obj["uploaded_ip"].as_string(), "");
         room.uploaded_at = obj["uploaded_at"].as_string();
         if (room.uploaded_at.size() > 64) room.uploaded_at.resize(64);
         room.last_active = obj["last_active"].as_string();
@@ -833,7 +536,7 @@ private:
         if (!Value::parse(text, root, parse_error) || !root.is_object()) return;
         if (room.name.empty() || room.name == "Untitled Room") {
             const std::string name = root["room_name"].as_string();
-            if (!name.empty()) room.name = sanitize_display_name(name, "Untitled Room");
+            if (!name.empty()) room.name = crumblt::io::sanitize_display_name(name, "Untitled Room");
         }
         if (const Value* entities = root.find("entities")) {
             for (const auto& entity : entities->as_array()) {
@@ -896,7 +599,7 @@ private:
                 crumblt::room::RoomSummary summary;
                 if (crumblt::io::read_file(entry.path() / "room.json", body)) {
                     if (crumblt::room::validate_room_json(body, validation_error, &summary)) {
-                        room.name = sanitize_display_name(summary.room_name, "Untitled Room");
+                        room.name = crumblt::io::sanitize_display_name(summary.room_name, "Untitled Room");
                         room.max_occupants = summary.max_occupants ? summary.max_occupants : 64;
                         rooms_[id] = std::move(room);
                     } else {
@@ -918,7 +621,7 @@ private:
         crumblt::room::RoomSummary summary;
         std::string validation_error;
         if (crumblt::room::validate_room_json(text, validation_error, &summary)) {
-            room.name = sanitize_display_name(summary.room_name, "Untitled Room");
+            room.name = crumblt::io::sanitize_display_name(summary.room_name, "Untitled Room");
             room.max_occupants = summary.max_occupants ? summary.max_occupants : 64;
         }
     }
@@ -928,7 +631,7 @@ private:
         if (uploader.empty()) uploader = req.header("x-user-id");
         if (uploader.empty()) uploader = req.query_param("uploaded_by");
         if (uploader.empty()) uploader = req.query_param("uploader");
-        return sanitize_display_name(uploader, "anonymous");
+        return crumblt::io::sanitize_display_name(uploader, "anonymous");
     }
 
     size_t directory_usage_bytes() const {
@@ -1077,7 +780,7 @@ private:
                 json_error("upgrade required: connect with WebSocket to /room/<id>"));
             return false;
         }
-        if (!header_has_token(req.header("connection"), "upgrade")) {
+        if (!crumblt::io::header_has_token(req.header("connection"), "upgrade")) {
             error = HttpResponse::json(426, json_error("Connection: Upgrade required"));
             return false;
         }
@@ -1132,8 +835,8 @@ private:
             error = HttpResponse::json(503, json_error("tunnel capacity reached for room"));
             return false;
         }
-        const sys_socket_t upstream = sys_connect_loopback(room.port, 2000);
-        if (upstream == kSysInvalidSocket) {
+        const crumblt::sup_tunnel::sup_socket_t upstream = crumblt::sup_tunnel::connect_loopback(room.port, 2000);
+        if (upstream == crumblt::sup_tunnel::kSupInvalidSocket) {
             room.active_tunnels->fetch_sub(1);
             active_tunnels_->fetch_sub(1);
             ip_tunnels_->release(remote_ip);
@@ -1141,15 +844,15 @@ private:
             return false;
         }
         if (!initial_bytes.empty() &&
-            !sys_send_all(upstream, initial_bytes.data(), initial_bytes.size())) {
-            sys_close_socket(upstream);
+            !crumblt::sup_tunnel::send_all(upstream, initial_bytes.data(), initial_bytes.size())) {
+            crumblt::sup_tunnel::close_socket(upstream);
             room.active_tunnels->fetch_sub(1);
             active_tunnels_->fetch_sub(1);
             ip_tunnels_->release(remote_ip);
             error = HttpResponse::json(502, json_error("could not forward upgrade request"));
             return false;
         }
-        const sys_socket_t client = static_cast<sys_socket_t>(socket_handle);
+        const crumblt::sup_tunnel::sup_socket_t client = static_cast<crumblt::sup_tunnel::sup_socket_t>(socket_handle);
         audit("tunnel_open", id, room.uploaded_by, remote_ip,
               "port=" + std::to_string(room.port) + " path=" + req.path +
               " active=" + std::to_string(active_tunnels_->load()) +
@@ -1164,7 +867,7 @@ private:
         const int64_t idle_timeout = cfg_.tunnel_idle_timeout_seconds;
         std::thread([client, upstream, room_tunnels, global_tunnels, ip_tracker, sink,
                      id, uploader, remote_ip, path, room_port, idle_timeout]() {
-            TunnelResult result = sys_forward_tunnel(client, upstream, idle_timeout);
+            crumblt::sup_tunnel::TunnelResult result = crumblt::sup_tunnel::forward_tunnel(client, upstream, idle_timeout);
             const uint32_t room_left = room_tunnels->fetch_sub(1) - 1;
             const size_t global_left = global_tunnels->fetch_sub(1) - 1;
             ip_tracker->release(remote_ip);
@@ -1177,7 +880,7 @@ private:
                 " room_tunnels=" + std::to_string(room_left) +
                 " global_tunnels=" + std::to_string(global_left) +
                 (result.timed_out ? " reason=idle_timeout" : " reason=closed");
-            sink->write(make_audit_line(result.timed_out ? "tunnel_timeout" : "tunnel_close",
+            sink->write(crumblt::sup_tunnel::make_audit_line(result.timed_out ? "tunnel_timeout" : "tunnel_close",
                                         id, uploader, remote_ip, detail));
         }).detach();
         return true;
@@ -1214,7 +917,7 @@ private:
             }
             std::string uid = "admin";
             int64_t ttl = cfg_.admin_token_ttl_seconds;
-            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object()) { if (!b["user_id"].as_string().empty()) uid = sanitize_display_name(b["user_id"].as_string(), "admin"); ttl = b["ttl_seconds"].as_int64(ttl); } }
+            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object()) { if (!b["user_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["user_id"].as_string(), "admin"); ttl = b["ttl_seconds"].as_int64(ttl); } }
             std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin, crumblt::auth::kScopeUpload, crumblt::auth::kScopeAdmin};
             std::string plain;
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, ttl, crumblt::io::unix_now_seconds()); persist_tokens(); }
@@ -1241,7 +944,7 @@ private:
         if (path == "/api/v1/auth/device" && req.method == "POST") {
             // Stage-1 bridge: anonymous per-install token with join scope.
             std::string uid = "device";
-            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object() && !b["install_id"].as_string().empty()) uid = sanitize_display_name(b["install_id"].as_string(), "device"); }
+            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object() && !b["install_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["install_id"].as_string(), "device"); }
             std::string plain; std::vector<std::string> scopes{crumblt::auth::kScopeRead, crumblt::auth::kScopeJoin};
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
             if (plain.empty()) return HttpResponse::json(500, json_error("token issuance failed"));
@@ -1352,7 +1055,7 @@ private:
     HttpResponse handle_upload(const HttpRequest& req) {
         const std::string ip = req.remote_ip.empty() ? "unknown" : req.remote_ip;
         std::string uploader = uploader_from_request(req);
-        { crumblt::auth::TokenRecord rec; std::string tok = presented_bearer(req); bool ok=false; { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, crumblt::auth::kScopeUpload, crumblt::io::unix_now_seconds(), &rec); } if (ok && !rec.user_id.empty()) uploader = sanitize_display_name(rec.user_id, "anonymous"); }
+        { crumblt::auth::TokenRecord rec; std::string tok = presented_bearer(req); bool ok=false; { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::authorize(tokens_, tok, crumblt::auth::kScopeUpload, crumblt::io::unix_now_seconds(), &rec); } if (ok && !rec.user_id.empty()) uploader = crumblt::io::sanitize_display_name(rec.user_id, "anonymous"); }
         const std::string content_type = req.header("content-type");
         const std::string lower_ct = crumblt::io::ascii_lower(content_type);
 
@@ -1464,7 +1167,7 @@ private:
 
         RoomRecord room;
         room.id = id;
-        room.name = sanitize_display_name(summary.room_name, explicit_filename);
+        room.name = crumblt::io::sanitize_display_name(summary.room_name, explicit_filename);
         room.uploaded_by = uploader;
         room.uploaded_ip = ip;
         room.uploaded_at = crumblt::io::utc_now_iso8601();
@@ -1582,7 +1285,7 @@ private:
                   "reason=invalid_room_json detail=\"" + validation_error + "\"");
             return HttpResponse::json(422, json_error("invalid room JSON: " + validation_error));
         }
-        room.name = sanitize_display_name(summary.room_name, "Untitled Room");
+        room.name = crumblt::io::sanitize_display_name(summary.room_name, "Untitled Room");
         room.max_occupants = summary.max_occupants ? summary.max_occupants : 64;
 
         std::error_code ec;
@@ -1605,7 +1308,7 @@ private:
         std::vector<std::string> args = {
             "--room", id,
             "--rooms-dir", rooms_dir_.generic_string(),
-            "--bind", "127.0.0.1",
+            "--bind", crumblt::io::kLoopbackHost,
             "--port", std::to_string(port),
             "--idle-timeout", std::to_string(cfg_.idle_timeout_seconds),
             "--tokens-file", tokens_path_.generic_string()
@@ -1848,75 +1551,98 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, signal_handler);
     Supervisor::set_argv0(argv[0]);
 
+    int i = 1;
     Config cfg;
     bool upload_bytes_explicit = false;
-    for (int i = 1; i < argc; ++i) {
+    auto need_value = [&](const char* flag) -> std::string {
+        if (i + 1 >= argc) {
+            std::cerr << "[Supervisor] Missing value for " << flag << "\n";
+            print_usage();
+            std::exit(2);
+        }
+        return argv[++i];
+    };
+    auto parse_u64 = [&](const char* flag, uint64_t max_value, uint64_t& out) -> bool {
+        const std::string text = need_value(flag);
+        if (text.empty()) { std::cerr << "[Supervisor] Invalid value for " << flag << ": (empty)\n"; return false; }
+        uint64_t value = 0;
+        for (char c : text) {
+            if (c < '0' || c > '9') { std::cerr << "[Supervisor] Invalid value for " << flag << ": " << text << "\n"; return false; }
+            const unsigned digit = static_cast<unsigned>(c - '0');
+            if (value > (max_value - digit) / 10) { std::cerr << "[Supervisor] Value out of range for " << flag << ": " << text << "\n"; return false; }
+            value = value * 10 + digit;
+        }
+        out = value; return true;
+    };
+    auto parse_i64 = [&](const char* flag, int64_t min_value, int64_t& out) -> bool {
+        uint64_t v = 0;
+        if (!parse_u64(flag, 2147483647ull, v)) return false;
+        if (static_cast<int64_t>(v) < min_value) { std::cerr << "[Supervisor] Value out of range for " << flag << "\n"; return false; }
+        out = static_cast<int64_t>(v); return true;
+    };
+    for (; i < argc; ++i) {
         const std::string arg = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 < argc) return argv[++i];
-            return {};
-        };
         if (arg == "--help" || arg == "-h") {
             cfg.show_help = true;
         } else if (arg == "--port") {
-            cfg.port = static_cast<uint16_t>(std::stoi(next()));
+            uint64_t v = 0; if (!parse_u64("--port", 65535, v) || v == 0) return 2; cfg.port = static_cast<uint16_t>(v);
         } else if (arg == "--bind") {
-            cfg.bind_host = next();
+            cfg.bind_host = need_value("--bind");
+            if (cfg.bind_host.empty()) { std::cerr << "[Supervisor] Invalid --bind value\n"; return 2; }
         } else if (arg == "--rooms-dir") {
-            cfg.rooms_dir = next();
+            cfg.rooms_dir = need_value("--rooms-dir");
         } else if (arg == "--server-bin") {
-            cfg.server_bin = next();
+            cfg.server_bin = need_value("--server-bin");
         } else if (arg == "--max-rooms") {
-            cfg.max_rooms = static_cast<size_t>(std::stoull(next()));
+            uint64_t v = 0; if (!parse_u64("--max-rooms", 1000000, v)) return 2; cfg.max_rooms = static_cast<size_t>(v);
         } else if (arg == "--max-upload-mb") {
-            cfg.max_upload_bytes = static_cast<size_t>(std::stoull(next())) * 1024u * 1024u;
-            upload_bytes_explicit = false;
+            uint64_t v = 0; if (!parse_u64("--max-upload-mb", 102400, v)) return 2;
+            cfg.max_upload_bytes = static_cast<size_t>(v) * 1024u * 1024u; upload_bytes_explicit = false;
         } else if (arg == "--max-upload-bytes") {
-            cfg.max_upload_bytes = static_cast<size_t>(std::stoull(next()));
-            upload_bytes_explicit = true;
+            uint64_t v = 0; if (!parse_u64("--max-upload-bytes", 1099511627776ull, v)) return 2;
+            cfg.max_upload_bytes = static_cast<size_t>(v); upload_bytes_explicit = true;
         } else if (arg == "--disk-quota-mb") {
-            cfg.disk_quota_bytes = static_cast<size_t>(std::stoull(next())) * 1024u * 1024u;
+            uint64_t v = 0; if (!parse_u64("--disk-quota-mb", 1048576, v)) return 2;
+            cfg.disk_quota_bytes = static_cast<size_t>(v) * 1024ull * 1024ull;
         } else if (arg == "--upload-rate-limit") {
-            cfg.upload_rate_limit = std::stoi(next());
+            int64_t v = 0; if (!parse_i64("--upload-rate-limit", 0, v)) return 2; cfg.upload_rate_limit = static_cast<int>(v);
         } else if (arg == "--upload-rate-window") {
-            cfg.upload_rate_window_seconds = std::stoi(next());
+            int64_t v = 0; if (!parse_i64("--upload-rate-window", 1, v)) return 2; cfg.upload_rate_window_seconds = static_cast<int>(v);
         } else if (arg == "--idle-timeout") {
             int64_t seconds = 0;
-            if (!crumblt::io::parse_duration(next(), seconds)) {
-                std::cerr << "[Supervisor] Invalid --idle-timeout value\n";
-                return 2;
-            }
+            if (!crumblt::io::parse_duration(need_value("--idle-timeout"), seconds)) { std::cerr << "[Supervisor] Invalid --idle-timeout value\n"; return 2; }
             cfg.idle_timeout_seconds = seconds;
         } else if (arg == "--memory-limit-mb") {
             int value = 0;
-            if (!parse_memory_or_rate(next(), value)) return 2;
+            if (!parse_memory_or_rate(need_value("--memory-limit-mb"), value)) return 2;
             cfg.memory_limit_mb = value;
         } else if (arg == "--cpu-rate") {
             int value = 0;
-            if (!parse_memory_or_rate(next(), value)) return 2;
+            if (!parse_memory_or_rate(need_value("--cpu-rate"), value)) return 2;
             cfg.cpu_rate_percent = std::min(100, value);
         } else if (arg == "--max-tunnels") {
-            cfg.max_tunnels = static_cast<size_t>(std::stoull(next()));
-            if (cfg.max_tunnels == 0) cfg.max_tunnels = 1;
+            uint64_t v = 0; if (!parse_u64("--max-tunnels", 100000, v)) return 2;
+            cfg.max_tunnels = static_cast<size_t>(v); if (cfg.max_tunnels == 0) cfg.max_tunnels = 1;
         } else if (arg == "--max-tunnels-per-ip") {
-            cfg.max_tunnels_per_ip = static_cast<size_t>(std::stoull(next()));
+            uint64_t v = 0; if (!parse_u64("--max-tunnels-per-ip", 100000, v)) return 2; cfg.max_tunnels_per_ip = static_cast<size_t>(v);
         } else if (arg == "--max-tunnels-per-room") {
-            cfg.max_tunnels_per_room = static_cast<size_t>(std::stoull(next()));
-        } else if (arg == "--no-auth") { cfg.auth_enabled = false; } else if (arg == "--admin-token-ttl") { int64_t s=0; if (!crumblt::io::parse_duration(next(), s)) { std::cerr << "[Supervisor] Invalid --admin-token-ttl\n"; return 2; } cfg.admin_token_ttl_seconds = s;
-                } else if (arg == "--tunnel-idle-timeout") {
+            uint64_t v = 0; if (!parse_u64("--max-tunnels-per-room", 100000, v)) return 2; cfg.max_tunnels_per_room = static_cast<size_t>(v);
+        } else if (arg == "--no-auth") {
+            cfg.auth_enabled = false;
+        } else if (arg == "--admin-token-ttl") {
+            int64_t s = 0;
+            if (!crumblt::io::parse_duration(need_value("--admin-token-ttl"), s)) { std::cerr << "[Supervisor] Invalid --admin-token-ttl\n"; return 2; }
+            cfg.admin_token_ttl_seconds = s;
+        } else if (arg == "--tunnel-idle-timeout") {
             int64_t seconds = 0;
-            if (!crumblt::io::parse_duration(next(), seconds)) {
-                std::cerr << "[Supervisor] Invalid --tunnel-idle-timeout value\n";
-                return 2;
-            }
+            if (!crumblt::io::parse_duration(need_value("--tunnel-idle-timeout"), seconds)) { std::cerr << "[Supervisor] Invalid --tunnel-idle-timeout value\n"; return 2; }
             cfg.tunnel_idle_timeout_seconds = seconds;
         } else {
             std::cerr << "[Supervisor] Unknown argument: " << arg << "\n";
             print_usage();
             return 2;
         }
-    }
-    (void)upload_bytes_explicit;
+    }    (void)upload_bytes_explicit;
     if (cfg.show_help) {
         print_usage();
         return 0;

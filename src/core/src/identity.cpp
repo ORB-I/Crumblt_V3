@@ -1,4 +1,5 @@
 #include "crumblt/core/identity.hpp"
+#include "crumblt/core/sha256.hpp"
 
 #include <array>
 #include <fstream>
@@ -52,24 +53,12 @@ std::string token_tag(const std::string& token) {
 
 namespace {
 
-bool secure_random_bytes(void* buffer, size_t size) {
-    if (!buffer || size == 0) return true;
-#ifdef _WIN32
-    return BCryptGenRandom(nullptr, static_cast<PUCHAR>(buffer), static_cast<ULONG>(size),
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
-#else
-    std::ifstream urandom("/dev/urandom", std::ios::binary);
-    if (!urandom) return false;
-    return static_cast<bool>(urandom.read(static_cast<char*>(buffer),
-                                          static_cast<std::streamsize>(size)));
-#endif
-}
 
 } // namespace
 
 std::string generate_token() {
     std::array<unsigned char, 16> bytes{};
-    if (!secure_random_bytes(bytes.data(), bytes.size())) {
+    if (!crumblt::crypto::secure_random_bytes(bytes.data(), bytes.size())) {
         return {};
     }
     std::ostringstream ss;

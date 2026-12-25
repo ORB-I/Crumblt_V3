@@ -5,6 +5,8 @@
 #include "crumblt/core/auth.hpp"
 #include "crumblt/core/tokens.hpp"
 #include "crumblt/core/sha256.hpp"
+#include "crumblt/core/logger.hpp"
+#include "crumblt/core/wasm_sandbox.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -114,6 +116,31 @@ int main() {
         CHECK(auth::bearer_from_header("Bearer").empty());
         // Opaque token uniqueness (CSPRNG)
         CHECK(auth::issue_token(store, "u", {}, 0, now) != auth::issue_token(store, "u", {}, 0, now));
+    }
+    // Yellow: shared text helpers, header token, logger level, wasm defaults
+    {
+        CHECK(io::sanitize_display_name("  Bob\x01Smith  ", "fb") == "BobSmith");
+        CHECK(io::sanitize_display_name("\x01\x02", "fb") == "fb");
+        CHECK(io::sanitize_username(std::string(40, 'a'), "fb").size() == 32);
+        CHECK(io::sanitize_log_text("a\nb\tc", 10) == "a b c");
+        CHECK(io::sanitize_chat_text("  hi\nthere  ", 20) == "hi there");
+        CHECK(io::sanitize_audit_field("a\"b\\c", 20) == "a\'b/c");
+        CHECK(io::bounded_ui_text(std::string("a\x01" "b\x7f" "cdef"), 3) == "abc");
+        CHECK(io::sanitize_header_value("ok\r\nBad: x\t") == "okBad: x\t");
+        CHECK(io::header_has_token("keep-alive, Upgrade", "upgrade"));
+        CHECK(!io::header_has_token("upgraded", "upgrade"));
+        CHECK(!io::header_has_token("keep-alive", "upgrade"));
+        CHECK(io::header_has_token("UPGRADE", "Upgrade"));
+        log::Level lv;
+        CHECK(log::parse_level("DEBUG", lv) && lv == log::Level::DEBUG_LVL);
+        CHECK(log::parse_level(" warn ", lv) && lv == log::Level::WARN_LVL);
+        CHECK(!log::parse_level("bogus", lv));
+        log::set_min_level(log::Level::WARN_LVL);
+        CHECK(log::min_level() == log::Level::WARN_LVL);
+        log::set_min_level(log::Level::INFO_LVL);
+        CHECK(wasm::kDefaultMemoryLimitBytes == 16u * 1024u * 1024u);
+        CHECK(wasm::kDefaultTickFuel == 50000);
+        CHECK(io::kDefaultSupervisorPort == 8080 && io::kDefaultRoomPort == 7777);
     }
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "all tests passed\n";
