@@ -45,4 +45,9 @@ bool can_inspect_room(const TokenRecord& rec, const std::string& uploaded_by);
 // True when the token may stop/delete a room: owners for any room, everyone
 // else only for rooms whose uploaded_by matches the token's user_id.
 bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by);
+// True when the token may start (spawn) a room: any authenticated token with
+// room:join (user/tester/owner incl. tokenless guests) -- starting is how a
+// user joins an inactive world, so it is not ownership-gated. Stop/delete
+// stay owner-only via can_take_down_room.
+bool can_spawn_room(const TokenRecord& rec);
 } // namespace crumblt::auth

@@ -79,6 +79,9 @@ bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by){
     if (tier_of(rec) == Tier::Owner) return true;
     return !rec.user_id.empty() && rec.user_id == uploaded_by;
 }
+bool can_spawn_room(const TokenRecord& rec){
+    return has_scope(rec, kScopeJoin);
+}
 
 std::string bearer_from_header(const std::string& h){
     size_t i=0; while(i<h.size() && std::isspace(static_cast<unsigned char>(h[i]))) i++;

@@ -406,16 +406,15 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
     HttpResponse Supervisor::room_action(const HttpRequest& req, const std::string& id, const std::string& action) {
         auto it = rooms_.find(id); if (it == rooms_.end()) return HttpResponse::json(404, sup_json_error("room not found"));
         if (action == "spawn" && req.method == "POST") {
-            // Spawn starts the room server. Owners may spawn any room; the
-            // uploader may spawn their own; testers may spawn any observed room
-            // (they already have join+upload). Other normal users may not.
+            // Spawn starts the room server. Any authenticated token with
+            // room:join (user/tester/owner, incl. tokenless guests) may start
+            // any inactive room -- otherwise a user could only join worlds
+            // someone else remembered to start. Stop/delete stay owner-only.
             crumblt::auth::TokenRecord rec; HttpResponse deny;
             if (!require_valid_token(req, deny, rec)) return deny;
-            if (!(crumblt::auth::tier_of(rec) == crumblt::auth::Tier::Owner ||
-                  crumblt::auth::tier_of(rec) == crumblt::auth::Tier::Tester ||
-                  crumblt::auth::can_inspect_room(rec, it->second.uploaded_by))) {
-                audit("auth_rejected", id, it->second.uploaded_by, req.remote_ip, "reason=spawn_not_owner_or_tester tier=" + std::string(crumblt::auth::tier_name(crumblt::auth::tier_of(rec))));
-                return HttpResponse::json(403, sup_json_error("only the room owner, a tester, or an owner token may start this room"));
+            if (!crumblt::auth::can_spawn_room(rec)) {
+                audit("auth_rejected", id, it->second.uploaded_by, req.remote_ip, "reason=spawn_missing_join_scope tier=" + std::string(crumblt::auth::tier_name(crumblt::auth::tier_of(rec))));
+                return HttpResponse::json(403, sup_json_error("a token with room:join scope is required to start this room"));
             }
             return handle_spawn(id);
         }

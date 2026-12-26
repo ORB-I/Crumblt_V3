@@ -197,7 +197,12 @@ bool JoinMenu::can_take_down(const SupervisorRoom& room) const {
     return !cfg_.login_user_id.empty() && cfg_.login_user_id == room.uploaded_by;
 }
 bool JoinMenu::can_spawn(const SupervisorRoom& room) const {
-    return cfg_.login_tier == "owner" || cfg_.login_tier == "tester" || can_inspect(room);
+    (void)room;
+    // Any logged-in token with room:join may start any room (matches the
+    // supervisor gate); guests included, so Start & Join is never greyed
+    // out for a signed-in user just because someone else uploaded it.
+    if (cfg_.skip_login) return true;
+    return has_scope("room:join");
 }
 void JoinMenu::start_login() {
     if (logging_in_ || fetching_ || uploading_ || spawning_) return;

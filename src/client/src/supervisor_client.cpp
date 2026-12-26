@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <map>
 #include <system_error>
+#include <thread>
+#include <chrono>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -186,16 +188,29 @@ bool supervisor_prepare_room(const std::string& supervisor_url,
         crumblt::http::join_url(base, "/rooms/" + crumblt::http::url_encode_component(room_id) + "/spawn"),
         "{}", spawn_hdrs, opts);
     if (!resp.ok()) {
-        // Concurrent spawn by another client may report 409; re-check listing.
-        std::vector<SupervisorRoom> again;
-        std::string ignored;
-        if (fetch_rooms_once(base, again, ignored, bearer_token)) {
-            for (const auto& room : again) {
-                if (room.id == room_id && room.active && room.port != 0) {
-                    port_out = room.port;
-                    return true;
+        // Concurrent spawn by another client may report 409; re-check listing
+        // (with a brief wait: a just-spawned room's status flips briefly after
+        // the supervisor records it). Non-inspect tokens only ever see the
+        // redacted public view (no port/active), so a 409 may be the only
+        // signal that the room is running -- and the tunnel join does not
+        // need the loopback port, so proceed rather than fail the join.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            std::vector<SupervisorRoom> again;
+            std::string ignored;
+            if (fetch_rooms_once(base, again, ignored, bearer_token)) {
+                for (const auto& room : again) {
+                    if (room.id == room_id && room.active && room.port != 0) {
+                        port_out = room.port;
+                        return true;
+                    }
                 }
             }
+            if (resp.status == 409) {
+                // Port 0 signals "running via tunnel, port redacted".
+                port_out = 0;
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
         }
         error = response_error(resp);
         return false;
