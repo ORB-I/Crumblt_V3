@@ -721,6 +721,14 @@ int main(int argc, char* argv[]) {
     // happened yet (the idle timer does not run for a freshly spawned room).
     int64_t last_player_left_at = 0;
     bool status_dirty = true;
+    // In-process tick timing (Phase 1 re-baseline CPU gap, 2026-12-26): OS
+    // process-CPU counters read 0 for supervisor-spawned (Job Object) servers,
+    // so the server self-reports tick work. tick_work_us covers the whole
+    // per-tick body (events..replication); cpu_pct_1core = work/budget.
+    int64_t tick_work_us_total = 0;
+    int64_t tick_work_us_max = 0;
+    int64_t tick_budget_us_total = 0;
+    int tick_timed_count = 0;
 
     auto write_status_file = [&]() {
         if (room_paths.status_json.empty()) return;
@@ -734,6 +742,12 @@ int main(int argc, char* argv[]) {
         const uint32_t max_occ = crumblt::server_peer::world_max_occupants(world_registry);
         root["max_occupants"] = crumblt::json::Value::make_integer(max_occ > 0 ? max_occ : 64);
         root["tick"] = crumblt::json::Value::make_integer(static_cast<int64_t>(room.tick));
+        root["tick_work_us_total"] = crumblt::json::Value::make_integer(tick_work_us_total);
+        root["tick_work_us_max"] = crumblt::json::Value::make_integer(tick_work_us_max);
+        root["tick_budget_us_total"] = crumblt::json::Value::make_integer(tick_budget_us_total);
+        root["tick_timed_count"] = crumblt::json::Value::make_integer(tick_timed_count);
+        root["cpu_pct_1core"] = crumblt::json::Value::make_number(tick_budget_us_total > 0
+            ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0);
         root["port"] = crumblt::json::Value::make_integer(port);
         root["last_player_left_at"] = crumblt::json::Value::make_integer(last_player_left_at);
         root["idle_timeout_seconds"] = crumblt::json::Value::make_integer(idle_timeout_seconds);
@@ -1430,6 +1444,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        const auto tick_work_start = std::chrono::steady_clock::now();
         // 1b. Watch-folder script swap (simple module swap on file change)
         for (auto& rt : ugc_runtimes) {
             if (rt.inline_script || rt.path.empty()) continue;
@@ -1524,6 +1539,15 @@ int main(int argc, char* argv[]) {
             enet_host_flush(server);
         }
 
+        {
+            const int64_t work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tick_work_start).count();
+            tick_work_us_total += work_us;
+            if (work_us > tick_work_us_max) tick_work_us_max = work_us;
+            tick_budget_us_total += 50000;
+            ++tick_timed_count;
+        }
+
         // Auto-save interval (every 5 seconds) through state.tmp -> state.json.
         auto now = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_save).count() >= 5) {
@@ -1591,6 +1615,14 @@ int main(int argc, char* argv[]) {
     }
     enet_host_destroy(server);
     enet_deinitialize();
+
+    crumblt::log::info(room.tick, -1, -1, "Server",
+        "Tick timing: ticks=" + std::to_string(tick_timed_count) +
+        " work_us_total=" + std::to_string(tick_work_us_total) +
+        " work_us_max=" + std::to_string(tick_work_us_max) +
+        " budget_us_total=" + std::to_string(tick_budget_us_total) +
+        " cpu_pct_1core=" + std::to_string(tick_budget_us_total > 0
+            ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0));
 
     crumblt::log::info(room.tick, -1, -1, "Server", "Server stopped cleanly.");
     return 0;

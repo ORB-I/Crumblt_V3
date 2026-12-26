@@ -27,17 +27,22 @@ audit: `tunnel_open … active=8`, clean `tunnel_close` per client with
   bytes **15.0-15.6 MiB** (PerfCounters: Working Set-Private 15,077,376
   B, Private Bytes 16,318,464 B). Flat across samples — no growth during
   the run.
-- CPU: **not measurable via OS counters for supervisor-spawned servers.**
-  `GetProcessTimes`, `Process.CPU`, per-thread `TotalProcessorTime`,
-  and PerfCounter `% Processor Time` all read 0.015625 s / 0% for the
-  whole run despite ~1 MB/tunnel of replication traffic and continuous
-  20 Hz ticking. Likely cause: the supervisor assigns the server to a
-  Job Object with CPU-rate hard cap (`process.cpp`), and on this host
-  that zeroes/blocks process CPU accounting. This is an instrumentation
-  gap, not a measured 0%: a future baseline should spawn the server
-  directly (no Job Object) or add in-process tick-cost timing. Until
-  then, CPU comparison vs the pre-tree Phase 1 figure is **unproven**,
-  not "no regression".
+- CPU: **~1.1% of one core** under 8 clients, measured in-process.
+  OS counters (`GetProcessTimes`, `Process.CPU`, per-thread times,
+  PerfCounter `% Processor Time`) all read 0 / 0.015625 s for
+  supervisor-spawned servers (Job Object CPU-rate cap in
+  `process.cpp` zeroes accounting on this host), so the server now
+  self-reports: per-tick wall-clock work (watch-folder..replication)
+  accumulated into `status.json` (`tick_work_us_total`,
+  `tick_work_us_max`, `tick_budget_us_total`, `tick_timed_count`,
+  `cpu_pct_1core`) and a shutdown summary log line.
+  Re-run (fresh supervisor :18093, same v2 room, 8 clients 20 s):
+  samples tick 265→327 with `cpu_pct_1core` 1.09→1.14;
+  final: `ticks=544 work_us_total=296702 work_us_max=2776
+  budget_us_total=27200000 cpu_pct_1core=1.090816` — i.e. ~549 µs
+  average tick work against the 50 ms budget, worst tick 2.78 ms.
+  RSS in this run: 22.3 MiB working set, 14.3 MiB private (smaller than
+  the first run's 40 MiB WS — see note below).
 
 ## Cadence (20 Hz tick)
 
@@ -80,11 +85,15 @@ rebuilt); re-run those before citing them for v2.
 - Negative wire-bytes guarantee remains pinned in ctest
   (`filter_snapshot_for_recipient`, slice 2).
 
+RSS discrepancy note: first timed run WS 40.9 MiB vs second 22.3 MiB
+(private bytes agree ~15 MiB both runs). Working set includes shared/
+mapped pages and varies with loader state; private bytes are the stable
+figure — cite private ~15 MiB, WS 22-41 MiB range.
+
 ## Conclusion
 
 Tree schema v2 holds Phase 1 behavior: 8 clients at 20.0 Hz cadence
 (19.21 measured with instrumentation skew), ~41 MiB RSS steady, tunnel
-latency no worse than the flat-schema baseline. CPU% for
-supervisor-spawned rooms needs a direct-spawn or in-process-timing pass
-before it can be compared. Prediction (2b) may start from this baseline;
-do not cite the old CPU figure against v2 until that gap is closed.
+latency no worse than the flat-schema baseline. CPU is ~1.1% of one core
+in-process (see above); the old OS-counter method remains unusable for
+supervisor-spawned rooms. Prediction (2b) may start from this baseline.
