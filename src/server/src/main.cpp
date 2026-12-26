@@ -337,6 +337,13 @@ int main(int argc, char* argv[]) {
         float target_z{0.0f};
         bool has_target{false};
         bool jump_pending{false};
+        // Phase 2b: queued relative movement inputs (move_delta) from newer
+        // clients, with the seq stamped on ack at apply time. Summed and
+        // speed-capped per tick; empty = fall back to position-target chase
+        // (released-client compat path).
+        crumblt::math::Vec3 pending_move_delta{0.0f, 0.0f, 0.0f};
+        uint64_t pending_move_seq{0};
+        bool jump_pending_seq_valid{false};
     };
     std::unordered_map<uint32_t, ServerPlayerSim> player_sim;
     uint32_t next_ugc_id = 500;
@@ -1337,7 +1344,26 @@ int main(int argc, char* argv[]) {
                             const bool jump_requested = input["jump"].as_bool(false);
                             const int64_t sent_ms = input["sent_ms"].as_int64(0);
                             const uint64_t input_seq = input["seq"].as_uint64(0);
-                            if (pos_ok) {
+                            // Phase 2b: optional relative movement delta
+                            // (move_delta:[dx,dz] -- client-frame horizontal
+                            // displacement for this input). Newer clients send
+                            // deltas for replayable reconciliation; the server
+                            // validates/clamps them and acks via Avatar.
+                            // Released clients omit it -> position chase below.
+                            bool move_delta_ok = false;
+                            float mdx = 0.0f, mdz = 0.0f;
+                            if (const crumblt::json::Value* mv = input.find("move_delta"); mv && mv->is_array() && mv->size() >= 2) {
+                                const auto& mc = mv->as_array();
+                                if (mc[0].is_number() && mc[1].is_number()) {
+                                    const double vx = mc[0].as_number(), vz = mc[1].as_number();
+                                    if (std::isfinite(vx) && std::isfinite(vz)) {
+                                        mdx = static_cast<float>(vx);
+                                        mdz = static_cast<float>(vz);
+                                        move_delta_ok = true;
+                                    }
+                                }
+                            }
+                            if (pos_ok || move_delta_ok) {
                                 // Ignore client-supplied entity_id/user_id: the avatar
                                 // identity always comes from session->entity_id.
                                 px = std::max(-100.0f, std::min(100.0f, px));
@@ -1351,9 +1377,26 @@ int main(int argc, char* argv[]) {
                                         "Rejected player_input without a session-owned avatar entity");
                                 } else {
                                     auto& sim = player_sim[entity_id];
-                                    sim.target_x = px;
-                                    sim.target_z = pz;
-                                    sim.has_target = true;
+                                    if (move_delta_ok) {
+                                        // Queue for this tick's authoritative step.
+                                        // Clamp magnitude to a sane per-input bound
+                                        // (server re-caps the summed tick total);
+                                        // reject NaN/inf already filtered above.
+                                        const float mlen = std::sqrt(mdx * mdx + mdz * mdz);
+                                        constexpr float kMaxInputDelta = 2.0f; // units per input packet
+                                        if (mlen > kMaxInputDelta && mlen > 1e-6f) {
+                                            mdx *= kMaxInputDelta / mlen;
+                                            mdz *= kMaxInputDelta / mlen;
+                                        }
+                                        sim.pending_move_delta.x += mdx;
+                                        sim.pending_move_delta.z += mdz;
+                                        if (input_seq > sim.pending_move_seq) sim.pending_move_seq = input_seq;
+                                        sim.has_target = false; // delta mode supersedes chase
+                                    } else {
+                                        sim.target_x = px;
+                                        sim.target_z = pz;
+                                        sim.has_target = true;
+                                    }
                                     if (jump_requested) sim.jump_pending = true;
                                     // Carry the client send timestamp/sequence into
                                     // replication so remote clients can measure
@@ -1472,7 +1515,23 @@ int main(int argc, char* argv[]) {
                  world_registry.view<crumblt::ecs::Avatar, crumblt::ecs::Transform>().each()) {
                 auto& sim = player_sim[static_cast<uint32_t>(entity)];
                 crumblt::math::Vec3 delta(0.0f, 0.0f, 0.0f);
-                if (sim.has_target) {
+                bool applied_input = false;
+                // Phase 2b delta mode first: summed queued move_deltas,
+                // speed-capped to the same 8 u/s budget as the chase path.
+                const float queued_len = std::sqrt(sim.pending_move_delta.x * sim.pending_move_delta.x +
+                                                   sim.pending_move_delta.z * sim.pending_move_delta.z);
+                if (queued_len > 1e-8f) {
+                    delta.x = sim.pending_move_delta.x;
+                    delta.z = sim.pending_move_delta.z;
+                    constexpr float kMaxTickStep = 0.8f; // 8 units/s * 50ms tick * 2 tolerance
+                    if (queued_len > kMaxTickStep) {
+                        const float scale = kMaxTickStep / queued_len;
+                        delta.x *= scale;
+                        delta.z *= scale;
+                    }
+                    sim.pending_move_delta = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+                    applied_input = true;
+                } else if (sim.has_target) {
                     delta.x = sim.target_x - tf.position.x;
                     delta.z = sim.target_z - tf.position.z;
                     const float dist = std::sqrt(delta.x * delta.x + delta.z * delta.z);
@@ -1482,12 +1541,25 @@ int main(int argc, char* argv[]) {
                         delta.x *= scale;
                         delta.z *= scale;
                     }
+                    applied_input = true;
                 }
                 const bool jump = sim.jump_pending;
                 sim.jump_pending = false;
                 crumblt::physics::step_player(sim.body, tf.position, gravity, 0.05f,
                                               jump, colliders, delta);
                 avatar.is_grounded = sim.body.grounded;
+                // Phase 2b ack: publish last applied input for reconciliation.
+                // Delta mode acks the newest queued seq; chase mode acks the
+                // latency-carried seq. Idle ticks leave the ack unchanged.
+                if (applied_input) {
+                    if (sim.pending_move_seq > avatar.acked_input_seq) {
+                        avatar.acked_input_seq = sim.pending_move_seq;
+                        avatar.acked_tick = room.tick;
+                    } else if (avatar.last_input_seq > avatar.acked_input_seq) {
+                        avatar.acked_input_seq = avatar.last_input_seq;
+                        avatar.acked_tick = room.tick;
+                    }
+                }
             }
         }
 

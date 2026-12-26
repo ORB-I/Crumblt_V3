@@ -66,7 +66,9 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
             a.avatar.peer_id != b.avatar.peer_id || a.avatar.eye_height != b.avatar.eye_height ||
             a.avatar.is_grounded != b.avatar.is_grounded ||
             a.avatar.last_input_sent_ms != b.avatar.last_input_sent_ms ||
-            a.avatar.last_input_seq != b.avatar.last_input_seq) {
+            a.avatar.last_input_seq != b.avatar.last_input_seq ||
+            a.avatar.acked_input_seq != b.avatar.acked_input_seq ||
+            a.avatar.acked_tick != b.avatar.acked_tick) {
             return false;
         }
     }
@@ -141,7 +143,10 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         ss << "        \"eye_height\": " << e.avatar.eye_height << ",\n";
         ss << "        \"is_grounded\": " << (e.avatar.is_grounded ? "true" : "false") << ",\n";
         ss << "        \"last_input_sent_ms\": " << e.avatar.last_input_sent_ms << ",\n";
-        ss << "        \"last_input_seq\": " << e.avatar.last_input_seq << "\n";
+        ss << "        \"last_input_seq\": " << e.avatar.last_input_seq;
+        if (e.avatar.acked_input_seq != 0) ss << ",\n        \"acked_input_seq\": " << e.avatar.acked_input_seq;
+        if (e.avatar.acked_tick != 0) ss << ",\n        \"acked_tick\": " << e.avatar.acked_tick;
+        ss << "\n";
         ss << "      }";
     }
 

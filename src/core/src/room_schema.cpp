@@ -188,6 +188,8 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
             !expect_number(*avatar, "eye_height", base, error, false, false, 1e9) ||
             !expect_number(*avatar, "last_input_sent_ms", base, error, false, false, kMaxExactUint) ||
             !expect_number(*avatar, "last_input_seq", base, error, true, true, kMaxExactUint) ||
+            !expect_number(*avatar, "acked_input_seq", base, error, true, true, kMaxExactUint) ||
+            !expect_number(*avatar, "acked_tick", base, error, true, true, kMaxExactUint) ||
             !expect_bool(*avatar, "is_grounded", base, error)) {
             return false;
         }

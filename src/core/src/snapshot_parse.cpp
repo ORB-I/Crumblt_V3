@@ -230,6 +230,12 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             uint64_t seq = e.avatar.last_input_seq;
             if (!read_uint(*avatar, "last_input_seq", kMaxExactUint, seq, false)) return false;
             e.avatar.last_input_seq = seq;
+            uint64_t ack_seq = e.avatar.acked_input_seq;
+            if (!read_uint(*avatar, "acked_input_seq", kMaxExactUint, ack_seq, false)) return false;
+            e.avatar.acked_input_seq = ack_seq;
+            uint64_t ack_tick = e.avatar.acked_tick;
+            if (!read_uint(*avatar, "acked_tick", kMaxExactUint, ack_tick, false)) return false;
+            e.avatar.acked_tick = ack_tick;
         }
 
         if (const json::Value* script = ent.find("script")) {

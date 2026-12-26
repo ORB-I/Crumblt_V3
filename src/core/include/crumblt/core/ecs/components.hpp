@@ -57,6 +57,13 @@ struct Avatar {
     // avatar, used to measure input-to-remote-render latency.
     int64_t last_input_sent_ms{0};
     uint64_t last_input_seq{0};
+    // Phase 2b reconciliation ack (server-authoritative): last input seq the
+    // server actually applied to this avatar + the server tick it applied on.
+    // Future clients replay unacked inputs from their predicted position
+    // after rewinding to this authoritative transform; 0 = none acked yet.
+    // Optional on the wire (absent in older snapshots/rooms = 0).
+    uint64_t acked_input_seq{0};
+    uint64_t acked_tick{0};
 
     Avatar() = default;
     Avatar(std::string uid, std::string uname, uint32_t peer = 0)

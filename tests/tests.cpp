@@ -175,6 +175,33 @@ int main() {
         WorldSnapshot back; CHECK(WorldSnapshot::from_json(j, back));
         CHECK(back.schema_version == 2 && back.entities.size() == 2);
         CHECK(back.entities[1].has_parent && back.entities[1].parent_id == 10);
+        // Phase 2b ack round-trip: non-zero ack fields serialize + parse back;
+        // zero acks are omitted (old clients/rooms unaffected).
+        {
+            WorldSnapshot as; as.room_name = "AckRoom";
+            EntitySnapshot av; av.id = 42; av.has_avatar = true;
+            av.avatar.user_id = "alice"; av.avatar.username = "Alice";
+            av.avatar.last_input_seq = 77; av.avatar.acked_input_seq = 70; av.avatar.acked_tick = 1234;
+            as.entities = {av};
+            const std::string aj = as.to_json();
+            CHECK(aj.find("\"acked_input_seq\": 70") != std::string::npos);
+            CHECK(aj.find("\"acked_tick\": 1234") != std::string::npos);
+            WorldSnapshot ab; CHECK(WorldSnapshot::from_json(aj, ab));
+            CHECK(ab.entities.size() == 1 && ab.entities[0].has_avatar);
+            CHECK(ab.entities[0].avatar.acked_input_seq == 70 && ab.entities[0].avatar.acked_tick == 1234);
+            // zero ack = omitted on wire, parses as 0
+            av.avatar.acked_input_seq = 0; av.avatar.acked_tick = 0;
+            WorldSnapshot zs; zs.room_name = "ZeroAck"; zs.entities = {av};
+            const std::string zj = zs.to_json();
+            CHECK(zj.find("acked_input_seq") == std::string::npos);
+            CHECK(zj.find("acked_tick") == std::string::npos);
+            // pre-2b snapshot JSON without ack fields still parses (defaults 0)
+            WorldSnapshot old; CHECK(WorldSnapshot::from_json("{\"type\":\"snapshot\",\"tick\":1,\"room_name\":\"Old\",\"entities\":[{\"id\":42,\"avatar\":{\"user_id\":\"alice\",\"username\":\"Alice\",\"last_input_seq\":5}}]}", old));
+            CHECK(old.entities.size() == 1 && old.entities[0].avatar.acked_input_seq == 0 && old.entities[0].avatar.acked_tick == 0);
+            // upload validation accepts ack fields when present
+            std::string aerr;
+            CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar\":{\"user_id\":\"a\",\"username\":\"A\",\"acked_input_seq\":9,\"acked_tick\":3}}]}", aerr));
+        }
         CHECK(back.room_settings.name == "Tree Room");
         // composition: rotate (1,0,0) by +90deg about Y -> (0,0,-1); + parent pos -> (5,0,4)
         auto world = crumblt::math::compose_transforms(parent.transform.to_math(), child.transform.to_math());
