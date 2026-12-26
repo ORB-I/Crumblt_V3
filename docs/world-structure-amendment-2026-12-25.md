@@ -142,3 +142,26 @@ Canonical wire names remain `Workspace`, `Lighting`, `ServerScriptStorage`, `Ser
 - Matrix enforced in `validate_script_context_placement` (services.cpp): Server -> SSS/ServerStorage/Workspace/ReplicatedStorage, never PlayerStorage; Client -> PlayerStorage/ReplicatedStorage only; Replicated -> ReplicatedStorage only; Editor -> Studio Play only (studio_only), schema rejects in shipped room JSON (no SSS exemption for context).
 - Wired into: snapshot parse/write (+ delta equality), room_schema upload validation, Studio `set_entity_service` moves (studio_only=true), console `attach script` (Server default).
 - Execution stubbed: no runtime dispatch change; forbidden placements are schema-rejected and must never silently run server-side.
+
+## 17. Open placement / cross-service reparenting (2026-12-26, user decision)
+
+User direction: "Let's not block what goes where. some people pull off some pretty clever stuff with not having that limitation."
+
+Relaxed:
+- `validate_service_placement` now only rejects the Lighting singleton. Transform/Mesh/Avatar may live in any other service (Storage, ReplicatedStorage, PlayerStorage, ...). `service_allows_transform` = != Lighting.
+- `validate_script_context_placement`: Server/Client/Replicated scripts may be stored in any non-Lighting service. Context selects where/when execution happens (still stubbed), not where a script may be stored.
+- `set_entity_parent` cross-service block removed; child keeps its own service. Cycle and Lighting-children checks kept.
+- Studio Inspector Transform/Mesh/Avatar sections no longer gated on Workspace.
+- Upload schema (`room_schema.cpp`) follows the same rules; the old SSS placement exemption is gone because it is no longer needed.
+
+Kept (hard safety lines):
+- Lighting/Atmosphere remains a settings singleton: no entities, no children, no components. Values live on `RoomSettings`.
+- Editor scripts never ship in room JSON (`studio_only=false` rejected at upload/parse). Editor in Studio moves is allowed.
+- Unknown service names and unknown Script.context values still rejected with path.
+
+Replication unchanged (this is the security gate, not placement):
+- `is_replicated_entity` decides wire visibility by the child's own service: Workspace/Lighting/ReplicatedStorage -> all, `PlayerStorage[<uid>]` -> owner only, ServerScriptStorage/ServerStorage/future services -> none. Moving a Workspace prop into ServerStorage hides it from clients; moving it into ReplicatedStorage shows it. Parent closure still drops subtrees whose parent is not replicated to that recipient.
+
+Bug fixed alongside: `is_replicated_entity` compared service to exact "PlayerStorage" instead of the `PlayerStorage[<uid>]` prefix, so owner-private entities were filtered for everyone including the owner. Now prefix-matched; ctest pins Alice sees her PlayerStorage (3 entities), Bob/anon do not.
+
+Amends the placement/context rows of sections 5 and 13 (slice 5 matrix). Script.context execution remains stubbed.

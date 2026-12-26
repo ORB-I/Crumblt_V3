@@ -976,7 +976,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::BeginDisabled(session.is_playing);
         ImGui::PushItemWidth(-104.0f);
 
-        if (entity_service(registry, selected_entity) == "Workspace") {
+        { // open placement: components editable in any service
         if (auto* transform = registry.try_get<crumblt::ecs::Transform>(selected_entity)) {
             if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
                 float pos[3] = { transform->position.x, transform->position.y, transform->position.z };
@@ -1017,7 +1017,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         }
 
         }
-        if (entity_service(registry, selected_entity) == "Workspace") {
+        { // open placement: components editable in any service
         if (auto* mesh = registry.try_get<crumblt::ecs::Mesh>(selected_entity)) {
             if (ImGui::CollapsingHeader("Mesh", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ImGui::InputText("Asset", &mesh->mesh_asset)) project.dirty = true;
@@ -1035,7 +1035,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         }
 
         }
-        if (entity_service(registry, selected_entity) == "Workspace") {
+        { // open placement: components editable in any service
         if (auto* avatar = registry.try_get<crumblt::ecs::Avatar>(selected_entity)) {
             if (ImGui::CollapsingHeader("Avatar", ImGuiTreeNodeFlags_DefaultOpen)) {
                 if (ImGui::InputText("User ID", &avatar->user_id)) project.dirty = true;

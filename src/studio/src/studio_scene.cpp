@@ -392,12 +392,10 @@ bool set_entity_parent(crumblt::Registry& registry, entt::entity entity, uint32_
                 ? static_cast<entt::entity>(pl->parent_id) : entt::null;
         }
     }
+    // Open parenting: cross-service parents are allowed (child keeps its own
+    // service; replication still gates on the child service).
     const std::string svc = entity_service(registry, entity);
     const std::string psvc = parent == entt::null ? std::string{} : entity_service(registry, parent);
-    if (parent != entt::null && !psvc.empty() && psvc != svc && svc != "Workspace") {
-        error = path + ".parent_id: cross-service parenting (" + svc + " -> " + psvc + ") is not allowed in the editor";
-        return false;
-    }
     if (parent != entt::null && !crumblt::ecs::service_allows_children(psvc)) {
         error = path + ".parent_id: " + psvc + " (Atmosphere) is a settings singleton and takes no children";
         return false;

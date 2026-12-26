@@ -151,7 +151,8 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         // Amendment §13 (slice 3.5): no silent fallback -- reject with path.
         // Lighting/settings entities and storage Transforms fail here; the
         // internal ServerScriptStorage materialization (no Transform) passes.
-        if (!placement_error.empty() && canon != "ServerScriptStorage") return fail(error, path + ".service", placement_error);
+        // Open placement: only Lighting singleton placement rejects here.
+        if (!placement_error.empty()) return fail(error, path + ".service", placement_error);
     }
     if (!expect_string(entity, "entity_name", path, error)) return false;
     if (!validate_transform(entity, path, error)) return false;

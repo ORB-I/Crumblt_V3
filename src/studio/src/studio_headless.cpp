@@ -1285,11 +1285,14 @@ drop
             spl.service = "ServerScriptStorage";
             tree_reg.emplace<crumblt::ecs::Placement>(script_ent, spl);
         }
-        // Invalid: Workspace leaf (has Transform+Mesh intent) cannot move to ServerVault.
+        // Open placement: Workspace leaf may move to ServerVault and back.
         if (tree_ok) {
             std::string err;
-            const bool rejected = !crumblt::studio_scene::set_entity_service(tree_reg, child_ent, "ServerStorage", err);
-            tree_ok = rejected && err.find(".service") != std::string::npos;
+            const bool moved = crumblt::studio_scene::set_entity_service(tree_reg, child_ent, "ServerStorage", err);
+            tree_ok = moved;
+            if (tree_ok) tree_ok = crumblt::studio_scene::set_entity_service(tree_reg, child_ent, "Workspace", err);
+            // set_entity_service clears parent on move; re-parent under Baseplate for round-trip.
+            if (tree_ok) tree_ok = crumblt::studio_scene::set_entity_parent(tree_reg, child_ent, static_cast<uint32_t>(root_ent), err);
             placement_err = err;
         }
         // Save/load round-trip through JSON file.
@@ -1335,39 +1338,37 @@ drop
         std::filesystem::remove(tree_tmp, tec);
         std::cout << "[Studio] Service tree round-trip: parent=" << (tree_loaded_ok && roundtrip_ok ? "ok" : "FAIL")
                   << ", flat_to_world=" << (flat_ok ? "ok" : "FAIL")
-                  << ", invalid_move_rejected=" << (tree_ok ? "ok" : "FAIL")
+                  << ", cross_service_move=" << (tree_ok ? "ok" : "FAIL")
                   << (tree_error.empty() ? "" : (" (" + tree_error + ")")) << ".\n";
     }
 
-    // Verify Script.context (slice 5): moves enforce the matrix, wire round-trip
+    // Verify Script.context (slice 5 + open placement): contexts may live in any non-Lighting service, wire round-trip
     // carries the context, legacy absent = Server, unknown rejected.
     {
         crumblt::Registry ctx_reg;
         const auto ctx_entity = crumblt::studio_scene::create_named_entity(ctx_reg, "CtxScript", crumblt::math::Vec3{0.0f, 1.0f, 0.0f});
         ctx_reg.emplace<crumblt::ecs::Script>(ctx_entity, crumblt::ecs::Script("scripts/h.wat", 10000ULL));
-        ctx_reg.remove<crumblt::ecs::Transform>(ctx_entity); // storage services take no Transform
+        ctx_reg.remove<crumblt::ecs::Transform>(ctx_entity); // start storage-style, then move freely (open placement)
         crumblt::ecs::Script* scr = ctx_reg.try_get<crumblt::ecs::Script>(ctx_entity);
         crumblt::ecs::Placement ctx_pl;
         ctx_pl.service = "Workspace";
-        const bool client_to_world_rejected = scr &&
+        const bool client_to_world_ok = scr &&
             (scr->script_context = "Client",
-             !crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "Workspace", ctx_pl.service) &&
-             ctx_pl.service.find("script.context") != std::string::npos);
+             crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "Workspace", ctx_pl.service));
         const bool client_to_shared_ok = scr &&
             (scr->script_context = "Client",
              crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "ReplicatedStorage", ctx_pl.service));
-        const bool server_to_player_rejected = scr &&
+        const bool server_to_player_ok = scr &&
             (scr->script_context = "Server",
-             !crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "PlayerStorage[alice]", ctx_pl.service));
+             crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "PlayerStorage[alice]", ctx_pl.service));
         const bool editor_studio_ok = scr &&
             (scr->script_context = "Editor",
              crumblt::studio_scene::set_entity_service(ctx_reg, ctx_entity, "Workspace", ctx_pl.service));
-        const bool ctx_ok = client_to_world_rejected && client_to_shared_ok &&
-                            server_to_player_rejected && editor_studio_ok;
+        const bool ctx_ok = client_to_world_ok && client_to_shared_ok && server_to_player_ok && editor_studio_ok;
         std::cout << "[Studio] Script context matrix: " << (ctx_ok ? "ok" : "FAIL") << ".\n";
         if (!ctx_ok) {
-            std::cout << "  client_to_world=" << client_to_world_rejected << " client_to_shared=" << client_to_shared_ok
-                      << " server_to_player=" << server_to_player_rejected << " editor_studio=" << editor_studio_ok << "\n";
+            std::cout << "  client_to_world=" << client_to_world_ok << " client_to_shared=" << client_to_shared_ok
+                      << " server_to_player=" << server_to_player_ok << " editor_studio=" << editor_studio_ok << "\n";
         }
         // Wire round-trip through snapshot JSON.
         crumblt::ecs::WorldSnapshot wire_snap;

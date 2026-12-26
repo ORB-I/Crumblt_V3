@@ -31,7 +31,9 @@ bool is_known_service_name(const std::string& service) {
 }
 
 bool service_allows_transform(const std::string& canonical_service) {
-    return canonical_service == "Workspace";
+    // Open parenting: any service may carry Transform; only Lighting stays
+    // a settings singleton. Creators may place clever hierarchies anywhere.
+    return canonical_service != "Lighting";
 }
 
 bool service_allows_children(const std::string& canonical_service) {
@@ -43,19 +45,14 @@ std::string validate_service_placement(const std::string& canonical_service,
                                        bool has_avatar, bool has_script,
                                        const std::string& path) {
     const std::string where = path.empty() ? std::string("entity") : path;
+    // Open placement (user decision): entities/components may be reparented
+    // to any service. The only hard placement rule left is Lighting, which
+    // is a settings singleton with no entities -- its values live on
+    // RoomSettings. Script.context enforcement is separate (below).
     if (canonical_service == "Lighting") {
         return where + ".service: Lighting (Atmosphere) is a settings singleton; entities/components are not allowed here";
     }
-    if (has_transform && !service_allows_transform(canonical_service)) {
-        return where + ".transform: Transform is not allowed in " + canonical_service +
-               " (storage/services have no Transform; Workspace leaves own theirs)";
-    }
-    if (has_mesh && canonical_service != "Workspace") {
-        return where + ".mesh: Mesh is only allowed in Workspace, not " + canonical_service;
-    }
-    if (has_avatar && canonical_service != "Workspace") {
-        return where + ".avatar: Avatar is only allowed in Workspace, not " + canonical_service;
-    }
+    (void)has_transform; (void)has_mesh; (void)has_avatar;
     // Script.context matrix is enforced separately via
     // validate_script_context_placement (slice 5); placement alone only proves
     // a Script exists here -- its context decides whether that is legal.
@@ -90,25 +87,17 @@ std::string validate_script_context_placement(ScriptContext context,
     auto fail = [&](const char* reason) {
         return where + ".script.context: " + cname + " script is not allowed in " + canon + " (" + reason + ")";
     };
+    // Open placement (user decision): Server/Client/Replicated scripts may
+    // live in any non-Lighting service -- the context selects where/when it
+    // runs (execution still stubbed), not where it may be stored. The one
+    // hard rule kept: Editor never ships in room JSON (studio_only=false).
     const bool is_player_storage = canon.rfind("PlayerStorage", 0) == 0;
+    (void)is_player_storage;
     switch (context) {
         case ScriptContext::Server:
-            // Allowed: SSS/ServerStorage/Workspace/ReplicatedStorage(module). Forbidden: PlayerStorage.
-            if (is_player_storage) return fail("Server scripts never run in PlayerStorage");
-            if (canon == "Lighting") return fail("Lighting is a settings singleton");
-            return "";
         case ScriptContext::Client:
-            // Allowed: PlayerStorage/ReplicatedStorage(module). Forbidden: Workspace/ServerStorage/SSS.
-            if (canon == "Workspace" || canon == "ServerStorage" || canon == "ServerScriptStorage")
-                return fail("Client scripts run on the client only; use PlayerStorage or a ReplicatedStorage module");
-            if (canon == "Lighting") return fail("Lighting is a settings singleton");
-            if (!is_player_storage && canon != "ReplicatedStorage")
-                return fail("unknown service");
-            return "";
         case ScriptContext::Replicated:
-            // Allowed: ReplicatedStorage only (one independent instance per machine).
-            if (canon != "ReplicatedStorage")
-                return fail("Replicated scripts belong in ReplicatedStorage; no shared memory between instances");
+            if (canon == "Lighting") return fail("Lighting is a settings singleton");
             return "";
         case ScriptContext::Editor:
             if (!studio_only)
@@ -124,7 +113,8 @@ bool is_replicated_service(const std::string& service) {
 }
 bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
                           const std::string& owner_user_id) {
-    if (service == "PlayerStorage") return !owner_user_id.empty() && recipient_user_id == owner_user_id;
+    if (service == "PlayerStorage" || service.rfind("PlayerStorage[", 0) == 0)
+        return !owner_user_id.empty() && recipient_user_id == owner_user_id;
     return is_replicated_service(service);
 }
 } // namespace crumblt::ecs
