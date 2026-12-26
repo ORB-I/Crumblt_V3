@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <filesystem>
 #include <system_error>
@@ -149,7 +150,8 @@ static int64_t wall_clock_ms() {
 
 static void send_player_input(ENetPeer* peer, ENetHost* client, uint32_t entity_id,
                               const std::string& user_id, const crumblt::math::Vec3& pos,
-                              bool jump = false, int64_t sent_ms = 0, uint64_t seq = 0) {
+                              bool jump = false, int64_t sent_ms = 0, uint64_t seq = 0,
+                              const crumblt::math::Vec3* move_delta_in = nullptr) {
     using crumblt::json::Value;
     Value msg = Value::make_object();
     msg["type"] = Value::make_string("player_input");
@@ -163,6 +165,15 @@ static void send_player_input(ENetPeer* peer, ENetHost* client, uint32_t entity_
     if (jump) msg["jump"] = Value::make_bool(true);
     if (sent_ms > 0) msg["sent_ms"] = Value::make_integer(sent_ms);
     if (seq > 0) msg["seq"] = Value::make_unsigned(seq);
+    // Phase 2b: relative horizontal displacement for this input (dx,dz).
+    // New servers apply it authoritatively and ack it; old servers ignore
+    // the field and use the absolute position chase path.
+    if (move_delta_in && (std::fabs(move_delta_in->x) > 1e-8f || std::fabs(move_delta_in->z) > 1e-8f)) {
+        Value md = Value::make_array();
+        md.push_back(Value::make_number(move_delta_in->x));
+        md.push_back(Value::make_number(move_delta_in->z));
+        msg["move_delta"] = std::move(md);
+    }
     std::string json_str = msg.dump();
     ENetPacket* p = enet_packet_create(json_str.data(), json_str.size() + 1, ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(peer, 0, p);
@@ -214,6 +225,22 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     // carries its wall-clock send time and sequence number; the server copies
     // them onto the avatar and the remote client measures arrival delta.
     uint64_t input_seq = 0;
+    // Phase 2b reconciliation: every sent input is buffered with the
+    // physics state it produced. On a server ack we rewind to the
+    // authoritative transform and replay only unacked inputs.
+    struct PendingInput {
+        uint64_t seq{0};
+        crumblt::math::Vec3 delta;      // intended horizontal delta for this input
+        bool jump{false};
+        float dt{0.016f};
+        crumblt::physics::PlayerBody body_after;
+    };
+    std::deque<PendingInput> pending_inputs;
+    uint64_t last_acked_seq = 0;
+    bool reconcile_active = false;
+    uint64_t reconcile_count = 0;
+    double reconcile_err_sum = 0.0;
+    double reconcile_err_max = 0.0;
     auto last_probe_time = std::chrono::steady_clock::now();
     float probe_sign = 1.0f;
     int probe_steps = 0;
@@ -289,9 +316,11 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     // Rendering interpolation (Defect 3):
     //  - Remote entities render between the previous and current received
     //    transforms, buffered one server tick (~50 ms) behind receive time.
-    //  - The local avatar renders from the existing local physics/collision
-    //    prediction (player_pos), with a gentle 10% correction toward each
-    //    authoritative server position (temporary 2b preview).
+    //  - The local avatar renders from local prediction. Phase 2b
+    //    reconciliation rewinds to the authoritative transform on each
+    //    server ack and replays unacked inputs. Before any ack has been
+    //    seen (old server / just joined), the legacy 10% blend is the
+    //    fallback so behavior is never worse than before.
     constexpr auto kInterpDelay = std::chrono::milliseconds(50);
     constexpr float kLocalServerCorrection = 0.10f;
     std::unordered_map<uint32_t, EntityInterpState> entity_interp;
@@ -318,20 +347,59 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
         }
     }
     auto correct_local_toward_server = [&]() {
+        const crumblt::ecs::EntitySnapshot* mine = nullptr;
         for (const auto& entity : current_snapshot.entities) {
-            if (entity.id != my_entity_id || !entity.has_transform) continue;
-            const crumblt::math::Vec3 error = entity.transform.position - player_pos;
-            const float error_len = error.length();
-            if (error_len < 1e-5f) break;
-            crumblt::math::Vec3 correction = error * kLocalServerCorrection;
-            const float max_correction = 0.5f;
-            const float correction_len = correction.length();
-            if (correction_len > max_correction && correction_len > 1e-5f) {
-                correction = correction * (max_correction / correction_len);
-            }
-            player_pos = player_pos + correction;
-            break;
+            if (entity.id == my_entity_id && entity.has_transform) { mine = &entity; break; }
         }
+        if (!mine) return;
+        const uint64_t acked = mine->has_avatar ? mine->avatar.acked_input_seq : 0;
+        if (acked > 0 && acked >= last_acked_seq && !pending_inputs.empty()) {
+            // Phase 2b reconciliation: authoritative rewind + replay.
+            const crumblt::math::Vec3 auth_pos = mine->transform.position;
+            const double pre_err = (auth_pos - player_pos).length();
+            // Replay position starts at the authoritative transform. Body
+            // state restarts from grounded-at-auth estimate: vertical
+            // velocity is not replicated; replays are short (RTT-scale) so
+            // the grounded snap dominates in grounded play, and jump
+            // replays re-derive velocity from the jump flag.
+            crumblt::math::Vec3 replay_pos = auth_pos;
+            crumblt::physics::PlayerBody replay_body;
+            replay_body.grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+            const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
+            const auto colliders = crumblt::physics::collect_static_colliders(client_registry);
+            for (const auto& pend : pending_inputs) {
+                if (pend.seq <= acked) continue;
+                crumblt::physics::step_player(replay_body, replay_pos, gravity, pend.dt,
+                                              pend.jump, colliders, pend.delta);
+            }
+            const double post_err = (replay_pos - player_pos).length();
+            player_pos = replay_pos;
+            player_body = replay_body;
+            last_acked_seq = acked;
+            reconcile_active = true;
+            ++reconcile_count;
+            reconcile_err_sum += post_err;
+            reconcile_err_max = std::max(reconcile_err_max, post_err);
+            (void)pre_err;
+            while (!pending_inputs.empty() && pending_inputs.front().seq <= acked) pending_inputs.pop_front();
+            return;
+        }
+        if (reconcile_active) {
+            // Acks stopped arriving (old server / dropped): keep last
+            // reconciled state, clear stale buffer to bound replay cost.
+            reconcile_active = false;
+        }
+        // Legacy fallback (no ack yet): gentle 10% blend toward server.
+        const crumblt::math::Vec3 error = mine->transform.position - player_pos;
+        const float error_len = error.length();
+        if (error_len < 1e-5f) return;
+        crumblt::math::Vec3 correction = error * kLocalServerCorrection;
+        const float max_correction = 0.5f;
+        const float correction_len = correction.length();
+        if (correction_len > max_correction && correction_len > 1e-5f) {
+            correction = correction * (max_correction / correction_len);
+        }
+        player_pos = player_pos + correction;
     };
 
     std::cout << "[" << client_name << "] Spawned Local Player Avatar Entity ID "
@@ -540,8 +608,14 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     last_input_time = now;
                     const int64_t sent_ms = wall_clock_ms();
                     const uint64_t seq = ++input_seq;
+                    // Actual displacement this frame (post-collision) is
+                    // what the server can authoritatively reproduce.
+                    const crumblt::math::Vec3 actual_delta(player_pos.x - before.x, 0.0f,
+                                                            player_pos.z - before.z);
                     send_player_input(peer, client, my_entity_id, my_user_id, player_pos,
-                                      jump_requested, sent_ms, seq);
+                                      jump_requested, sent_ms, seq, &actual_delta);
+                    pending_inputs.push_back(PendingInput{seq, actual_delta, jump_requested, dt, player_body});
+                    if (pending_inputs.size() > 512) pending_inputs.pop_front();
                     // Sends run at frame cadence; keep the flushed input log
                     // at the previous 30 ms cadence so logging cannot stall
                     // the render frame every tick.
