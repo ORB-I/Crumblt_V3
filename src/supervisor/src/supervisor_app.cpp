@@ -466,9 +466,25 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
     HttpResponse Supervisor::handle_delete_room(const std::string& id) {
         auto it = rooms_.find(id); if (it == rooms_.end()) return HttpResponse::json(404, sup_json_error("room not found"));
         crumblt::sup_main::RoomRecord& room = it->second;
-        if (room.child.running) request_stop(room, "admin_delete");
+        // A running server holds its room directory open (log/status files,
+        // and on Windows the working directory itself), so remove_all would
+        // 500. Graceful quit first, then force-terminate if it lingers, and
+        // only delete once the child is confirmed exited.
+        if (room.child.running) {
+            request_stop(room, "admin_delete");
+            if (!crumblt::sup::wait_child(room.child, 5000)) {
+                crumblt::sup::terminate_child(room.child, true);
+            }
+            crumblt::sup::close_child(room.child);
+            room.child.running = false;
+        }
         const fs::path dir = room_dir(id);
         std::error_code ec; fs::remove_all(dir, ec);
+        // Windows antivirus/indexer can briefly hold a file; one retry.
+        if (ec) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            ec.clear(); fs::remove_all(dir, ec);
+        }
         if (ec) { audit("delete_failed", id, room.uploaded_by, "", "reason=remove_failed"); return HttpResponse::json(500, sup_json_error("could not delete room directory")); }
         if (fs::is_directory(quarantine_dir_, ec)) {
             for (auto& e : fs::directory_iterator(quarantine_dir_, ec)) {

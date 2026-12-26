@@ -313,6 +313,37 @@ bool crumblt::supervisor_client::validate_bearer_token(const std::string& superv
     return true;
 }
 
+bool crumblt::supervisor_client::acquire_device_login(const std::string& supervisor_url, const std::string& install_id, BearerLogin& out) {
+    out = BearerLogin{};
+    const std::string iid = crumblt::io::trim_copy(install_id);
+    crumblt::http::Options opts;
+    opts.timeout_ms = 10000;
+    const std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
+    Value body = Value::make_object();
+    body["install_id"] = Value::make_string(iid.empty() ? "device" : iid);
+    auto resp = crumblt::http::request("POST",
+        crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/device"), body.dump(), hdrs, opts);
+    out.status = resp.status;
+    if (!resp.ok()) {
+        out.error = resp.error.empty() ? "could not get a guest token (HTTP " + std::to_string(resp.status) + ")" : resp.error;
+        return false;
+    }
+    Value root; std::string parse_error;
+    if (!Value::parse(resp.body, root, parse_error) || !root.is_object()) { out.error = "device login returned invalid JSON"; return false; }
+    const std::string tok = root["access_token"].as_string();
+    if (tok.empty()) { out.error = "device login returned no token"; return false; }
+    // Validate exactly like a pasted token (fills user_id/tier/scopes).
+    BearerLogin validated;
+    if (!validate_bearer_token(supervisor_url, tok, validated)) {
+        out.error = validated.error.empty() ? "invalid" : validated.error;
+        return false;
+    }
+    out = validated;
+    out.token = tok;
+    out.ok = true;
+    return true;
+}
+
 bool crumblt::supervisor_client::supervisor_room_action(const std::string& supervisor_url, const std::string& room_id,
                             const std::string& action, const std::string& bearer_token, std::string& error) {
     if (!crumblt::supervisor_client::room_id_is_valid(room_id)) { error = "invalid room id"; return false; }

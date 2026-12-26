@@ -36,6 +36,44 @@ constexpr size_t kMaxTokenFileBytes = 512;
 } // namespace
 
 namespace {
+// --- Tokenless continue (public release): stable per-install identity ---
+// The install_id persists next to the client token file so the same guest
+// keeps ownership of rooms they uploaded ("delete only ones they own").
+// The minted device token itself is NOT stored long-term: each guest login
+// mints a fresh user-tier token for the same install_id (Phase 2 accounts
+// will replace this hook). Pasted tokens bypass this entirely.
+std::string guest_install_dir() {
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
+        return (fs::path(local) / "Crumblt").generic_string();
+    }
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
+        return (fs::path(xdg) / "crumblt").generic_string();
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        return (fs::path(home) / ".config" / "crumblt").generic_string();
+    }
+#endif
+    return std::string();
+}
+std::string load_or_create_install_id() {
+    const std::string dir = guest_install_dir();
+    if (dir.empty()) return "device-" + crumblt::identity::hex_u64(crumblt::identity::stable_hash("crumblt-guest-ephemeral"));
+    const fs::path path = fs::path(dir) / "install_id.txt";
+    std::string existing;
+    if (crumblt::io::read_file(path.generic_string(), existing)) {
+        existing = crumblt::io::trim_copy(existing);
+        if (!existing.empty() && existing.size() <= 128) return existing;
+    }
+    const std::string fresh = "device-" + crumblt::identity::generate_token();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::string werr;
+    crumblt::io::atomic_write_file(path.generic_string(), fresh + "\n", &werr);
+    return fresh;
+}
+
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -215,6 +253,38 @@ void JoinMenu::start_take_down(const std::string& room_id, const std::string& ac
     });
 }
 
+// Tokenless continue: mint a guest (user-tier) device token silently.
+// Same validation path as a pasted token afterwards (/api/v1/auth/me), so
+// tier/scopes/user_id flow through identically; cfg_.guest_login marks it.
+void JoinMenu::start_guest_login() {
+    if (logging_in_ || fetching_ || uploading_ || spawning_) return;
+    if (worker_.joinable()) worker_.join();
+    logging_in_ = true;
+    login_error_.clear();
+    auto state = std::make_shared<WorkState>();
+    state->action = "login";
+    state->guest = true;
+    work_ = state;
+    const std::string base = current_base_url();
+    const std::string install_id = load_or_create_install_id();
+    worker_ = std::thread([state, base, install_id]() {
+        crumblt::supervisor_client::BearerLogin login;
+        const bool ok = crumblt::supervisor_client::acquire_device_login(base, install_id, login);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->ok = ok;
+            state->error = ok ? std::string() : (login.error.empty() ? "invalid" : login.error);
+            if (ok) {
+                state->login_token = login.token;
+                state->login_user_id = login.user_id;
+                state->login_tier = login.tier;
+                state->login_scopes = login.scopes;
+            }
+        }
+        state->done.store(true);
+    });
+}
+
 void JoinMenu::start_fetch() {
     if (fetching_ || uploading_ || spawning_) return;
     if (worker_.joinable()) worker_.join();
@@ -330,6 +400,7 @@ void JoinMenu::poll_work() {
     std::string login_user_id;
     std::string login_tier;
     std::vector<std::string> login_scopes;
+    bool login_guest = false;
     uint16_t spawned_port = 0;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -342,6 +413,7 @@ void JoinMenu::poll_work() {
         login_user_id = state->login_user_id;
         login_tier = state->login_tier;
         login_scopes = state->login_scopes;
+        login_guest = state->guest;
         spawned_port = state->room.port;
     }
 
@@ -349,6 +421,7 @@ void JoinMenu::poll_work() {
         logging_in_ = false;
         if (ok) {
             cfg_.bearer_token = login_token;
+            cfg_.guest_login = login_guest;
             cfg_.login_user_id = login_user_id;
             cfg_.login_tier = login_tier;
             cfg_.login_scopes = login_scopes;
@@ -442,15 +515,15 @@ JoinMenuResult JoinMenu::draw_login() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 center = viewport->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(460, 300), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(560, 330), ImGuiCond_Appearing);
     ImGui::Begin("Crumblt - Login", nullptr, ImGuiWindowFlags_NoCollapse);
-    ImGui::TextUnformatted("Sign in with your bearer token to continue to the room list.");
+    ImGui::TextUnformatted("Sign in with a bearer token, or continue without one as a guest.");
     ImGui::Separator();
     ImGui::TextUnformatted("Supervisor");
-    ImGui::SetNextItemWidth(240);
+    ImGui::SetNextItemWidth(200);
     ImGui::InputText("Host", host_buf_, sizeof(host_buf_));
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(90);
+    ImGui::SetNextItemWidth(70);
     ImGui::InputText("Port", port_buf_, sizeof(port_buf_));
     ImGui::SameLine();
     ImGui::Checkbox("TLS (https + wss)", &secure_);
@@ -461,6 +534,10 @@ JoinMenuResult JoinMenu::draw_login() {
     ImGui::BeginDisabled(logging_in_);
     if (ImGui::Button(logging_in_ ? "Checking..." : "Log in", ImVec2(140, 0)) || enter) {
         start_login();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(logging_in_ ? "Getting guest token..." : "Continue without a token", ImVec2(210, 0))) {
+        start_guest_login();
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -474,7 +551,7 @@ JoinMenuResult JoinMenu::draw_login() {
         ImGui::TextWrapped("%s", login_error_.c_str());
         ImGui::PopStyleColor();
     }
-    ImGui::TextDisabled("Tokens: user (join/upload, own rooms), tester (+ inspect any room), owner (all).");
+    ImGui::TextDisabled("No token? Continue as Guest!");
     ImGui::End();
     return result;
 }
@@ -508,8 +585,6 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::SetNextWindowSize(ImVec2(720, 620), ImGuiCond_FirstUseEver);
     ImGui::Begin("Crumblt - Join a Room", nullptr, ImGuiWindowFlags_NoCollapse);
 
-    ImGui::TextUnformatted("Host a room with crumblt-supervisor, pick an active room, and join.");
-    ImGui::Separator();
 
     // --- Connection settings ---
     ImGui::TextUnformatted("Supervisor");
@@ -550,7 +625,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::TextDisabled("id: %s", cfg_.token.empty() ? "(pending)" : crumblt::identity::token_tag(cfg_.token).substr(0, 8).c_str());
     if (logged_in_ && !cfg_.login_user_id.empty()) {
         ImGui::SameLine();
-        ImGui::Text("Signed in as %s (%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str());
+        ImGui::Text("Signed in as %s (%s%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str(), cfg_.guest_login ? ", guest" : "");
     }
     if (!error_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
@@ -600,14 +675,6 @@ JoinMenuResult JoinMenu::draw(float dt) {
             ImGui::SameLine();
             ImGui::TextDisabled("players %u/%u  by %s",
                 room.players, room.max_occupants, room.uploaded_by.c_str());
-            if (room.active) {
-                std::string room_join_url;
-                std::string url_error;
-                if (crumblt::http::derive_ws_url(current_base_url(),
-                        "/room/" + room.id, room_join_url, url_error, join_secure_policy())) {
-                    ImGui::TextDisabled("  %s", room_join_url.c_str());
-                }
-            }
             ImGui::PopID();
         }
     }
@@ -667,15 +734,6 @@ JoinMenuResult JoinMenu::draw(float dt) {
         if (selected->quarantined) {
             ImGui::SameLine();
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "quarantined - cannot start");
-        }
-        std::string selected_url;
-        std::string url_error;
-        if (crumblt::http::derive_ws_url(current_base_url(),
-                "/room/" + selected->id, selected_url, url_error, join_secure_policy())) {
-            ImGui::Text("Join URL: %s", selected_url.c_str());
-        } else {
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f),
-                               "Join URL error: %s", url_error.c_str());
         }
     }
 

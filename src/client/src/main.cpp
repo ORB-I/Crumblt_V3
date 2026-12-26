@@ -703,8 +703,6 @@ int main(int argc, char* argv[]) {
             ImGui::SetNextWindowSize(ImVec2(460, 0), ImGuiCond_FirstUseEver);
             ImGui::Begin("Joining Room", nullptr, ImGuiWindowFlags_NoCollapse);
             ImGui::Text("Room: %s", join_request.room_id.c_str());
-            ImGui::TextWrapped("Join URL: %s",
-                join_request.ws_url.empty() ? session.ws_url.c_str() : join_request.ws_url.c_str());
             ImGui::Text("Display name: %s", session.username.empty()
                 ? join_request.username.c_str() : session.username.c_str());
             ImGui::Separator();

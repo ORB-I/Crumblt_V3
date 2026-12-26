@@ -35,6 +35,7 @@ struct JoinMenuConfig {
     std::string login_tier;    // user | tester | owner
     std::vector<std::string> login_scopes;
     bool skip_login{false}; // CLI/headless already supplied a bearer: no login gate
+    bool guest_login{false}; // tokenless continue: silent device token (user tier), hook for Phase 2 accounts
     std::string upload_path;
     std::string selected_room;
 };
@@ -106,6 +107,7 @@ private:
         std::string login_user_id;
         std::string login_tier;
         std::vector<std::string> login_scopes;
+        bool guest{false};
     };
 
     bool auth_ready_{false};
@@ -114,6 +116,7 @@ private:
     bool logging_in_{false};
     bool logged_in_{false};
     void start_login();
+    void start_guest_login(); // tokenless continue via /api/v1/auth/device (user tier)
     bool has_scope(const std::string& scope) const;
     bool can_inspect(const SupervisorRoom& room) const;
     bool can_take_down(const SupervisorRoom& room) const;
