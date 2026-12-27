@@ -192,6 +192,12 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     static char rename_buffer[128] = {};
     static bool rename_focus_requested = false;
     static bool show_controls_window = false;
+    // Script Editor pane (basic IDE): which entity's Script is open, and the
+    // open/ lifetime head. Double-clicking a script object or choosing it
+    // from the hierarchy context menu opens it here.
+    static entt::entity edit_script_entity = entt::null;
+    static bool script_editor_open = false;
+    static std::string script_editor_feedback;
 
     // Asset browser listing (refreshed after imports / when the folder changes).
     static bool asset_list_dirty = true;
@@ -857,8 +863,84 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 selected_entity = entity;
                 project.atmosphere_selected = false;
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    begin_rename(entity);
+                    if (entity_is_script_only(registry, entity)) {
+                        // Double-click a script object opens its editor.
+                        edit_script_entity = entity;
+                        script_editor_open = true;
+                    } else {
+                        begin_rename(entity);
+                    }
                 }
+            }
+            // Right-click context menu: add part/script under this entry,
+            // rename, delete. Services (Lighting) take no children.
+            if (ImGui::BeginPopupContextItem("##hierarchy_ctx")) {
+                {
+                    const bool playing = session.is_playing;
+                    const std::string svc = entity_service(registry, entity);
+                    ImGui::BeginDisabled(playing || svc == "Lighting");
+                    if (ImGui::MenuItem("Add Part")) {
+                        const float spawn_x = std::round(camera.target.x);
+                        const float spawn_z = std::round(camera.target.z);
+                        entt::entity created = create_part(registry, next_entity_name(registry),
+                                                           crumblt::math::Vec3{spawn_x, 0.5f, spawn_z}, svc);
+                        std::string err;
+                        if (set_entity_parent(registry, created, eid, err)) {
+                            selected_entity = created;
+                            project.dirty = true;
+                            project.status_message = "Added Part under " + label;
+                            begin_rename(created);
+                        } else {
+                            delete_entity(registry, created);
+                            project.status_message = "Add Part rejected: " + err;
+                        }
+                    }
+                    if (ImGui::MenuItem("Add Server Script")) {
+                        entt::entity created = create_server_script(registry, next_entity_name(registry), svc);
+                        std::string err;
+                        if (set_entity_parent(registry, created, eid, err)) {
+                            selected_entity = created;
+                            project.dirty = true;
+                            project.status_message = "Added Server Script under " + label;
+                            edit_script_entity = created;
+                            script_editor_open = true;
+                        } else {
+                            delete_entity(registry, created);
+                            project.status_message = "Add Server Script rejected: " + err;
+                        }
+                    }
+                    if (ImGui::MenuItem("Add Script to this Part")) {
+                        bool already = false;
+                        if (add_script_to_entity(registry, entity, already)) {
+                            selected_entity = entity;
+                            project.dirty = true;
+                            project.status_message = "Added Script to " + label;
+                            edit_script_entity = entity;
+                            script_editor_open = true;
+                        } else if (already) {
+                            project.status_message = label + " already has a Script.";
+                            selected_entity = entity;
+                            edit_script_entity = entity;
+                            script_editor_open = true;
+                        } else {
+                            project.status_message = "Add Script rejected: entity is no longer valid";
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::Separator();
+                    ImGui::BeginDisabled(playing);
+                    if (ImGui::MenuItem("Rename")) { begin_rename(entity); }
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Delete", nullptr, false, !playing)) {
+                        if (renaming_entity == entity) renaming_entity = entt::null;
+                        delete_entity(registry, entity);
+                        if (selected_entity == entity) selected_entity = entt::null;
+                        project.dirty = true;
+                        project.status_message = "Deleted " + label;
+                    }
+                    ImGui::EndDisabled();
+                }
+                ImGui::EndPopup();
             }
             if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceAllowNullID)) {
                 ImGui::SetDragDropPayload("CRUMBLT_ENTITY", &eid, sizeof(eid));
@@ -1152,6 +1234,63 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::TextWrapped("Select an entity from the Hierarchy window to view and edit its components.");
     }
     ImGui::End();
+
+    // 4b. Script Editor window (basic IDE): edits the selected Script's
+    // source in place. Save writes module_path (must stay inside scripts/
+    // and end .wat/.wasm); Validate re-runs the module info probe. Opening
+    // a script-only entity from the Hierarchy lands here automatically.
+    if (script_editor_open && edit_script_entity != entt::null &&
+        registry.valid(edit_script_entity) &&
+        registry.try_get<crumblt::ecs::Script>(edit_script_entity)) {
+        ImGui::SetNextWindowSize(ImVec2(560.0f, 420.0f), ImGuiCond_FirstUseEver);
+        crumblt::ecs::Script* editor_script = registry.try_get<crumblt::ecs::Script>(edit_script_entity);
+        const std::string editor_title = "Script Editor - " + entity_display_name(registry, edit_script_entity);
+        if (ImGui::Begin(editor_title.c_str(), &script_editor_open)) {
+            ImGui::TextDisabled("%s | context: %s", editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(), editor_script->script_context.c_str());
+            ImGui::BeginDisabled(session.is_playing);
+            if (ImGui::InputTextMultiline("##script_source", &editor_script->script_source, ImVec2(-1.0f, -52.0f))) {
+                project.dirty = true;
+            }
+            ImGui::Separator();
+            if (ImGui::Button("Save to Module")) {
+                if (editor_script->module_path.empty()) script_editor_feedback = "Save failed: set Module path first.";
+                else if (!is_safe_subpath("scripts", editor_script->module_path, { ".wat", ".wasm" })) script_editor_feedback = "Save blocked: path must stay inside scripts/ and end with .wat or .wasm.";
+                else {
+                    std::error_code ec; const std::filesystem::path target(editor_script->module_path);
+                    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+                    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+                    if (!out.is_open()) script_editor_feedback = "Save failed: cannot write " + editor_script->module_path;
+                    else { out << editor_script->script_source; out.close();
+                        if (!out) script_editor_feedback = "Save failed while writing " + editor_script->module_path;
+                        else { script_editor_feedback = "Saved " + std::to_string(editor_script->script_source.size()) + " bytes to " + editor_script->module_path; project.status_message = "Saved script source to " + editor_script->module_path; } }
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Validate")) {
+                if (editor_script->module_path.empty()) script_editor_feedback = "Validate failed: set Module path first.";
+                else { ScriptModuleInfo info;
+                    if (console.validate_script_file(editor_script->module_path, info, false)) { console.script_modules[info.name] = info; script_editor_feedback = "Valid: " + info.name; project.status_message = "Validated script " + editor_script->module_path; }
+                    else script_editor_feedback = "Invalid: " + info.error; }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Reload from Module")) {
+                const std::string resolved = resolve_script_path_studio(editor_script->module_path);
+                std::ifstream in(resolved, std::ios::binary);
+                if (!in.is_open()) script_editor_feedback = "Reload failed: cannot open " + resolved;
+                else {
+                    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (content.empty()) script_editor_feedback = "Reload failed: script is empty (" + resolved + ")";
+                    else { editor_script->script_source = content; project.dirty = true; script_editor_feedback = "Loaded " + resolved + " (" + std::to_string(content.size()) + " bytes)"; }
+                }
+            }
+            ImGui::EndDisabled();
+            if (!script_editor_feedback.empty()) {
+                const bool bad = script_editor_feedback.find("failed") != std::string::npos || script_editor_feedback.find("Invalid") != std::string::npos || script_editor_feedback.find("blocked") != std::string::npos;
+                ImGui::TextColored(bad ? ImVec4(1.0f,0.4f,0.4f,1.0f) : ImVec4(0.4f,0.95f,0.55f,1.0f), "%s", script_editor_feedback.c_str());
+            }
+        }
+        ImGui::End();
+    }
 
     if (show_controls_window) {
         ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_FirstUseEver);

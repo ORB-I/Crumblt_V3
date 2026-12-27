@@ -1387,6 +1387,41 @@ drop
                   << ", legacy_absent=" << (legacy_ok ? "ok" : "FAIL") << ".\n";
     }
 
+    // Verify basic IDE creation helpers (hierarchy context menu path):
+    // a Part lands as a visible Workspace cube with collider; a Server
+    // Script lands as a script-only entity with module_path under scripts/
+    // and a hello-world source already on disk; attaching a Script to an
+    // existing Part is a no-op the second time.
+    {
+        crumblt::Registry ide_reg;
+        ide_reg.emplace<crumblt::ecs::Name>(ide_reg.create(), std::string("Baseplate"));
+        const auto part = crumblt::studio_scene::create_part(ide_reg, "Part A",
+            crumblt::math::Vec3{2.0f, 0.5f, 2.0f}, "Workspace");
+        const bool part_ok = ide_reg.valid(part) &&
+            ide_reg.try_get<crumblt::ecs::Transform>(part) != nullptr &&
+            ide_reg.try_get<crumblt::ecs::Mesh>(part) != nullptr &&
+            ide_reg.try_get<crumblt::ecs::BoxCollider>(part) != nullptr;
+        const auto scr_ent = crumblt::studio_scene::create_server_script(ide_reg, "My Script 1", "ServerScriptStorage");
+        const auto* scr = ide_reg.try_get<crumblt::ecs::Script>(scr_ent);
+        const bool script_ok = ide_reg.valid(scr_ent) && scr != nullptr &&
+            scr->script_context == "Server" &&
+            scr->module_path.rfind("scripts/", 0) == 0 &&
+            scr->module_path.find(".wat") != std::string::npos &&
+            scr->script_source.find("on_tick") != std::string::npos &&
+            crumblt::studio_scene::entity_is_script_only(ide_reg, scr_ent);
+        bool already = false;
+        const bool attach_ok = crumblt::studio_scene::add_script_to_entity(ide_reg, part, already) && !already;
+        const bool attach_again_noop = !crumblt::studio_scene::add_script_to_entity(ide_reg, part, already) && already;
+        const bool ide_ok = part_ok && script_ok && attach_ok && attach_again_noop;
+        std::cout << "[Studio] Basic IDE create helpers: part=" << (part_ok ? "ok" : "FAIL")
+                  << ", server_script=" << (script_ok ? "ok" : "FAIL")
+                  << ", attach=" << (attach_ok && attach_again_noop ? "ok" : "FAIL") << ".\n";
+        if (!ide_ok) {
+            std::cout << "  part_ok=" << part_ok << " script_ok=" << script_ok
+                      << " attach_ok=" << attach_ok << " attach_again_noop=" << attach_again_noop << "\n";
+        }
+    }
+
     // Verify editor-camera Play Mode step: the GUI controller steps
     // camera.pos with session.player_body against the EDIT registry
     // colliders (studio_ui.cpp). Camera starts at the default orbit
