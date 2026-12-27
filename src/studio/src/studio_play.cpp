@@ -914,6 +914,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.player_body = crumblt::physics::PlayerBody{};
 
     std::unordered_set<std::string> seen_script_files;
+    std::unordered_map<std::string, size_t> autoloaded_spec_index;
     for (const auto& file_path : list_autoload_script_files()) {
         PlaySession::PlayScriptSpec spec;
         spec.source_path = file_path;
@@ -926,6 +927,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         const std::filesystem::path fs_path(file_path);
         spec.module_name = fs_path.stem().string();
         if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
+        autoloaded_spec_index[canonical_script_key(file_path)] = session.script_specs.size();
         session.script_specs.push_back(spec);
         seen_script_files.insert(canonical_script_key(file_path));
     }
@@ -949,6 +951,29 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         spec.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
         spec.source_path = script->module_path;
         if (!script->script_source.empty()) {
+            // An entity script saved to scripts/<stem>.<ext> is also
+            // autoloaded from that file. Running both copies would
+            // double init/tick/output (and ownership), so promote the
+            // autoloaded spec to this entity instead: it keeps loading
+            // from the file, gains entity identity (inline reloads,
+            // ServerModules mirror), and inline_source stays empty so
+            // hot reload re-reads the file. The entity settings win.
+            if (!script->module_path.empty()) {
+                const std::string key = canonical_script_key(
+                    resolve_script_path_studio(script->module_path));
+                auto dup = autoloaded_spec_index.find(key);
+                if (dup != autoloaded_spec_index.end()) {
+                    auto& existing = session.script_specs[dup->second];
+                    existing.entity_id = static_cast<uint32_t>(entity);
+                    existing.runtime = script->runtime.empty() ? "wasm" : script->runtime;
+                    existing.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
+                    existing.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
+                    existing.autoloaded = false;
+                    session.script_fuel_limit = std::max(session.script_fuel_limit,
+                                                         existing.fuel_limit);
+                    continue;
+                }
+            }
             spec.inline_script = true;
             spec.inline_source = script->script_source;
             spec.module_name = script->module_path.empty() ? "StudioInlineScript"

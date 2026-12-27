@@ -959,3 +959,25 @@ existing `load_runtime`/tick loop.
   the inline twin's `play twin tick` line (`console_relay=ok`),
   instead of only checking the structured-log echo.
 - Verified: Studio headless + unit tests pass.
+
+## 17. Play Mode no longer runs an entity script twice
+
+- Report: the generated Luau script printed "Crumblt Luau script
+  started" twice in the Developer Console during Play Mode.
+- Cause: `create_server_script` writes the template to
+  `scripts/<stem>.luau` AND stores it inline in the Script
+  component. Play Mode autoloads every file in scripts/ and then
+  adds entity Script components; the dedup only covered the
+  file-backed (non-inline) branch, so the inline copy ran beside
+  the autoloaded one. Double init/tick/output, and double script
+  identity for ownership.
+- Fix: when an inline entity script's module_path resolves to an
+  autoloaded file, the autoloaded spec is promoted to that entity
+  (entity_id, runtime, fuel, tick interval; autoloaded=false) and
+  the inline copy is skipped. The promoted spec keeps loading from
+  the file with empty inline_source, so file hot-reload and the
+  ServerModules mirror behave exactly as before.
+- Verified: unit tests pass; Studio object build is clean. Full
+  --headless run pending a free exe (the user's running Studio
+  locks crumblt-studio.exe; alternate-name links crash against the
+  locked DLLs, so no live confirm was possible this slice).
