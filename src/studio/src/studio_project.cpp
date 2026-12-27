@@ -346,7 +346,7 @@ bool is_script_module_extension(const std::filesystem::path& path) {
     std::string ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".wat" || ext == ".wast" || ext == ".wasm";
+    return ext == ".wat" || ext == ".wast" || ext == ".wasm" || ext == ".luau";
 }
 
 std::string canonical_script_key(const std::string& path) {

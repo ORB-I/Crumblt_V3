@@ -348,7 +348,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         uint64_t fuel_limit{50000};
         uint64_t generation{0};
         uint32_t tick_interval{1};
+        std::string runtime{"wasm"};
         std::unique_ptr<crumblt::wasm::WasmSandbox> sandbox;
+        std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::filesystem::file_time_type mtime{};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
@@ -367,6 +369,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.persist_across_reload = spec.persist_across_reload;
         rt.entity_id = spec.entity_id;
         rt.fuel_limit = spec.fuel_limit;
+        rt.runtime = spec.runtime.empty() ? "wasm" : spec.runtime;
         rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
         scripts.push_back(std::move(rt));
     }
@@ -394,6 +397,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             }
             crumblt::ecs::Script sc;
             sc.module_path = rt.inline_script ? std::string{} : rt.resolved_path;
+            sc.runtime = rt.runtime;
             sc.is_active = true;
             srv_reg.emplace_or_replace<crumblt::ecs::Script>(se, sc);
             srv_reg.emplace_or_replace<crumblt::ecs::Name>(se, sname);
@@ -428,7 +432,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     }
 
     auto handle_play_runtime_failure = [&](PlayScriptRuntime& rt, const char* phase) {
-        if (rt.persist_across_reload || !rt.sandbox) return;
+        if (rt.persist_across_reload || (!rt.sandbox && !rt.luau_sandbox)) return;
         size_t removed = crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
         std::cerr << "[Studio] Play Mode script failed during " << phase << " ("
                   << script_label(rt) << "); despawned " << removed
@@ -448,9 +452,13 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             std::vector<uint8_t> blob;
             if (rt.sandbox->capture_state_blob(blob)) rt.state_blob = std::move(blob);
         }
+        if (rt.persist_across_reload && rt.luau_sandbox) {
+            std::vector<uint8_t> blob;
+            if (rt.luau_sandbox->capture_state_blob(blob)) rt.state_blob = std::move(blob);
+        }
         // Default reload: despawn the old instance's spawned entities
         // BEFORE the new instance's init runs so props are not duplicated.
-        if (rt.sandbox && !rt.persist_across_reload) {
+        if ((rt.sandbox || rt.luau_sandbox) && !rt.persist_across_reload) {
             size_t removed = crumblt::wasm::WasmSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
             if (removed > 0) {
                 std::cout << "[Studio] Play Mode: despawned " << removed
@@ -458,6 +466,54 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             }
         }
         rt.generation++;
+        if (rt.runtime == "luau") {
+            auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
+            if (!candidate->init(nullptr, crumblt::luau::kDefaultInstructionBudget,
+                                 crumblt::luau::kDefaultMemoryLimitBytes,
+                                 &srv_reg, &id_to_entity, &next_ugc_id,
+                                 &session.script_capabilities, &online_user_ids,
+                                 rt.script_id, rt.generation, rt.persist_across_reload,
+                                 rt.entity_id, 256)) {
+                session.script_errors++;
+                std::cerr << "[Studio] Play Mode script init failed ("
+                          << script_label(rt) << "): " << candidate->last_error << "\n";
+                return false;
+            }
+            if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            const bool loaded = rt.inline_script
+                ? candidate->load_source(rt.inline_source, rt.module_name)
+                : candidate->load_file(rt.resolved_path, rt.module_name);
+            if (!loaded) {
+                if (!rt.persist_across_reload) {
+                    crumblt::luau::LuauSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
+                }
+                session.script_errors++;
+                std::cerr << "[Studio] Play Mode script load failed ("
+                          << script_label(rt) << "): "
+                          << (candidate->last_error.empty() ? "compile error" : candidate->last_error)
+                          << "\n";
+                candidate->cleanup();
+                return false;
+            }
+            if (rt.sandbox) rt.sandbox->cleanup();
+            rt.sandbox.reset();
+            if (rt.luau_sandbox) rt.luau_sandbox->cleanup();
+            rt.luau_sandbox = std::move(candidate);
+            rt.loaded = true;
+            std::cout << "[Studio] Play Mode script "
+                      << (initial_load ? "loaded" : "reloaded") << ": "
+                      << script_label(rt) << " (runtime=luau, generation=" << rt.generation
+                      << ", persist=" << (rt.persist_across_reload ? "true" : "false")
+                      << ", exports:";
+            if (rt.luau_sandbox->has_init) std::cout << " init";
+            if (rt.luau_sandbox->has_on_tick) std::cout << " on_tick";
+            if (rt.luau_sandbox->has_on_user_enter) std::cout << " on_user_enter";
+            if (rt.luau_sandbox->has_on_user_leave) std::cout << " on_user_leave";
+            if (rt.luau_sandbox->has_on_serialize) std::cout << " on_serialize";
+            if (rt.luau_sandbox->has_on_deserialize) std::cout << " on_deserialize";
+            std::cout << ")\n";
+            return true;
+        }
         auto candidate = std::make_unique<crumblt::wasm::WasmSandbox>();
         if (!candidate->init(nullptr, rt.fuel_limit, 16 * 1024 * 1024,
                              &srv_reg, &id_to_entity, &next_ugc_id,
@@ -487,11 +543,13 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                       << "\n";
             return false;
         }
+        if (rt.luau_sandbox) rt.luau_sandbox->cleanup();
+        rt.luau_sandbox.reset();
         rt.sandbox = std::move(candidate);
         rt.loaded = true;
         std::cout << "[Studio] Play Mode script "
                   << (initial_load ? "loaded" : "reloaded") << ": "
-                  << script_label(rt) << " (generation=" << rt.generation
+                  << script_label(rt) << " (runtime=wasm, generation=" << rt.generation
                   << ", persist=" << (rt.persist_across_reload ? "true" : "false")
                   << ", exports:";
         for (const auto& name : rt.sandbox->export_names()) std::cout << " " << name;
@@ -600,8 +658,11 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                         sim.jump_pending = jump_requested;
                                     }
                                     for (auto& rt : scripts) {
-                                        if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
-                                        if (!rt.sandbox->execute_on_user_enter(avatar_id, 25000)) {
+                                        if (!rt.loaded) continue;
+                                        const bool ok = rt.luau_sandbox
+                                            ? (!rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id))
+                                            : rt.sandbox && (!rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id, 25000));
+                                        if (!ok) {
                                             session.script_errors++;
                                             handle_play_runtime_failure(rt, "on_user_enter");
                                         }
@@ -699,12 +760,22 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         }
 
         for (auto& rt : scripts) {
-            if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_tick) continue;
+            if (!rt.loaded) continue;
             if (rt.tick_interval > 1 && (tick % rt.tick_interval != 0)) continue;
-            session.script_ticks++;
-            if (!rt.sandbox->execute_on_tick(rt.fuel_limit)) {
-                session.script_errors++;
-                handle_play_runtime_failure(rt, "on_tick");
+            if (rt.luau_sandbox) {
+                if (!rt.luau_sandbox->has_on_tick) continue;
+                session.script_ticks++;
+                if (!rt.luau_sandbox->execute_on_tick(0.05)) {
+                    session.script_errors++;
+                    handle_play_runtime_failure(rt, "on_tick");
+                }
+            } else if (rt.sandbox) {
+                if (!rt.sandbox->has_on_tick) continue;
+                session.script_ticks++;
+                if (!rt.sandbox->execute_on_tick(rt.fuel_limit)) {
+                    session.script_errors++;
+                    handle_play_runtime_failure(rt, "on_tick");
+                }
             }
         }
 
@@ -809,6 +880,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         PlaySession::PlayScriptSpec spec;
         spec.source_path = file_path;
         spec.resolved_path = file_path;
+        spec.runtime = std::filesystem::path(file_path).extension() == ".luau" ? "luau" : "wasm";
         spec.inline_script = false;
         spec.autoloaded = true;
         spec.fuel_limit = 50000;
@@ -834,6 +906,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         if (script->module_path.empty() && script->script_source.empty()) continue;
         PlaySession::PlayScriptSpec spec;
         spec.entity_id = static_cast<uint32_t>(entity);
+        spec.runtime = script->runtime.empty() ? "wasm" : script->runtime;
         spec.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
         spec.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
         spec.source_path = script->module_path;
@@ -914,6 +987,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             se.service = "ServerScriptStorage";
             se.has_script = true;
             se.script.module_path = spec.inline_script ? std::string{} : spec.resolved_path;
+            se.script.runtime = spec.runtime;
             se.script.is_active = true;
             if (snap_ids.count(sid) != 0) {
                 // Room-loaded script entity already present: upgrade placement.

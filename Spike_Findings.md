@@ -857,3 +857,29 @@ existing `load_runtime`/tick loop.
 - Demo: `scripts/demo_ugc.luau` is the Luau equivalent of `demo_ugc.wat`
   (spawn cube on init, bob it on tick, spawn at entering user) and runs
   server-side from ServerScriptStorage with hot reload on file change.
+
+## 13. Studio Luau wiring (next Luau slice)
+
+- Hierarchy creation is split by runtime: Add WASM Server Script and
+  Add Luau Server Script (both on entity rows and on service rows). Each
+  writes its own template to scripts/<stem>.wat / .luau, sets
+  Script.runtime, and opens the Script Editor. The old
+  "Add Script to this Part" / "Insert Script into {item}" entry is gone, plus
+  its add_script_to_entity helper: with services and entities selectable,
+  you add under the selection instead of inserting into a part.
+- Script Editor + Inspector: .luau is allowed by the save-path policy
+  alongside .wat/.wasm; the editor header shows runtime:;
+  Validate routes through the matching sandbox (WASM or Luau), with
+  Script.runtime taking precedence over the file extension so unsaved
+  Luau validates as Luau.
+- Play Mode runs both runtimes side by side: specs carry runtime
+  (from Script.runtime for entities, from the .luau extension for
+  autoloaded folder scripts — Studio's autoload extension list now includes
+  .luau); each runtime loads into its own sandbox type with the same
+  despawn-on-failure, hot-reload-by-mtime, persist state-blob, and
+  tick/user-enter dispatch as the standalone server. Load lines/log show
+  runtime=wasm|luau.
+- Verified: headless IDE check covers both create entries
+  (wasm_server_script=ok, luau_server_script=ok), and a headless Play
+  Mode run loads the inline Luau twin plus autoloaded .luau files with
+  runtime=luau and zero script errors.

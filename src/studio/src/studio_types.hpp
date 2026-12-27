@@ -19,6 +19,7 @@
 #include "imgui.h"
 #include "ImGuizmo.h"
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/luau_sandbox.hpp"
 namespace crumblt::studio_types {
 std::string stable_script_id(const std::string& path);
 
@@ -197,6 +198,7 @@ struct PlaySession {
         uint64_t fuel_limit{50000};
         uint32_t tick_interval{1};
         bool persist_across_reload{false};
+        std::string runtime{"wasm"}; // wasm | luau (Script.runtime / .luau extension)
 
         std::string script_id() const {
             return inline_script ? ("inline:" + std::to_string(entity_id))
@@ -237,6 +239,7 @@ struct ScriptModuleInfo {
     uint64_t fuel_limit{10000};
     size_t memory_limit{16 * 1024 * 1024};
     std::vector<std::string> exports;
+    std::string runtime; // wasm | luau (from Script.runtime / extension)
 };
 struct DeveloperConsole {
     using CustomCommandFn = std::function<void(DeveloperConsole&, const std::vector<std::string>&)>;
@@ -551,7 +554,10 @@ struct DeveloperConsole {
         }
     }
 
-    bool validate_script_file(const std::string& request_path, ScriptModuleInfo& info, bool mark_loaded = false) {
+    bool validate_script_file(const std::string& request_path, ScriptModuleInfo& info, bool mark_loaded = false,
+                              const std::string& runtime_hint = "") {
+        // runtime_hint (Script.runtime) wins over the file extension so a
+        // Luau script validates as Luau even before it is saved as .luau.
         info = ScriptModuleInfo{};
         info.source_path = request_path;
         info.path = studio_play_fwd::resolve_script_path_studio(request_path);
@@ -569,10 +575,39 @@ struct DeveloperConsole {
             return false;
         }
         info.byte_size = static_cast<size_t>(std::filesystem::file_size(info.path, ec));
+        const bool luau = runtime_hint == "luau" || runtime_hint == "wasm"
+            ? runtime_hint == "luau"
+            : fs_path.extension() == ".luau";
+        info.runtime = luau ? "luau" : "wasm";
         crumblt::Registry dummy_registry;
         std::unordered_map<uint32_t, entt::entity> id_map;
         uint32_t next_id = 500;
         std::vector<uint32_t> online;
+        if (luau) {
+            crumblt::luau::LuauSandbox sandbox;
+            if (!sandbox.init(nullptr, crumblt::luau::kDefaultInstructionBudget,
+                              crumblt::luau::kDefaultMemoryLimitBytes, &dummy_registry,
+                              &id_map, &next_id, &script_capabilities, &online)) {
+                info.error = sandbox.last_error.empty() ? "Luau sandbox init failed" : sandbox.last_error;
+                sandbox.cleanup();
+                return false;
+            }
+            if (!sandbox.load_file(info.path, info.name, false)) {
+                info.error = sandbox.last_error.empty() ? "Luau validation failed" : sandbox.last_error;
+                sandbox.cleanup();
+                return false;
+            }
+            info.validate_ok = true;
+            info.loaded = mark_loaded;
+            info.has_init = sandbox.has_init;
+            info.has_on_tick = sandbox.has_on_tick;
+            info.has_on_user_enter = sandbox.has_on_user_enter;
+            info.has_on_user_leave = sandbox.has_on_user_leave;
+            if (sandbox.has_on_serialize) info.exports.push_back("on_serialize");
+            if (sandbox.has_on_deserialize) info.exports.push_back("on_deserialize");
+            sandbox.cleanup();
+            return true;
+        }
         crumblt::wasm::WasmSandbox sandbox;
         if (!sandbox.init(nullptr, info.fuel_limit, info.memory_limit, &dummy_registry,
                           &id_map, &next_id, &script_capabilities, &online)) {

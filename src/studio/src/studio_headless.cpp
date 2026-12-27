@@ -1281,9 +1281,37 @@ drop
             sc.module_path = "scripts/demo_ugc.wat";
             sc.is_active = true;
             tree_reg.emplace<crumblt::ecs::Script>(script_ent, sc);
+            // Twin Luau entity: Play Mode must load it through the Luau
+            // sandbox beside the WASM one (next Luau slice).
+            {
+                const entt::entity luau_ent = tree_reg.create();
+                tree_reg.emplace<crumblt::ecs::Name>(luau_ent, std::string("LuauScript_0"));
+                crumblt::ecs::Script lsc;
+                lsc.module_path = "scripts/demo_ugc.luau";
+                lsc.runtime = "luau";
+                lsc.script_source =
+                    "function init() end\n"
+                    "function on_tick(dt) local n = env.get_users() end\n";
+                lsc.is_active = true;
+                tree_reg.emplace<crumblt::ecs::Script>(luau_ent, lsc);
+                crumblt::ecs::Placement lpl;
+                lpl.service = "ServerScriptStorage";
+                tree_reg.emplace<crumblt::ecs::Placement>(luau_ent, lpl);
+            }
             crumblt::ecs::Placement spl;
             spl.service = "ServerScriptStorage";
             tree_reg.emplace<crumblt::ecs::Placement>(script_ent, spl);
+        }
+        // Play Mode from this registry must load the inline Luau twin
+        // through the Luau sandbox (next Luau slice).
+        {
+            PlaySession luau_session;
+            start_play_mode(luau_session, tree_reg);
+            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+            const uint32_t luau_errors = luau_session.script_errors.load();
+            stop_play_mode(luau_session, &tree_reg);
+            std::cout << "[Studio] Play Mode Luau inline: errors=" << luau_errors
+                      << " (want 0; load line carries runtime=luau).\n";
         }
         // Open placement: Workspace leaf may move to ServerVault and back.
         if (tree_ok) {
@@ -1388,10 +1416,12 @@ drop
     }
 
     // Verify basic IDE creation helpers (hierarchy context menu path):
-    // a Part lands as a visible Workspace cube with collider; a Server
-    // Script lands as a script-only entity with module_path under scripts/
-    // and a hello-world source already on disk; attaching a Script to an
-    // existing Part is a no-op the second time.
+    // a Part lands as a visible Workspace cube with collider; a WASM
+    // Server Script and a Luau Server Script each land as script-only
+    // entities with the right runtime, a module_path under scripts/ with
+    // the matching extension, and a hello-world source already on disk.
+    // (There is no "insert script into part" helper: services/entities are
+    // selected and content is added under the selection.)
     {
         crumblt::Registry ide_reg;
         ide_reg.emplace<crumblt::ecs::Name>(ide_reg.create(), std::string("Baseplate"));
@@ -1405,20 +1435,28 @@ drop
         const auto* scr = ide_reg.try_get<crumblt::ecs::Script>(scr_ent);
         const bool script_ok = ide_reg.valid(scr_ent) && scr != nullptr &&
             scr->script_context == "Server" &&
+            scr->runtime == "wasm" &&
             scr->module_path.rfind("scripts/", 0) == 0 &&
             scr->module_path.find(".wat") != std::string::npos &&
             scr->script_source.find("on_tick") != std::string::npos &&
             crumblt::studio_scene::entity_is_script_only(ide_reg, scr_ent);
-        bool already = false;
-        const bool attach_ok = crumblt::studio_scene::add_script_to_entity(ide_reg, part, already) && !already;
-        const bool attach_again_noop = !crumblt::studio_scene::add_script_to_entity(ide_reg, part, already) && already;
-        const bool ide_ok = part_ok && script_ok && attach_ok && attach_again_noop;
+        const auto luau_ent = crumblt::studio_scene::create_server_script(ide_reg, "My Luau 1", "ServerScriptStorage", "luau");
+        const auto* luau_scr = ide_reg.try_get<crumblt::ecs::Script>(luau_ent);
+        const bool luau_ok = ide_reg.valid(luau_ent) && luau_scr != nullptr &&
+            luau_scr->script_context == "Server" &&
+            luau_scr->runtime == "luau" &&
+            luau_scr->module_path.rfind("scripts/", 0) == 0 &&
+            luau_scr->module_path.find(".luau") != std::string::npos &&
+            luau_scr->script_source.find("on_tick") != std::string::npos &&
+            luau_scr->script_source.find("env.") != std::string::npos &&
+            crumblt::studio_scene::entity_is_script_only(ide_reg, luau_ent);
+        const bool ide_ok = part_ok && script_ok && luau_ok;
         std::cout << "[Studio] Basic IDE create helpers: part=" << (part_ok ? "ok" : "FAIL")
-                  << ", server_script=" << (script_ok ? "ok" : "FAIL")
-                  << ", attach=" << (attach_ok && attach_again_noop ? "ok" : "FAIL") << ".\n";
+                  << ", wasm_server_script=" << (script_ok ? "ok" : "FAIL")
+                  << ", luau_server_script=" << (luau_ok ? "ok" : "FAIL") << ".\n";
         if (!ide_ok) {
             std::cout << "  part_ok=" << part_ok << " script_ok=" << script_ok
-                      << " attach_ok=" << attach_ok << " attach_again_noop=" << attach_again_noop << "\n";
+                      << " luau_ok=" << luau_ok << "\n";
         }
     }
 

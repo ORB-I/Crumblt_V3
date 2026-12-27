@@ -896,37 +896,22 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                             project.status_message = "Add Part rejected: " + err;
                         }
                     }
-                    if (ImGui::MenuItem("Add Server Script")) {
-                        entt::entity created = create_server_script(registry, next_entity_name(registry), svc);
+                    auto add_server_script = [&](const char* runtime) {
+                        entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
                         std::string err;
                         if (set_entity_parent(registry, created, eid, err)) {
                             selected_entity = created;
                             project.dirty = true;
-                            project.status_message = "Added Server Script under " + label;
+                            project.status_message = std::string("Added ") + runtime + " Server Script under " + label;
                             edit_script_entity = created;
                             script_editor_open = true;
                         } else {
                             delete_entity(registry, created);
-                            project.status_message = "Add Server Script rejected: " + err;
+                            project.status_message = std::string("Add ") + runtime + " Server Script rejected: " + err;
                         }
-                    }
-                    if (ImGui::MenuItem("Add Script to this Part")) {
-                        bool already = false;
-                        if (add_script_to_entity(registry, entity, already)) {
-                            selected_entity = entity;
-                            project.dirty = true;
-                            project.status_message = "Added Script to " + label;
-                            edit_script_entity = entity;
-                            script_editor_open = true;
-                        } else if (already) {
-                            project.status_message = label + " already has a Script.";
-                            selected_entity = entity;
-                            edit_script_entity = entity;
-                            script_editor_open = true;
-                        } else {
-                            project.status_message = "Add Script rejected: entity is no longer valid";
-                        }
-                    }
+                    };
+                    if (ImGui::MenuItem("Add WASM Server Script")) add_server_script("wasm");
+                    if (ImGui::MenuItem("Add Luau Server Script")) add_server_script("luau");
                     ImGui::EndDisabled();
                     ImGui::Separator();
                     ImGui::BeginDisabled(playing);
@@ -1005,15 +990,17 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     project.status_message = "Added Part to " + display + " (" + std::string(svc) + ")";
                     begin_rename(created);
                 }
-                if (ImGui::MenuItem("Add Server Script")) {
-                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc);
+                auto add_service_script = [&](const char* runtime) {
+                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
                     selected_entity = created;
                     project.selected_service.clear();
                     project.dirty = true;
-                    project.status_message = "Added Server Script to " + display + " (" + std::string(svc) + ")";
+                    project.status_message = std::string("Added ") + runtime + " Server Script to " + display + " (" + std::string(svc) + ")";
                     edit_script_entity = created;
                     script_editor_open = true;
-                }
+                };
+                if (ImGui::MenuItem("Add WASM Server Script")) add_service_script("wasm");
+                if (ImGui::MenuItem("Add Luau Server Script")) add_service_script("luau");
                 ImGui::EndDisabled();
                 ImGui::Separator();
                 ImGui::BeginDisabled(playing);
@@ -1257,7 +1244,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             ImGui::SameLine();
             if (ImGui::Button("Save Source to Module")) {
                 if (script->module_path.empty()) script_feedback = "Save failed: set Module path first.";
-                else if (!is_safe_subpath("scripts", script->module_path, { ".wat", ".wasm" })) script_feedback = "Save blocked: path must stay inside scripts/ and end with .wat or .wasm.";
+                else if (!is_safe_subpath("scripts", script->module_path, { ".wat", ".wasm", ".luau" })) script_feedback = "Save blocked: path must stay inside scripts/ and end with .wat, .wasm or .luau.";
                 else {
                     std::error_code ec; const std::filesystem::path target(script->module_path);
                     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
@@ -1272,7 +1259,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             if (ImGui::Button("Validate")) {
                 if (script->module_path.empty()) script_feedback = "Validate failed: set Module path first.";
                 else { ScriptModuleInfo info;
-                    if (console.validate_script_file(script->module_path, info, false)) { console.script_modules[info.name] = info; script_feedback = "Valid: " + info.name; project.status_message = "Validated script " + info.name; }
+                    if (console.validate_script_file(script->module_path, info, false, script->runtime)) { console.script_modules[info.name] = info; script_feedback = "Valid: " + info.name + " (" + info.runtime + ")"; project.status_message = "Validated script " + info.name; }
                     else script_feedback = "Invalid: " + info.error; }
             }
             if (!script_feedback.empty()) {
@@ -1291,8 +1278,9 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
 
     // 4b. Script Editor window (basic IDE): edits the selected Script's
     // source in place. Save writes module_path (must stay inside scripts/
-    // and end .wat/.wasm); Validate re-runs the module info probe. Opening
-    // a script-only entity from the Hierarchy lands here automatically.
+    // and end .wat/.wasm/.luau, matching Script.runtime); Validate re-runs
+    // the module info probe through the matching sandbox. Opening a
+    // script-only entity from the Hierarchy lands here automatically.
     if (script_editor_open && edit_script_entity != entt::null &&
         registry.valid(edit_script_entity) &&
         registry.try_get<crumblt::ecs::Script>(edit_script_entity)) {
@@ -1300,7 +1288,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         crumblt::ecs::Script* editor_script = registry.try_get<crumblt::ecs::Script>(edit_script_entity);
         const std::string editor_title = "Script Editor - " + entity_display_name(registry, edit_script_entity);
         if (ImGui::Begin(editor_title.c_str(), &script_editor_open)) {
-            ImGui::TextDisabled("%s | context: %s", editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(), editor_script->script_context.c_str());
+            ImGui::TextDisabled("%s | context: %s | runtime: %s", editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(), editor_script->script_context.c_str(), editor_script->runtime.c_str());
             ImGui::BeginDisabled(session.is_playing);
             if (ImGui::InputTextMultiline("##script_source", &editor_script->script_source, ImVec2(-1.0f, -52.0f))) {
                 project.dirty = true;
@@ -1308,7 +1296,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             ImGui::Separator();
             if (ImGui::Button("Save to Module")) {
                 if (editor_script->module_path.empty()) script_editor_feedback = "Save failed: set Module path first.";
-                else if (!is_safe_subpath("scripts", editor_script->module_path, { ".wat", ".wasm" })) script_editor_feedback = "Save blocked: path must stay inside scripts/ and end with .wat or .wasm.";
+                else if (!is_safe_subpath("scripts", editor_script->module_path, { ".wat", ".wasm", ".luau" })) script_editor_feedback = "Save blocked: path must stay inside scripts/ and end with .wat, .wasm or .luau.";
                 else {
                     std::error_code ec; const std::filesystem::path target(editor_script->module_path);
                     if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
@@ -1323,7 +1311,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             if (ImGui::Button("Validate")) {
                 if (editor_script->module_path.empty()) script_editor_feedback = "Validate failed: set Module path first.";
                 else { ScriptModuleInfo info;
-                    if (console.validate_script_file(editor_script->module_path, info, false)) { console.script_modules[info.name] = info; script_editor_feedback = "Valid: " + info.name; project.status_message = "Validated script " + editor_script->module_path; }
+                    if (console.validate_script_file(editor_script->module_path, info, false, editor_script->runtime)) { console.script_modules[info.name] = info; script_editor_feedback = "Valid: " + info.name + " (" + info.runtime + ")"; project.status_message = "Validated script " + editor_script->module_path; }
                     else script_editor_feedback = "Invalid: " + info.error; }
             }
             ImGui::SameLine();
