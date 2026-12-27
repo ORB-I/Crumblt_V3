@@ -72,3 +72,7 @@ Set `CRUMBLT_LOG_LEVEL=debug|info|warn|error` to filter core structured logs
 
 `cmake --install build --prefix <dir>` copies the executables (and
 `wasmtime.dll` on Windows) to `<dir>/bin`.
+
+## License
+
+Crumblt is licensed under the PolyForm Noncommercial License 1.0.0 ([LICENSE](LICENSE), SPDX `PolyForm-Noncommercial-1.0.0`): free for non-commercial use — including personal, hobby, educational, research, and charitable use — but commercial use or sale requires separate written permission from the licensor. Vendored third-party code under `third_party/` keeps its own licenses (e.g. Luau under MIT, see `third_party/luau/lua_LICENSE.txt`).
