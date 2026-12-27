@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 namespace fs = std::filesystem;
 namespace crumblt::studio_play {
@@ -959,19 +960,46 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             // ServerModules mirror), and inline_source stays empty so
             // hot reload re-reads the file. The entity settings win.
             if (!script->module_path.empty()) {
-                const std::string key = canonical_script_key(
-                    resolve_script_path_studio(script->module_path));
+                const std::string resolved = resolve_script_path_studio(script->module_path);
+                const std::string key = canonical_script_key(resolved);
                 auto dup = autoloaded_spec_index.find(key);
                 if (dup != autoloaded_spec_index.end()) {
-                    auto& existing = session.script_specs[dup->second];
-                    existing.entity_id = static_cast<uint32_t>(entity);
-                    existing.runtime = script->runtime.empty() ? "wasm" : script->runtime;
-                    existing.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
-                    existing.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
-                    existing.autoloaded = false;
-                    session.script_fuel_limit = std::max(session.script_fuel_limit,
-                                                         existing.fuel_limit);
-                    continue;
+                    // Identical copies (the create_server_script case:
+                    // template written to file AND stored inline) run
+                    // once via the file spec, promoted to this entity.
+                    // Differing copies mean the editor source was edited
+                    // without saving to the file -- the inline copy is
+                    // the newer intent, so drop the autoloaded spec and
+                    // fall through to the inline spec below.
+                    std::string file_source;
+                    {
+                        std::ifstream in(resolved, std::ios::binary);
+                        if (in) file_source.assign(std::istreambuf_iterator<char>(in),
+                                                   std::istreambuf_iterator<char>());
+                    }
+                    auto normalize = [](std::string s) {
+                        s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+                        while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+                        return s;
+                    };
+                    if (normalize(file_source) == normalize(script->script_source)) {
+                        auto& existing = session.script_specs[dup->second];
+                        existing.entity_id = static_cast<uint32_t>(entity);
+                        existing.runtime = script->runtime.empty() ? "wasm" : script->runtime;
+                        existing.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
+                        existing.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
+                        existing.autoloaded = false;
+                        session.script_fuel_limit = std::max(session.script_fuel_limit,
+                                                             existing.fuel_limit);
+                        continue;
+                    }
+                    const size_t drop_index = dup->second;
+                    session.script_specs.erase(session.script_specs.begin() + static_cast<std::ptrdiff_t>(drop_index));
+                    for (auto it = autoloaded_spec_index.begin(); it != autoloaded_spec_index.end(); ) {
+                        if (it->second == drop_index) it = autoloaded_spec_index.erase(it);
+                        else { if (it->second > drop_index) --it->second; ++it; }
+                    }
+                    seen_script_files.erase(key);
                 }
             }
             spec.inline_script = true;

@@ -981,3 +981,15 @@ existing `load_runtime`/tick loop.
   --headless run pending a free exe (the user's running Studio
   locks crumblt-studio.exe; alternate-name links crash against the
   locked DLLs, so no live confirm was possible this slice).
+
+- Follow-up (same day, headless confirm): the first dedup assumed
+  the inline copy and the autoloaded file are identical. They are
+  not always: the headless inline twin sets script_source to a
+  modified demo while module_path points at scripts/demo_ugc.luau,
+  so promoting the file spec ran the demo file instead of the
+  inline twin (console_relay=FAIL, errors=0). Fix: compare the
+  file and inline sources (CRLF/trailing-whitespace normalized);
+  promote only when identical, otherwise drop the autoloaded spec
+  and run the inline copy (editor edits without Save-to-Module are
+  the newer intent). Verified: headless console_relay=ok again,
+  unit tests pass.
