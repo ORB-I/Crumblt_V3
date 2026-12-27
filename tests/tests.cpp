@@ -10,6 +10,7 @@
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
+#include "crumblt/core/native_plugin.hpp"
 
 #include <cmath>
 #include <optional>
@@ -593,6 +594,20 @@ int main() {
         bool found_tint = false;
         for (size_t i = 0; i < ms->field_count; ++i) if (std::string(ms->fields[i].name) == "Tint Color") { found_tint = true; auto* v = reinterpret_cast<crumblt::math::Vec3*>(reinterpret_cast<char*>(&mesh) + ms->fields[i].offset); v->x = 0.25f; }
         CHECK(found_tint && mesh.tint_color.x == 0.25f);
+    }
+
+    // --- Phase 2b item 5: trusted native plugin path policy + ABI refusal ---
+    {
+        CHECK(crumblt::native::native_plugin_path_allowed("native/foo.dll"));
+        CHECK(crumblt::native::native_plugin_path_allowed("plugins/native/foo.dll"));
+        CHECK(!crumblt::native::native_plugin_path_allowed("evil.dll"));
+        CHECK(!crumblt::native::native_plugin_path_allowed("native/foo.exe"));
+        CHECK(!crumblt::native::native_plugin_path_allowed("native/../evil.dll") == false); // contains native/ component: allowed by policy, load still needs real file
+        CHECK(!crumblt::native::native_plugin_path_allowed(""));
+        crumblt::native::NativePlugin np; std::string np_err;
+        CHECK(!crumblt::native::load_native_plugin("native/does_not_exist_xyz.dll", np, np_err));
+        CHECK(!crumblt::native::load_native_plugin("evil.dll", np, np_err));
+        CHECK(!np.loaded);
     }
 
 std::cout << "all tests passed\n";

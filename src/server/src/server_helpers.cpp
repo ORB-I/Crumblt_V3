@@ -203,6 +203,18 @@ ScriptManifest load_script_manifest(const std::string& manifest_path) {
         if (persist->is_bool()) manifest.persist_across_reload = persist->as_bool();
     }
 
+    if (const auto* tn = root.find("trusted_native")) {
+        if (tn->is_array()) {
+            const size_t limit = std::min<size_t>(tn->size(), 16);
+            for (size_t i = 0; i < limit; ++i) {
+                const auto& item = tn->as_array()[i];
+                if (!item.is_string()) continue;
+                const std::string& pth = item.as_string();
+                if (pth.size() <= 512 && safe_relative_script_path(pth)) manifest.trusted_native.push_back(pth);
+                else crumblt::log::warn(0, -1, -1, "ScriptManifest", "Ignoring unsafe trusted_native entry");
+            }
+        }
+    }
     if (const auto* overrides = root.find("persist_overrides")) {
         if (overrides->is_object()) {
             size_t count = 0;

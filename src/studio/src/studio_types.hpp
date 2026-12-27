@@ -169,6 +169,7 @@ struct ScriptManifestInfo {
     std::unordered_set<std::string> capabilities;
     bool persist_across_reload{false};
     std::unordered_map<std::string, bool> persist_overrides;
+    std::vector<std::string> trusted_native;
 };
 struct PlaySession {
     std::atomic<bool> is_playing{false};

@@ -68,6 +68,7 @@ namespace {
 }
 
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/native_plugin.hpp"
 #include "server_helpers.hpp"
 #include "server_peer.hpp"
 using crumblt::server_peer::RoomRuntimePaths;
@@ -721,6 +722,24 @@ int main(int argc, char* argv[]) {
     size_t loaded_scripts = 0;
     for (auto& rt : ugc_runtimes) {
         if (load_runtime(rt, true)) ++loaded_scripts;
+    }
+    // Item 5: trusted native plugins (operator-installed, manifest-listed).
+    // Loaded once at startup; changing the list requires a server restart
+    // (documented fallback). Native code is NOT sandboxed - unlike WASM,
+    // it runs with full process privileges; only operator-placed files
+    // listed in trusted_native under a native/ directory ever load.
+    std::vector<crumblt::native::NativePlugin> native_plugins;
+    for (const auto& np_path : script_manifest.trusted_native) {
+        crumblt::native::NativePlugin plugin;
+        std::string np_error;
+        if (crumblt::native::load_native_plugin(np_path, plugin, np_error)) {
+            crumblt::log::info(room.tick, -1, -1, "NativePlugin",
+                "Loaded trusted native plugin " + plugin.name + " (" + plugin.path + "); restart the server to reload it");
+            native_plugins.push_back(std::move(plugin));
+        } else {
+            crumblt::log::warn(room.tick, -1, -1, "NativePlugin",
+                "Native plugin refused: " + np_error);
+        }
     }
     const bool script_requested = explicit_script_requested || !ugc_runtimes.empty();
     if (loaded_scripts > 0) {
@@ -1756,6 +1775,7 @@ int main(int argc, char* argv[]) {
             rt.sandbox.reset();
         }
     }
+    for (auto& np : native_plugins) crumblt::native::unload_native_plugin(np);
     enet_host_destroy(server);
     enet_deinitialize();
 

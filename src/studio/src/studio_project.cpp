@@ -464,6 +464,25 @@ bool load_script_manifest_info(const std::string& manifest_path, ScriptManifestI
         }
     }
 
+    {
+        size_t tn_pos = json.find("\"trusted_native\"");
+        if (tn_pos != std::string::npos) {
+            size_t open = json.find('[', tn_pos);
+            size_t close = json.find(']', open == std::string::npos ? tn_pos : open);
+            if (open != std::string::npos && close != std::string::npos && close > open) {
+                std::string arr = json.substr(open + 1, close - open - 1);
+                size_t cursor = 0;
+                while (info.trusted_native.size() < 16) {
+                    size_t q1 = arr.find('"', cursor);
+                    if (q1 == std::string::npos) break;
+                    size_t q2 = arr.find('"', q1 + 1);
+                    if (q2 == std::string::npos) break;
+                    info.trusted_native.push_back(arr.substr(q1 + 1, q2 - q1 - 1));
+                    cursor = q2 + 1;
+                }
+            }
+        }
+    }
     studio_manifest_bool_field(json, "persist_across_reload", info.persist_across_reload);
 
     size_t ov_pos = json.find("\"persist_overrides\"");
