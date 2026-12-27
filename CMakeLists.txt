@@ -153,6 +153,7 @@ if(CRUMBLT_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # Shared Core Library (Math, utilities)
+add_subdirectory(third_party/luau)
 add_subdirectory(src/core)
 
 # Headless Server Target

@@ -200,6 +200,7 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         if (!script->is_object()) return fail(error, base, "expected object");
         if (!expect_string(*script, "module_path", base, error, 512) ||
             !expect_string(*script, "context", base, error, 512) ||
+            !expect_string(*script, "runtime", base, error, 512) ||
             !expect_string(*script, "script_source", base, error, kMaxScriptSourceBytes, true) ||
             !expect_number(*script, "fuel_limit", base, error, true, true, kMaxExactUint) ||
             !expect_bool(*script, "is_active", base, error) ||
@@ -228,6 +229,15 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
             }
             const std::string ctx_error = crumblt::ecs::validate_script_context_placement(
                 parsed_context, entity_service, path, false);
+            std::string runtime_name = "wasm";
+            if (const Value* rv = script->find("runtime")) {
+                if (!rv->is_string() || !crumblt::ecs::script_runtime_from_name(rv->as_string())) {
+                    return fail(error, base + ".runtime", "unknown Script.runtime enum value (expected \"wasm\" or \"luau\")");
+                }
+                runtime_name = rv->as_string();
+            }
+            const std::string rt_error = crumblt::ecs::validate_script_runtime_context(runtime_name, parsed_context, path);
+            if (!rt_error.empty()) return fail(error, base + ".runtime", rt_error);
             // No SSS exemption for context: a Server script in SSS is legal via
             // the matrix; Client/Editor/Replicated-in-SSS still reject here.
             if (!ctx_error.empty()) {

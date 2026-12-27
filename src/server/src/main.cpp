@@ -68,6 +68,7 @@ namespace {
 }
 
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "server_helpers.hpp"
 #include "server_peer.hpp"
@@ -457,6 +458,8 @@ int main(int argc, char* argv[]) {
         bool persist_across_reload{false};
         std::filesystem::file_time_type mtime{};
         std::unique_ptr<WasmSandbox> sandbox;
+        std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
+        std::string runtime{"wasm"}; // wasm | luau (per Script.runtime / .luau extension)
         bool inline_script{false};
         bool autoloaded{false};
         bool loaded{false};
@@ -495,6 +498,7 @@ int main(int argc, char* argv[]) {
                 return;
             }
             rt.module_name = "UGC_LiveScript";
+            rt.runtime = std::filesystem::path(rt.path).extension().string() == ".luau" ? "luau" : "wasm";
             attach_identity(rt);
             ugc_runtimes.push_back(std::move(rt));
             return;
@@ -508,6 +512,7 @@ int main(int argc, char* argv[]) {
                 return;
             }
             rt.module_name = "UGC_LiveScript";
+            rt.runtime = std::filesystem::path(rt.path).extension().string() == ".luau" ? "luau" : "wasm";
             attach_identity(rt);
             ugc_runtimes.push_back(std::move(rt));
             return;
@@ -524,6 +529,7 @@ int main(int argc, char* argv[]) {
                     const std::string key = crumblt::server_helpers::canonical_script_key(resolved);
                     if (seen_script_files.insert(key).second) {
                         ServerScriptRuntime rt;
+                        rt.runtime = e.script.runtime;
                         rt.path = resolved;
                         rt.entity_id = e.id;
                         rt.module_name = "UGC_LiveScript";
@@ -540,6 +546,7 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 ServerScriptRuntime rt;
+                rt.runtime = e.script.runtime;
                 rt.inline_script = true;
                 rt.inline_source = e.script.script_source;
                 rt.entity_id = e.id;
@@ -554,6 +561,7 @@ int main(int argc, char* argv[]) {
             for (const auto& path : crumblt::server_helpers::list_autoload_script_files()) {
                 if (runtime_limit_reached()) break;
                 ServerScriptRuntime rt;
+                rt.runtime = crumblt::server_helpers::is_script_module_extension(std::filesystem::path(path)) && std::filesystem::path(path).extension().string() == ".luau" ? "luau" : "wasm";
                 rt.path = path;
                 rt.module_name = "UGC_FolderScript";
                 rt.autoloaded = true;
@@ -616,6 +624,7 @@ int main(int argc, char* argv[]) {
                 id_to_entity[sid] = se;
             }
             crumblt::ecs::Script sc;
+            sc.runtime = rt.runtime;
             sc.module_path = rt.inline_script ? std::string{} : rt.path;
             sc.is_active = true;
             world_registry.emplace<crumblt::ecs::Script>(se, sc);
@@ -655,10 +664,18 @@ int main(int argc, char* argv[]) {
                     "State capture failed for " + rt.script_id + ": " + rt.sandbox->last_error);
             }
         }
+        if (rt.persist_across_reload && rt.luau_sandbox) {
+            std::vector<uint8_t> blob;
+            if (rt.luau_sandbox->capture_state_blob(blob)) rt.state_blob = std::move(blob);
+            else if (rt.luau_sandbox->has_on_serialize) {
+                crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
+                    "Luau state capture failed for " + rt.script_id + ": " + rt.luau_sandbox->last_error);
+            }
+        }
         // Default lifecycle: despawn the previous instance's owned entities
         // BEFORE the new instance's init runs (no duplicate props). Opt-in
         // persistence keeps them tagged for tag-based re-acquisition.
-        if (rt.sandbox && !rt.persist_across_reload) {
+        if ((rt.sandbox || rt.luau_sandbox) && !rt.persist_across_reload) {
             size_t removed = WasmSandbox::despawn_owned(world_registry, id_to_entity, rt.script_id);
             if (removed > 0) {
                 crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
@@ -666,6 +683,39 @@ int main(int argc, char* argv[]) {
             }
         }
         rt.generation++;
+        if (rt.runtime == "luau") {
+            auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
+            if (!candidate->init(&room, crumblt::luau::kDefaultInstructionBudget, crumblt::luau::kDefaultMemoryLimitBytes,
+                                 &world_registry, &id_to_entity, &next_ugc_id,
+                                 &script_capabilities, &online_user_ids,
+                                 rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id, 256)) {
+                crumblt::log::error(room.tick, -1, -1, "ScriptSandbox",
+                    "Failed to initialize Luau script sandbox: " + (rt.inline_script ? std::string("inline script_source") : rt.path));
+                return false;
+            }
+            if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            bool loaded = rt.inline_script
+                ? candidate->load_source(rt.inline_source, rt.module_name)
+                : candidate->load_file(rt.path, rt.module_name);
+            if (!loaded) {
+                if (!rt.persist_across_reload) crumblt::luau::LuauSandbox::despawn_owned(world_registry, id_to_entity, rt.script_id);
+                candidate->cleanup();
+                crumblt::log::error(room.tick, -1, -1, "ScriptSandbox",
+                    "Failed to load Luau script: " + (rt.inline_script ? std::string("inline script_source") : rt.path) + " (" + candidate->last_error + ")");
+                return false;
+            }
+            if (rt.sandbox) rt.sandbox->cleanup();
+            if (rt.luau_sandbox) rt.luau_sandbox->cleanup();
+            rt.sandbox.reset();
+            rt.luau_sandbox = std::move(candidate);
+            rt.loaded = true;
+            std::string where = rt.inline_script
+                ? ("inline room script from " + room_path)
+                : ((rt.autoloaded ? "Luau script from scripts/ folder: " : "Luau script from watch folder: ") + rt.path);
+            crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
+                std::string(initial_load ? "Loaded " : "Reloaded ") + where);
+            return true;
+        }
         auto candidate = std::make_unique<WasmSandbox>();
         if (!candidate->init(&room, rt.fuel_limit, crumblt::wasm::kDefaultMemoryLimitBytes,
                              &world_registry, &id_to_entity, &next_ugc_id,
@@ -712,7 +762,7 @@ int main(int argc, char* argv[]) {
     }
 
     auto handle_runtime_failure = [&](ServerScriptRuntime& rt, const char* phase) {
-        if (rt.persist_across_reload || !rt.sandbox) return;
+        if (rt.persist_across_reload || (!rt.sandbox && !rt.luau_sandbox)) return;
         size_t removed = WasmSandbox::despawn_owned(world_registry, id_to_entity, rt.script_id);
         crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
             std::string("Script execution failed during ") + phase + " for " + rt.script_id +
@@ -927,7 +977,13 @@ int main(int argc, char* argv[]) {
             "Spawned avatar for " + session.user_id + " (" + session.username + ") at [" +
             std::to_string(spawn.x) + ", " + std::to_string(spawn.y) + ", " + std::to_string(spawn.z) + "]");
         for (auto& rt : ugc_runtimes) {
-            if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
+            if (!rt.loaded) continue;
+            if (rt.luau_sandbox) {
+                if (!rt.luau_sandbox->has_on_user_enter) continue;
+                if (!rt.luau_sandbox->execute_on_user_enter(entity_id)) handle_runtime_failure(rt, "on_user_enter");
+                continue;
+            }
+            if (!rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
             if (!rt.sandbox->execute_on_user_enter(entity_id, 25000)) {
                 handle_runtime_failure(rt, "on_user_enter");
             }
@@ -1514,7 +1570,13 @@ int main(int argc, char* argv[]) {
                     for (auto entity : entities_to_destroy) {
                         uint32_t leaving_id = static_cast<uint32_t>(entity);
                         for (auto& rt : ugc_runtimes) {
-                            if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_user_leave) continue;
+                            if (!rt.loaded) continue;
+                            if (rt.luau_sandbox) {
+                                if (!rt.luau_sandbox->has_on_user_leave) continue;
+                                if (!rt.luau_sandbox->execute_on_user_leave(leaving_id)) handle_runtime_failure(rt, "on_user_leave");
+                                continue;
+                            }
+                            if (!rt.sandbox || !rt.sandbox->has_on_user_leave) continue;
                             if (!rt.sandbox->execute_on_user_leave(leaving_id, 25000)) {
                                 handle_runtime_failure(rt, "on_user_leave");
                             }
@@ -1641,7 +1703,14 @@ int main(int argc, char* argv[]) {
         }
 
         for (auto& rt : ugc_runtimes) {
-            if (!rt.loaded || !rt.sandbox || !rt.sandbox->has_on_tick) continue;
+            if (!rt.loaded) continue;
+            const double dt = 1.0 / 20.0; // server tick rate (20 Hz)
+            if (rt.luau_sandbox) {
+                if (!rt.luau_sandbox->has_on_tick) continue;
+                if (!rt.luau_sandbox->execute_on_tick(dt)) handle_runtime_failure(rt, "on_tick");
+                continue;
+            }
+            if (!rt.sandbox || !rt.sandbox->has_on_tick) continue;
             if (!rt.sandbox->execute_on_tick(25000)) {
                 handle_runtime_failure(rt, "on_tick");
             }
@@ -1773,6 +1842,10 @@ int main(int argc, char* argv[]) {
         if (rt.sandbox) {
             rt.sandbox->cleanup();
             rt.sandbox.reset();
+        }
+        if (rt.luau_sandbox) {
+            rt.luau_sandbox->cleanup();
+            rt.luau_sandbox.reset();
         }
     }
     for (auto& np : native_plugins) crumblt::native::unload_native_plugin(np);

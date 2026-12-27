@@ -807,3 +807,53 @@ spikes and is not a substitute for network-loss measurement.
   `%LOCALAPPDATA%\Temp\opencode\crumblt_e2e\final\` and
   `%LOCALAPPDATA%\Temp\opencode\crumblt_e2e\ws\`; repository root has no
   generated `imgui.ini`, `state.json`, or token files left behind.
+
+## 12. Luau additive scripting layer (Spike A evidence parity with WASM)
+
+Luau 0.641 is vendored under `third_party/luau/` (VM + Compiler + Ast +
+Common; CLI/tests/analysis/codegen pruned) and linked statically into
+`crumblt-core` (`crumblt-luau`). WASM is untouched: `demo_ugc.wat` loads and
+runs exactly as before, and per-script dispatch lives only in the server's
+existing `load_runtime`/tick loop.
+
+- Selection: `Script.runtime` is `wasm` (default, legacy rooms unaffected)
+  or `luau`; schema validation rejects unknown values with the offending
+  `.script.runtime` path and rejects non-Server Luau (Client/Replicated Luau
+  execution is stubbed until clients can run it). `.luau` files autoload from
+  `scripts/` and are accepted by the server script-path policy.
+- Host ABI parity: Luau `env.*` mirrors the WASM host 1:1 through the shared
+  `wasm::HostContext` (capability manifest gates `spawn_prop`/`set_transform`/
+  `identity`/`read_transform`; ownership uses the identical
+  `HostContext::set_entity_transform` check; same spawn limit 256 and entity
+  IDs \>= 500). Spec rotation args (`rx,ry,rz`) do not exist in the WASM ABI,
+  so Luau accepts them as optional trailing Euler-degree args and stores the
+  resulting quaternion; position-only calls behave identically to WASM.
+  Note: the shared ownership check permits moving *unowned* entities (WASM
+  behavior, preserved); it rejects entities owned by another script.
+- Sandbox: `io`/`os`/`package` are never registered (Luau has no io lib),
+  `require`/`loadstring`/`loadfile`/`dofile`/`print`/`getfenv`/`setfenv`
+  are stripped, stdlib tables are frozen readonly (globals stay writable so
+  chunks can define exports). Hard memory cap via custom `lua_newstate`
+  allocator (16 MB default, 4 MB floor -- below ~1 MB Luau's openlibs/load
+  path itself hits allocation failure and its page allocator corrupts, hence
+  the floor). Per-tick instruction budget via `lua_callbacks()->interrupt`
+  (Luau has no `lua_sethook`); the interrupt errors once per call to avoid
+  nested-error stack recursion during unwind.
+- Error isolation (hard-won): Luau here is exception-mode, so allocation
+  failure throws `lua_exception` (a `std::exception`) that escapes
+  `lua_pcall` on some paths. Every host entry point (load, chunk call, tick,
+  user enter/leave, serialize/deserialize, init/openlibs, close) is now
+  wrapped in try/catch; a trapped script logs and the server keeps ticking.
+- Malicious-script regression (`crumblt-tests`, all passing): benign
+  spawn+animate script works; `io/os/package/require/loadstring/socket` are
+  nil; missing `spawn_prop` capability traps init and spawns nothing;
+  `set_transform` on another script's prop is ownership-denied and the victim
+  does not move; infinite loop exceeds the instruction budget and the tick
+  fails cleanly; allocating past the memory cap errors without crashing the
+  host; a runtime `error()` in `on_tick` is isolated (next script unaffected);
+  schema accepts `wasm`/`luau`, rejects unknown runtimes and Client-context
+  Luau; `on_serialize`/`on_deserialize` state blob round-trips across
+  generations like WASM.
+- Demo: `scripts/demo_ugc.luau` is the Luau equivalent of `demo_ugc.wat`
+  (spawn cube on init, bob it on tick, spawn at entering user) and runs
+  server-side from ServerScriptStorage with hot reload on file change.

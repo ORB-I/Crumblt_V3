@@ -84,11 +84,12 @@ void put_entity(Writer& w, const EntitySnapshot& e){
     if(e.has_mesh){ w.str(e.mesh.mesh_asset); w.str(e.mesh.material_id); w.vec3(e.mesh.tint_color); w.u8(e.mesh.is_visible?1:0); w.u8(e.mesh.cast_shadows?1:0); }
     if(e.has_collider){ w.vec3(e.collider.center); w.vec3(e.collider.half_extents); w.u8(e.collider.is_static?1:0); }
     if(e.has_avatar){ w.str(e.avatar.user_id); w.str(e.avatar.username); w.u32(e.avatar.peer_id); w.f32(e.avatar.eye_height); w.u8(e.avatar.is_grounded?1:0); w.i64(e.avatar.last_input_sent_ms); w.u64(e.avatar.last_input_seq); w.u64(e.avatar.acked_input_seq); w.u64(e.avatar.acked_tick); }
-    if(e.has_script){ w.str(e.script.module_path); w.str(e.script.script_context); w.str(e.script.script_source); w.u64(e.script.fuel_limit); w.u8(e.script.is_active?1:0); w.u32(e.script.tick_interval); }
+    if(e.has_script){ w.str(e.script.module_path); w.str(e.script.script_context); w.str(e.script.runtime); w.str(e.script.script_source); w.u64(e.script.fuel_limit); w.u8(e.script.is_active?1:0); w.u32(e.script.tick_interval); }
     if(e.has_space){ w.str(e.space.space_id); w.str(e.space.name); w.vec3(e.space.gravity); w.vec3(e.space.bounds_min); w.vec3(e.space.bounds_max); w.u32(e.space.max_occupants); }
     if(e.has_ugc_owner){ w.str(e.ugc_owner.script_id); w.u64(e.ugc_owner.instance_generation); w.u32(e.ugc_owner.owner_entity_id); }
 }
-bool get_entity(Reader& r, EntitySnapshot& e){
+bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas carry Script.runtime; earlier payloads default wasm
+    (void)sv3;
     e.id=r.u32();
     uint8_t f=r.u8(), f2=r.u8(); if(!r.ok) return false;
     e.has_parent=f&1; e.has_name=f&2; e.has_transform=f&4; e.has_mesh=f&8;
@@ -102,7 +103,7 @@ bool get_entity(Reader& r, EntitySnapshot& e){
     if(e.has_mesh){ if(!r.str(e.mesh.mesh_asset,kMaxAsset)||!r.str(e.mesh.material_id,1024)) return false; e.mesh.tint_color=r.vec3(); e.mesh.is_visible=r.u8()!=0; e.mesh.cast_shadows=r.u8()!=0; }
     if(e.has_collider){ e.collider.center=r.vec3(); e.collider.half_extents=r.vec3(); e.collider.is_static=r.u8()!=0; }
     if(e.has_avatar){ if(!r.str(e.avatar.user_id,kMaxStr)||!r.str(e.avatar.username,kMaxStr)) return false; e.avatar.peer_id=r.u32(); e.avatar.eye_height=r.f32(); e.avatar.is_grounded=r.u8()!=0; e.avatar.last_input_sent_ms=static_cast<int64_t>(r.u64()); e.avatar.last_input_seq=r.u64(); e.avatar.acked_input_seq=r.u64(); e.avatar.acked_tick=r.u64(); if(!r.fin(e.avatar.eye_height)) return false; }
-    if(e.has_script){ if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.script_source,kMaxScript)) return false; e.script.fuel_limit=r.u64(); e.script.is_active=r.u8()!=0; e.script.tick_interval=r.u32(); }
+    if(e.has_script){ if(sv3){ if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.runtime,64)||!r.str(e.script.script_source,kMaxScript)) return false; } else { if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.script_source,kMaxScript)) return false; e.script.runtime="wasm"; } e.script.fuel_limit=r.u64(); e.script.is_active=r.u8()!=0; e.script.tick_interval=r.u32(); }
     if(e.has_space){ if(!r.str(e.space.space_id,kMaxStr)||!r.str(e.space.name,kMaxStr)) return false; e.space.gravity=r.vec3(); e.space.bounds_min=r.vec3(); e.space.bounds_max=r.vec3(); e.space.max_occupants=r.u32(); }
     if(e.has_ugc_owner){ if(!r.str(e.ugc_owner.script_id,kMaxAsset)) return false; e.ugc_owner.instance_generation=r.u64(); e.ugc_owner.owner_entity_id=r.u32(); }
     return r.ok;
@@ -132,13 +133,14 @@ bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     if(!header(r,kKindSnapshot)) return false;
     WorldSnapshot s;
     s.schema_version=r.u32();
-    if(s.schema_version!=kSupportedSchemaVersion && s.schema_version!=kSchemaVersionV1) return false;
+    if(s.schema_version!=kSupportedSchemaVersion && s.schema_version!=kSchemaVersionV2 && s.schema_version!=kSchemaVersionV1) return false;
     s.tick=r.u64();
     if(!r.str(s.room_name,kMaxStr)) return false;
     if(!get_settings(r,s.room_settings)) return false;
     uint32_t count=r.u32(); if(!r.ok||count>kMaxEntities) return false;
     s.entities.reserve(count);
-    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e)) return false; s.entities.push_back(std::move(e)); }
+    const bool sv3 = s.schema_version>=3;
+    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; s.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
     out=std::move(s); return true;
 }
@@ -158,7 +160,7 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
     if(!header(r,kKindDelta)) return false;
     WorldDelta d; d.is_delta=true;
     d.schema_version=r.u32();
-    if(d.schema_version!=kSupportedSchemaVersion && d.schema_version!=kSchemaVersionV1) return false;
+    if(d.schema_version!=kSupportedSchemaVersion && d.schema_version!=kSchemaVersionV2 && d.schema_version!=kSchemaVersionV1) return false;
     d.base_tick=r.u64(); d.tick=r.u64();
     if(!r.str(d.room_name,kMaxStr)) return false;
     if(!get_settings(r,d.room_settings)) return false;
@@ -167,7 +169,8 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
     for(uint32_t i=0;i<rc;++i) d.removed_ids.push_back(r.u32());
     uint32_t count=r.u32(); if(!r.ok||count>kMaxEntities) return false;
     d.entities.reserve(count);
-    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e)) return false; d.entities.push_back(std::move(e)); }
+    const bool sv3 = d.schema_version>=3;
+    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; d.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
     out=std::move(d); return true;
 }

@@ -255,6 +255,19 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             uint64_t interval = e.script.tick_interval;
             if (!read_uint(*script, "tick_interval", 4294967295.0, interval, false)) return false;
             e.script.tick_interval = static_cast<uint32_t>(interval);
+            // Script.runtime: legacy absent = wasm. Present-but-unknown rejected.
+            {
+                std::string rt;
+                if (!read_string(*script, "runtime", rt, kMaxStringBytes, false)) return false;
+                if (const json::Value* rv = script->find("runtime")) {
+                    ScriptContext dummy;
+                    (void)dummy;
+                    if (!rv->is_string() || !script_runtime_from_name(rv->as_string())) return false;
+                    e.script.runtime = rv->as_string();
+                } else {
+                    e.script.runtime = "wasm";
+                }
+            }
             // Script.context (amendment A-5): legacy absent = Server + one
             // deprecation warning per load. Present-but-unknown is rejected.
             {

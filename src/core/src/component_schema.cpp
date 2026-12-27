@@ -33,6 +33,7 @@ const FieldSchema kScriptFields[] = {
     {"Module", FieldKind::String, offsetof(Script, module_path)},
     {"Source", FieldKind::Multiline, offsetof(Script, script_source)},
     {"Context", FieldKind::String, offsetof(Script, script_context)},
+    {"Runtime", FieldKind::String, offsetof(Script, runtime)},
     {"Fuel Limit", FieldKind::UInt64, offsetof(Script, fuel_limit)},
     {"Active", FieldKind::Bool, offsetof(Script, is_active)},
     {"Tick Interval", FieldKind::UInt32, offsetof(Script, tick_interval)},

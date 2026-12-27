@@ -70,6 +70,23 @@ std::string script_context_name(ScriptContext context) {
     return "Server";
 }
 
+bool script_runtime_from_name(const std::string& name) {
+    return name == "wasm" || name == "luau";
+}
+
+std::string validate_script_runtime_context(const std::string& runtime,
+                                              ScriptContext context,
+                                              const std::string& path) {
+    // Luau execution is Server-only this slice; Client/Replicated Luau is
+    // stubbed (rejected here until clients can run it). WASM keeps the
+    // existing context matrix and is unaffected.
+    if (runtime == "luau" && context != ScriptContext::Server) {
+        const std::string where = path.empty() ? std::string("entity") : path;
+        return where + ".script.runtime: luau scripts must use Server context (Client/Replicated Luau execution is not available yet)";
+    }
+    return "";
+}
+
 bool script_context_from_name(const std::string& name, ScriptContext& out) {
     if (name == "Server") { out = ScriptContext::Server; return true; }
     if (name == "Client") { out = ScriptContext::Client; return true; }

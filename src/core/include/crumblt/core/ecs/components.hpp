@@ -78,6 +78,7 @@ enum class ScriptContext : uint8_t { Server = 0, Client = 1, Replicated = 2, Edi
 struct Script {
     std::string module_path;
     std::string script_context{"Server"};
+    std::string runtime{"wasm"}; // wasm | luau (legacy rooms default wasm)
     std::string script_source;
     uint64_t fuel_limit{10000};
     bool is_active{true};

@@ -10,7 +10,8 @@
 
 namespace crumblt::ecs {
 
-inline constexpr uint32_t kSupportedSchemaVersion = 2;
+inline constexpr uint32_t kSchemaVersionV2 = 2;
+inline constexpr uint32_t kSupportedSchemaVersion = 3;
 inline constexpr uint32_t kSchemaVersionV1 = 1;
 
 struct RoomSettings {
@@ -63,6 +64,8 @@ bool is_replicated_entity(const std::string& service, const std::string& recipie
 // it verbatim. Legacy absent = Server. Unknown values are rejected by schema.
 std::string script_context_name(ScriptContext context);
 bool script_context_from_name(const std::string& name, ScriptContext& out);
+bool script_runtime_from_name(const std::string& name);
+std::string validate_script_runtime_context(const std::string& runtime, ScriptContext context, const std::string& path);
 // Matrix validation: returns "" when valid, else "<path>.script.context: <reason>".
 // Editor is allowed only when studio_only is true (Studio Play Mode).
 std::string validate_script_context_placement(ScriptContext context,

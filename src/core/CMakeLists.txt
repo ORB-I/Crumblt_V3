@@ -12,6 +12,7 @@ add_library(crumblt-core STATIC
     src/gltf.cpp
     src/wasm_sandbox.cpp
     src/wasm_host_abi.cpp
+    src/luau_sandbox.cpp
     src/physics.cpp
     src/json.cpp
     src/io.cpp
@@ -36,6 +37,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/assets.hpp
     include/crumblt/core/wasm_sandbox.hpp
     include/crumblt/core/wasm_host_abi.hpp
+    include/crumblt/core/luau_sandbox.hpp
     include/crumblt/core/physics.hpp
     include/crumblt/core/json.hpp
     include/crumblt/core/io.hpp
@@ -52,6 +54,7 @@ target_link_libraries(crumblt-core
     PUBLIC
         EnTT::EnTT
         wasmtime
+        crumblt-luau
 )
 
 if(WIN32)

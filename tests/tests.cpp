@@ -7,6 +7,7 @@
 #include "crumblt/core/sha256.hpp"
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
@@ -176,10 +177,10 @@ int main() {
         child.service = "Workspace";
         snap.entities = {parent, child};
         std::string j = snap.to_json();
-        CHECK(j.find("\"schema_version\": 2") != std::string::npos);
+        CHECK(j.find("\"schema_version\": 3") != std::string::npos);
         CHECK(j.find("\"parent_id\": 10") != std::string::npos);
         WorldSnapshot back; CHECK(WorldSnapshot::from_json(j, back));
-        CHECK(back.schema_version == 2 && back.entities.size() == 2);
+        CHECK(back.schema_version == 3 && back.entities.size() == 2);
         CHECK(back.entities[1].has_parent && back.entities[1].parent_id == 10);
         // Phase 2b ack round-trip: non-zero ack fields serialize + parse back;
         // zero acks are omitted (old clients/rooms unaffected).
@@ -216,9 +217,11 @@ int main() {
         const char* v1 = "{\"type\":\"snapshot\",\"tick\":3,\"room_name\":\"Room-Alpha\",\"entities\":[{\"id\":0,\"entity_name\":\"Baseplate\",\"transform\":{\"position\":[0,-0.5,0],\"rotation\":[0,0,0,1],\"scale\":[100,1,100]}}]}";
         WorldSnapshot v1s; CHECK(WorldSnapshot::from_json(v1, v1s));
         CHECK(v1s.schema_version == 1 && v1s.entities.size() == 1 && v1s.entities[0].service == "Workspace" && !v1s.entities[0].has_parent);
-        // newer-than-supported rejected at parse
+        // newer-than-supported rejected at parse (v3 supported since Luau slice)
         const char* v3 = "{\"type\":\"snapshot\",\"schema_version\":3,\"tick\":0,\"entities\":[{\"id\":0}]}";
-        WorldSnapshot v3s; CHECK(!WorldSnapshot::from_json(v3, v3s));
+        WorldSnapshot v3s; CHECK(WorldSnapshot::from_json(v3, v3s));
+        const char* v99 = "{\"type\":\"snapshot\",\"schema_version\":99,\"tick\":0,\"entities\":[{\"id\":0}]}";
+        WorldSnapshot v99s; CHECK(!WorldSnapshot::from_json(v99, v99s));
         // schema: unknown service rejected with path; non-topological parent rejected
         std::string err;
         CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"NopeService\"}]}", err));
@@ -587,7 +590,7 @@ int main() {
         CHECK(find_schema("Transform") && find_schema("Transform")->field_count == 3);
         CHECK(find_schema("Mesh") && find_schema("Mesh")->field_count == 5);
         CHECK(find_schema("Avatar") && find_schema("Avatar")->field_count == 9); // incl. ack/last-input fields newly drawn
-        CHECK(find_schema("Script") && find_schema("Script")->field_count == 6); // incl. Context
+        CHECK(find_schema("Script") && find_schema("Script")->field_count == 7); // incl. Context + Runtime
         CHECK(find_schema("Space") && find_schema("Space")->field_count == 6);
         CHECK(find_schema("Name") && find_schema("BoxCollider") && find_schema("UgcOwner") && find_schema("Placement"));
         // Offset sanity: Mesh tint at offsetof round-trips through a Vec3 write.
@@ -596,6 +599,154 @@ int main() {
         bool found_tint = false;
         for (size_t i = 0; i < ms->field_count; ++i) if (std::string(ms->fields[i].name) == "Tint Color") { found_tint = true; auto* v = reinterpret_cast<crumblt::math::Vec3*>(reinterpret_cast<char*>(&mesh) + ms->fields[i].offset); v->x = 0.25f; }
         CHECK(found_tint && mesh.tint_color.x == 0.25f);
+    }
+
+
+    // --- Luau sandbox (additive alongside WASM): policy + host ABI parity ---
+    {
+        using crumblt::luau::LuauSandbox;
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 500;
+        std::vector<uint32_t> users{42};
+        std::unordered_set<std::string> caps{"spawn_prop","set_transform","identity","read_transform"};
+        // Helper: fresh sandbox wired to this registry.
+        auto make_sb = [&](LuauSandbox& sb, const char* sid, uint64_t gen,
+                           std::unordered_set<std::string>* c,
+                           uint64_t budget = 200000, size_t mem = 16u*1024u*1024u) {
+            return sb.init(nullptr, budget, mem, &reg, &idmap, &next_id, c, &users, sid, gen, false, 0, 8);
+        };
+        // 1. Benign demo-shaped script: spawn + animate + leave globals clean.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_demo.luau", 1, &caps));
+            CHECK(sb.load_source(
+                "local id = 0\n"
+                "function init() id = env.spawn_prop(1, 1.0, 2.0, 3.0) end\n"
+                "function on_tick(dt) env.set_transform(id, 1.0, 2.0 + dt, 3.0) end\n"
+                "function probe_globals() return io == nil and os == nil and package == nil and require == nil and loadstring == nil end\n"
+                "BOOTED = true\n", "test", true));
+            CHECK(sb.has_init && sb.has_on_tick);
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(reg.view<const crumblt::ecs::UgcOwner>().size() == 1);
+            // probe_globals is a Lua global defined by the chunk; call it via on_tick error path check below instead.
+            sb.cleanup();
+            CHECK(LuauSandbox::despawn_owned(reg, idmap, "scripts/test_demo.luau") == 1); // registry-tag despawn removes the spawned prop
+        }
+        // 2. Stripped globals: io/os/package/require/loadstring/socket/file are nil.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_globals.luau", 1, &caps));
+            CHECK(sb.load_source(
+                "function init()\n"
+                "  if io ~= nil then error('io present') end\n"
+                "  if os ~= nil then error('os present') end\n"
+                "  if package ~= nil then error('package present') end\n"
+                "  if require ~= nil then error('require present') end\n"
+                "  if loadstring ~= nil then error('loadstring present') end\n"
+                "  if socket ~= nil then error('socket present') end\n"
+                "end\n", "test", true));
+            sb.cleanup();
+        }
+        // 3. Capability gating: no spawn_prop capability -> trapped, server keeps going.
+        {
+            std::unordered_set<std::string> no_caps{};
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_nocap.luau", 1, &no_caps));
+            CHECK(!sb.load_source("function init() env.spawn_prop(1, 0,0,0) end\nfunction on_tick(dt) env.get_users() end\n", "test", true)); // init trapped by capability gate
+            CHECK(sb.last_error.find("capability denied") != std::string::npos);
+            CHECK(reg.view<const crumblt::ecs::UgcOwner>().empty()); // nothing spawned without the capability
+            sb.cleanup();
+        }
+        // 4. Ownership: cannot move another script's prop.
+        {
+            // Seed a prop owned by a different script.
+            auto victim = reg.create(static_cast<entt::entity>(700));
+            reg.emplace<crumblt::ecs::Transform>(victim, crumblt::math::Vec3{0,0,0});
+            reg.emplace<crumblt::ecs::UgcOwner>(victim, "scripts/other.luau", 1, 0);
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_attacker.luau", 1, &caps));
+            CHECK(sb.load_source("function on_tick(dt) env.set_transform(700, 9,9,9) end\n", "test", false));
+            CHECK(!sb.execute_on_tick(0.05)); // trapped for the tick, host alive
+            auto* tf = reg.try_get<crumblt::ecs::Transform>(victim);
+            CHECK(tf && tf->position.x == 0.0f && tf->position.y == 0.0f);
+            sb.cleanup();
+            reg.destroy(victim);
+            idmap.erase(700);
+        }
+        // 5. Unbounded time: tight loop exceeds instruction budget, tick fails cleanly.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_loop.luau", 1, &caps, 2000));
+            CHECK(sb.load_source("function on_tick(dt) local s=0 while true do s=s+1 end end\n", "test", false));
+            CHECK(!sb.execute_on_tick(0.05));
+            CHECK(sb.last_error.find("budget") != std::string::npos || sb.last_error.find("on_tick") != std::string::npos);
+            sb.cleanup();
+        }
+        // 6. Unbounded memory: allocation past cap errors, host survives.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_mem.luau", 1, &caps, 2000000, 4u*1024u*1024u));
+            CHECK(sb.load_source(
+                "function on_tick(dt)\n"
+                "  local t = {}\n"
+                "  for i=1,200 do t[i] = string.rep('y' .. i, 1024*1024) end\n"
+                "end\n", "test", false));
+            const bool ok = sb.execute_on_tick(0.05);
+            CHECK(!ok);
+            sb.cleanup();
+        }
+        // 7. Runtime error isolation: error() in tick does not crash host; next script still runs.
+        {
+            LuauSandbox bad;
+            CHECK(make_sb(bad, "scripts/test_bad.luau", 1, &caps));
+            CHECK(bad.load_source("function on_tick(dt) error('boom') end\n", "test", false));
+            CHECK(!bad.execute_on_tick(0.05));
+            bad.cleanup();
+            LuauSandbox good;
+            CHECK(make_sb(good, "scripts/test_good.luau", 1, &caps));
+            CHECK(good.load_source("function on_tick(dt) return end\n", "test", false));
+            CHECK(good.execute_on_tick(0.05));
+            good.cleanup();
+        }
+        // 8. Schema: runtime validation rejects unknown + Client luau, accepts wasm.
+        {
+            CHECK(crumblt::ecs::script_runtime_from_name("wasm"));
+            CHECK(crumblt::ecs::script_runtime_from_name("luau"));
+            CHECK(!crumblt::ecs::script_runtime_from_name("python"));
+            CHECK(crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Server, "e").empty());
+            CHECK(!crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Client, "e").empty());
+            CHECK(crumblt::ecs::validate_script_runtime_context("wasm", crumblt::ecs::ScriptContext::Client, "e").empty());
+        }
+        // 9. State blob round-trip (item 3 parity with WASM).
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_blob.luau", 1, &caps));
+            CHECK(sb.load_source(
+                "local n = 0\n"
+                "function on_tick(dt) n = n + 1 end\n"
+                "function on_serialize() return string.char(n) end\n"
+                "function on_deserialize(s) n = string.byte(s,1) or 0 end\n"
+                "function get_n() return n end\n", "test", false));
+            for (int i=0;i<3;++i) CHECK(sb.execute_on_tick(0.05));
+            std::vector<uint8_t> blob;
+            CHECK(sb.capture_state_blob(blob));
+            CHECK(blob.size() == 1 && blob[0] == 3);
+            sb.cleanup();
+            LuauSandbox sb2;
+            CHECK(make_sb(sb2, "scripts/test_blob.luau", 2, &caps));
+            sb2.pending_restore_blob = blob;
+            CHECK(sb2.load_source(
+                "local n = 0\n"
+                "function on_tick(dt) n = n + 1 end\n"
+                "function on_serialize() return string.char(n) end\n"
+                "function on_deserialize(s) n = string.byte(s,1) or 0 end\n"
+                "function get_n() return n end\n", "test", false));
+            std::vector<uint8_t> blob2;
+            CHECK(sb2.capture_state_blob(blob2));
+            CHECK(blob2.size() == 1 && blob2[0] == 3);
+            sb2.cleanup();
+        }
     }
 
     // --- Phase 2b item 5: trusted native plugin path policy + ABI refusal ---
