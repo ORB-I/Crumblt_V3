@@ -2,6 +2,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -223,6 +224,22 @@ struct PlaySession {
     std::atomic<uint32_t> script_errors{0};
     std::atomic<uint32_t> script_spawns{0};
     crumblt::physics::PlayerBody player_body;
+    // Studio Play prediction inputs (UI thread only): sequenced like the
+    // standalone client so authoritative snapshots can ack + replay
+    // instead of snapping the camera. actual_delta is the post-collision
+    // horizontal displacement the server can reproduce; body_after is the
+    // physics state that input produced (kept for parity/debug).
+    struct PlayPendingInput {
+        uint64_t seq{0};
+        crumblt::math::Vec3 delta;
+        bool jump{false};
+        float dt{0.016f};
+        crumblt::physics::PlayerBody body_after;
+    };
+    std::deque<PlayPendingInput> play_pending_inputs;
+    uint64_t play_input_seq{0};
+    uint64_t play_last_acked_seq{0};
+    bool play_reconcile_active{false};
     // Luau output relayed from the Play Mode server thread: drained
     // into the Developer Console by the UI thread each frame
     // (receive() is not thread-safe, so the sim thread never touches it).

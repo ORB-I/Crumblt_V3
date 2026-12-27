@@ -237,11 +237,41 @@ while (g_running) {
                 enet_packet_destroy(net_ev.packet);
                 crumblt::WorldSnapshot incoming_snap;
                 if (crumblt::WorldSnapshot::from_json(payload, incoming_snap)) {
+                    // Capture authoritative + grounded BEFORE apply writes
+                    // server Y into the avatar transform (that write is the
+                    // old snap; reconcile rewinds from the snapshot values).
+                    bool have_auth = false;
+                    crumblt::math::Vec3 auth_pos{};
+                    bool auth_grounded = true;
+                    uint64_t auth_acked = 0;
+                    for (const auto& e : incoming_snap.entities) {
+                        if (e.id == session.my_avatar_id && e.has_transform) {
+                            have_auth = true;
+                            auth_pos = e.transform.position;
+                            auth_grounded = e.has_avatar ? e.avatar.is_grounded : true;
+                            auth_acked = e.has_avatar ? e.avatar.acked_input_seq : 0;
+                        }
+                    }
                     if (session.preserved_play_entity_ids.empty())
                         incoming_snap.apply_to(registry);
                     else
                         incoming_snap.apply_to_preserving_server_only(
                             registry, session.preserved_play_entity_ids);
+                    if (have_auth) {
+                        // Rebuild a one-entity view carrying the authoritative
+                        // transform so reconcile compares against the server
+                        // position, not the just-applied registry value.
+                        crumblt::WorldSnapshot auth_snap = incoming_snap;
+                        for (auto& e : auth_snap.entities) {
+                            if (e.id == session.my_avatar_id) { e.transform.position = auth_pos; }
+                        }
+                        (void)auth_grounded;
+                        (void)auth_acked;
+                        crumblt::studio_play::reconcile_play_camera(session, camera, registry, auth_snap);
+                        // Restore predicted camera into the local avatar entity
+                        // so rendering/hierarchy do not snap to server Y.
+                        crumblt::studio_play::sync_local_play_avatar(registry, session, camera.pos);
+                    }
                     if (play_debug_enabled()) {
                         static std::atomic<uint32_t> debug_apply{0};
                         if ((debug_apply.fetch_add(1) % 30u) == 0u) {

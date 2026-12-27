@@ -342,6 +342,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         float target_z{0.0f};
         bool has_target{false};
         bool jump_pending{false};
+        // Phase 2b delta mode (mirrors standalone server): summed queued
+        // move_deltas + newest queued seq, acked on Avatar after stepping.
+        crumblt::math::Vec3 pending_move_delta{0.0f, 0.0f, 0.0f};
+        uint64_t pending_move_seq{0};
     };
     std::unordered_map<uint32_t, EmbeddedPlayerSim> player_sim;
     uint32_t next_ugc_id = 500;
@@ -652,6 +656,57 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                                           (end_val == std::string::npos || t < end_val));
                                     }
                                 }
+                                // Phase 2b input fields (mirror standalone server
+                                // parse): seq / sent_ms / move_delta are carried
+                                // alongside position for reconciliation. Legacy
+                                // packets without them fall back to chase mode.
+                                uint64_t input_seq = 0;
+                                int64_t sent_ms = 0;
+                                {
+                                    size_t sp = payload.find("\"seq\"");
+                                    if (sp != std::string::npos) {
+                                        size_t c = payload.find(':', sp);
+                                        if (c != std::string::npos) {
+                                            try { input_seq = std::stoull(payload.substr(c + 1, payload.find_first_of(",}", c + 1) - (c + 1))); } catch (...) {}
+                                        }
+                                    }
+                                    size_t mp = payload.find("\"sent_ms\"");
+                                    if (mp != std::string::npos) {
+                                        size_t c = payload.find(':', mp);
+                                        if (c != std::string::npos) {
+                                            try { sent_ms = std::stoll(payload.substr(c + 1, payload.find_first_of(",}", c + 1) - (c + 1))); } catch (...) {}
+                                        }
+                                    }
+                                }
+                                bool move_delta_ok = false;
+                                float mdx_clamped = 0.0f, mdz_clamped = 0.0f;
+                                {
+                                    size_t mp = payload.find("\"move_delta\"");
+                                    if (mp != std::string::npos) {
+                                        size_t b1 = payload.find('[', mp);
+                                        size_t b2 = (b1 == std::string::npos) ? std::string::npos : payload.find(']', b1);
+                                        if (b1 != std::string::npos && b2 != std::string::npos) {
+                                            std::stringstream mss(payload.substr(b1 + 1, b2 - b1 - 1));
+                                            std::string item;
+                                            std::vector<float> mv;
+                                            while (std::getline(mss, item, ',')) {
+                                                try { mv.push_back(std::stof(item)); } catch (...) {}
+                                            }
+                                            if (mv.size() >= 2 && std::isfinite(mv[0]) && std::isfinite(mv[1])) {
+                                                float mdx = mv[0], mdz = mv[1];
+                                                const float mlen = std::sqrt(mdx * mdx + mdz * mdz);
+                                                constexpr float kMaxInputDelta = 2.0f;
+                                                if (mlen > kMaxInputDelta && mlen > 1e-6f) {
+                                                    mdx *= kMaxInputDelta / mlen;
+                                                    mdz *= kMaxInputDelta / mlen;
+                                                }
+                                                mdx_clamped = mdx;
+                                                mdz_clamped = mdz;
+                                                move_delta_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 // Keep the Studio simulation server authoritative over client transforms.
                                 float px = std::max(-100.0f, std::min(100.0f, coords[0]));
                                 float py = std::max(0.0f, std::min(100.0f, coords[1]));
@@ -680,10 +735,24 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                     {
                                         auto& sim = player_sim[static_cast<uint32_t>(av_entity)];
                                         sim.body = crumblt::physics::PlayerBody{};
+                                        sim.body.grounded = true;
                                         sim.target_x = px;
                                         sim.target_z = pz;
                                         sim.has_target = true;
                                         sim.jump_pending = jump_requested;
+                                        if (move_delta_ok) {
+                                            sim.pending_move_delta.x += mdx_clamped;
+                                            sim.pending_move_delta.z += mdz_clamped;
+                                            if (input_seq > sim.pending_move_seq) sim.pending_move_seq = input_seq;
+                                            sim.has_target = false;
+                                        }
+                                        if (auto* av = srv_reg.try_get<crumblt::ecs::Avatar>(av_entity)) {
+                                            if (sent_ms > 0 && sent_ms < (1LL << 50) &&
+                                                input_seq >= av->last_input_seq) {
+                                                av->last_input_sent_ms = sent_ms;
+                                                av->last_input_seq = input_seq;
+                                            }
+                                        }
                                     }
                                     for (auto& rt : scripts) {
                                         if (!rt.loaded) continue;
@@ -702,10 +771,24 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                 } else {
                                     av_entity = server_avatar;
                                     auto& sim = player_sim[static_cast<uint32_t>(av_entity)];
-                                    sim.target_x = px;
-                                    sim.target_z = pz;
-                                    sim.has_target = true;
+                                    if (move_delta_ok) {
+                                        sim.pending_move_delta.x += mdx_clamped;
+                                        sim.pending_move_delta.z += mdz_clamped;
+                                        if (input_seq > sim.pending_move_seq) sim.pending_move_seq = input_seq;
+                                        sim.has_target = false; // delta mode supersedes chase
+                                    } else {
+                                        sim.target_x = px;
+                                        sim.target_z = pz;
+                                        sim.has_target = true;
+                                    }
                                     if (jump_requested) sim.jump_pending = true;
+                                    if (auto* av = srv_reg.try_get<crumblt::ecs::Avatar>(av_entity)) {
+                                        if (sent_ms > 0 && sent_ms < (1LL << 50) &&
+                                            input_seq >= av->last_input_seq) {
+                                            av->last_input_sent_ms = sent_ms;
+                                            av->last_input_seq = input_seq;
+                                        }
+                                    }
                                 }
                                 if (play_debug_enabled()) {
                                     static std::atomic<uint32_t> debug_count{0};
@@ -779,15 +862,47 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                  srv_reg.view<crumblt::ecs::Avatar, crumblt::ecs::Transform>().each()) {
                 auto& sim = player_sim[static_cast<uint32_t>(entity)];
                 crumblt::math::Vec3 delta(0.0f, 0.0f, 0.0f);
-                if (sim.has_target) {
+                bool applied_input = false;
+                // Phase 2b delta mode first (mirror standalone server):
+                // summed queued move_deltas, speed-capped like chase.
+                const float queued_len = std::sqrt(sim.pending_move_delta.x * sim.pending_move_delta.x +
+                                                   sim.pending_move_delta.z * sim.pending_move_delta.z);
+                // Zero-horizontal inputs (standing jump) still count as
+                // applied when their seq is queued, so the ack advances
+                // and Studio can replay the airborne arc instead of
+                // blending toward the server while airborne.
+                if (queued_len > 1e-8f || sim.pending_move_seq > avatar.acked_input_seq) {
+                    delta.x = sim.pending_move_delta.x;
+                    delta.z = sim.pending_move_delta.z;
+                    constexpr float kMaxTickStep = 0.8f;
+                    if (queued_len > kMaxTickStep) {
+                        const float scale = kMaxTickStep / queued_len;
+                        delta.x *= scale;
+                        delta.z *= scale;
+                    }
+                    sim.pending_move_delta = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+                    applied_input = true;
+                } else if (sim.has_target) {
                     delta.x = sim.target_x - tf.position.x;
                     delta.z = sim.target_z - tf.position.z;
+                    applied_input = true;
                 }
                 const bool jump = sim.jump_pending;
                 sim.jump_pending = false;
                 crumblt::physics::step_player(sim.body, tf.position, gravity, 0.05f,
                                               jump, colliders, delta);
                 avatar.is_grounded = sim.body.grounded;
+                // Phase 2b ack (mirror standalone server): publish last
+                // applied input so Studio reconciles instead of snapping.
+                if (applied_input) {
+                    if (sim.pending_move_seq > avatar.acked_input_seq) {
+                        avatar.acked_input_seq = sim.pending_move_seq;
+                        avatar.acked_tick = static_cast<uint64_t>(tick);
+                    } else if (avatar.last_input_seq > avatar.acked_input_seq) {
+                        avatar.acked_input_seq = avatar.last_input_seq;
+                        avatar.acked_tick = static_cast<uint64_t>(tick);
+                    }
+                }
             }
         }
 
@@ -913,6 +1028,10 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.script_errors = 0;
     session.script_spawns = 0;
     session.player_body = crumblt::physics::PlayerBody{};
+    session.play_pending_inputs.clear();
+    session.play_input_seq = 0;
+    session.play_last_acked_seq = 0;
+    session.play_reconcile_active = false;
 
     std::unordered_set<std::string> seen_script_files;
     std::unordered_map<std::string, size_t> autoloaded_spec_index;
@@ -1160,6 +1279,53 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     std::cout << "[Studio] Play Mode started: Headless server thread running on port " << session.port << ".\n";
 }
 
+
+bool reconcile_play_camera(PlaySession& session, Camera& camera,
+                           const crumblt::Registry& registry,
+                           const crumblt::WorldSnapshot& snap) {
+    const crumblt::EntitySnapshot* mine = nullptr;
+    for (const auto& entity : snap.entities) {
+        if (entity.id == session.my_avatar_id && entity.has_transform) { mine = &entity; break; }
+    }
+    if (!mine) return false;
+    const uint64_t acked = mine->has_avatar ? mine->avatar.acked_input_seq : 0;
+    const crumblt::math::Vec3 before = camera.pos;
+    if (acked > 0 && acked >= session.play_last_acked_seq && !session.play_pending_inputs.empty()) {
+        crumblt::math::Vec3 replay_pos = mine->transform.position;
+        crumblt::physics::PlayerBody replay_body;
+        replay_body.grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+        const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(registry);
+        const auto colliders = crumblt::physics::collect_static_colliders(registry);
+        for (const auto& pend : session.play_pending_inputs) {
+            if (pend.seq <= acked) continue;
+            crumblt::physics::step_player(replay_body, replay_pos, gravity, pend.dt,
+                                          pend.jump, colliders, pend.delta);
+        }
+        camera.pos = replay_pos;
+        session.player_body = replay_body;
+        session.play_last_acked_seq = acked;
+        session.play_reconcile_active = true;
+        while (!session.play_pending_inputs.empty() &&
+               session.play_pending_inputs.front().seq <= acked) {
+            session.play_pending_inputs.pop_front();
+        }
+        const crumblt::math::Vec3 corr = camera.pos - before;
+        if (corr.length() > 1e-6f) camera.target = camera.target + corr;
+        return true;
+    }
+    if (session.play_reconcile_active) session.play_reconcile_active = false;
+    // Legacy fallback (no ack yet): gentle capped blend toward server,
+    // preserving camera.target offset. Never snap.
+    crumblt::math::Vec3 correction = (mine->transform.position - before) * 0.10f;
+    const float len = correction.length();
+    constexpr float kMaxCorrection = 0.5f;
+    if (len > kMaxCorrection && len > 1e-5f) correction = correction * (kMaxCorrection / len);
+    if (correction.length() <= 1e-5f) return false;
+    camera.pos = before + correction;
+    camera.target = camera.target + correction;
+    return true;
+}
+
 void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     if (!session.is_playing && !session.server_thread.joinable() && !session.client_host) return;
     if (session.server_peer) {
@@ -1193,6 +1359,10 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     session.script_loaded_count = 0;
     session.script_reload_requested = false;
     session.player_body = crumblt::physics::PlayerBody{};
+    session.play_pending_inputs.clear();
+    session.play_input_seq = 0;
+    session.play_last_acked_seq = 0;
+    session.play_reconcile_active = false;
     std::cout << "[Studio] Play Mode stopped: Headless server thread terminated cleanly.\n";
 }
 

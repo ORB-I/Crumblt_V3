@@ -993,3 +993,23 @@ existing `load_runtime`/tick loop.
   and run the inline copy (editor edits without Save-to-Module are
   the newer intent). Verified: headless console_relay=ok again,
   unit tests pass.
+## 18. Studio Play jump rubber-banding fixed (client reconciliation port)
+
+- Report: jumping in Studio Play Mode rubber-banded severely.
+- Cause: Studio predicted at render-frame dt, then snapshots wrote the
+  embedded server Y straight into the avatar/camera every tick while
+  the server re-stepped at 0.05s chasing last X/Z, so predicted and
+  authoritative arcs never matched and the view snapped both ways.
+- Fix (mirrors the standalone client Phase 2b design): Studio Play now
+  sends sequenced delta inputs (`seq`/`sent_ms`/`move_delta`, actual
+  post-collision horizontal displacement); the embedded server queues
+  and speed-caps them, acks via Avatar.acked_input_seq/acked_tick;
+  incoming snapshots rewind+replay unacked inputs (body restarted
+  from avatar.is_grounded, jump replays re-derive velocity) with a
+  capped legacy blend fallback before any ack. Standing-jump zero
+  deltas still advance the ack. `sync_local_play_avatar` re-pins the
+  predicted camera after reconcile so rendering never snaps.
+- Verified: new headless `Play jump reconcile: ok` drives a real jump
+  over the wire through reconcile_play_camera (continuity asserted);
+  pre-existing Play checks (avatar follows, ServerModules survival,
+  gravity/jump core, console relay) pass; unit tests pass.

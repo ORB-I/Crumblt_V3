@@ -1,4 +1,4 @@
-﻿#include "studio_all.hpp"
+#include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
@@ -692,8 +692,21 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 camera.target = camera.target + gravity_delta;
             }
             if (camera_moved && session.client_host && session.server_peer) {
+                // Phase 2b mirror of the standalone client: sequence this
+                // input, carry wall sent_ms, and send the post-collision
+                // horizontal displacement so the embedded server can ack
+                // and Studio can rewind+replay instead of snapping.
+                const uint64_t input_seq = ++session.play_input_seq;
+                const int64_t sent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const crumblt::math::Vec3 actual_delta(old_pos.x == camera.pos.x ? 0.0f : (camera.pos.x - old_pos.x), 0.0f, camera.pos.z - old_pos.z);
+                session.play_pending_inputs.push_back(
+                    PlaySession::PlayPendingInput{input_seq, actual_delta, play_jump_pressed, dt, session.player_body});
+                if (session.play_pending_inputs.size() > 512) session.play_pending_inputs.pop_front();
                 std::ostringstream ss;
                 ss << "{\"type\":\"player_input\",\"position\":[" << camera.pos.x << "," << camera.pos.y << "," << camera.pos.z << "]";
+                ss << ",\"seq\":" << input_seq << ",\"sent_ms\":" << sent_ms;
+                ss << ",\"move_delta\":[" << actual_delta.x << "," << actual_delta.z << "]";
                 if (play_jump_pressed) ss << ",\"jump\":true";
                 ss << "}";
                 std::string j = ss.str();

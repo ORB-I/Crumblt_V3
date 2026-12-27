@@ -156,6 +156,87 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
                 play_reg.get<crumblt::ecs::Placement>(play_luau_ent).service) ==
                 "ServerScriptStorage" &&
             play_session.preserved_play_entity_ids.count(play_luau_id) != 0;
+        // Jump rubber-band regression: predicted camera arc must survive
+        // authoritative snapshots. Drive the REAL reconcile helper against
+        // snapshots pumped over the wire: predict a jump locally (studio_ui
+        // path), send sequenced delta inputs, then for ~1s of snapshots
+        // assert camera Y never snaps back toward the server arc (the old
+        // bug: apply_to wrote server Y straight into the avatar/camera).
+        {
+            Camera jump_camera;
+            jump_camera.pos = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
+            jump_camera.target = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 3.0f);
+            PlaySession jump_session;
+            jump_session.player_body.grounded = true;
+            const uint32_t jid = play_session.my_avatar_id;
+            jump_session.my_avatar_id = jid;
+            bool jump_ok = true;
+            bool saw_airborne = false;
+            float max_snap = 0.0f;
+            // Ground the session first so the server avatar exists at spawn.
+            send_position(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
+            pump(10);
+            const auto j_gravity = crumblt::physics::world_gravity(play_reg);
+            const auto j_colliders = crumblt::physics::collect_static_colliders(play_reg);
+            for (int frame = 0; frame < 80 && jump_ok; ++frame) {
+                const crumblt::math::Vec3 before = jump_camera.pos;
+                const bool jump_now = (frame == 0);
+                crumblt::physics::step_player(jump_session.player_body, jump_camera.pos,
+                                              j_gravity, 1.0f / 60.0f, jump_now, j_colliders,
+                                              crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+                const crumblt::math::Vec3 predicted = jump_camera.pos;
+                if (predicted.y > crumblt::physics::kPlayerGroundY + 0.05f) saw_airborne = true;
+                const uint64_t seq = ++jump_session.play_input_seq;
+                const crumblt::math::Vec3 actual_delta(predicted.x - before.x, 0.0f, predicted.z - before.z);
+                jump_session.play_pending_inputs.push_back(
+                    PlaySession::PlayPendingInput{seq, actual_delta, jump_now, 1.0f / 60.0f, jump_session.player_body});
+                {
+                    std::ostringstream ss;
+                    ss << "{\"type\":\"player_input\",\"position\":[" << predicted.x << "," << predicted.y << "," << predicted.z << "]";
+                    ss << ",\"seq\":" << seq << ",\"sent_ms\":1";
+                    ss << ",\"move_delta\":[" << actual_delta.x << "," << actual_delta.z << "]";
+                    if (jump_now) ss << ",\"jump\":true";
+                    ss << "}";
+                    const std::string j = ss.str();
+                    ENetPacket* p = enet_packet_create(j.data(), j.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+                    enet_peer_send(play_session.server_peer, 0, p);
+                    enet_host_flush(play_session.client_host);
+                }
+                // Pump one snapshot batch through the REAL reconcile path.
+                if (play_session.client_host) {
+                    ENetEvent ev;
+                    while (enet_host_service(play_session.client_host, &ev, 0) > 0) {
+                        if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                            std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
+                            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                            enet_packet_destroy(ev.packet);
+                            crumblt::WorldSnapshot incoming;
+                            if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                                incoming.apply_to(play_reg);
+                                max_snap = std::max(max_snap, std::fabs(jump_camera.pos.y - predicted.y));
+                                crumblt::studio_play::reconcile_play_camera(jump_session, jump_camera, play_reg, incoming);
+                                max_snap = std::max(max_snap, std::fabs(jump_camera.pos.y - predicted.y));
+                                crumblt::studio_play::sync_local_play_avatar(play_reg, play_session, jump_camera.pos);
+                            }
+                        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                            play_session.client_connected = false;
+                            play_session.server_peer = nullptr;
+                        }
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                // Continuity: after a snapshot, camera must stay near the
+                // predicted arc (rewind+replay), not snap to server Y.
+                if (std::fabs(jump_camera.pos.y - predicted.y) > 0.60f) jump_ok = false;
+                if (!std::isfinite(jump_camera.pos.y)) jump_ok = false;
+            }
+            jump_ok = jump_ok && saw_airborne && jump_session.play_reconcile_active;
+            std::cout << "[Studio] Play jump reconcile: " << (jump_ok ? "ok" : "FAIL")
+                      << " (airborne=" << (saw_airborne ? 1 : 0)
+                      << ", reconcile=" << (jump_session.play_reconcile_active ? 1 : 0)
+                      << ", max_snap=" << max_snap << ").\n";
+        }
+
         stop_play_mode(play_session, &play_reg);
         std::cout << "[Studio] Play Mode local avatar: spawned="
                   << (avatar_found ? "ok" : "FAIL")

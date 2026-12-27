@@ -23,4 +23,15 @@ void sync_local_play_avatar(crumblt::Registry& registry, const PlaySession& sess
                             const crumblt::math::Vec3& pos);
 void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg, const std::unordered_set<std::string>& capabilities = {});
 void stop_play_mode(PlaySession& session, crumblt::Registry* registry = nullptr);
+// Studio Play camera reconciliation (mirrors the standalone client
+// correct_local_toward_server): rewind the predicted camera to the
+// authoritative avatar transform in the snapshot, replay still-unacked
+// PlaySession inputs on top, and shift camera.target by the net
+// correction so view orientation is preserved. Returns true when a
+// correction was applied (rewind+replay or legacy blend). The embedded
+// server writes server Y into the registry on apply, so without this the
+// camera snaps to the authoritative arc every snapshot (jump rubber-band).
+bool reconcile_play_camera(PlaySession& session, Camera& camera,
+                           const crumblt::Registry& registry,
+                           const crumblt::WorldSnapshot& snap);
 } // namespace crumblt::studio_play
