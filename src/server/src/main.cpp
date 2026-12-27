@@ -756,6 +756,20 @@ int main(int argc, char* argv[]) {
         root["cpu_pct_1core"] = crumblt::json::Value::make_number(tick_budget_us_total > 0
             ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0);
         root["port"] = crumblt::json::Value::make_integer(port);
+        // Interest (Phase 2b item 1): aggregate replication counters.
+        {
+            uint64_t tot_pkts = 0, tot_bytes = 0; uint32_t vis_sum = 0; uint32_t vis_n = 0;
+            for (size_t i = 0; i < server->peerCount; ++i) {
+                auto* s = static_cast<PeerSession*>(server->peers[i].data);
+                if (!s) continue;
+                tot_pkts += s->rep.sent_packets; tot_bytes += s->rep.sent_bytes;
+                vis_sum += s->rep.last_visible_entities; if (s->rep.last_visible_entities) ++vis_n;
+            }
+            root["replication_packets"] = crumblt::json::Value::make_unsigned(tot_pkts);
+            root["replication_bytes"] = crumblt::json::Value::make_unsigned(tot_bytes);
+            root["avg_visible_entities"] = crumblt::json::Value::make_number(vis_n ? static_cast<double>(vis_sum) / vis_n : 0.0);
+            root["interest_radius"] = crumblt::json::Value::make_number(crumblt::ecs::room_settings_or_default(world_registry).interest_radius);
+        }
         root["last_player_left_at"] = crumblt::json::Value::make_integer(last_player_left_at);
         root["idle_timeout_seconds"] = crumblt::json::Value::make_integer(idle_timeout_seconds);
         root["updated_at"] = crumblt::json::Value::make_string(crumblt::io::utc_now_iso8601());
@@ -778,17 +792,37 @@ int main(int argc, char* argv[]) {
         enet_peer_send(target, channel, packet);
     };
 
+    // Interest (Phase 2b item 1): recipient avatar position from the
+    // authoritative snapshot (registry identity == session entity_id).
+    auto interest_pos_for = [&](const crumblt::ecs::WorldSnapshot& snap, PeerSession* session) -> std::optional<crumblt::math::Vec3> {
+        if (!session || session->entity_id == 0) return std::nullopt;
+        for (const auto& e : snap.entities) {
+            if (e.id == session->entity_id && e.has_transform) return e.transform.position;
+        }
+        return std::nullopt;
+    };
+    auto filtered_for = [&](const crumblt::ecs::WorldSnapshot& snap, PeerSession* session) {
+        const std::string recipient = session ? session->user_id : std::string{};
+        const float radius = snap.room_settings.interest_radius;
+        if (radius <= 0.0f || !session) return crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
+        auto pos = interest_pos_for(snap, session);
+        if (!pos) return crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
+        return crumblt::ecs::filter_snapshot_for_recipient_interest(snap, recipient, pos, radius, &session->rep.interest_kept);
+    };
     auto send_full_snapshot_to = [&](ENetPeer* target, PeerSession* session) {
         // Amendment §2: every wire snapshot goes through is_replicated_entity.
         // Pre-join (no user_id yet) the recipient is anonymous: PlayerStorage
         // is dropped, server-only services are always dropped.
         const std::string recipient = session ? session->user_id : std::string{};
-        auto snap = crumblt::ecs::filter_snapshot_for_recipient(
-            crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name), recipient);
+        auto raw_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
+        auto snap = filtered_for(raw_snap, session);
         send_peer_json(target, snap.to_json(), true, 0);
         if (session) {
             session->rep.has_baseline = true;
             session->rep.baseline = snap;
+            session->rep.interest_kept.clear();
+            for (const auto& e : snap.entities) session->rep.interest_kept.insert(e.id);
+            session->rep.last_visible_entities = static_cast<uint32_t>(snap.entities.size());
         }
         return snap;
     };
@@ -1583,15 +1617,19 @@ int main(int argc, char* argv[]) {
                 // Per-recipient filtered view (amendment §2): baseline stored per-peer
                 // is the FILTERED snapshot, so keyframes/deltas can never carry
                 // server-only or another player's PlayerStorage data.
-                auto recipient_snap = crumblt::ecs::filter_snapshot_for_recipient(snapshot, session->user_id);
+                auto recipient_snap = filtered_for(snapshot, session);
+                session->rep.last_visible_entities = static_cast<uint32_t>(recipient_snap.entities.size());
 
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
                 if (!rep_state->has_baseline || (room.tick % 100 == 0)) {
                     std::string snapshot_json = recipient_snap.to_json();
+                    rep_state->sent_packets++; rep_state->sent_bytes += snapshot_json.size() + 1;
                     ENetPacket* keyframe = enet_packet_create(snapshot_json.data(), snapshot_json.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(peer, 0, keyframe);
                     rep_state->has_baseline = true;
                     rep_state->baseline = recipient_snap;
+                    rep_state->interest_kept.clear();
+                    for (const auto& e : recipient_snap.entities) rep_state->interest_kept.insert(e.id);
                     continue;
                 }
 
@@ -1599,6 +1637,7 @@ int main(int argc, char* argv[]) {
                 if (delta.empty()) continue;
 
                 std::string delta_json = delta.to_json();
+                rep_state->sent_packets++; rep_state->sent_bytes += delta_json.size() + 1;
                 ENetPacket* delta_packet = enet_packet_create(
                     delta_json.data(),
                     delta_json.size() + 1,

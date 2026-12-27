@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
@@ -20,6 +21,12 @@ struct RoomRuntimePaths {
 struct PeerReplicationState {
     bool has_baseline{false};
     crumblt::ecs::WorldSnapshot baseline;
+    // Interest (Phase 2b item 1): ids kept last tick (hysteresis prev set)
+    // + wire counters surfaced in status.json.
+    std::unordered_set<uint32_t> interest_kept;
+    uint64_t sent_packets{0};
+    uint64_t sent_bytes{0};
+    uint32_t last_visible_entities{0};
 };
 struct PeerSession {
     PeerReplicationState rep;

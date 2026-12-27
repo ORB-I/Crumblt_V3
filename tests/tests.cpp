@@ -11,6 +11,8 @@
 #include "crumblt/core/ecs/snapshot.hpp"
 
 #include <cmath>
+#include <optional>
+#include <unordered_set>
 #include <iostream>
 #include <string>
 
@@ -264,6 +266,57 @@ int main() {
         auto d = crumblt::ecs::WorldDelta::capture_delta(for_alice, changed_f);
         CHECK(d.to_json().find("SecretServerModule") == std::string::npos);
         CHECK(d.empty());
+    }
+    // --- Phase 2b item 1: interest (spatial) culling ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::EntitySnapshot;
+        WorldSnapshot room;
+        room.room_name = "InterestRoom";
+        room.room_settings.interest_radius = 10.0f;
+        auto mkp = [](uint32_t id, const char* name, const char* svc, float x, float y, float z){
+            EntitySnapshot e; e.id = id; e.has_name = true; e.name = crumblt::ecs::Name(name);
+            e.has_transform = true; e.transform = crumblt::ecs::Transform({x,y,z}, crumblt::math::Quat::identity(), {1,1,1});
+            e.service = svc; return e;
+        };
+        EntitySnapshot av; av.id = 50; av.has_name = true; av.name = crumblt::ecs::Name("AliceAvatar");
+        av.has_transform = true; av.transform = crumblt::ecs::Transform({0,1,4}, crumblt::math::Quat::identity(), {1,1,1});
+        av.has_avatar = true; av.avatar.user_id = "alice"; av.avatar.username = "Alice"; av.service = "Workspace";
+        room.entities = {
+            mkp(1, "NearProp", "Workspace", 3, 1, 4),          // dist 3  -> kept
+            mkp(2, "EdgeProp", "Workspace", 10, 1, 4),         // dist 10 -> kept (<= r)
+            mkp(3, "FarProp", "Workspace", 11, 1, 4),          // dist 11 -> culled (enter r)
+            mkp(4, "FarShared", "ReplicatedStorage", 500, 1, 4), // exempt service
+            mkp(5, "FarSecret", "ServerStorage", 500, 1, 4),   // never replicated
+            av,
+        };
+        const std::optional<crumblt::math::Vec3> at{{0,1,4}};
+        auto culled = crumblt::ecs::filter_snapshot_for_recipient_interest(room, "alice", at, 10.0f);
+        std::string cj = culled.to_json();
+        CHECK(cj.find("NearProp") != std::string::npos);
+        CHECK(cj.find("EdgeProp") != std::string::npos);
+        CHECK(cj.find("FarProp") == std::string::npos);
+        CHECK(cj.find("FarShared") != std::string::npos);
+        CHECK(cj.find("AliceAvatar") != std::string::npos); // own avatar always
+        CHECK(culled.entities.size() == 4);
+        // Hysteresis: prev-kept FarProp (dist 11) survives the 1.25x exit radius (12.5)
+        std::unordered_set<uint32_t> prev{3};
+        auto hyst = crumblt::ecs::filter_snapshot_for_recipient_interest(room, "alice", at, 10.0f, &prev);
+        CHECK(hyst.to_json().find("FarProp") != std::string::npos);
+        // Beyond exit radius -> culled even with hysteresis
+        room.entities[2].transform.position.x = 13.0f;
+        auto gone = crumblt::ecs::filter_snapshot_for_recipient_interest(room, "alice", at, 10.0f, &prev);
+        CHECK(gone.to_json().find("FarProp") == std::string::npos);
+        // radius 0 / no position = legacy unculled behavior (FarProp back, count 5 excl secret)
+        auto unc = crumblt::ecs::filter_snapshot_for_recipient_interest(room, "alice", std::nullopt, 0.0f);
+        CHECK(unc.entities.size() == 5);
+        CHECK(unc.to_json().find("FarProp") != std::string::npos);
+        // radius round-trips through room JSON + upload validation accepts it
+        WorldSnapshot rt; CHECK(WorldSnapshot::from_json(room.to_json(), rt));
+        CHECK(rt.room_settings.interest_radius == 10.0f);
+        std::string ierr;
+        CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"room_settings\":{\"interest_radius\":25},\"entities\":[{\"id\":1}]}", ierr));
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"room_settings\":{\"interest_radius\":-5},\"entities\":[{\"id\":1}]}", ierr));
     }
 
 

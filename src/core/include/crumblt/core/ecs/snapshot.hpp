@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <unordered_set>
 #include <cstdint>
 #include <optional>
 #include <entt/entt.hpp>
@@ -18,6 +19,12 @@ struct RoomSettings {
     math::Vec3 bounds_min{-100.0f, -10.0f, -100.0f};
     math::Vec3 bounds_max{100.0f, 100.0f, 100.0f};
     uint32_t max_occupants{64};
+    // Interest management (Phase 2b item 1): server replication radius in
+    // world units around each recipient's avatar. 0 = unlimited (today's
+    // behavior; absent in JSON = 0). Only Workspace entities with a
+    // transform are culled; own avatar, other services, and transform-less
+    // entities always replicate. Server-side only knob: clients ignore it.
+    float interest_radius{0.0f};
     // Atmosphere/Lighting singleton (amendment §10, slice 4). Defaults are
     // the locked renderer values; absent in JSON = defaults (v1/v2 compat).
     math::Vec3 lighting_ambient{0.14f, 0.15f, 0.17f};
@@ -67,6 +74,18 @@ std::string validate_script_context_placement(ScriptContext context,
 struct WorldSnapshot;
 WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src,
                                             const std::string& recipient_user_id);
+// Interest-managed variant (Phase 2b item 1): additionally culls Workspace
+// entities beyond interest_radius of recipient_pos (3D distance on entity
+// transform vs recipient avatar). recipient_pos empty or radius <= 0 =
+// unculled (identical to the overload above). kept_ids/hysteresis: ids in
+// prev_kept use exit_radius = radius * 1.25 (anti-flap); pass the previous
+// filtered-baseline id set. Spatial cell size used for the broad phase.
+inline constexpr float kInterestCellSize = 16.0f;
+WorldSnapshot filter_snapshot_for_recipient_interest(const WorldSnapshot& src,
+                                                     const std::string& recipient_user_id,
+                                                     const std::optional<math::Vec3>& recipient_pos,
+                                                     float interest_radius,
+                                                     const std::unordered_set<uint32_t>* prev_kept = nullptr);
 
 struct EntitySnapshot {
     uint32_t id{0};

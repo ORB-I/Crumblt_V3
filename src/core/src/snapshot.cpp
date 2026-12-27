@@ -67,7 +67,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
     ss << "  \"schema_version\": " << schema_version << ",\n";
-    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "] },\n";
+    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "], \"interest_radius\": " << room_settings.interest_radius << " },\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
     ss << "  \"entities\": [\n";
@@ -547,7 +547,10 @@ void WorldSnapshot::print_summary() const {
 }
 
 
-WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src, const std::string& recipient_user_id) {
+namespace {
+WorldSnapshot filter_snapshot_impl(const WorldSnapshot& src, const std::string& recipient_user_id,
+                                   const std::optional<math::Vec3>& recipient_pos, float interest_radius,
+                                   const std::unordered_set<uint32_t>* prev_kept) {
     WorldSnapshot out;
     out.schema_version = src.schema_version;
     out.room_settings = src.room_settings;
@@ -568,11 +571,33 @@ WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src, const std:
                 owner = e.service.substr(b + 1, epos - b - 1);
         }
         if (!is_replicated_entity(e.service, recipient_user_id, owner)) continue;
+        // Interest: Workspace + transform only; own avatar always kept.
+        if (recipient_pos && interest_radius > 0.0f && e.service == "Workspace" && e.has_transform) {
+            const bool own_avatar = e.has_avatar && !recipient_user_id.empty() && e.avatar.user_id == recipient_user_id;
+            if (!own_avatar) {
+                const float r = (prev_kept && prev_kept->count(e.id)) ? interest_radius * 1.25f : interest_radius;
+                const math::Vec3 d = e.transform.position - *recipient_pos;
+                if (d.dot(d) > r * r) continue;
+            }
+        }
         if (e.has_parent && kept.find(e.parent_id) == kept.end()) continue; // parent not replicated -> subtree dropped
         kept.insert(e.id);
         out.entities.push_back(e);
     }
     return out;
+}
+} // namespace
+
+WorldSnapshot filter_snapshot_for_recipient(const WorldSnapshot& src, const std::string& recipient_user_id) {
+    return filter_snapshot_impl(src, recipient_user_id, std::nullopt, 0.0f, nullptr);
+}
+
+WorldSnapshot filter_snapshot_for_recipient_interest(const WorldSnapshot& src,
+                                                     const std::string& recipient_user_id,
+                                                     const std::optional<math::Vec3>& recipient_pos,
+                                                     float interest_radius,
+                                                     const std::unordered_set<uint32_t>* prev_kept) {
+    return filter_snapshot_impl(src, recipient_user_id, recipient_pos, interest_radius, prev_kept);
 }
 
 } // namespace crumblt::ecs

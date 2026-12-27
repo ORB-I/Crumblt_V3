@@ -136,6 +136,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         if (!read_float_array(*rs, "lighting_ambient", 3, &result.room_settings.lighting_ambient.x)) return false;
         if (!read_float_array(*rs, "lighting_key_ambient", 3, &result.room_settings.lighting_key_ambient.x)) return false;
         if (!read_float_array(*rs, "lighting_sky", 3, &result.room_settings.lighting_sky.x)) return false;
+        { double ir = result.room_settings.interest_radius; if (!read_number(*rs, "interest_radius", ir)) return false; if (ir < 0.0 || !std::isfinite(ir) || ir > 100000.0) return false; result.room_settings.interest_radius = static_cast<float>(ir); }
     }
     if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
 
