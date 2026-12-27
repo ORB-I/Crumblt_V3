@@ -11,6 +11,7 @@
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
 #include "crumblt/core/native_plugin.hpp"
+#include "crumblt/core/assets.hpp"
 
 #include <cmath>
 #include <optional>
@@ -608,6 +609,25 @@ int main() {
         CHECK(!crumblt::native::load_native_plugin("native/does_not_exist_xyz.dll", np, np_err));
         CHECK(!crumblt::native::load_native_plugin("evil.dll", np, np_err));
         CHECK(!np.loaded);
+    }
+
+    // --- Phase 2b item 6: material resolver (built-ins, named, defaults) ---
+    {
+        using namespace crumblt::assets;
+        ModelData model; MaterialData m0; m0.name="QuadMat"; m0.base_color=math::Vec3(0.1f,0.2f,0.3f); m0.texture_index=5; model.materials.push_back(m0);
+        auto r_def = resolve_material("materials/default.mat", &model, 0);
+        CHECK(r_def.has_gltf && !r_def.is_builtin_override && !r_def.has_texture_override);
+        CHECK(std::fabs(r_def.gltf.base_color.x-0.1f)<1e-6f && r_def.gltf.texture_index==5);
+        auto r_empty = resolve_material("", &model, 0); CHECK(r_empty.has_gltf && !r_empty.is_builtin_override);
+        auto r_metal = resolve_material("metal", &model, 0); CHECK(r_metal.is_builtin_override && std::fabs(r_metal.builtin.metallic-0.9f)<1e-6f);
+        auto r_glass = resolve_material("materials/glass.mat", &model, 0); CHECK(r_glass.is_builtin_override && r_glass.builtin.alpha_mode=="BLEND" && std::fabs(r_glass.builtin.alpha-0.4f)<1e-6f);
+        auto r_named = resolve_material("QuadMat", &model, 0); CHECK(r_named.has_named_override && std::fabs(r_named.named.base_color.y-0.2f)<1e-6f);
+        auto r_team = resolve_material("TeamRed", &model, 0); CHECK(!r_team.is_builtin_override && !r_team.has_named_override && r_team.has_gltf);
+        auto r_tex = resolve_material("assets/textures/brick.png", &model, 0); CHECK(r_tex.has_texture_override && r_tex.texture_override_path=="assets/textures/brick.png");
+        auto r_nomat = resolve_material("wood", &model, -1); CHECK(r_nomat.is_builtin_override && !r_nomat.has_gltf);
+        auto r_unknown = resolve_material("materials/custom.mat", &model, 0); CHECK(!r_unknown.is_builtin_override && r_unknown.has_gltf);
+        MaterialData out; CHECK(lookup_builtin_material("WOOD", out) && std::fabs(out.base_color.x-0.62f)<1e-6f);
+        CHECK(!lookup_builtin_material("nonexistent", out));
     }
 
 std::cout << "all tests passed\n";

@@ -1,4 +1,4 @@
-#include "gltf_internal.hpp"
+﻿#include "gltf_internal.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -457,6 +457,11 @@ bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
                         static_cast<float>(factor->as_array()[1].as_number(1.0)),
                         static_cast<float>(factor->as_array()[2].as_number(1.0)));
                 }
+                if (factor && factor->is_array() && factor->as_array().size() >= 4) {
+                    data.alpha = static_cast<float>(factor->as_array()[3].as_number(1.0));
+                }
+                data.metallic = static_cast<float>(gltf_json::number_or(*pbr,"metallicFactor", 1.0));
+                data.roughness = static_cast<float>(gltf_json::number_or(*pbr,"roughnessFactor", 1.0));
                 const Json* tex_info = pbr->find("baseColorTexture");
                 if (tex_info && tex_info->is_object()) {
                     const int tex_index = gltf_json::int_or(*tex_info,"index", -1);
@@ -471,6 +476,14 @@ bool load_gltf_buffers_and_images(const Json& root, GltfContext& ctx,
                     }
                 }
             }
+            { const Json* emissive = mat.find("emissiveFactor");
+              if (emissive && emissive->is_array() && emissive->as_array().size() >= 3) {
+                  data.emissive = math::Vec3(
+                      static_cast<float>(emissive->as_array()[0].as_number(0.0)),
+                      static_cast<float>(emissive->as_array()[1].as_number(0.0)),
+                      static_cast<float>(emissive->as_array()[2].as_number(0.0))); }
+              data.alpha_mode = gltf_json::string_or(mat,"alphaMode", "OPAQUE");
+              data.double_sided = gltf_json::bool_or(mat,"doubleSided", false); }
             ctx.materials.push_back(data);
         }
     }

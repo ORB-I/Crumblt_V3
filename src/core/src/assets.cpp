@@ -1,4 +1,4 @@
-#include "crumblt/core/assets.hpp"
+﻿#include "crumblt/core/assets.hpp"
 #include "crumblt/core/json.hpp"
 
 #include <algorithm>
@@ -273,6 +273,38 @@ bool is_texture_path(const std::string& path) {
     const std::string ext = lowercase_extension(fs::path(path));
     return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".tga";
 }
+
+bool lookup_builtin_material(const std::string& material_id, MaterialData& out) {
+    std::string key = material_id;
+    std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
+    const size_t slash = key.find_last_of("/\\");
+    if (slash != std::string::npos) key = key.substr(slash + 1);
+    const size_t dot = key.find_last_of('.');
+    if (dot != std::string::npos) key = key.substr(0, dot);
+    auto named = [&](const char* name, float r, float g, float b, float alpha, float metallic, float roughness, const char* mode) {
+        if (key != name) return false;
+        out = MaterialData{}; out.name = name; out.base_color = math::Vec3(r,g,b);
+        out.alpha = alpha; out.metallic = metallic; out.roughness = roughness; out.alpha_mode = mode; return true; };
+    if (named("default",1,1,1,1,0,0.9f,"OPAQUE")) return true;
+    if (named("player",0.2f,0.85f,0.4f,1,0,0.85f,"OPAQUE")) return true;
+    if (named("metal",0.75f,0.78f,0.82f,1,0.9f,0.35f,"OPAQUE")) return true;
+    if (named("wood",0.62f,0.4f,0.2f,1,0,0.9f,"OPAQUE")) return true;
+    if (named("brick",0.72f,0.3f,0.25f,1,0,0.95f,"OPAQUE")) return true;
+    if (named("glass",0.65f,0.85f,0.95f,0.4f,0,0.1f,"BLEND")) return true;
+    return false;
+}
+const MaterialData& builtin_default_material() {
+    static const MaterialData kDefault = []{ MaterialData m; m.name="default"; m.base_color=math::Vec3(1,1,1); m.alpha=1; m.metallic=0; m.roughness=0.9f; return m; }();
+    return kDefault; }
+ResolvedMaterial resolve_material(const std::string& material_id, const ModelData* model, int gltf_material_index) {
+    ResolvedMaterial r;
+    if (model && gltf_material_index>=0 && static_cast<size_t>(gltf_material_index)<model->materials.size()) { r.gltf=model->materials[static_cast<size_t>(gltf_material_index)]; r.has_gltf=true; }
+    else { r.gltf=builtin_default_material(); r.has_gltf=false; }
+    if (material_id.empty() || is_texture_path(material_id)) { if(!material_id.empty()){ r.has_texture_override=true; r.texture_override_path=material_id; } return r; }
+    MaterialData builtin;
+    if (lookup_builtin_material(material_id, builtin)) { if (builtin.name=="default") return r; r.is_builtin_override=true; r.builtin=builtin; return r; }
+    if (model) for (const MaterialData& m : model->materials) if (material_id==m.name) { r.has_named_override=true; r.named=m; return r; }
+    return r; }
 
 bool is_model_path(const std::string& path) {
     const std::string ext = lowercase_extension(fs::path(path));

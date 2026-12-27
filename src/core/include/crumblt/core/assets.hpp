@@ -29,6 +29,37 @@ struct MaterialData {
     std::string name;
     int texture_index{-1};
     math::Vec3 base_color{1.0f, 1.0f, 1.0f};
+    // Item 6 polish: full glTF PBR fields (defaults per glTF spec). The
+    // current fixed-function Standard pipeline only consumes base_color/
+    // texture/alpha today; the rest is parsed so materials round-trip
+    // faithfully for a future pipeline without a format change.
+    float alpha{1.0f};
+    float metallic{1.0f};
+    float roughness{1.0f};
+    math::Vec3 emissive{0.0f, 0.0f, 0.0f};
+    std::string alpha_mode{"OPAQUE"};  // OPAQUE | MASK | BLEND
+    bool double_sided{false};
+};
+
+// Resolved material for one mesh primitive (item 6). mesh.material_id is a
+// user-authored string with three meanings, in priority order:
+//   1. empty/"materials/default.mat"/unknown: no override - use the glTF
+//      material (or the built-in default when the primitive has none).
+//   2. a texture path (.png/.jpg/.bmp/.tga): texture override.
+//   3. a built-in name ("player","metal","wood","brick","glass") or a
+//      glTF material *name* in the same model: procedural tint override
+//      that replaces the glTF material entirely.
+// Anything else (e.g. "materials/custom.mat") resolves to the glTF material
+// unchanged - unknown ids never break rendering.
+struct ResolvedMaterial {
+    MaterialData gltf;            // effective glTF material (or built-in default)
+    bool has_gltf{false};
+    bool is_builtin_override{false};
+    MaterialData builtin;         // valid when is_builtin_override
+    bool has_texture_override{false};
+    std::string texture_override_path;
+    bool has_named_override{false};
+    MaterialData named;           // valid when has_named_override
 };
 
 // Decoded RGBA8 image (top-left origin, matching glTF UV space).
@@ -56,15 +87,18 @@ struct ModelData {
         }
         return total;
     }
-
     uint32_t vertex_count() const {
         uint32_t total = 0;
-        for (const auto& mesh : meshes) {
-            total += static_cast<uint32_t>(mesh.vertices.size());
-        }
+        for (const auto& mesh : meshes) total += static_cast<uint32_t>(mesh.vertices.size());
         return total;
     }
 };
+
+ResolvedMaterial resolve_material(const std::string& material_id,
+                                  const ModelData* model, int gltf_material_index);
+bool lookup_builtin_material(const std::string& material_id, MaterialData& out);
+const MaterialData& builtin_default_material();
+
 
 // Loads a glTF 2.0 (.gltf with external/data-URI buffers and images, or .glb)
 // file. Supports triangle primitives, node transforms, normals, TEXCOORD_0,

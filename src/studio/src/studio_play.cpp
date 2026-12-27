@@ -96,14 +96,18 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             }
         }
         for (const auto& part : entry.data.meshes) {
-            crumblt::math::Vec3 base_color(1.0f, 1.0f, 1.0f);
+            const crumblt::assets::ResolvedMaterial resolved =
+                crumblt::assets::resolve_material(mesh.material_id, &entry.data, part.material_index);
+            const crumblt::assets::MaterialData& effective =
+                resolved.is_builtin_override ? resolved.builtin :
+                (resolved.has_named_override ? resolved.named : resolved.gltf);
+            crumblt::math::Vec3 base_color = effective.base_color;
             int texture_index = -1;
-            if (part.material_index >= 0 &&
-                static_cast<size_t>(part.material_index) < entry.data.materials.size()) {
-                const auto& material = entry.data.materials[static_cast<size_t>(part.material_index)];
-                base_color = material.base_color;
-                texture_index = material.texture_index;
-            }
+            if (!resolved.is_builtin_override && !resolved.has_named_override) texture_index = effective.texture_index;
+            if (resolved.has_named_override) texture_index = resolved.named.texture_index;
+            float alpha_use = effective.alpha;
+            if (effective.alpha_mode == "BLEND" || alpha_use < 0.999f) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
+            if (effective.double_sided) glDisable(GL_CULL_FACE);
             unsigned int texture_id = override_texture;
             if (texture_id == 0 && texture_index >= 0 &&
                 static_cast<size_t>(texture_index) < entry.data.textures.size() &&
@@ -120,9 +124,9 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             } else {
                 glDisable(GL_TEXTURE_2D);
             }
-            glColor3f(base_color.x * mesh.tint_color.x,
+            glColor4f(base_color.x * mesh.tint_color.x,
                       base_color.y * mesh.tint_color.y,
-                      base_color.z * mesh.tint_color.z);
+                      base_color.z * mesh.tint_color.z, alpha_use);
             glBegin(GL_TRIANGLES);
             for (uint32_t index : part.indices) {
                 if (index >= part.vertices.size()) continue;
@@ -132,6 +136,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 glVertex3f(vertex.position.x, vertex.position.y, vertex.position.z);
             }
             glEnd();
+            if (effective.double_sided) glEnable(GL_CULL_FACE);
+            if (effective.alpha_mode == "BLEND" || alpha_use < 0.999f) glDisable(GL_BLEND);
             if (texture_id != 0) {
                 glBindTexture(GL_TEXTURE_2D, 0);
                 glDisable(GL_TEXTURE_2D);
@@ -204,7 +210,13 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             } else if (mesh->mesh_asset.find("pyramid") != std::string::npos) {
                 draw_pyramid(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
             } else {
-                draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+                // Item 6: built-in material ids tint primitives too (default/unknown = tint unchanged).
+                const crumblt::assets::ResolvedMaterial pres = crumblt::assets::resolve_material(mesh->material_id, nullptr, -1);
+                if (pres.is_builtin_override) {
+                    draw_cube(1.0f, pres.builtin.base_color.x * mesh->tint_color.x, pres.builtin.base_color.y * mesh->tint_color.y, pres.builtin.base_color.z * mesh->tint_color.z);
+                } else {
+                    draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+                }
             }
         } else {
             draw_cube(1.0f, 0.85f, 0.55f, 0.25f);

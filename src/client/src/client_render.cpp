@@ -103,12 +103,21 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
         override_texture_id = it->second;
     }
     for (const auto& part : asset.data.meshes) {
-        crumblt::math::Vec3 base_color(1.0f, 1.0f, 1.0f);
+        // Item 6: material_id resolution (built-in/named overrides replace the
+        // glTF material coloring; texture override still wins for its texture).
+        const crumblt::assets::ResolvedMaterial resolved =
+            crumblt::assets::resolve_material(mesh.material_id, &asset.data, part.material_index);
+        const crumblt::assets::MaterialData& effective =
+            resolved.is_builtin_override ? resolved.builtin :
+            (resolved.has_named_override ? resolved.named : resolved.gltf);
+        crumblt::math::Vec3 base_color = effective.base_color;
         int texture_index = -1;
-        if (part.material_index >= 0 &&
-            static_cast<size_t>(part.material_index) < asset.data.materials.size()) {
-            base_color = asset.data.materials[static_cast<size_t>(part.material_index)].base_color;
-            texture_index = asset.data.materials[static_cast<size_t>(part.material_index)].texture_index;
+        if (!resolved.is_builtin_override && !resolved.has_named_override) texture_index = effective.texture_index;
+        if (resolved.has_named_override) texture_index = resolved.named.texture_index;
+        // Alpha: honor parsed alpha (BLEND) without changing opaque defaults.
+        float alpha_use = effective.alpha;
+        if (effective.alpha_mode == "BLEND" || alpha_use < 0.999f) {
+            glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         }
         unsigned int texture_id = override_texture_id;
         if (texture_id == 0 && texture_index >= 0 &&
@@ -126,9 +135,10 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
         } else {
             glDisable(GL_TEXTURE_2D);
         }
-        glColor3f(base_color.x * mesh.tint_color.x,
+        glColor4f(base_color.x * mesh.tint_color.x,
                   base_color.y * mesh.tint_color.y,
-                  base_color.z * mesh.tint_color.z);
+                  base_color.z * mesh.tint_color.z, alpha_use);
+        if (effective.double_sided) glDisable(GL_CULL_FACE);
         glBegin(GL_TRIANGLES);
         for (uint32_t index : part.indices) {
             if (index >= part.vertices.size()) continue;
@@ -138,6 +148,8 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
             glVertex3f(vertex.position.x, vertex.position.y, vertex.position.z);
         }
         glEnd();
+        if (effective.double_sided) glEnable(GL_CULL_FACE);
+        if (effective.alpha_mode == "BLEND" || alpha_use < 0.999f) glDisable(GL_BLEND);
         if (texture_id != 0) {
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
