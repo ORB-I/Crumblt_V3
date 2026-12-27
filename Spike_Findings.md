@@ -911,3 +911,28 @@ existing `load_runtime`/tick loop.
   tick print/warn (Console Luau validate/attach/tick: ok), plus Play
   Mode inline Luau printing per tick; standalone server run shows
   [Luau print]/[Luau warn] structured-log lines from init and on_tick.
+
+## 15. Play Mode: server-only script entities survive filtered snapshots
+
+- Bug: a Luau (or WASM) Server Script created under `ServerModules`
+  (`ServerScriptStorage`) vanished from the Studio hierarchy as soon
+  as Play started, and the selection was dropped with it.
+- Cause: Play Mode sends per-recipient filtered snapshots (server-only
+  services are correctly kept off the wire), but Studio's own play
+  client applied them with plain `apply_to`, which treats
+  absent-from-snapshot as deleted. The script entity has no Transform
+  and lives only in `ServerScriptStorage`, so the first filtered
+  snapshot deleted it locally.
+- Fix: `WorldSnapshot::apply_to_preserving_server_only` (shared impl
+  behind `apply_to`) skips stale-cleanup and all component writes for
+  preserved ids; only ids present in the snapshot are upserted.
+  `PlaySession::preserved_play_entity_ids` is captured at play start
+  via `collect_preserved_play_entity_ids` (every entity whose
+  Placement service fails `is_replicated_entity`) and consumed by the
+  main-loop snapshot poll. Full `apply_to` remains the default
+  everywhere else (project load, stop restore, server/client).
+- Verified: headless Play Mode check now creates a service-row Luau
+  script root, pumps filtered snapshots through the preserving apply,
+  and asserts the entity, its Script component, and its
+  `ServerScriptStorage` placement survive (`ServerModules survival:
+  ok`). Unit tests pass.

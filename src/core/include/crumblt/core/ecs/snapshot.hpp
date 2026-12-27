@@ -143,6 +143,17 @@ struct WorldSnapshot {
     // Applies or updates the entity state into a target registry
     void apply_to(entt::registry& registry) const;
 
+    // apply_to() for a receiver that may legitimately hold entities the
+    // snapshot never carries (e.g. Studio Play Mode: the wire filter drops
+    // server-only ServerScriptStorage/ServerStorage entities, but the editor
+    // hierarchy is the authoritative place for scripts).
+    // preserved_entity_ids are skipped by stale cleanup AND never have
+    // their other components touched -- only ids present in this snapshot
+    // are upserted. Everything else is absent-is-deleted. Single-purpose
+    // helper: NOT a general "keep local ECS changes" mechanism.
+    void apply_to_preserving_server_only(entt::registry& registry,
+                                        const std::unordered_set<uint32_t>& preserved_entity_ids) const;
+
     // File persistence for complete ECS registry state
     bool save_to_file(const std::string& filepath) const;
     static bool load_from_file(const std::string& filepath, WorldSnapshot& out_snapshot);

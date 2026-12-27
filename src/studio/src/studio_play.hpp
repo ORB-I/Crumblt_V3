@@ -7,6 +7,11 @@ using crumblt::studio_types::PlaySession;
 using crumblt::studio_types::g_last_draw_calls;
 bool play_debug_enabled();
 void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry);
+// Server-only entity ids to keep in the editor registry when Play Mode
+// applies filtered wire snapshots (see snapshot.hpp). Captured at play
+// start, before any authoritative snapshot can delete the originals.
+std::unordered_set<uint32_t> collect_preserved_play_entity_ids(
+    const crumblt::Registry& registry);
 std::string resolve_script_path_studio(const std::string& raw);
 void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera, int framebuffer_width, int framebuffer_height, int viewport_x, int viewport_y, int viewport_width, int viewport_height, bool hide_local_avatar = false, uint32_t local_avatar_id = 0, entt::entity selected_entity = entt::null, entt::entity hovered_entity = entt::null);
 void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id, crumblt::WorldSnapshot initial_state, PlaySession& session);

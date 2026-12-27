@@ -237,7 +237,11 @@ while (g_running) {
                 enet_packet_destroy(net_ev.packet);
                 crumblt::WorldSnapshot incoming_snap;
                 if (crumblt::WorldSnapshot::from_json(payload, incoming_snap)) {
-                    incoming_snap.apply_to(registry);
+                    if (session.preserved_play_entity_ids.empty())
+                        incoming_snap.apply_to(registry);
+                    else
+                        incoming_snap.apply_to_preserving_server_only(
+                            registry, session.preserved_play_entity_ids);
                     if (play_debug_enabled()) {
                         static std::atomic<uint32_t> debug_apply{0};
                         if ((debug_apply.fetch_add(1) % 30u) == 0u) {

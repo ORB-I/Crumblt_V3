@@ -21,6 +21,22 @@ bool play_debug_enabled() {
     return enabled;
 }
 
+std::unordered_set<uint32_t> collect_preserved_play_entity_ids(
+    const crumblt::Registry& registry) {
+    std::unordered_set<uint32_t> ids;
+    // Placement is the canonical service carrier (captured into snapshots
+    // even without Transform); Transform-only entities are Workspace by
+    // definition, so collect from Placement views only.
+    for (auto [entity, pl] : registry.view<const crumblt::ecs::Placement>().each()) {
+        if (!crumblt::ecs::is_replicated_entity(pl.service, "", ""))
+            ids.insert(static_cast<uint32_t>(entity));
+    }
+    // Transform-less entities that have Script but somehow no Placement
+    // fall back to Workspace in apply_to, so they would already be kept by
+    // replication; only mirror the Placement pass above.
+    return ids;
+}
+
 void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry) {
     {
         std::lock_guard<std::mutex> lock(session.inline_update_mutex);
@@ -876,6 +892,10 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     // Capture the edit-time scene so Play Mode runtime mutations can be rolled back on Stop.
     session.edit_snapshot = crumblt::WorldSnapshot::capture(current_reg, 0, "StudioLiveState");
     session.has_edit_snapshot = true;
+    // The embedded server filters server-only services off the wire;
+    // remember those ids so filtered play snapshots preserve (rather
+    // than delete) the editor hierarchy's script entities.
+    session.preserved_play_entity_ids = collect_preserved_play_entity_ids(current_reg);
 
     // Build Play Mode scripts: autoload every module in scripts/ (no entity
     // Script component required), then add active entity Script components.
@@ -1112,6 +1132,7 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     session.edit_snapshot = crumblt::WorldSnapshot{};
     session.is_playing = false;
     session.script_specs.clear();
+    session.preserved_play_entity_ids.clear();
     {
         std::lock_guard<std::mutex> lock(session.inline_update_mutex);
         session.inline_source_updates.clear();

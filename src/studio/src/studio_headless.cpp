@@ -82,6 +82,13 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
     {
         crumblt::Registry play_reg;
         crumblt::WorldSnapshot::create_default().apply_to(play_reg);
+        // Service-created Luau script root (the reported Play Mode bug: this
+        // entity was deleted from the hierarchy by the first filtered
+        // snapshot because apply_to treated absence as deletion).
+        const entt::entity play_luau_ent =
+            crumblt::studio_scene::create_server_script(
+                play_reg, "My Luau 1", "ServerScriptStorage", "luau");
+        const uint32_t play_luau_id = static_cast<uint32_t>(play_luau_ent);
         PlaySession play_session;
         start_play_mode(play_session, play_reg);
 
@@ -99,7 +106,11 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
                             enet_packet_destroy(ev.packet);
                             crumblt::WorldSnapshot incoming;
                             if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
-                                incoming.apply_to(play_reg);
+                                if (play_session.preserved_play_entity_ids.empty())
+                                    incoming.apply_to(play_reg);
+                                else
+                                    incoming.apply_to_preserving_server_only(
+                                        play_reg, play_session.preserved_play_entity_ids);
                             }
                         } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
                             play_session.client_connected = false;
@@ -138,11 +149,20 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
             }
             local_id_ok = static_cast<uint32_t>(entity) == play_session.my_avatar_id;
         }
+        const bool server_script_survives_play = play_luau_ent != entt::null &&
+            play_reg.try_get<crumblt::ecs::Script>(play_luau_ent) != nullptr &&
+            play_reg.try_get<crumblt::ecs::Placement>(play_luau_ent) != nullptr &&
+            crumblt::ecs::canonical_service_name(
+                play_reg.get<crumblt::ecs::Placement>(play_luau_ent).service) ==
+                "ServerScriptStorage" &&
+            play_session.preserved_play_entity_ids.count(play_luau_id) != 0;
         stop_play_mode(play_session, &play_reg);
         std::cout << "[Studio] Play Mode local avatar: spawned="
                   << (avatar_found ? "ok" : "FAIL")
                   << ", follows_input=" << (avatar_follows ? "ok" : "FAIL")
                   << ", local_id=" << (local_id_ok ? "ok" : "FAIL") << ".\n";
+        std::cout << "[Studio] Play Mode ServerModules survival: "
+                  << (server_script_survives_play ? "ok" : "FAIL") << ".\n";
     }
 
     // Verify static colliders + player-capsule physics: Studio edit mode

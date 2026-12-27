@@ -183,6 +183,12 @@ struct PlaySession {
     uint16_t port{7778};
     uint32_t my_avatar_id{888};
     crumblt::WorldSnapshot edit_snapshot;
+    // Entity ids the embedded server never replicates (server-only
+    // services) but Studio must keep in its hierarchy during Play Mode;
+    // filtered wire snapshots preserve these instead of deleting them
+    // (see WorldSnapshot::apply_to_preserving_server_only). Captured at
+    // play start; empty while not playing.
+    std::unordered_set<uint32_t> preserved_play_entity_ids;
     bool has_edit_snapshot{false};
 
     // Scripts launched in the embedded Play Mode server. Scripts in scripts/

@@ -220,12 +220,17 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
     return snap;
 }
 
-void WorldSnapshot::apply_to(entt::registry& registry) const {
-    set_room_settings(registry, room_settings);
+namespace {
+void apply_snapshot_impl(const WorldSnapshot& snap, entt::registry& registry,
+                             const std::unordered_set<uint32_t>* preserved_ids) {
+    const std::unordered_set<uint32_t> kEmpty;
+    const std::unordered_set<uint32_t>& keep = preserved_ids != nullptr ? *preserved_ids : kEmpty;
+    set_room_settings(registry, snap.room_settings);
     using entity_traits = entt::entt_traits<entt::entity>;
     std::unordered_set<uint32_t> present_ids;
-    present_ids.reserve(entities.size());
-    for (const auto& e_snap : entities) {
+    present_ids.reserve(snap.entities.size() + keep.size());
+    for (uint32_t id : keep) present_ids.insert(id);
+    for (const auto& e_snap : snap.entities) {
         present_ids.insert(e_snap.id);
     }
 
@@ -256,7 +261,8 @@ void WorldSnapshot::apply_to(entt::registry& registry) const {
         }
     }
 
-    for (const auto& e_snap : entities) {
+    for (const auto& e_snap : snap.entities) {
+        if (keep.count(e_snap.id) != 0) continue;
         auto entity = static_cast<entt::entity>(e_snap.id);
 
         if (!registry.valid(entity)) {
@@ -316,6 +322,17 @@ void WorldSnapshot::apply_to(entt::registry& registry) const {
             registry.emplace_or_replace<Placement>(entity, pl);
         }
     }
+}
+} // namespace
+
+void WorldSnapshot::apply_to(entt::registry& registry) const {
+    apply_snapshot_impl(*this, registry, nullptr);
+}
+
+void WorldSnapshot::apply_to_preserving_server_only(
+    entt::registry& registry,
+    const std::unordered_set<uint32_t>& preserved_entity_ids) const {
+    apply_snapshot_impl(*this, registry, &preserved_entity_ids);
 }
 
 std::string WorldDelta::to_json() const {
