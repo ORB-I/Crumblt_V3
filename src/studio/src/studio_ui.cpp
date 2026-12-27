@@ -1,4 +1,5 @@
-#include "studio_all.hpp"
+﻿#include "studio_all.hpp"
+#include "crumblt/core/ecs/component_schema.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
 #include "imgui_internal.h"
@@ -15,6 +16,101 @@ using crumblt::studio_types::GizmoState;
 using crumblt::studio_types::PlaySession;
 using crumblt::studio_types::ProjectState;
 using crumblt::studio_types::ViewportRect;
+
+// ---- Generic Inspector field drawers (item 4) ----
+namespace {
+template <typename T>
+void* field_ptr(T* comp, size_t off) { return reinterpret_cast<char*>(comp) + off; }
+
+bool draw_field(const crumblt::ecs::FieldSchema& f, void* comp_base, entt::entity sel, bool& dirty) {
+    using namespace crumblt::ecs;
+    char* base = static_cast<char*>(comp_base);
+    switch (f.kind) {
+        case FieldKind::String: {
+            auto* v = reinterpret_cast<std::string*>(base + f.offset);
+            if (ImGui::InputText(f.name, v)) { dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::Multiline: {
+            auto* v = reinterpret_cast<std::string*>(base + f.offset);
+            if (ImGui::InputTextMultiline(f.name, v, ImVec2(-1.0f, 80.0f))) { dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::Vec3: {
+            auto* v = reinterpret_cast<crumblt::math::Vec3*>(base + f.offset);
+            float a[3] = {v->x, v->y, v->z};
+            bool changed = f.has_range
+                ? ImGui::DragFloat3(f.name, a, f.drag_speed, f.drag_min, f.drag_max)
+                : ImGui::DragFloat3(f.name, a, f.drag_speed);
+            if (changed) { v->x = a[0]; v->y = a[1]; v->z = a[2]; dirty = true; }
+            return changed;
+        }
+        case FieldKind::Color3: {
+            auto* v = reinterpret_cast<crumblt::math::Vec3*>(base + f.offset);
+            float a[3] = {v->x, v->y, v->z};
+            if (ImGui::ColorEdit3(f.name, a)) { v->x = a[0]; v->y = a[1]; v->z = a[2]; dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::Float: {
+            auto* v = reinterpret_cast<float*>(base + f.offset);
+            bool changed = f.has_range
+                ? ImGui::DragFloat(f.name, v, f.drag_speed, f.drag_min, f.drag_max)
+                : ImGui::DragFloat(f.name, v, f.drag_speed);
+            if (changed) dirty = true;
+            return changed;
+        }
+        case FieldKind::Bool: {
+            auto* v = reinterpret_cast<bool*>(base + f.offset);
+            if (ImGui::Checkbox(f.name, v)) { dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::UInt32: {
+            auto* v = reinterpret_cast<uint32_t*>(base + f.offset);
+            int iv = static_cast<int>(*v);
+            if (ImGui::InputInt(f.name, &iv)) { *v = static_cast<uint32_t>(std::max(0, iv)); dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::UInt64: {
+            auto* v = reinterpret_cast<uint64_t*>(base + f.offset);
+            if (ImGui::InputScalar(f.name, ImGuiDataType_U64, v)) { dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::Int64: {
+            auto* v = reinterpret_cast<int64_t*>(base + f.offset);
+            if (ImGui::InputScalar(f.name, ImGuiDataType_S64, v)) { dirty = true; return true; }
+            return false;
+        }
+        case FieldKind::EulerDeg: {
+            auto* v = reinterpret_cast<crumblt::math::Quat*>(base + f.offset);
+            static entt::entity rotation_owner = entt::null;
+            static float rotation_euler[3] = {0.0f, 0.0f, 0.0f};
+            static bool rotation_editing = false;
+            if (rotation_owner != sel || (!rotation_editing && !ImGuizmo::IsUsing())) {
+                const crumblt::math::Vec3 euler = quat_to_euler_deg(*v);
+                rotation_euler[0] = euler.x; rotation_euler[1] = euler.y; rotation_euler[2] = euler.z;
+                rotation_owner = sel;
+            }
+            bool changed = ImGui::DragFloat3(f.name, rotation_euler, 0.5f, -360.0f, 360.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            if (changed) {
+                *v = euler_deg_to_quat(crumblt::math::Vec3(rotation_euler[0], rotation_euler[1], rotation_euler[2]));
+                dirty = true;
+            }
+            rotation_editing = ImGui::IsItemActive();
+            return changed;
+        }
+    }
+    return false;
+}
+
+template <typename T>
+void draw_component_fields(const crumblt::ecs::ComponentSchema& schema, T* comp, entt::entity sel, bool& dirty) {
+    if (!comp) return;
+    if (!ImGui::CollapsingHeader(schema.component, ImGuiTreeNodeFlags_DefaultOpen)) return;
+    for (size_t i = 0; i < schema.field_count; ++i) {
+        draw_field(schema.fields[i], field_ptr<T>(comp, 0), sel, dirty);
+    }
+}
+} // namespace
 void setup_default_dock_layout(ImGuiID dockspace_id, const ImVec2& size) {
     ImGui::DockBuilderRemoveNode(dockspace_id);
     ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
@@ -693,7 +789,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     ImGui::EndDisabled();
     ImGui::Separator();
 
-    // Amendment §1/§3: service spine. Visible, non-deletable, non-reparentable.
+    // Amendment Â§1/Â§3: service spine. Visible, non-deletable, non-reparentable.
     // Structural only -- not serialized as entities (services are fixed).
     // Slice 3.5: service-grouped tree. Canonical wire names stay
     // (Workspace/Lighting/ServerScriptStorage/ServerStorage/
@@ -976,206 +1072,75 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::BeginDisabled(session.is_playing);
         ImGui::PushItemWidth(-104.0f);
 
-        { // open placement: components editable in any service
-        if (auto* transform = registry.try_get<crumblt::ecs::Transform>(selected_entity)) {
-            if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
-                float pos[3] = { transform->position.x, transform->position.y, transform->position.z };
-                if (ImGui::DragFloat3("Position", pos, 0.1f)) {
-                    transform->position.x = pos[0];
-                    transform->position.y = pos[1];
-                    transform->position.z = pos[2];
-                    project.dirty = true;
-                }
-
-                // Euler display cache keeps drags stable while the quaternion is
-                // the source of truth (gizmo/Play Mode may rewrite it externally).
-                static entt::entity rotation_owner = entt::null;
-                static float rotation_euler[3] = {0.0f, 0.0f, 0.0f};
-                static bool rotation_editing = false;
-                if (rotation_owner != selected_entity || (!rotation_editing && !ImGuizmo::IsUsing())) {
-                    const crumblt::math::Vec3 euler = quat_to_euler_deg(transform->rotation);
-                    rotation_euler[0] = euler.x;
-                    rotation_euler[1] = euler.y;
-                    rotation_euler[2] = euler.z;
-                    rotation_owner = selected_entity;
-                }
-                if (ImGui::DragFloat3("Rotation", rotation_euler, 0.5f, -360.0f, 360.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp)) {
-                    transform->rotation = euler_deg_to_quat(crumblt::math::Vec3(
-                        rotation_euler[0], rotation_euler[1], rotation_euler[2]));
-                    project.dirty = true;
-                }
-                rotation_editing = ImGui::IsItemActive();
-
-                float scale[3] = { transform->scale.x, transform->scale.y, transform->scale.z };
-                if (ImGui::DragFloat3("Scale", scale, 0.1f, 0.01f, 100.0f)) {
-                    transform->scale.x = scale[0];
-                    transform->scale.y = scale[1];
-                    transform->scale.z = scale[2];
-                    project.dirty = true;
-                }
-            }
+        { // item 4: generic schema-driven Inspector (component_schemas() table)
+        for (const auto& schema : crumblt::ecs::component_schemas()) {
+            const std::string cname = schema.component;
+            void* comp = nullptr;
+            if (cname == "Transform") comp = registry.try_get<crumblt::ecs::Transform>(selected_entity);
+            else if (cname == "Mesh") comp = registry.try_get<crumblt::ecs::Mesh>(selected_entity);
+            else if (cname == "Avatar") comp = registry.try_get<crumblt::ecs::Avatar>(selected_entity);
+            else if (cname == "Script") comp = registry.try_get<crumblt::ecs::Script>(selected_entity);
+            else if (cname == "Space") comp = registry.try_get<crumblt::ecs::Space>(selected_entity);
+            else if (cname == "Name") comp = registry.try_get<crumblt::ecs::Name>(selected_entity);
+            else if (cname == "BoxCollider") comp = registry.try_get<crumblt::ecs::BoxCollider>(selected_entity);
+            else if (cname == "UgcOwner") comp = registry.try_get<crumblt::ecs::UgcOwner>(selected_entity);
+            else if (cname == "Placement") comp = registry.try_get<crumblt::ecs::Placement>(selected_entity);
+            if (!comp) continue;
+            bool comp_dirty = false;
+            if (cname == "Transform") draw_component_fields<crumblt::ecs::Transform>(schema, static_cast<crumblt::ecs::Transform*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Mesh") draw_component_fields<crumblt::ecs::Mesh>(schema, static_cast<crumblt::ecs::Mesh*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Avatar") draw_component_fields<crumblt::ecs::Avatar>(schema, static_cast<crumblt::ecs::Avatar*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Script") draw_component_fields<crumblt::ecs::Script>(schema, static_cast<crumblt::ecs::Script*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Space") draw_component_fields<crumblt::ecs::Space>(schema, static_cast<crumblt::ecs::Space*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Name") draw_component_fields<crumblt::ecs::Name>(schema, static_cast<crumblt::ecs::Name*>(comp), selected_entity, comp_dirty);
+            else if (cname == "BoxCollider") draw_component_fields<crumblt::ecs::BoxCollider>(schema, static_cast<crumblt::ecs::BoxCollider*>(comp), selected_entity, comp_dirty);
+            else if (cname == "UgcOwner") draw_component_fields<crumblt::ecs::UgcOwner>(schema, static_cast<crumblt::ecs::UgcOwner*>(comp), selected_entity, comp_dirty);
+            else if (cname == "Placement") draw_component_fields<crumblt::ecs::Placement>(schema, static_cast<crumblt::ecs::Placement*>(comp), selected_entity, comp_dirty);
+            if (comp_dirty) project.dirty = true;
         }
-
         }
-        { // open placement: components editable in any service
-        if (auto* mesh = registry.try_get<crumblt::ecs::Mesh>(selected_entity)) {
-            if (ImGui::CollapsingHeader("Mesh", ImGuiTreeNodeFlags_DefaultOpen)) {
-                if (ImGui::InputText("Asset", &mesh->mesh_asset)) project.dirty = true;
-                if (ImGui::InputText("Material", &mesh->material_id)) project.dirty = true;
-                float color[3] = { mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z };
-                if (ImGui::ColorEdit3("Tint Color", color)) {
-                    mesh->tint_color.x = color[0];
-                    mesh->tint_color.y = color[1];
-                    mesh->tint_color.z = color[2];
-                    project.dirty = true;
-                }
-                if (ImGui::Checkbox("Visible", &mesh->is_visible)) project.dirty = true;
-                if (ImGui::Checkbox("Cast Shadows", &mesh->cast_shadows)) project.dirty = true;
-            }
-        }
-
-        }
-        { // open placement: components editable in any service
-        if (auto* avatar = registry.try_get<crumblt::ecs::Avatar>(selected_entity)) {
-            if (ImGui::CollapsingHeader("Avatar", ImGuiTreeNodeFlags_DefaultOpen)) {
-                if (ImGui::InputText("User ID", &avatar->user_id)) project.dirty = true;
-                if (ImGui::InputText("Username", &avatar->username)) project.dirty = true;
-                int peer_id = static_cast<int>(avatar->peer_id);
-                if (ImGui::InputInt("Peer ID", &peer_id)) {
-                    avatar->peer_id = static_cast<uint32_t>(std::max(0, peer_id));
-                    project.dirty = true;
-                }
-                if (ImGui::DragFloat("Eye Height", &avatar->eye_height, 0.05f, 0.5f, 3.0f)) project.dirty = true;
-                if (ImGui::Checkbox("Grounded", &avatar->is_grounded)) project.dirty = true;
-            }
-        }
-
-        }
+        { // Script file actions lost in the generic sweep: re-add as a compact row
         if (auto* script = registry.try_get<crumblt::ecs::Script>(selected_entity)) {
-            if (ImGui::CollapsingHeader("Script", ImGuiTreeNodeFlags_DefaultOpen)) {
-                static std::string script_feedback;
-                static entt::entity script_feedback_entity = entt::null;
-                if (script_feedback_entity != selected_entity) {
-                    script_feedback.clear();
-                    script_feedback_entity = selected_entity;
-                }
-                if (ImGui::InputText("Module", &script->module_path)) {
-                    project.dirty = true;
-                    script_feedback.clear();
-                }
-                if (ImGui::InputTextMultiline("Source", &script->script_source, ImVec2(-1.0f, 80.0f))) {
-                    project.dirty = true;
-                    script_feedback.clear();
-                }
-                if (ImGui::Button("Load Source from Module")) {
-                    const std::string resolved = resolve_script_path_studio(script->module_path);
-                    std::ifstream in(resolved, std::ios::binary);
-                    if (!in.is_open()) {
-                        script_feedback = "Load failed: cannot open " + resolved;
-                    } else {
-                        std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-                        if (content.empty()) {
-                            script_feedback = "Load failed: script is empty (" + resolved + ")";
-                        } else {
-                            script->script_source = content;
-                            project.dirty = true;
-                            script_feedback = "Loaded " + resolved + " (" + std::to_string(content.size()) + " bytes)";
-                            project.status_message = "Loaded script source from " + resolved;
-                        }
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Save Source to Module")) {
-                    if (script->module_path.empty()) {
-                        script_feedback = "Save failed: set Module path first.";
-                    }
-                    else if (!is_safe_subpath("scripts", script->module_path, { ".wat", ".wasm" })) {
-                        script_feedback = "Save blocked: path must stay inside scripts/ and end with .wat or .wasm.";
-                    }
-                    else {
-                        std::error_code ec;
-                        const std::filesystem::path target(script->module_path);
-                        if (target.has_parent_path()) {
-                            std::filesystem::create_directories(target.parent_path(), ec);
-                        }
-                        std::ofstream out(target, std::ios::binary | std::ios::trunc);
-                        if (!out.is_open()) {
-                            script_feedback = "Save failed: cannot write " + script->module_path;
-                        } else {
-                            out << script->script_source;
-                            out.close();
-                            if (!out) {
-                                script_feedback = "Save failed while writing " + script->module_path;
-                            } else {
-                                script_feedback = "Saved " + std::to_string(script->script_source.size()) +
-                                                  " bytes to " + script->module_path;
-                                project.status_message = "Saved script source to " + script->module_path;
-                            }
-                        }
-                    }
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Validate")) {
-                    if (script->module_path.empty()) {
-                        script_feedback = "Validate failed: set Module path first.";
-                    } else {
-                        ScriptModuleInfo info;
-                        if (console.validate_script_file(script->module_path, info, false)) {
-                            console.script_modules[info.name] = info;
-                            script_feedback = "Valid: " + info.name + " exports=[" +
-                                              DeveloperConsole::join_strings(info.exports) + "]";
-                            project.status_message = "Validated script " + info.name;
-                        } else {
-                            script_feedback = "Invalid: " + info.error;
-                        }
-                    }
-                }
-                if (!script_feedback.empty()) {
-                    const bool bad = script_feedback.find("failed") != std::string::npos ||
-                                     script_feedback.find("Invalid") != std::string::npos;
-                    ImGui::TextColored(bad ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f)
-                                           : ImVec4(0.4f, 0.95f, 0.55f, 1.0f),
-                                       "%s", script_feedback.c_str());
-                }
-                if (ImGui::InputScalar("Fuel Limit", ImGuiDataType_U64, &script->fuel_limit)) {
-                    project.dirty = true;
-                }
-                if (ImGui::Checkbox("Active", &script->is_active)) project.dirty = true;
-                int tick_interval = static_cast<int>(script->tick_interval);
-                if (ImGui::InputInt("Tick Interval", &tick_interval)) {
-                    script->tick_interval = static_cast<uint32_t>(std::max(1, tick_interval));
-                    project.dirty = true;
+            static std::string script_feedback;
+            static entt::entity script_feedback_entity = entt::null;
+            if (script_feedback_entity != selected_entity) { script_feedback.clear(); script_feedback_entity = selected_entity; }
+            if (ImGui::Button("Load Source from Module")) {
+                const std::string resolved = resolve_script_path_studio(script->module_path);
+                std::ifstream in(resolved, std::ios::binary);
+                if (!in.is_open()) script_feedback = "Load failed: cannot open " + resolved;
+                else {
+                    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (content.empty()) script_feedback = "Load failed: script is empty (" + resolved + ")";
+                    else { script->script_source = content; project.dirty = true; script_feedback = "Loaded " + resolved + " (" + std::to_string(content.size()) + " bytes)"; project.status_message = "Loaded script source from " + resolved; }
                 }
             }
-        }
-
-        if (auto* space = registry.try_get<crumblt::ecs::Space>(selected_entity)) {
-            if (ImGui::CollapsingHeader("Space", ImGuiTreeNodeFlags_DefaultOpen)) {
-                if (ImGui::InputText("Space ID", &space->space_id)) project.dirty = true;
-                if (ImGui::InputText("Space Name", &space->name)) project.dirty = true;
-                float gravity[3] = { space->gravity.x, space->gravity.y, space->gravity.z };
-                if (ImGui::DragFloat3("Gravity", gravity, 0.1f)) {
-                    space->gravity = crumblt::math::Vec3(gravity[0], gravity[1], gravity[2]);
-                    project.dirty = true;
-                }
-                float bounds_min[3] = { space->bounds_min.x, space->bounds_min.y, space->bounds_min.z };
-                if (ImGui::DragFloat3("Bounds Min", bounds_min, 0.5f)) {
-                    space->bounds_min = crumblt::math::Vec3(bounds_min[0], bounds_min[1], bounds_min[2]);
-                    project.dirty = true;
-                }
-                float bounds_max[3] = { space->bounds_max.x, space->bounds_max.y, space->bounds_max.z };
-                if (ImGui::DragFloat3("Bounds Max", bounds_max, 0.5f)) {
-                    space->bounds_max = crumblt::math::Vec3(bounds_max[0], bounds_max[1], bounds_max[2]);
-                    project.dirty = true;
-                }
-                int max_occupants = static_cast<int>(space->max_occupants);
-                if (ImGui::InputInt("Max Occupants", &max_occupants)) {
-                    space->max_occupants = static_cast<uint32_t>(std::max(0, max_occupants));
-                    project.dirty = true;
+            ImGui::SameLine();
+            if (ImGui::Button("Save Source to Module")) {
+                if (script->module_path.empty()) script_feedback = "Save failed: set Module path first.";
+                else if (!is_safe_subpath("scripts", script->module_path, { ".wat", ".wasm" })) script_feedback = "Save blocked: path must stay inside scripts/ and end with .wat or .wasm.";
+                else {
+                    std::error_code ec; const std::filesystem::path target(script->module_path);
+                    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+                    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+                    if (!out.is_open()) script_feedback = "Save failed: cannot write " + script->module_path;
+                    else { out << script->script_source; out.close();
+                        if (!out) script_feedback = "Save failed while writing " + script->module_path;
+                        else { script_feedback = "Saved " + std::to_string(script->script_source.size()) + " bytes to " + script->module_path; project.status_message = "Saved script source to " + script->module_path; } }
                 }
             }
+            ImGui::SameLine();
+            if (ImGui::Button("Validate")) {
+                if (script->module_path.empty()) script_feedback = "Validate failed: set Module path first.";
+                else { ScriptModuleInfo info;
+                    if (console.validate_script_file(script->module_path, info, false)) { console.script_modules[info.name] = info; script_feedback = "Valid: " + info.name; project.status_message = "Validated script " + info.name; }
+                    else script_feedback = "Invalid: " + info.error; }
+            }
+            if (!script_feedback.empty()) {
+                const bool bad = script_feedback.find("failed") != std::string::npos || script_feedback.find("Invalid") != std::string::npos || script_feedback.find("blocked") != std::string::npos;
+                ImGui::TextColored(bad ? ImVec4(1.0f,0.4f,0.4f,1.0f) : ImVec4(0.4f,0.95f,0.55f,1.0f), "%s", script_feedback.c_str());
+            }
         }
-
+        }
         ImGui::PopItemWidth();
         ImGui::EndDisabled();
     } else {

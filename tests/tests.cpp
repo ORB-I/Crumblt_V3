@@ -9,6 +9,7 @@
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "crumblt/core/ecs/component_schema.hpp"
 
 #include <cmath>
 #include <optional>
@@ -575,6 +576,25 @@ int main() {
             CHECK(d2 && *reinterpret_cast<int32_t*>(d2+16) == 12);
         }
     }
+    // --- Phase 2b item 4: component schema covers all 9 components, offsets sane ---
+    {
+        const auto& schemas = crumblt::ecs::component_schemas();
+        CHECK(schemas.size() == 9);
+        auto find_schema = [&](const char* n) -> const crumblt::ecs::ComponentSchema* { for (const auto& s : schemas) if (std::string(s.name) == n) return &s; return nullptr; };
+        CHECK(find_schema("Transform") && find_schema("Transform")->field_count == 3);
+        CHECK(find_schema("Mesh") && find_schema("Mesh")->field_count == 5);
+        CHECK(find_schema("Avatar") && find_schema("Avatar")->field_count == 9); // incl. ack/last-input fields newly drawn
+        CHECK(find_schema("Script") && find_schema("Script")->field_count == 6); // incl. Context
+        CHECK(find_schema("Space") && find_schema("Space")->field_count == 6);
+        CHECK(find_schema("Name") && find_schema("BoxCollider") && find_schema("UgcOwner") && find_schema("Placement"));
+        // Offset sanity: Mesh tint at offsetof round-trips through a Vec3 write.
+        crumblt::ecs::Mesh mesh;
+        const auto* ms = find_schema("Mesh");
+        bool found_tint = false;
+        for (size_t i = 0; i < ms->field_count; ++i) if (std::string(ms->fields[i].name) == "Tint Color") { found_tint = true; auto* v = reinterpret_cast<crumblt::math::Vec3*>(reinterpret_cast<char*>(&mesh) + ms->fields[i].offset); v->x = 0.25f; }
+        CHECK(found_tint && mesh.tint_color.x == 0.25f);
+    }
+
 std::cout << "all tests passed\n";
     return 0;
 }
