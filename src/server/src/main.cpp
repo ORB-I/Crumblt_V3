@@ -736,6 +736,10 @@ int main(int argc, char* argv[]) {
     int64_t tick_work_us_max = 0;
     int64_t tick_budget_us_total = 0;
     int tick_timed_count = 0;
+    // Item 2 trigger probe: in-tick JSON wire serialization only (keyframe +
+    // delta to_json). Binary swap is warranted only if ser_pct_of_work > 5%.
+    int64_t ser_us_total = 0;
+    int64_t ser_us_max = 0;
 
     auto write_status_file = [&]() {
         if (room_paths.status_json.empty()) return;
@@ -755,6 +759,10 @@ int main(int argc, char* argv[]) {
         root["tick_timed_count"] = crumblt::json::Value::make_integer(tick_timed_count);
         root["cpu_pct_1core"] = crumblt::json::Value::make_number(tick_budget_us_total > 0
             ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0);
+        root["ser_us_total"] = crumblt::json::Value::make_integer(ser_us_total);
+        root["ser_us_max"] = crumblt::json::Value::make_integer(ser_us_max);
+        root["ser_pct_of_work"] = crumblt::json::Value::make_number(tick_work_us_total > 0
+            ? 100.0 * static_cast<double>(ser_us_total) / static_cast<double>(tick_work_us_total) : 0.0);
         root["port"] = crumblt::json::Value::make_integer(port);
         // Interest (Phase 2b item 1): aggregate replication counters.
         {
@@ -816,7 +824,8 @@ int main(int argc, char* argv[]) {
         const std::string recipient = session ? session->user_id : std::string{};
         auto raw_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
         auto snap = filtered_for(raw_snap, session);
-        send_peer_json(target, snap.to_json(), true, 0);
+        if (session && session->binary_wire) { const std::string bin = snap.to_binary(); ENetPacket* pkt = enet_packet_create(bin.data(), bin.size() + 1, ENET_PACKET_FLAG_RELIABLE); enet_peer_send(target, 0, pkt); }
+        else send_peer_json(target, snap.to_json(), true, 0);
         if (session) {
             session->rep.has_baseline = true;
             session->rep.baseline = snap;
@@ -940,6 +949,9 @@ int main(int argc, char* argv[]) {
             }
         }
         const std::string username = crumblt::io::sanitize_username(root["username"].as_string(), "Player");
+        // Item 2: binary wire opt-in (new clients send binary_wire=1; older
+        // released clients never do and keep JSON).
+        session->binary_wire = root["binary_wire"].as_int64(0) != 0;
         std::string identity_secret = token;
         {
             const std::string bearer = root["bearer_token"].as_string();
@@ -1522,6 +1534,7 @@ int main(int argc, char* argv[]) {
         }
 
         const auto tick_work_start = std::chrono::steady_clock::now();
+        int64_t tick_ser_us = 0;
         // 1b. Watch-folder script swap (simple module swap on file change)
         for (auto& rt : ugc_runtimes) {
             if (rt.inline_script || rt.path.empty()) continue;
@@ -1622,9 +1635,12 @@ int main(int argc, char* argv[]) {
 
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
                 if (!rep_state->has_baseline || (room.tick % 100 == 0)) {
-                    std::string snapshot_json = recipient_snap.to_json();
-                    rep_state->sent_packets++; rep_state->sent_bytes += snapshot_json.size() + 1;
-                    ENetPacket* keyframe = enet_packet_create(snapshot_json.data(), snapshot_json.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+                    const auto ser_t0 = std::chrono::steady_clock::now();
+                    const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary() : recipient_snap.to_json();
+                    tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - ser_t0).count();
+                    rep_state->sent_packets++; rep_state->sent_bytes += snapshot_wire.size() + 1;
+                    ENetPacket* keyframe = enet_packet_create(snapshot_wire.data(), snapshot_wire.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(peer, 0, keyframe);
                     rep_state->has_baseline = true;
                     rep_state->baseline = recipient_snap;
@@ -1636,11 +1652,14 @@ int main(int argc, char* argv[]) {
                 auto delta = crumblt::ecs::WorldDelta::capture_delta(rep_state->baseline, recipient_snap);
                 if (delta.empty()) continue;
 
-                std::string delta_json = delta.to_json();
-                rep_state->sent_packets++; rep_state->sent_bytes += delta_json.size() + 1;
+                const auto ser_t0 = std::chrono::steady_clock::now();
+                const std::string delta_wire = session->binary_wire ? delta.to_binary() : delta.to_json();
+                tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - ser_t0).count();
+                rep_state->sent_packets++; rep_state->sent_bytes += delta_wire.size() + 1;
                 ENetPacket* delta_packet = enet_packet_create(
-                    delta_json.data(),
-                    delta_json.size() + 1,
+                    delta_wire.data(),
+                    delta_wire.size() + 1,
                     ENET_PACKET_FLAG_UNSEQUENCED // UDP unsequenced / unreliable delta for high-rate state
                 );
                 enet_peer_send(peer, 1, delta_packet);
@@ -1655,6 +1674,8 @@ int main(int argc, char* argv[]) {
                 std::chrono::steady_clock::now() - tick_work_start).count();
             tick_work_us_total += work_us;
             if (work_us > tick_work_us_max) tick_work_us_max = work_us;
+            ser_us_total += tick_ser_us;
+            if (tick_ser_us > ser_us_max) ser_us_max = tick_ser_us;
             tick_budget_us_total += 50000;
             ++tick_timed_count;
         }
@@ -1733,7 +1754,11 @@ int main(int argc, char* argv[]) {
         " work_us_max=" + std::to_string(tick_work_us_max) +
         " budget_us_total=" + std::to_string(tick_budget_us_total) +
         " cpu_pct_1core=" + std::to_string(tick_budget_us_total > 0
-            ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0));
+            ? 100.0 * static_cast<double>(tick_work_us_total) / static_cast<double>(tick_budget_us_total) : 0.0) +
+        " ser_us_total=" + std::to_string(ser_us_total) +
+        " ser_us_max=" + std::to_string(ser_us_max) +
+        " ser_pct_of_work=" + std::to_string(tick_work_us_total > 0
+            ? 100.0 * static_cast<double>(ser_us_total) / static_cast<double>(tick_work_us_total) : 0.0));
 
     crumblt::log::info(room.tick, -1, -1, "Server", "Server stopped cleanly.");
     return 0;

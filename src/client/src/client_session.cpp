@@ -125,6 +125,7 @@ void send_join_request(ENetPeer* peer, ENetHost* host,
     req["token"] = Value::make_string(token);
     if (!g_join_bearer.empty()) req["bearer_token"] = Value::make_string(g_join_bearer);
     req["username"] = Value::make_string(username);
+    req["binary_wire"] = Value::make_integer(1);
     const std::string out = req.dump();
     ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(peer, 0, packet);
@@ -145,8 +146,31 @@ void handle_handshake_event(SessionState& session, const ENetEvent& event,
         send_join_request(session.peer, session.host, session.token, session.username);
     } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
         std::string payload(reinterpret_cast<char*>(event.packet->data), event.packet->dataLength);
-        while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+        if (!crumblt::ecs::is_binary_snapshot_payload(payload)) {
+            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+        }
         enet_packet_destroy(event.packet);
+        // Binary wire snapshot (item 2) has no JSON envelope: decode directly
+        // when accepted+awaiting; JSON control messages fall through below.
+        if (crumblt::ecs::is_binary_snapshot_payload(payload)) {
+            if (session.accepted && session.phase == SessionState::Phase::AwaitingSnapshot) {
+                crumblt::WorldSnapshot incoming;
+                if (crumblt::WorldSnapshot::from_binary(payload, incoming)) {
+                    session.snapshot = incoming;
+                    session.snapshot.apply_to(session.registry);
+                    session.has_snapshot = true;
+                    session.processed_count = 1;
+                    if (session.resolved_room_id.empty()) session.resolved_room_id = session.snapshot.room_name;
+                    session.phase = SessionState::Phase::Joined;
+                    session.phase_start = std::chrono::steady_clock::now();
+                    std::cout << "[" << log_name << "] Join state: joined space room="
+                              << session.resolved_room_id << " user_id=" << session.user_id
+                              << " entity_id=" << session.entity_id
+                              << " entities=" << session.snapshot.entities.size() << "\n";
+                }
+            }
+            return;
+        }
         Value root;
         std::string parse_error;
         if (!Value::parse(payload, root, parse_error) || !root.is_object()) return;

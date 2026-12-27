@@ -653,7 +653,9 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     }
 
                     std::string payload(reinterpret_cast<char*>(event.packet->data), event.packet->dataLength);
-                    while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                    if (!crumblt::ecs::is_binary_snapshot_payload(payload)) {
+            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+        }
                     enet_packet_destroy(event.packet);
 
                     Value root;
@@ -672,9 +674,12 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             "ClientChat", "Received chat from " + sender + ": " + text);
                     } else if (ptype == "join_accepted" || ptype == "join_rejected") {
                         // Handshake control message; already handled before the world loop.
-                    } else if (is_delta) {
+                    } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && payload[4] == 2)) {
                         crumblt::ecs::WorldDelta delta;
-                        if (crumblt::ecs::WorldDelta::from_json(payload, delta)) {
+                        const bool delta_ok = crumblt::ecs::is_binary_snapshot_payload(payload)
+                            ? crumblt::ecs::WorldDelta::from_binary(payload, delta)
+                            : crumblt::ecs::WorldDelta::from_json(payload, delta);
+                        if (delta_ok) {
                             if (delta.base_tick != current_snapshot.tick) {
                                 crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
                                     "Replication", "Delta baseline mismatch (have tick " +
@@ -730,7 +735,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         }
                     } else {
                         crumblt::WorldSnapshot incoming_snapshot;
-                        if (crumblt::WorldSnapshot::from_json(payload, incoming_snapshot)) {
+                        const bool snap_ok = crumblt::ecs::is_binary_snapshot_payload(payload)
+                            ? crumblt::ecs::WorldSnapshot::from_binary(payload, incoming_snapshot)
+                            : crumblt::WorldSnapshot::from_json(payload, incoming_snapshot);
+                        if (snap_ok) {
                             current_snapshot = incoming_snapshot;
                             current_snapshot.apply_to(client_registry);
                             processed_count++;

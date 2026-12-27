@@ -119,6 +119,8 @@ const RoomSettings* room_settings_ctx_or_null(const entt::registry& registry);
 RoomSettings room_settings_or_default(const entt::registry& registry);
 void set_room_settings(entt::registry& registry, const RoomSettings& rs);
 
+bool is_binary_snapshot_payload(const std::string& payload);
+
 struct WorldSnapshot {
     uint32_t schema_version{kSupportedSchemaVersion};
     RoomSettings room_settings;
@@ -128,6 +130,9 @@ struct WorldSnapshot {
 
     std::string to_json() const;
     static bool from_json(const std::string& json_str, WorldSnapshot& out_snapshot);
+    // Binary wire form (item 2); JSON remains persistence/debug format.
+    std::string to_binary() const;
+    static bool from_binary(const std::string& payload, WorldSnapshot& out_snapshot);
 
     // Captures all entities in the registry that have Transform (and Mesh if present)
     static WorldSnapshot capture(const entt::registry& registry, uint64_t tick = 0, const std::string& room_name = "Room-Alpha");
@@ -157,6 +162,8 @@ struct WorldDelta {
 
     std::string to_json() const;
     static bool from_json(const std::string& json_str, WorldDelta& out_delta);
+    std::string to_binary() const;
+    static bool from_binary(const std::string& payload, WorldDelta& out_delta);
     static WorldDelta capture_delta(const WorldSnapshot& baseline, const WorldSnapshot& current);
 
     // Applies the delta onto a full snapshot (upserts changed entities, removes deleted IDs).

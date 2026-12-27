@@ -30,6 +30,10 @@ struct PeerReplicationState {
 };
 struct PeerSession {
     PeerReplicationState rep;
+    // Item 2 binary wire: true only when the peer advertised it in
+    // join_request ("binary_wire":1). Default false = JSON (released
+    // clients unchanged). Late-join snapshot at CONNECT is always JSON.
+    bool binary_wire{false};
     bool joined{false};
     bool legacy{false};
     bool join_rejected{false};

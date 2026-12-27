@@ -4,6 +4,7 @@ add_library(crumblt-core STATIC
     src/snapshot.cpp
     src/snapshot_parse.cpp
     src/snapshot_write.cpp
+    src/snapshot_binary.cpp
     src/services.cpp
     src/assets.cpp
     src/gltf.cpp

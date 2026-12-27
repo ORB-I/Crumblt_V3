@@ -496,6 +496,55 @@ int main() {
 
         CHECK(err.find("unsupported_schema_version") != std::string::npos);
     }
+    // --- Phase 2b item 2: binary wire round-trip (JSON stays persistence) ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::WorldDelta;
+        using crumblt::ecs::EntitySnapshot;
+        WorldSnapshot w; w.room_name = "BinRoom"; w.tick = 7;
+        w.room_settings.interest_radius = 12.5f;
+        w.room_settings.name = "BinSettings";
+        EntitySnapshot a; a.id = 42; a.has_name = true; a.name = crumblt::ecs::Name("PropA");
+        a.service = "Workspace"; a.has_parent = true; a.parent_id = 9;
+        a.has_transform = true;
+        a.transform = crumblt::ecs::Transform({1.25f,-2.5f,3.75f}, crumblt::math::Quat::identity(), {2,1,1});
+        a.has_mesh = true; a.mesh.mesh_asset = "models/x.obj"; a.mesh.material_id = "materials/m.mat";
+        a.mesh.tint_color = {0.5f, 0.25f, 1.0f}; a.mesh.is_visible = false;
+        a.has_avatar = true;
+        a.avatar = crumblt::ecs::Avatar("u1", "Alice", 3);
+        a.avatar.eye_height = 1.7f; a.avatar.is_grounded = false;
+        a.avatar.last_input_sent_ms = 123; a.avatar.last_input_seq = 55;
+        a.avatar.acked_input_seq = 54; a.avatar.acked_tick = 6;
+        a.has_collider = true; a.collider.center = {0, 0.5f, 0}; a.collider.half_extents = {1,1,1}; a.collider.is_static = false;
+        a.has_ugc_owner = true; a.ugc_owner = crumblt::ecs::UgcOwner("scripts/s.wat", 2, 900000);
+        WorldSnapshot bin_in; bin_in.room_name = "BinRoom"; bin_in.tick = 7; bin_in.entities = {a};
+        bin_in.room_settings = w.room_settings;
+        WorldSnapshot bin_out;
+        std::string bin = bin_in.to_binary();
+        CHECK(crumblt::ecs::is_binary_snapshot_payload(bin));
+        CHECK(WorldSnapshot::from_binary(bin, bin_out));
+        CHECK(bin_out.entities.size() == 1 && bin_out.tick == 7 && bin_out.room_name == "BinRoom");
+        CHECK(bin_out.room_settings.interest_radius == 12.5f && bin_out.room_settings.name == "BinSettings");
+        const auto& be = bin_out.entities[0];
+        CHECK(be.id == 42 && be.has_parent && be.parent_id == 9 && be.service == "Workspace" && be.has_name && be.name.value == "PropA");
+        CHECK(be.has_transform && be.transform.position.x == 1.25f && be.transform.position.y == -2.5f);
+        CHECK(be.has_mesh && be.mesh.mesh_asset == "models/x.obj" && !be.mesh.is_visible && be.mesh.tint_color.x == 0.5f);
+        CHECK(be.has_avatar && be.avatar.username == "Alice" && be.avatar.acked_input_seq == 54 && be.avatar.last_input_seq == 55);
+        CHECK(be.has_collider && !be.collider.is_static);
+        CHECK(be.has_ugc_owner && be.ugc_owner.owner_entity_id == 900000 && be.ugc_owner.instance_generation == 2);
+        // Delta round-trip + removed ids.
+        WorldDelta d; d.base_tick = 7; d.tick = 8; d.room_name = "BinRoom"; d.removed_ids = {99}; d.entities = {a};
+        WorldDelta d_out;
+        CHECK(WorldDelta::from_binary(d.to_binary(), d_out));
+        CHECK(d_out.is_delta && d_out.base_tick == 7 && d_out.tick == 8 && d_out.removed_ids.size() == 1 && d_out.removed_ids[0] == 99 && d_out.entities.size() == 1);
+        // Tamper rejection: truncated / garbage payloads fail, never crash.
+        WorldSnapshot junk;
+        CHECK(!WorldSnapshot::from_binary("", junk));
+        CHECK(!WorldSnapshot::from_binary("not binary at all.......", junk));
+        std::string trunc = bin.substr(0, bin.size() > 3 ? bin.size() - 3 : 0);
+        CHECK(!WorldSnapshot::from_binary(trunc, junk));
+    }
+
 std::cout << "all tests passed\n";
     return 0;
 }
