@@ -883,3 +883,31 @@ existing `load_runtime`/tick loop.
   (wasm_server_script=ok, luau_server_script=ok), and a headless Play
   Mode run loads the inline Luau twin plus autoloaded .luau files with
   runtime=luau and zero script errors.
+
+## 14. Luau print/warn/error output in the Studio console
+
+- The sandbox now binds sandboxed print(...) and warn(...) globals
+  (previously stripped/nil): args are joined tab-separated with
+  tostring semantics for scalars, output is sanitized (control chars
+  dropped, newlines collapsed) and truncated to 1 KiB/line, and lines
+  are queued (512-line flood cap) for the host to drain.
+- Every line is also echoed immediately to the core structured log:
+  [Luau print] -> INFO, [Luau warn] -> WARN, trapped errors and
+  compile/chunk failures -> ERROR (replacing the old bare stderr lines),
+  so the standalone server shows script output without any draining.
+- Studio console surfaces: script validate/load/reload/attach and the
+  single-step tick command drain queued output as
+  [luau:<script>] lines at Output/Warn/Error levels; script attach now
+  propagates ScriptModuleInfo.runtime onto the component (it previously
+  defaulted to wasm, which broke Luau attach), and script info shows
+  the matching ABI line. The tick command gained a Luau branch via
+  load_source/load_file + execute_on_tick(0.05).
+- Play Mode: the sim thread relays drained lines through a mutexed
+  PlaySession queue, and DeveloperConsole::render drains it on the UI
+  thread each frame (console receive() stays single-threaded) — so
+  Play Mode prints appear live in the console window, not just stdout.
+- Verified: unit tests pass; headless console checks cover Luau
+  validate (top-level print/warn), attach runtime propagation, and
+  tick print/warn (Console Luau validate/attach/tick: ok), plus Play
+  Mode inline Luau printing per tick; standalone server run shows
+  [Luau print]/[Luau warn] structured-log lines from init and on_tick.

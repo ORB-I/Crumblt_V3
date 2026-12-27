@@ -29,6 +29,13 @@ struct LuauSandbox {
     bool has_init{false}, has_on_tick{false}, has_on_user_enter{false},
          has_on_user_leave{false}, has_on_serialize{false}, has_on_deserialize{false};
     std::string last_error;
+    // Script output (print/warn) plus trapped errors, drained by hosts
+    // (Studio console, tests). Levels: 0=print/info, 1=warn, 2=error.
+    // Lines are also emitted to the core log immediately, so standalone
+    // server runs show them without anyone draining.
+    struct OutputLine { int level{0}; std::string text; };
+    std::vector<OutputLine> pending_output;
+    void drain_output(std::vector<OutputLine>& out) { out = std::move(pending_output); pending_output.clear(); }
     std::string loaded_path;
     std::string module_name;
     size_t module_byte_size{0};

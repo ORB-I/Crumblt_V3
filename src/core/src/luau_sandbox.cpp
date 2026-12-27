@@ -6,6 +6,8 @@
 #include <iostream>
 #include <algorithm>
 
+#include "crumblt/core/logger.hpp"
+
 #include <Luau/Compiler.h>
 #include <lua.h>
 #include <lualib.h>
@@ -87,6 +89,64 @@ bool finite3(double a, double b, double c) {
 
 LuauSandbox* sandbox_of(lua_State* L) {
     return static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+}
+
+// One script output line: sanitized (no control chars except tab; embedded
+// newlines collapse to spaces), truncated, queued for the host to drain,
+// and echoed to the core log so standalone server runs show it too.
+// level: 0=print, 1=warn, 2=error.
+void emit_output(LuauSandbox* sb, int level, const std::string& text) {
+    std::string clean;
+    clean.reserve(text.size());
+    for (unsigned char c : text) {
+        if (c == '\n' || c == '\r') clean += ' ';
+        else if (c == '\t') clean += '\t';
+        else if (c >= 0x20 && c != 0x7f) clean += static_cast<char>(c);
+    }
+    if (clean.size() > 1024) clean.resize(1024);
+    if (sb) {
+        sb->pending_output.push_back({level, clean});
+        // Flood guard: a print loop must not grow this without bound.
+        if (sb->pending_output.size() > 512) sb->pending_output.erase(sb->pending_output.begin(), sb->pending_output.begin() + 128);
+    }
+    const std::string tag = (level == 2 ? "[Luau error]" : level == 1 ? "[Luau warn]" : "[Luau print]");
+    const std::string msg = sb ? (tag + " (script '" + sb->host_ctx.script_id + "') " + clean)
+                               : (tag + " " + clean);
+    switch (level) {
+        case 2: crumblt::log::error(0, -1, -1, "Luau", msg); break;
+        case 1: crumblt::log::warn(0, -1, -1, "Luau", msg); break;
+        default: crumblt::log::info(0, -1, -1, "Luau", msg); break;
+    }
+}
+
+// print(...)/warn(...): join args with tabs (tostring each; tables get
+// their address-style placeholder rather than a metamethod call).
+std::string join_luau_args(lua_State* L) {
+    std::string out;
+    const int n = lua_gettop(L);
+    for (int i = 1; i <= n; ++i) {
+        if (i > 1) out += '\t';
+        const char* s = lua_tostring(L, i);
+        if (s) out += s;
+        else if (lua_isnil(L, i)) out += "nil";
+        else if (lua_isboolean(L, i)) out += lua_toboolean(L, i) ? "true" : "false";
+        else {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%s: %p", lua_typename(L, i), static_cast<const void*>(lua_topointer(L, i)));
+            out += buf;
+        }
+    }
+    return out;
+}
+
+int fn_print(lua_State* L) {
+    emit_output(sandbox_of(L), 0, join_luau_args(L));
+    return 0;
+}
+
+int fn_warn(lua_State* L) {
+    emit_output(sandbox_of(L), 1, join_luau_args(L));
+    return 0;
 }
 
 int deny(lua_State* L, const char* cap, LuauSandbox* sb) {
@@ -254,6 +314,15 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
     bind("get_entity_y", fn_get_entity_y);
     bind("get_entity_z", fn_get_entity_z);
     lua_setglobal(L, "env");
+    // print/warn: C closures with this sandbox as upvalue 1, same pattern
+    // as env.*. Bound after strip_globals ran, before any chunk loads.
+    auto bind_global = [&](const char* name, lua_CFunction fn) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushcclosure(L, fn, name, 1);
+        lua_setglobal(L, name);
+    };
+    bind_global("print", fn_print);
+    bind_global("warn", fn_warn);
 }
 
 void strip_globals(lua_State* L) {
@@ -268,11 +337,10 @@ void strip_globals(lua_State* L) {
         lua_pushnil(L);
         lua_setglobal(L, name);
     }
-    // print exists in base but writes to stdout via C++ iostream in other
-    // sandboxes; keep it harmless (Luau compiles print to stdout fwrite --
-    // remove it so scripts log through errors/host calls only).
-    lua_pushnil(L);
-    lua_setglobal(L, "print");
+    // print/warn are bound below as sandboxed closures (upvalue = this
+    // sandbox) that queue + log lines for the host instead of writing to
+    // stdout directly (see emit_output). luau_load runs after this, so
+    // script chunks see the closures.
     // getfenv/setfenv/newproxy are escape-adjacent in Luau base; drop them.
     lua_pushnil(L); lua_setglobal(L, "getfenv");
     lua_pushnil(L); lua_setglobal(L, "setfenv");
@@ -322,13 +390,13 @@ bool pcall_global(LuauSandbox* sb, const char* name, double arg, bool has_arg, c
     std::string perr;
     if (!safe_pcall(L, has_arg ? 1 : 0, 0, 0, perr)) {
         sb->last_error = std::string(label) + ": " + perr;
-        std::cerr << "[Luau] " << sb->last_error << " (script '" << sb->host_ctx.script_id << "')\n";
+        emit_output(sb, 2, sb->last_error);
         return false;
     }
     return true;
     } catch (const std::exception& e) {
         sb->last_error = std::string(label) + ": " + e.what();
-        std::cerr << "[Luau] " << sb->last_error << " (script '" << sb->host_ctx.script_id << "')\n";
+        emit_output(sb, 2, sb->last_error);
         return false;
     } catch (...) {
         sb->last_error = std::string(label) + ": unknown Luau exception";
@@ -439,7 +507,7 @@ bool LuauSandbox::load_source(const std::string& source, const std::string& name
         bytecode = Luau::compile(source, opts);
     } catch (const Luau::CompileError& e) {
         last_error = std::string("compile error: ") + e.what();
-        std::cerr << "[Luau] " << last_error << " (script '" << host_ctx.script_id << "')\n";
+        emit_output(this, 2, last_error);
         return false;
     }
     if (bytecode.empty()) { last_error = "empty bytecode"; return false; }
@@ -449,7 +517,7 @@ bool LuauSandbox::load_source(const std::string& source, const std::string& name
     if (status != LUA_OK) {
         const char* msg = lua_tostring(L, -1);
         last_error = std::string("load error: ") + (msg ? msg : "unknown");
-        std::cerr << "[Luau] " << last_error << " (script '" << host_ctx.script_id << "')\n";
+        emit_output(this, 2, last_error);
         if (status != 0) lua_pop(L, 1);
         return false;
     }
@@ -457,14 +525,14 @@ bool LuauSandbox::load_source(const std::string& source, const std::string& name
         std::string perr;
         if (!safe_pcall(L, 0, 0, 0, perr)) {
             last_error = "chunk error: " + perr;
-            std::cerr << "[Luau] " << last_error << " (script '" << host_ctx.script_id << "')\n";
+            emit_output(this, 2, last_error);
             return false;
         }
     }
     refresh_exports(L, this);
     if (!pending_restore_blob.empty()) {
         if (!restore_state_blob(pending_restore_blob)) {
-            std::cerr << "[Luau] state restore failed for '" << host_ctx.script_id << "': " << last_error << "\n";
+            emit_output(this, 2, "state restore failed: " + last_error);
             pending_restore_blob.clear();
             return false;
         }

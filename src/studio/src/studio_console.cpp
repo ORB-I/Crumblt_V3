@@ -976,6 +976,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
         const std::string path = join_from(2);
         ScriptModuleInfo mod_info;
         const bool ok = validate_script_file(path, mod_info, sub == "load");
+        drain_luau_output(mod_info);
         if (!ok) {
             error("Script validation failed for " + path + ": " + mod_info.error);
             return;
@@ -1013,6 +1014,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
                 if (script.module_path.empty()) continue;
                 ScriptModuleInfo info;
                 if (validate_script_file(script.module_path, info, true)) {
+                    drain_luau_output(info);
                     script_modules[info.name] = info;
                 }
             }
@@ -1026,6 +1028,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
                 ScriptModuleInfo old = script_modules[key];
                 ScriptModuleInfo fresh;
                 if (validate_script_file(old.source_path, fresh, old.loaded)) {
+                    drain_luau_output(fresh);
                     script_modules[key] = fresh;
                     info("Reloaded module " + fresh.name + " exports=[" + join_strings(fresh.exports) + "]");
                 } else {
@@ -1056,6 +1059,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
             if (std::filesystem::exists(resolve_script_path_studio(module_arg), ec)) {
                 ScriptModuleInfo mod_info;
                 if (validate_script_file(module_arg, mod_info, true)) {
+                    drain_luau_output(mod_info);
                     script_modules[mod_info.name] = mod_info;
                     mod = &script_modules[mod_info.name];
                 } else {
@@ -1070,6 +1074,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
         auto* script = registry->try_get<crumblt::ecs::Script>(entity);
         if (!script) script = &registry->emplace<crumblt::ecs::Script>(entity);
         script->module_path = mod->source_path;
+        script->runtime = mod->runtime.empty() ? std::string("wasm") : mod->runtime;
         script->script_source.clear();
         script->is_active = true;
         script->tick_interval = std::max<uint32_t>(1u, script->tick_interval);
@@ -1103,7 +1108,7 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
         info("Module: " + mod->name);
         info("  Path: " + mod->path + " (requested: " + mod->source_path + ")");
         info("  Status: " + std::string(mod->validate_ok ? (mod->loaded ? "loaded" : "validated") : "invalid"));
-        info("  ABI: Crumblt WASM host ABI v1");
+        info("  ABI: " + std::string(mod->runtime == "luau" ? "Crumblt Luau host API (env.*)" : "Crumblt WASM host ABI v1"));
         info("  Entry points/exports: [" + join_strings(mod->exports) + "]");
         info("  Lifecycle: init=" + std::string(mod->has_init ? "yes" : "no") +
              " on_tick=" + std::string(mod->has_on_tick ? "yes" : "no") +
@@ -1133,6 +1138,7 @@ void DeveloperConsole::cmd_tick(const std::vector<std::string>& args) {
     entt::entity chosen_entity = entt::null;
     std::string module_path;
     std::string inline_source;
+    std::string runtime = "wasm";
     uint64_t fuel = 10000;
     for (auto [entity, script] : registry->view<const crumblt::ecs::Script>().each()) {
         if (!script.is_active) continue;
@@ -1140,6 +1146,7 @@ void DeveloperConsole::cmd_tick(const std::vector<std::string>& args) {
         chosen_entity = entity;
         module_path = script.module_path;
         inline_source = script.script_source;
+        runtime = script.runtime.empty() ? "wasm" : script.runtime;
         fuel = std::max<uint64_t>(10000ULL, script.fuel_limit);
         break;
     }
@@ -1155,6 +1162,44 @@ void DeveloperConsole::cmd_tick(const std::vector<std::string>& args) {
         if (id >= next_ugc_id) next_ugc_id = id + 1;
     }
     std::vector<uint32_t> online_users;
+    const std::string tick_label = entity_display_name(*registry, chosen_entity);
+    if (runtime == "luau") {
+        crumblt::luau::LuauSandbox sandbox;
+        if (!sandbox.init(nullptr, crumblt::luau::kDefaultInstructionBudget,
+                          crumblt::luau::kDefaultMemoryLimitBytes, registry, &id_map,
+                          &next_ugc_id, &script_capabilities, &online_users,
+                          "console:" + std::to_string(static_cast<uint32_t>(chosen_entity)),
+                          1, false, static_cast<uint32_t>(chosen_entity), 256)) {
+            error("Tick failed: sandbox init error: " + sandbox.last_error);
+            sandbox.cleanup();
+            return;
+        }
+        const bool loaded = !inline_source.empty()
+            ? sandbox.load_source(inline_source, "StudioConsoleTick")
+            : sandbox.load_file(resolve_script_path_studio(module_path), "StudioConsoleTick");
+        drain_luau_output(sandbox, tick_label);
+        if (!loaded) {
+            error("Tick failed: script load error: " + sandbox.last_error);
+            sandbox.cleanup();
+            return;
+        }
+        if (!sandbox.has_on_tick) {
+            error("Tick failed: module has no on_tick export.");
+            sandbox.cleanup();
+            return;
+        }
+        if (!sandbox.execute_on_tick(0.05)) {
+            drain_luau_output(sandbox, tick_label);
+            error("Tick failed: " + sandbox.last_error);
+            sandbox.cleanup();
+            return;
+        }
+        drain_luau_output(sandbox, tick_label);
+        sandbox.cleanup();
+        project->dirty = true;
+        info("Stepped one script tick: " + tick_label + " on_tick=ok (runtime=luau)");
+        return;
+    }
     crumblt::wasm::WasmSandbox sandbox;
     if (!sandbox.init(nullptr, fuel, 16 * 1024 * 1024, registry, &id_map,
                       &next_ugc_id, &script_capabilities, &online_users,
@@ -1454,6 +1499,10 @@ int DeveloperConsole::input_callback(ImGuiInputTextCallbackData* data) {
 }
 
 void DeveloperConsole::render() {
+    // Pull any Luau output queued by the Play Mode server thread into
+    // the console (also runs while the window is hidden, so lines are
+    // waiting when it is opened).
+    drain_play_luau_output();
     if (!open) return;
     ImGui::SetNextWindowBgAlpha(0.97f);
     if (!ImGui::Begin("Developer Console", &open, ImGuiWindowFlags_NoCollapse)) {

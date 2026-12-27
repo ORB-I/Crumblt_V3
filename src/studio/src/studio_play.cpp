@@ -439,6 +439,15 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                   << " owned entities (persist_across_reload=false)\n";
     };
 
+    // Relay Luau output to the console queue (drained on the UI thread).
+    auto relay_luau_output = [&](PlayScriptRuntime& rt, crumblt::luau::LuauSandbox& sb) {
+        std::vector<crumblt::luau::LuauSandbox::OutputLine> lines;
+        sb.drain_output(lines);
+        if (lines.empty()) return;
+        std::lock_guard<std::mutex> lock(session.luau_output_mutex);
+        for (auto& line : lines) session.luau_output_queue.emplace_back(rt.module_name, std::move(line));
+    };
+
     auto load_script_runtime = [&](PlayScriptRuntime& rt, bool initial_load) -> bool {
         if (rt.inline_script ? rt.inline_source.empty() : rt.resolved_path.empty()) {
             return false;
@@ -483,6 +492,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             const bool loaded = rt.inline_script
                 ? candidate->load_source(rt.inline_source, rt.module_name)
                 : candidate->load_file(rt.resolved_path, rt.module_name);
+            relay_luau_output(rt, *candidate);
             if (!loaded) {
                 if (!rt.persist_across_reload) {
                     crumblt::luau::LuauSandbox::despawn_owned(srv_reg, id_to_entity, rt.script_id);
@@ -495,6 +505,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 candidate->cleanup();
                 return false;
             }
+            relay_luau_output(rt, *candidate);
             if (rt.sandbox) rt.sandbox->cleanup();
             rt.sandbox.reset();
             if (rt.luau_sandbox) rt.luau_sandbox->cleanup();
@@ -659,9 +670,13 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                     }
                                     for (auto& rt : scripts) {
                                         if (!rt.loaded) continue;
-                                        const bool ok = rt.luau_sandbox
-                                            ? (!rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id))
-                                            : rt.sandbox && (!rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id, 25000));
+                                        bool ok = false;
+                                        if (rt.luau_sandbox) {
+                                            ok = !rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id);
+                                            relay_luau_output(rt, *rt.luau_sandbox);
+                                        } else if (rt.sandbox) {
+                                            ok = !rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id, 25000);
+                                        }
                                         if (!ok) {
                                             session.script_errors++;
                                             handle_play_runtime_failure(rt, "on_user_enter");
@@ -766,8 +781,11 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 if (!rt.luau_sandbox->has_on_tick) continue;
                 session.script_ticks++;
                 if (!rt.luau_sandbox->execute_on_tick(0.05)) {
+                    relay_luau_output(rt, *rt.luau_sandbox);
                     session.script_errors++;
                     handle_play_runtime_failure(rt, "on_tick");
+                } else {
+                    relay_luau_output(rt, *rt.luau_sandbox);
                 }
             } else if (rt.sandbox) {
                 if (!rt.sandbox->has_on_tick) continue;

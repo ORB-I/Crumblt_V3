@@ -217,6 +217,11 @@ struct PlaySession {
     std::atomic<uint32_t> script_errors{0};
     std::atomic<uint32_t> script_spawns{0};
     crumblt::physics::PlayerBody player_body;
+    // Luau output relayed from the Play Mode server thread: drained
+    // into the Developer Console by the UI thread each frame
+    // (receive() is not thread-safe, so the sim thread never touches it).
+    std::mutex luau_output_mutex;
+    std::vector<std::pair<std::string, crumblt::luau::LuauSandbox::OutputLine>> luau_output_queue;
 };
 enum class ConsoleLevel { Info, Output, Warn, Error };
 struct ConsoleLine {
@@ -240,6 +245,9 @@ struct ScriptModuleInfo {
     size_t memory_limit{16 * 1024 * 1024};
     std::vector<std::string> exports;
     std::string runtime; // wasm | luau (from Script.runtime / extension)
+    // Luau print/warn/error lines captured during validation, drained
+    // into the console by the caller (see drain_luau_output).
+    std::vector<crumblt::luau::LuauSandbox::OutputLine> luau_output;
 };
 struct DeveloperConsole {
     using CustomCommandFn = std::function<void(DeveloperConsole&, const std::vector<std::string>&)>;
@@ -452,6 +460,44 @@ struct DeveloperConsole {
     void warn(const std::string& text) { receive(ConsoleLevel::Warn, text); }
     void error(const std::string& text) { receive(ConsoleLevel::Error, text); }
 
+    // Surface queued Luau script output (print/warn/error) in the console:
+    // print -> output level, warn -> warn, error -> error. Prefix ties
+    // every line back to its script.
+    void drain_luau_output(const crumblt::luau::LuauSandbox& sb, const std::string& script_label) {
+        std::vector<crumblt::luau::LuauSandbox::OutputLine> lines;
+        const_cast<crumblt::luau::LuauSandbox&>(sb).drain_output(lines);
+        for (const auto& line : lines) {
+            const std::string text = "[luau:" + script_label + "] " + line.text;
+            if (line.level == 2) error(text);
+            else if (line.level == 1) warn(text);
+            else output(text);
+        }
+    }
+    // Play Mode server thread -> UI thread relay (see PlaySession).
+    void drain_play_luau_output() {
+        if (!session) return;
+        std::vector<std::pair<std::string, crumblt::luau::LuauSandbox::OutputLine>> queued;
+        {
+            std::lock_guard<std::mutex> lock(session->luau_output_mutex);
+            queued = std::move(session->luau_output_queue);
+            session->luau_output_queue.clear();
+        }
+        for (const auto& [label, line] : queued) {
+            const std::string text = "[luau:" + label + "] " + line.text;
+            if (line.level == 2) error(text);
+            else if (line.level == 1) warn(text);
+            else output(text);
+        }
+    }
+    void drain_luau_output(const ScriptModuleInfo& info) {
+        for (const auto& line : info.luau_output) {
+            const std::string text = "[luau:" + info.name + "] " + line.text;
+            if (line.level == 2) error(text);
+            else if (line.level == 1) warn(text);
+            else output(text);
+        }
+    }
+
     void update_frame(float dt, int frames, int draws) {
         frame_count = frames;
         draw_calls = draws;
@@ -594,9 +640,11 @@ struct DeveloperConsole {
             }
             if (!sandbox.load_file(info.path, info.name, false)) {
                 info.error = sandbox.last_error.empty() ? "Luau validation failed" : sandbox.last_error;
+                sandbox.drain_output(info.luau_output);
                 sandbox.cleanup();
                 return false;
             }
+            sandbox.drain_output(info.luau_output);
             info.validate_ok = true;
             info.loaded = mark_loaded;
             info.has_init = sandbox.has_init;

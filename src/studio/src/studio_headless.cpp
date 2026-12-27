@@ -1291,7 +1291,7 @@ drop
                 lsc.runtime = "luau";
                 lsc.script_source =
                     "function init() end\n"
-                    "function on_tick(dt) local n = env.get_users() end\n";
+                    "function on_tick(dt) print('play twin tick') local n = env.get_users() end\n";
                 lsc.is_active = true;
                 tree_reg.emplace<crumblt::ecs::Script>(luau_ent, lsc);
                 crumblt::ecs::Placement lpl;
@@ -1669,6 +1669,39 @@ call $set_transform))
         std::error_code ec;
         fs::remove(wat_path, ec);
 
+        // Luau output surfaces in the console: top-level print/warn run
+        // during validation; error() in on_tick is trapped and shown;
+        // the single-step tick command drains print/warn too.
+        const fs::path luau_path = fs::temp_directory_path() / "crumblt_console_luau_test.luau";
+        {
+            std::ofstream luau_file(luau_path, std::ios::binary | std::ios::trunc);
+            luau_file << "print('luau hello', 42, true, nil)\n"
+                         "warn('luau careful')\n"
+                         "function on_tick(dt)\n"
+                         "  print('tick print')\n"
+                         "  warn('tick warn')\n"
+                         "end\n";
+        }
+        const std::string luau_str = luau_path.generic_string();
+        console_clear();
+        con.execute("script validate \"" + luau_str + "\"");
+        const bool luau_validate_ok = console_has("Validated module crumblt_console_luau_test") &&
+            console_has("[luau:crumblt_console_luau_test] luau hello");
+        con.execute("script attach \"Baseplate\" \"" + luau_str + "\"");
+        const bool luau_attach_ok = spinning != entt::null &&
+            con_reg.try_get<crumblt::ecs::Script>(spinning) != nullptr &&
+            con_reg.try_get<crumblt::ecs::Script>(spinning)->runtime == "luau";
+        console_clear();
+        con.execute("tick");
+        const bool luau_tick_ok = console_has("on_tick=ok") &&
+            console_has("[luau:") && console_has("tick print") && console_has("tick warn");
+        con.execute("script detach \"Baseplate\"");
+        con.execute("script unload crumblt_console_luau_test");
+        fs::remove(luau_path, ec);
+        std::cout << "[Studio] Console Luau validate: " << (luau_validate_ok ? "ok" : "FAIL")
+                  << ", attach: " << (luau_attach_ok ? "ok" : "FAIL")
+                  << ", tick: " << (luau_tick_ok ? "ok" : "FAIL") << ".\n";
+
         console_clear();
         con.execute("nancheck \"Baseplate\"");
         const bool nan_ok = console_has("nancheck clean");
@@ -1701,7 +1734,8 @@ call $set_transform))
         const bool editing_ok = spawn_ok && move_ok && rotate_ok && scale_ok && rename_ok &&
             attach_ok && detach_ok && confirm_required && delete_ok;
         const bool script_ok = validate_script_ok && load_script_ok && script_info_ok &&
-            attach_script_ok && tick_ok && reload_ok && detach_script_ok && unload_ok;
+            attach_script_ok && tick_ok && reload_ok && detach_script_ok && unload_ok &&
+            luau_validate_ok && luau_attach_ok && luau_tick_ok;
         console_clear();
         con.execute("save \"../crumblt_console_escape_test.json\"");
         const bool save_traversal_blocked =
