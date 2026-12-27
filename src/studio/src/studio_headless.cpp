@@ -1323,14 +1323,28 @@ drop
             tree_reg.emplace<crumblt::ecs::Placement>(script_ent, spl);
         }
         // Play Mode from this registry must load the inline Luau twin
-        // through the Luau sandbox (next Luau slice).
+        // through the Luau sandbox and relay its print() into the
+        // Developer Console queue consumed by render().
         {
             PlaySession luau_session;
             start_play_mode(luau_session, tree_reg);
-            std::this_thread::sleep_for(std::chrono::milliseconds(220));
+            bool relay_ok = false;
+            for (int attempt = 0; attempt < 30 && !relay_ok; ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                std::vector<std::pair<std::string, crumblt::luau::LuauSandbox::OutputLine>> queued;
+                {
+                    std::lock_guard<std::mutex> lock(luau_session.luau_output_mutex);
+                    queued = std::move(luau_session.luau_output_queue);
+                    luau_session.luau_output_queue.clear();
+                }
+                for (const auto& [label, line] : queued) {
+                    if (line.text == "play twin tick") relay_ok = true;
+                }
+            }
             const uint32_t luau_errors = luau_session.script_errors.load();
             stop_play_mode(luau_session, &tree_reg);
             std::cout << "[Studio] Play Mode Luau inline: errors=" << luau_errors
+                      << ", console_relay=" << (relay_ok ? "ok" : "FAIL")
                       << " (want 0; load line carries runtime=luau).\n";
         }
         // Open placement: Workspace leaf may move to ServerVault and back.

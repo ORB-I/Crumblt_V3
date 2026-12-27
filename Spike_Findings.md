@@ -936,3 +936,26 @@ existing `load_runtime`/tick loop.
   and asserts the entity, its Script component, and its
   `ServerScriptStorage` placement survive (`ServerModules survival:
   ok`). Unit tests pass.
+
+## 16. "Console does not print" traced to the silent Luau template
+
+- Report: hierarchy fix worked (script now visible/selected in Play
+  Mode), but the Developer Console still showed nothing - not even
+  the startup line from the first Luau slice.
+- Trace: the Studio -> Play relay was intact (console constructed
+  with the session, render() drains on the UI thread, sim thread
+  relays after load/tick/user-enter, and the headless inline twin
+  prints reached stdout). The user's script was the generated
+  template, which contains no print at all: init set
+  `greeted = env.get_users() > 0` and on_tick only re-checked the
+  same condition, so nothing ever emitted.
+- Fix: the generated Luau template now prints on init
+  ("Crumblt Luau script started"), once on the first tick with a
+  user present ("Hello from Luau on_tick!"), and on user enter.
+  Existing `scripts/entity_1.luau` files are NOT rewritten - users
+  add a print themselves or delete/recreate the script.
+- Hardening: the headless Play Mode check now asserts the relay end
+  to end - it drains `PlaySession::luau_output_queue` and requires
+  the inline twin's `play twin tick` line (`console_relay=ok`),
+  instead of only checking the structured-log echo.
+- Verified: Studio headless + unit tests pass.
