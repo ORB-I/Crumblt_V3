@@ -111,6 +111,7 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
               uint32_t spawn_limit) {
         cleanup();
         has_on_tick = has_on_user_enter = has_on_user_leave = has_init = false;
+        has_on_serialize = has_on_deserialize = has_memory = false;
         last_error.clear();
         loaded_path.clear();
         module_name.clear();
@@ -385,6 +386,7 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
             return false;
         }
         has_init = has_on_tick = has_on_user_enter = has_on_user_leave = false;
+        has_on_serialize = has_on_deserialize = has_memory = false;
 
         wasmtime_module_t* module = nullptr;
         wasmtime_error_t* error = wasmtime_module_new(engine, wasm_data, wasm_size, &module);
@@ -417,6 +419,37 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
             return false;
         }
 
+
+        // State migration (item 3): probe memory + blob exports BEFORE init so a
+        // captured blob can be restored into the fresh instance first.
+        {
+            wasmtime_extern_t mem_item;
+            if (wasmtime_instance_export_get(context, &instance, "memory", 6, &mem_item) &&
+                mem_item.kind == WASMTIME_EXTERN_MEMORY) {
+                memory = mem_item.of.memory;
+                has_memory = true;
+            }
+        }
+        wasmtime_extern_t ser_item;
+        if (wasmtime_instance_export_get(context, &instance, "on_serialize", 12, &ser_item) &&
+            ser_item.kind == WASMTIME_EXTERN_FUNC &&
+            lifecycle_signature_ok(context, ser_item.of.func, 0, false, 2)) {
+            on_serialize_fn = ser_item.of.func;
+            has_on_serialize = true;
+        }
+        if (wasmtime_instance_export_get(context, &instance, "on_deserialize", 14, &ser_item) &&
+            ser_item.kind == WASMTIME_EXTERN_FUNC &&
+            lifecycle_signature_ok(context, ser_item.of.func, 2, true, 0)) {
+            on_deserialize_fn = ser_item.of.func;
+            has_on_deserialize = true;
+        }
+        if (!pending_restore_blob.empty()) {
+            if (!restore_state_blob(pending_restore_blob)) {
+                std::cout << "[WASM Host] State restore failed (on_deserialize): " << last_error << "\n";
+                return false;
+            }
+            pending_restore_blob.clear();
+        }
         // Look for optional init export
         wasmtime_extern_t init_item;
         if (wasmtime_instance_export_get(context, &instance, "init", 4, &init_item) &&
@@ -461,6 +494,28 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
             lifecycle_signature_ok(context, item.of.func, 1, true, 0)) {
             on_user_leave_fn = item.of.func;
             has_on_user_leave = true;
+        }
+
+        // State-migration exports (item 3): probe memory + blob signatures.
+        {
+            wasmtime_extern_t mem_item;
+            if (wasmtime_instance_export_get(context, &instance, "memory", 6, &mem_item) &&
+                mem_item.kind == WASMTIME_EXTERN_MEMORY) {
+                memory = mem_item.of.memory;
+                has_memory = true;
+            }
+        }
+        if (wasmtime_instance_export_get(context, &instance, "on_serialize", 12, &item) &&
+            item.kind == WASMTIME_EXTERN_FUNC &&
+            lifecycle_signature_ok(context, item.of.func, 0, false, 2)) {
+            on_serialize_fn = item.of.func;
+            has_on_serialize = true;
+        }
+        if (wasmtime_instance_export_get(context, &instance, "on_deserialize", 14, &item) &&
+            item.kind == WASMTIME_EXTERN_FUNC &&
+            lifecycle_signature_ok(context, item.of.func, 2, true, 0)) {
+            on_deserialize_fn = item.of.func;
+            has_on_deserialize = true;
         }
 
         this->module_name = module_name;
@@ -570,6 +625,65 @@ bool WasmSandbox::execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_t
         return ok;
     }
 
+
+bool WasmSandbox::capture_state_blob(std::vector<uint8_t>& out_blob) {
+    out_blob.clear();
+    if (!has_on_serialize || !has_memory || !context) return false;
+    // on_serialize() -> (ptr i32, len i32): module fills its own memory.
+    wasmtime_val_t results[2]{};
+    wasmtime_error_t* fuel_err = wasmtime_context_set_fuel(context, fuel_limit);
+    if (fuel_err) { last_error = format_error(fuel_err, "capture_state_blob fuel"); return false; }
+    wasm_trap_t* trap = nullptr;
+    wasmtime_error_t* err = wasmtime_func_call(context, &on_serialize_fn, nullptr, 0, results, 2, &trap);
+    if (err) {
+        if (trap) wasm_trap_delete(trap);
+        last_error = format_error(err, "on_serialize");
+        std::cout << "[WASM Host] Execution error caught (on_serialize): " << last_error << "\n";
+        return false;
+    }
+    if (trap) {
+        last_error = format_trap(trap);
+        std::cout << "[WASM Host] Execution trap caught (on_serialize): " << last_error << "\n";
+        return false;
+    }
+    if (results[0].kind != WASMTIME_I32 || results[1].kind != WASMTIME_I32) {
+        last_error = "on_serialize returned non-i32 results";
+        return false;
+    }
+    const int32_t ptr = results[0].of.i32;
+    const int32_t len = results[1].of.i32;
+    if (ptr < 0 || len < 0 || len > 1024 * 1024) {
+        last_error = "on_serialize returned out-of-range blob";
+        return false;
+    }
+    uint8_t* data = wasmtime_memory_data(context, &memory);
+    const size_t size = wasmtime_memory_data_size(context, &memory);
+    if (!data || static_cast<size_t>(ptr) + static_cast<size_t>(len) > size) {
+        last_error = "on_serialize blob outside memory";
+        return false;
+    }
+    out_blob.assign(data + ptr, data + ptr + len);
+    return true;
+}
+
+bool WasmSandbox::restore_state_blob(const std::vector<uint8_t>& blob, uint64_t fuel_to_grant) {
+    if (blob.empty()) return true; // nothing captured: init proceeds as today
+    if (!has_on_deserialize || !has_memory || !context) return false;
+    // on_deserialize(ptr i32, len i32): host writes blob into module memory,
+    // module reads it. Blob larger than memory can never fit: fail load.
+    uint8_t* data = wasmtime_memory_data(context, &memory);
+    const size_t size = wasmtime_memory_data_size(context, &memory);
+    if (!data || blob.size() > size) {
+        last_error = "state blob does not fit module memory";
+        return false;
+    }
+    // Write at offset 0; the module contract is to copy out during the call.
+    std::memcpy(data, blob.data(), blob.size());
+    wasmtime_val_t args[2]{};
+    args[0].kind = WASMTIME_I32; args[0].of.i32 = 0;
+    args[1].kind = WASMTIME_I32; args[1].of.i32 = static_cast<int32_t>(blob.size());
+    return call_export(on_deserialize_fn, args, 2, fuel_to_grant, "on_deserialize");
+}
 size_t WasmSandbox::despawn_owned_entities() {
         size_t removed = 0;
         auto* reg = host_ctx.registry;
@@ -685,6 +799,8 @@ std::vector<std::string> WasmSandbox::export_names() const {
     if (has_on_tick) names.push_back("on_tick");
     if (has_on_user_enter) names.push_back("on_user_enter");
     if (has_on_user_leave) names.push_back("on_user_leave");
+    if (has_on_serialize) names.push_back("on_serialize");
+    if (has_on_deserialize) names.push_back("on_deserialize");
     return names;
 }
 

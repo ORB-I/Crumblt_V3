@@ -318,6 +318,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         std::unique_ptr<crumblt::wasm::WasmSandbox> sandbox;
         std::filesystem::file_time_type mtime{};
         bool loaded{false};
+        std::vector<uint8_t> state_blob;
     };
     std::vector<PlayScriptRuntime> scripts;
     scripts.reserve(session.script_specs.size());
@@ -410,6 +411,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             auto mt = std::filesystem::last_write_time(rt.resolved_path, ec);
             if (!ec) rt.mtime = mt;
         }
+        if (rt.persist_across_reload && rt.sandbox) {
+            std::vector<uint8_t> blob;
+            if (rt.sandbox->capture_state_blob(blob)) rt.state_blob = std::move(blob);
+        }
         // Default reload: despawn the old instance's spawned entities
         // BEFORE the new instance's init runs so props are not duplicated.
         if (rt.sandbox && !rt.persist_across_reload) {
@@ -431,6 +436,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                       << script_label(rt) << "): " << candidate->last_error << "\n";
             return false;
         }
+        if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         bool loaded = false;
         if (rt.inline_script) {
             loaded = candidate->load_wat(rt.inline_source, rt.module_name);

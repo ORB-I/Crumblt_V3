@@ -545,6 +545,36 @@ int main() {
         CHECK(!WorldSnapshot::from_binary(trunc, junk));
     }
 
+    // --- Phase 2b item 3: WASM state blob capture/restore ---
+    {
+        crumblt::Registry reg;
+        crumblt::wasm::WasmSandbox sb;
+        CHECK(sb.init(nullptr, 100000, 16*1024*1024, &reg, nullptr, nullptr, nullptr, nullptr, "scripts/crumblt_state_blob_test.wat", 1, true, 0, 8));
+        CHECK(sb.load_file("scripts/crumblt_state_blob_test.wat", "StateBlobTest"));
+        CHECK(sb.has_on_serialize && sb.has_on_deserialize && sb.has_memory);
+        // init stored 7 at memory[16..20]
+        {
+            uint8_t* d = wasmtime_memory_data(sb.context, &sb.memory);
+            CHECK(d && *reinterpret_cast<int32_t*>(d+16) == 7);
+        }
+        for (int i = 0; i < 5; ++i) CHECK(sb.execute_on_tick(50000));
+        std::vector<uint8_t> blob;
+        CHECK(sb.capture_state_blob(blob));
+        CHECK(blob.size() == 4);
+        int32_t blob_val = blob.size() >= 4 ? *reinterpret_cast<int32_t*>(blob.data()) : -1;
+        CHECK(blob_val == 12); // 7 + 5 ticks
+        sb.cleanup();
+        // Fresh instance with pending blob: restore runs before init,
+        // so init sees restored=1 and writes the restored counter to [16].
+        crumblt::wasm::WasmSandbox sb2;
+        CHECK(sb2.init(nullptr, 100000, 16*1024*1024, &reg, nullptr, nullptr, nullptr, nullptr, "scripts/crumblt_state_blob_test.wat", 2, true, 0, 8));
+        sb2.pending_restore_blob = blob;
+        CHECK(sb2.load_file("scripts/crumblt_state_blob_test.wat", "StateBlobTest"));
+        {
+            uint8_t* d2 = wasmtime_memory_data(sb2.context, &sb2.memory);
+            CHECK(d2 && *reinterpret_cast<int32_t*>(d2+16) == 12);
+        }
+    }
 std::cout << "all tests passed\n";
     return 0;
 }

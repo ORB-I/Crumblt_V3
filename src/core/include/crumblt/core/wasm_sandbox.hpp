@@ -62,11 +62,19 @@ struct WasmSandbox {
     wasmtime_func_t on_tick_fn{};
     wasmtime_func_t on_user_enter_fn{};
     wasmtime_func_t on_user_leave_fn{};
+    wasmtime_func_t on_serialize_fn{};
+    wasmtime_func_t on_deserialize_fn{};
+    wasmtime_memory_t memory{};
+    bool has_memory{false};
     bool has_on_tick{false};
     bool has_on_user_enter{false};
     bool has_on_user_leave{false};
+    bool has_on_serialize{false};
+    bool has_on_deserialize{false};
     bool has_init{false};
     HostContext host_ctx;
+    // Blob captured by the previous instance, restored before init (item 3).
+    std::vector<uint8_t> pending_restore_blob;
     std::vector<uint32_t> owned_entity_ids;
     uint32_t spawn_limit{256};
 
@@ -103,6 +111,13 @@ struct WasmSandbox {
     bool execute_on_tick(uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
+
+    // State migration (item 3): optional blob exports on_serialize() -> (i32,i32)
+    // and on_deserialize(i32,i32), reading/writing the exported memory.
+    // Blob captured before despawn/cleanup by loaders; restored after
+    // instantiate, before init. Requires exported memory + both exports.
+    bool capture_state_blob(std::vector<uint8_t>& out_blob);
+    bool restore_state_blob(const std::vector<uint8_t>& blob, uint64_t fuel_to_grant = kDefaultFuelLimit);
 
     void cleanup();
 

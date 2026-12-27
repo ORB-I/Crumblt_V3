@@ -459,6 +459,7 @@ int main(int argc, char* argv[]) {
         bool inline_script{false};
         bool autoloaded{false};
         bool loaded{false};
+        std::vector<uint8_t> state_blob;
     };
     std::vector<ServerScriptRuntime> ugc_runtimes;
     std::unordered_set<std::string> seen_script_files;
@@ -644,6 +645,15 @@ int main(int argc, char* argv[]) {
         script_capabilities = script_manifest.capabilities;
         rt.persist_across_reload = crumblt::server_helpers::manifest_persist_for(script_manifest, rt.script_id);
 
+        // Item 3: capture state blob BEFORE despawn/cleanup (persist-gated).
+        if (rt.persist_across_reload && rt.sandbox) {
+            std::vector<uint8_t> blob;
+            if (rt.sandbox->capture_state_blob(blob)) rt.state_blob = std::move(blob);
+            else if (rt.sandbox->has_on_serialize) {
+                crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
+                    "State capture failed for " + rt.script_id + ": " + rt.sandbox->last_error);
+            }
+        }
         // Default lifecycle: despawn the previous instance's owned entities
         // BEFORE the new instance's init runs (no duplicate props). Opt-in
         // persistence keeps them tagged for tag-based re-acquisition.
@@ -664,6 +674,7 @@ int main(int argc, char* argv[]) {
                 "Failed to initialize UGC script sandbox: " + (rt.inline_script ? std::string("inline script_source") : rt.path));
             return false;
         }
+        if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         bool loaded = rt.inline_script
             ? candidate->load_wat(rt.inline_source, rt.module_name)
             : candidate->load_file(rt.path, rt.module_name);
