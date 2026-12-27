@@ -1,4 +1,4 @@
-﻿#include <iostream>
+#include <iostream>
 #include <iomanip>
 #include <algorithm>
 #include <cerrno>
@@ -459,28 +459,42 @@ int main(int argc, char* argv[]) {
             glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
             crumblt::client_render::setup_perspective(60.0f, static_cast<float>(W) / H, 0.1f, 1000.0f);
             glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-            crumblt::client_render::setup_client_lighting(crumblt::ecs::RoomSettings{});
             gluLookAt(6.0, 5.0, 8.0, 0.0, 0.8, 0.0, 0.0, 1.0, 0.0);
+            crumblt::client_render::setup_client_lighting(crumblt::ecs::RoomSettings{});
             const bool std_t = tier == crumblt::render::QualityTier::Standard;
+            const crumblt::math::Vec3 cam_eye{6.0f, 5.0f, 8.0f};
+            const crumblt::math::Vec3 cam_tgt{0.0f, 0.8f, 0.0f};
+            auto draw_casters = [&]() {
+                glPushMatrix(); glTranslatef(-2.4f, 0.51f, -0.6f); glRotatef(20.0f, 0.0f, 1.0f, 0.0f);
+                crumblt::client_render::draw_cube(1.0f, 0.85f, 0.55f, 0.25f); glPopMatrix();
+                glPushMatrix(); glTranslatef(0.0f, 0.55f, 0.9f);
+                crumblt::client_render::draw_orb(0.5f, 0.2f, 0.75f, 0.95f); glPopMatrix();
+                glPushMatrix(); glTranslatef(2.2f, 0.71f, -0.8f); glRotatef(35.0f, 0.0f, 1.0f, 0.0f);
+                crumblt::client_render::draw_pyramid(1.0f, 0.85f, 0.25f, 0.85f); glPopMatrix();
+                glPushMatrix(); glTranslatef(1.2f, 0.9f, 1.6f);
+                crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight, 0.2f, 0.85f, 0.4f); glPopMatrix();
+            };
+            // Standard: depth shadow-map caster pass, then receivers with
+            // the compare stage bound. Primitive: plain pass (unchanged).
+            glDisable(GL_SCISSOR_TEST);
+            const bool shadow_pass = std_t && crumblt::client_render::shadow_begin_depth_pass(cam_tgt);
+            if (shadow_pass) {
+                draw_casters();
+                crumblt::client_render::shadow_end_depth_pass();
+                glViewport(0, 0, W, H);
+                // Camera matrices were pushed/popped by the depth pass; re-assert.
+                crumblt::client_render::setup_perspective(60.0f, static_cast<float>(W) / H, 0.1f, 1000.0f);
+                glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+                gluLookAt(6.0, 5.0, 8.0, 0.0, 0.8, 0.0, 0.0, 1.0, 0.0);
+                crumblt::client_render::shadow_apply_receiver(cam_eye, cam_tgt, cam_tgt);
+            }
             if (std_t) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); } else { glDisable(GL_LIGHTING); }
             crumblt::client_render::draw_ground_slab(14.0f);
             if (std_t) { glDisable(GL_LIGHTING); }
             glDisable(GL_LIGHTING); crumblt::client_render::draw_grid(7.0f, 1.0f);
-            std::vector<crumblt::render::ShadowBlob> blobs;
             // Ground slab (receiver) + casters: cube, orb, pyramid, capsule.
-            glPushMatrix(); glTranslatef(-2.4f, 0.51f, -0.6f); glRotatef(20.0f, 0.0f, 1.0f, 0.0f);
-            crumblt::client_render::draw_cube(1.0f, 0.85f, 0.55f, 0.25f); glPopMatrix();
-            crumblt::client_render::append_shadow_blob(blobs, {-2.4f, 0.51f, -0.6f}, 0.71f);
-            glPushMatrix(); glTranslatef(0.0f, 0.55f, 0.9f);
-            crumblt::client_render::draw_orb(0.5f, 0.2f, 0.75f, 0.95f); glPopMatrix();
-            crumblt::client_render::append_shadow_blob(blobs, {0.0f, 0.55f, 0.9f}, 0.5f);
-            glPushMatrix(); glTranslatef(2.2f, 0.71f, -0.8f); glRotatef(35.0f, 0.0f, 1.0f, 0.0f);
-            crumblt::client_render::draw_pyramid(1.0f, 0.85f, 0.25f, 0.85f); glPopMatrix();
-            crumblt::client_render::append_shadow_blob(blobs, {2.2f, 0.71f, -0.8f}, 0.71f);
-            glPushMatrix(); glTranslatef(1.2f, 0.9f, 1.6f);
-            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight, 0.2f, 0.85f, 0.4f); glPopMatrix();
-            crumblt::client_render::append_shadow_blob(blobs, {1.2f, 0.9f, 1.6f}, 0.9f);
-            crumblt::client_render::draw_shadow_blobs(blobs);
+            draw_casters();
+            if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
             glFinish();
             std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
             glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
@@ -498,12 +512,29 @@ int main(int argc, char* argv[]) {
             std::memcpy(orow, lrow, static_cast<size_t>(W) * 3);
             std::memcpy(orow + static_cast<size_t>(W) * 3, rrow, static_cast<size_t>(W) * 3);
         }
+        // Programmatic shadow acceptance check: Standard must contain real
+        // cast-shadow pixels (the constant shadow floor colour) where the
+        // Primitive panel shows a lit receiver at the same spot.
+        auto lum = [](const unsigned char* p) { return (static_cast<int>(p[0]) + p[1] + p[2]) / 3; };
+        auto approx = [](int v, float f) { return std::abs(v - static_cast<int>(std::lround(f * 255.0f))) <= 6; };
+        long dark_delta = 0, tier_diff = 0;
+        for (int i = 0; i < W * H; ++i) {
+            const unsigned char* lp = &left[static_cast<size_t>(i) * 3];
+            const unsigned char* rp = &right[static_cast<size_t>(i) * 3];
+            const int ll = lum(lp), rl = lum(rp);
+            if (std::abs(ll - rl) > 10) ++tier_diff;
+            const bool on_shadow_floor = approx(rp[0], 0.32f) && approx(rp[1], 0.33f) && approx(rp[2], 0.36f);
+            if (on_shadow_floor && ll > rl + 30) ++dark_delta;
+        }
+        constexpr long kMinShadowPixels = 200;
+        const bool shadow_ok = dark_delta >= kMinShadowPixels;
         bool wrote = crumblt::client_render::write_rgb_png(opts.capture_quality_path, out, W * 2, H);
         std::cout << "[Client] Quality capture: " << (wrote ? "wrote " : "FAILED to write ") << opts.capture_quality_path << " (left=Primitive, right=Standard)\n";
+        std::cout << "[Client] Shadow check: projected shadow pixels=" << dark_delta << " (min " << kMinShadowPixels << "), tier-diff pixels=" << tier_diff << " -> " << (shadow_ok ? "PASS" : "FAIL") << "\n";
         // Exit directly (see invalid-quality path above): skip SDL teardown
         // after the hidden-window capture readback.
         std::cout.flush(); std::cerr.flush();
-        std::_Exit(wrote ? 0 : 1);
+        std::_Exit((wrote && shadow_ok) ? 0 : 1);
     }
 
     if (!enet_ready) {

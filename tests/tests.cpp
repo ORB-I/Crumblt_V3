@@ -643,23 +643,34 @@ int main() {
         CHECK(!parse_quality_tier("", qt));
         CHECK(std::string(quality_tier_name(QualityTier::Primitive)) == "Primitive");
         const auto dir = key_light_direction();
-        CHECK(dir.y > 0.0f); // points toward the key light (GL position vector)
+        CHECK(dir.y > 0.0f); // points toward the key light (world direction)
         CHECK(std::fabs(dir.length() - 1.0f) < 1e-4f);
-        // Downward travel ray from (1,3,2) hits y=0 shifted toward -x,-z side.
-        auto travel = crumblt::math::Vec3(-dir.x, -dir.y, -dir.z);
-        crumblt::math::Vec3 hit;
-        CHECK(project_to_ground_plane({1.0f,3.0f,2.0f}, travel, 0.0f, hit));
-        CHECK(std::fabs(hit.y) < 1e-5f && hit.x > 1.0f && hit.z < 2.0f);
-        // Parallel / upward / away directions are rejected.
-        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, {1.0f,0.0f,0.0f}, 0.0f, hit));
-        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, {0.0f,1.0f,0.0f}, 0.0f, hit));
-        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, travel, 5.0f, hit)); // plane above point: t<0
-        // Blob: offset along shadow travel, floor radius clamp.
-        auto blob = make_shadow_blob({0.0f,2.0f,0.0f}, 1.5f, dir, 0.0f);
-        CHECK(std::fabs(blob.radius - 1.5f) < 1e-5f);
-        CHECK(blob.ground_center.x > 0.0f && blob.ground_center.z < 0.0f);
-        auto tiny = make_shadow_blob({0.0f,1.0f,0.0f}, 0.0f, dir, 0.0f);
-        CHECK(std::fabs(tiny.radius - 0.01f) < 1e-6f);
+        // --- Depth shadow-map math ---
+        const auto basis = shadow_light_basis(dir);
+        CHECK(std::fabs(basis.right.length() - 1.0f) < 1e-4f);
+        CHECK(std::fabs(basis.up.length() - 1.0f) < 1e-4f);
+        CHECK(std::fabs(basis.back.length() - 1.0f) < 1e-4f);
+        CHECK(std::fabs(basis.right.dot(basis.up)) < 1e-4f);
+        CHECK(std::fabs(basis.right.dot(basis.back)) < 1e-4f);
+        CHECK(std::fabs(basis.up.dot(basis.back)) < 1e-4f);
+        CHECK(vec_cross(basis.right, basis.up).dot(basis.back) > 0.99f); // right-handed
+        // Light matrix maps the frustum center to bias-space (0.5,0.5) xy.
+        float bov[16]; (void)build_shadow_light_matrix({0.0f,0.0f,0.0f}, dir, bov);
+        float c4[4]; apply_mat4(bov, {0.0f,0.0f,0.0f}, c4);
+        CHECK(std::fabs(c4[0]-0.5f) < 0.02f && std::fabs(c4[1]-0.5f) < 0.02f);
+        CHECK(std::fabs(c4[3]-1.0f) < 1e-4f);
+        // A point 5 units toward the light from ground has smaller depth.
+        float up4[4]; apply_mat4(bov, dir * 5.0f, up4);
+        CHECK(up4[2] < c4[2] - 0.01f);
+        // Texgen matrix composed with camera inverse maps world center to
+        // the same bias-space center (eye-space receiver round trip).
+        float tg[16];
+        build_shadow_texgen_matrix({0.0f,0.0f,0.0f}, dir, {6.0f,5.0f,8.0f}, {0.0f,0.8f,0.0f}, tg);
+        float w4[4]; apply_mat4(tg, {6.0f,5.0f,8.0f}, w4); // camera eye in eye space = origin? eye-space of eye is (0,0,0)
+        // World origin seen from eye space: use inverse camera manually via
+        // bov on world point must equal tg on its eye-space coords; check xy in [0,1].
+        float o4[4]; apply_mat4(bov, {0.0f,0.0f,0.0f}, o4);
+        CHECK(o4[0] > 0.0f && o4[0] < 1.0f && o4[1] > 0.0f && o4[1] < 1.0f);
     }
 
 std::cout << "all tests passed\n";

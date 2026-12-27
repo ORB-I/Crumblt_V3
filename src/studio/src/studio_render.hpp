@@ -19,13 +19,16 @@ void draw_textured_cube(float s = 1.0f, float r = 1.0f, float g = 1.0f, float b 
 void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f);
 void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
 void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
-void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{});
+void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{}, const crumblt::math::Vec3* cam_eye = nullptr, const crumblt::math::Vec3* cam_target = nullptr);
 void set_quality_tier(crumblt::render::QualityTier tier);
 crumblt::render::QualityTier quality_tier();
 bool quality_is_standard();
-void draw_shadow_blobs(const std::vector<crumblt::render::ShadowBlob>& blobs);
-void append_shadow_blob(std::vector<crumblt::render::ShadowBlob>& blobs,
-                        const crumblt::math::Vec3& world_center, float world_radius);
+// Depth shadow map (Standard tier): caster pass + receiver texgen state.
+bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center);
+void shadow_end_depth_pass();
+void shadow_apply_receiver(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, const crumblt::math::Vec3& target_center);
+void shadow_remove_receiver();
+bool is_shadow_caster_entity();
 // Built-in primitives (cube/capsule/orb/pyramid) are drawn through the same
 // Atmosphere ambient tint so the Baseplate/grid respond to lighting settings
 // exactly like imported meshes (amber-lit faces were indistinguishable before).

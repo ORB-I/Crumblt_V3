@@ -70,12 +70,12 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    setup_model_lighting(crumblt::ecs::room_settings_or_default(registry));
     gluLookAt(
         camera.pos.x, camera.pos.y, camera.pos.z,
         camera.target.x, camera.target.y, camera.target.z,
         0.0, 1.0, 0.0
     );
+    setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
 
     g_last_draw_calls = 0;
     draw_grid(20.0f, 1.0f);
@@ -145,9 +145,20 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         if (standard) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
     };
 
-    std::vector<crumblt::render::ShadowBlob> shadow_blobs;
+    const bool shadow_pass =
+        crumblt::studio_render::quality_is_standard() &&
+        crumblt::studio_render::shadow_begin_depth_pass(camera.target);
+    auto draw_scene_entities = [&](bool depth_only) {
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
+        if (depth_only) {
+            const auto* cmesh = registry.try_get<crumblt::ecs::Mesh>(entity);
+            const auto* cavatar = registry.try_get<crumblt::ecs::Avatar>(entity);
+            const bool caster = cmesh && cmesh->is_visible && cmesh->cast_shadows &&
+                static_cast<uint32_t>(entity) != 0;
+            const auto* cname = registry.try_get<crumblt::ecs::Name>(entity);
+            if (!caster || !(cavatar || cmesh->cast_shadows) || (cname && cname->value == "Baseplate")) continue;
+        }
         // First-person play mode: do not draw the local player's own avatar
         // capsule at the camera eye position, as it would fill/obstruct the view.
         if (hide_local_avatar &&
@@ -163,18 +174,6 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             continue;
         }
 
-        if (crumblt::studio_render::quality_is_standard() && mesh && mesh->is_visible && mesh->cast_shadows) {
-            const float bs = std::max({tf.scale.x, tf.scale.y, tf.scale.z});
-            float local_r = 0.87f;
-            if (crumblt::assets::is_model_path(mesh->mesh_asset)) {
-                if (auto* e = assets.get_model(mesh->mesh_asset); e && e->loaded && e->data.has_geometry) {
-                    auto ext = e->data.bounds_max - e->data.bounds_min;
-                    local_r = 0.5f * std::sqrt(ext.x*ext.x + ext.y*ext.y + ext.z*ext.z);
-                }
-            } else if (mesh->mesh_asset.find("orb") != std::string::npos) local_r = 0.5f;
-            else if (avatar || mesh->mesh_asset.find("avatar") != std::string::npos) local_r = 0.9f;
-            crumblt::studio_render::append_shadow_blob(shadow_blobs, tf.position, local_r * bs);
-        }
         glPushMatrix();
         glTranslatef(tf.position.x, tf.position.y, tf.position.z);
         apply_rotation(tf.rotation);
@@ -235,7 +234,17 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
         glPopMatrix();
     }
-    crumblt::studio_render::draw_shadow_blobs(shadow_blobs);
+    };
+    if (shadow_pass) {
+        draw_scene_entities(true);
+        crumblt::studio_render::shadow_end_depth_pass();
+        // Restore camera state clobbered by the depth pass FBO/viewport.
+        glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
+        (void)0;
+        crumblt::studio_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+    }
+    draw_scene_entities(false);
+    if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
     glDisable(GL_TEXTURE_2D);
 
     // Selection / hover outlines drawn on top of the scene geometry.

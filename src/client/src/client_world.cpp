@@ -860,17 +860,30 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
             glMatrixMode(GL_MODELVIEW);
             glLoadIdentity();
-            crumblt::client_render::setup_client_lighting(current_snapshot.room_settings);
             gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
                       camera.target.x, camera.target.y, camera.target.z,
                       0.0, 1.0, 0.0);
+            crumblt::client_render::setup_client_lighting(current_snapshot.room_settings, &camera.pos, &camera.target);
 
             crumblt::client_render::draw_grid(20.0f, 1.0f);
 
             const auto render_sample_time =
                 std::chrono::steady_clock::now() - kInterpDelay;
-            std::vector<crumblt::render::ShadowBlob> shadow_blobs;
+            // Standard tier: depth shadow-map caster pass first (casters
+            // replayed into the light FBO), then the normal scene with the
+            // receiver compare stage bound. Primitive: single plain pass.
+            auto is_shadow_caster = [&](const crumblt::ecs::EntitySnapshot& e) {
+                if (!e.has_mesh || !e.mesh.is_visible || !e.mesh.cast_shadows) return false;
+                if (e.id == 0) return false; // default Baseplate slab: receiver only
+                if (e.has_name && e.name.value == "Baseplate") return false;
+                return true;
+            };
+            const bool shadow_pass =
+                crumblt::client_render::quality_is_standard() &&
+                crumblt::client_render::shadow_begin_depth_pass(camera.target);
+            auto draw_entities = [&](bool depth_only) {
             for (const auto& entity : current_snapshot.entities) {
+                if (depth_only && !is_shadow_caster(entity)) continue;
                 if (entity.has_transform) {
                     crumblt::ecs::Transform render_transform = entity.transform;
                     if (entity.id == my_entity_id) {
@@ -900,19 +913,6 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             render_transform.scale =
                                 state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
                         }
-                    }
-                    // Standard shadows: collect blob casters (world bounds sphere).
-                    if (crumblt::client_render::quality_is_standard() && entity.has_mesh && entity.mesh.is_visible && entity.mesh.cast_shadows) {
-                        const float bs = std::max({render_transform.scale.x, render_transform.scale.y, render_transform.scale.z});
-                        float local_r = 0.87f;
-                        if (crumblt::assets::is_model_path(entity.mesh.mesh_asset)) {
-                            if (auto* m = crumblt::client_render::get_client_model(entity.mesh.mesh_asset); m && m->loaded && m->data.has_geometry) {
-                                auto ext = m->data.bounds_max - m->data.bounds_min;
-                                local_r = 0.5f * std::sqrt(ext.x*ext.x + ext.y*ext.y + ext.z*ext.z);
-                            }
-                        } else if (entity.mesh.mesh_asset.find("ugc_orb") != std::string::npos) local_r = 0.5f;
-                        else if (entity.mesh.mesh_asset.find("avatar") != std::string::npos || entity.has_avatar) local_r = 0.9f;
-                        crumblt::client_render::append_shadow_blob(shadow_blobs, render_transform.position, local_r * bs);
                     }
                     glPushMatrix();
                     glTranslatef(render_transform.position.x, render_transform.position.y, render_transform.position.z);
@@ -949,7 +949,14 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     glPopMatrix();
                 }
             }
-            crumblt::client_render::draw_shadow_blobs(shadow_blobs);
+            };
+            if (shadow_pass) {
+                draw_entities(true);
+                crumblt::client_render::shadow_end_depth_pass();
+                crumblt::client_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+            }
+            draw_entities(false);
+            if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
 
             int avatar_count = 0;
             for (const auto& entity : current_snapshot.entities) {

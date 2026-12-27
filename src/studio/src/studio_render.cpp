@@ -1,4 +1,5 @@
-﻿#include "studio_all.hpp"
+#include "studio_all.hpp"
+#include "crumblt/core/shadow_gl.hpp"
 #include <GL/gl.h>
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@ void setup_perspective(float fov_deg, float aspect, float near_z, float far_z) {
 
 namespace {
 void specular_from_material(float metallic, float roughness);
+crumblt::render::ShadowMap g_shadow_map;
 crumblt::ecs::RoomSettings g_ambient_tint{};
 crumblt::math::Vec3 ambient_color() {
     // Normalize against the locked defaults (ambient+key = 0.30/0.32/0.36) so
@@ -395,34 +397,22 @@ void specular_from_material(float metallic, float roughness) {
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - roughness));
 }
 } // namespace
+bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center) {
+    if (!quality_is_standard()) return false;
+    return g_shadow_map.begin_depth_pass(target_center, crumblt::render::key_light_direction());
+}
+void shadow_end_depth_pass() { g_shadow_map.end_depth_pass(); }
+void shadow_apply_receiver(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, const crumblt::math::Vec3& target_center) {
+    if (!quality_is_standard() || !g_shadow_map.ok) return;
+    float tg[16];
+    crumblt::render::build_shadow_texgen_matrix(target_center, crumblt::render::key_light_direction(), cam_eye, cam_target, tg);
+    g_shadow_map.apply_receiver(tg);
+}
+void shadow_remove_receiver() { if (g_shadow_map.ok) g_shadow_map.remove_receiver(); }
+bool is_shadow_caster_entity() { return quality_is_standard(); }
 void set_quality_tier(crumblt::render::QualityTier tier) { g_quality_tier = tier; }
 crumblt::render::QualityTier quality_tier() { return g_quality_tier; }
 bool quality_is_standard() { return g_quality_tier == crumblt::render::QualityTier::Standard; }
-void append_shadow_blob(std::vector<crumblt::render::ShadowBlob>& blobs, const crumblt::math::Vec3& world_center, float world_radius) {
-    if (!quality_is_standard()) return;
-    blobs.push_back(crumblt::render::make_shadow_blob(world_center, world_radius, crumblt::render::key_light_direction(), 0.0f));
-}
-void draw_shadow_blobs(const std::vector<crumblt::render::ShadowBlob>& blobs) {
-    if (!quality_is_standard() || blobs.empty()) return;
-    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_LIGHTING_BIT);
-    glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glColor4f(0.0f, 0.0f, 0.0f, 0.35f);
-    const crumblt::math::Vec3 dir = crumblt::render::key_light_direction();
-    for (const auto& b : blobs) {
-        const float rx = b.radius * 1.15f;
-        const float rz = b.radius * (1.15f + (dir.x * dir.x + dir.z * dir.z) * 0.35f);
-        glBegin(GL_TRIANGLE_FAN);
-        glVertex3f(b.ground_center.x, 0.02f, b.ground_center.z);
-        constexpr int kSeg = 20;
-        for (int i = 0; i <= kSeg; ++i) {
-            const float a = 6.2831853f * static_cast<float>(i) / static_cast<float>(kSeg);
-            glVertex3f(b.ground_center.x + std::cos(a) * rx, 0.02f, b.ground_center.z + std::sin(a) * rz);
-        }
-        glEnd();
-    }
-    glPopAttrib();
-}
 void draw_ground_slab(float size, float r, float g, float b) {
     const float h = size * 0.5f;
     glBegin(GL_QUADS);
@@ -431,13 +421,24 @@ void draw_ground_slab(float size, float r, float g, float b) {
     glEnd();
 }
 
-void setup_model_lighting(const crumblt::ecs::RoomSettings& rs) {
+void setup_model_lighting(const crumblt::ecs::RoomSettings& rs, const crumblt::math::Vec3* cam_eye, const crumblt::math::Vec3* cam_target) {
+    (void)cam_eye; (void)cam_target;
     set_ambient_tint(rs);
     const GLfloat model_ambient[4] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z, 1.0f};
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, model_ambient);
 
     const GLfloat zero[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    const GLfloat key_pos[4] = {-0.45f, 0.65f, 1.0f, 0.0f};
+    // World-fixed directional lights: glLightfv(GL_POSITION) multiplies the
+    // position by the modelview matrix in effect at the call, so pass the
+    // WORLD-space direction and let GL apply the current camera view. (Call
+    // this after gluLookAt; do NOT pre-rotate, or the view is applied twice.)
+    const crumblt::math::Vec3 kd = crumblt::render::key_light_direction();
+    const crumblt::math::Vec3 fill_world{0.75f, -0.10f, 0.45f};
+    const float fl = fill_world.length();
+    const crumblt::math::Vec3 fd = fl > 1e-6f ? fill_world * (1.0f / fl) : fill_world;
+    const GLfloat key_pos[4] = {kd.x, kd.y, kd.z, 0.0f};
+    const GLfloat fill_pos[4] = {fd.x, fd.y, fd.z, 0.0f};
+
     const GLfloat key_ambient[4] = {rs.lighting_key_ambient.x, rs.lighting_key_ambient.y, rs.lighting_key_ambient.z, 1.0f};
     const GLfloat key_diffuse[4] = {0.82f, 0.82f, 0.80f, 1.0f};
     glLightfv(GL_LIGHT0, GL_POSITION, key_pos);
@@ -445,7 +446,6 @@ void setup_model_lighting(const crumblt::ecs::RoomSettings& rs) {
     glLightfv(GL_LIGHT0, GL_DIFFUSE, key_diffuse);
     glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
 
-    const GLfloat fill_pos[4] = {0.75f, -0.10f, 0.45f, 0.0f};
     const GLfloat fill_diffuse[4] = {0.22f, 0.24f, 0.28f, 1.0f};
     glLightfv(GL_LIGHT1, GL_POSITION, fill_pos);
     glLightfv(GL_LIGHT1, GL_AMBIENT, zero);
