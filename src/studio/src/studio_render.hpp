@@ -1,6 +1,8 @@
 #pragma once
 #include "studio_types.hpp"
 #include "crumblt/core/physics.hpp"
+#include "crumblt/core/render_quality.hpp"
+#include <vector>
 namespace crumblt::studio_render {
 using crumblt::studio_types::Mat4;
 void setup_perspective(float fov_deg, float aspect, float near_z, float far_z);
@@ -18,10 +20,17 @@ void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height 
 void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
 void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
 void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{});
+void set_quality_tier(crumblt::render::QualityTier tier);
+crumblt::render::QualityTier quality_tier();
+bool quality_is_standard();
+void draw_shadow_blobs(const std::vector<crumblt::render::ShadowBlob>& blobs);
+void append_shadow_blob(std::vector<crumblt::render::ShadowBlob>& blobs,
+                        const crumblt::math::Vec3& world_center, float world_radius);
 // Built-in primitives (cube/capsule/orb/pyramid) are drawn through the same
 // Atmosphere ambient tint so the Baseplate/grid respond to lighting settings
 // exactly like imported meshes (amber-lit faces were indistinguishable before).
 void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);
 const crumblt::ecs::RoomSettings& ambient_tint();
 void apply_rotation(const crumblt::math::Quat& q);
+void draw_ground_slab(float size = 12.0f, float r = 0.55f, float g = 0.57f, float b = 0.62f);
 } // namespace crumblt::studio_render

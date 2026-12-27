@@ -1029,6 +1029,10 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::EndDisabled();
         if (ImGui::SmallButton("Done")) { project.atmosphere_selected = false; }
         ImGui::Separator();
+        { int qt = crumblt::studio_render::quality_is_standard() ? 1 : 0;
+          if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0")) crumblt::studio_render::set_quality_tier(qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive);
+          ImGui::TextDisabled("Per-user preview setting; not saved in the room."); }
+        ImGui::Separator();
     }
     if (selected_entity != entt::null && registry.valid(selected_entity)) {
         uint32_t entity_id = static_cast<uint32_t>(selected_entity);

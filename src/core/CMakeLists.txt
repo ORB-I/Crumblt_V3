@@ -31,6 +31,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/ecs/snapshot.hpp
     include/crumblt/core/ecs/component_schema.hpp
     include/crumblt/core/native_plugin.hpp
+    include/crumblt/core/render_quality.hpp
     include/crumblt/core/assets.hpp
     include/crumblt/core/wasm_sandbox.hpp
     include/crumblt/core/wasm_host_abi.hpp

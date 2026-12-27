@@ -869,6 +869,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
             const auto render_sample_time =
                 std::chrono::steady_clock::now() - kInterpDelay;
+            std::vector<crumblt::render::ShadowBlob> shadow_blobs;
             for (const auto& entity : current_snapshot.entities) {
                 if (entity.has_transform) {
                     crumblt::ecs::Transform render_transform = entity.transform;
@@ -899,6 +900,19 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             render_transform.scale =
                                 state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
                         }
+                    }
+                    // Standard shadows: collect blob casters (world bounds sphere).
+                    if (crumblt::client_render::quality_is_standard() && entity.has_mesh && entity.mesh.is_visible && entity.mesh.cast_shadows) {
+                        const float bs = std::max({render_transform.scale.x, render_transform.scale.y, render_transform.scale.z});
+                        float local_r = 0.87f;
+                        if (crumblt::assets::is_model_path(entity.mesh.mesh_asset)) {
+                            if (auto* m = crumblt::client_render::get_client_model(entity.mesh.mesh_asset); m && m->loaded && m->data.has_geometry) {
+                                auto ext = m->data.bounds_max - m->data.bounds_min;
+                                local_r = 0.5f * std::sqrt(ext.x*ext.x + ext.y*ext.y + ext.z*ext.z);
+                            }
+                        } else if (entity.mesh.mesh_asset.find("ugc_orb") != std::string::npos) local_r = 0.5f;
+                        else if (entity.mesh.mesh_asset.find("avatar") != std::string::npos || entity.has_avatar) local_r = 0.9f;
+                        crumblt::client_render::append_shadow_blob(shadow_blobs, render_transform.position, local_r * bs);
                     }
                     glPushMatrix();
                     glTranslatef(render_transform.position.x, render_transform.position.y, render_transform.position.z);
@@ -935,6 +949,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     glPopMatrix();
                 }
             }
+            crumblt::client_render::draw_shadow_blobs(shadow_blobs);
 
             int avatar_count = 0;
             for (const auto& entity : current_snapshot.entities) {
@@ -949,6 +964,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 ImGui::Text("Entity: %u", my_entity_id);
                 ImGui::Text("Joined space: %zu entities (%d avatars)",
                             current_snapshot.entities.size(), avatar_count);
+                { int qt = crumblt::client_render::quality_is_standard() ? 1 : 0;
+                  if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0")) crumblt::client_render::set_quality_tier(qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive); }
                 ImGui::Separator();
                 if (ImGui::Button("Resume")) {
                     show_session_menu = false;

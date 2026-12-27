@@ -1,7 +1,8 @@
-#include "client_render.hpp"
+﻿#include "client_render.hpp"
 #include <GL/gl.h>
 #include <cmath>
 #include <iostream>
+#include <cstdio>
 namespace crumblt::client_render {
 // OpenGL 3D Render Helpers
 void setup_perspective(float fov_deg, float aspect, float near_z, float far_z) {
@@ -37,6 +38,133 @@ unsigned int client_upload_texture(const crumblt::assets::TextureData& texture) 
 
 // Fixed-function lights for imported glTF/GLB meshes, defined in eye space so
 // the shading rig follows the camera. Call while modelview is identity.
+namespace {
+crumblt::render::QualityTier g_quality_tier{crumblt::render::QualityTier::Standard};
+void specular_from_material(float metallic, float roughness) {
+    const float s = metallic * (1.0f - roughness * 0.75f);
+    const GLfloat spec[4] = {s, s, s, 1.0f};
+    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spec);
+    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - roughness));
+}
+} // namespace
+void set_quality_tier(crumblt::render::QualityTier tier) { g_quality_tier = tier; }
+crumblt::render::QualityTier quality_tier() { return g_quality_tier; }
+bool quality_is_standard() { return g_quality_tier == crumblt::render::QualityTier::Standard; }
+void append_shadow_blob(std::vector<crumblt::render::ShadowBlob>& blobs, const crumblt::math::Vec3& world_center, float world_radius) {
+    if (!quality_is_standard()) return;
+    blobs.push_back(crumblt::render::make_shadow_blob(world_center, world_radius, crumblt::render::key_light_direction(), 0.0f));
+}
+void draw_shadow_blobs(const std::vector<crumblt::render::ShadowBlob>& blobs) {
+    if (!quality_is_standard() || blobs.empty()) return;
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_LIGHTING_BIT);
+    glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0.0f, 0.0f, 0.0f, 0.35f);
+    const crumblt::math::Vec3 dir = crumblt::render::key_light_direction();
+    for (const auto& b : blobs) {
+        const float rx = b.radius * 1.15f;
+        const float rz = b.radius * (1.15f + (dir.x * dir.x + dir.z * dir.z) * 0.35f);
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex3f(b.ground_center.x, 0.02f, b.ground_center.z);
+        constexpr int kSeg = 20;
+        for (int i = 0; i <= kSeg; ++i) {
+            const float a = 6.2831853f * static_cast<float>(i) / static_cast<float>(kSeg);
+            glVertex3f(b.ground_center.x + std::cos(a) * rx, 0.02f, b.ground_center.z + std::sin(a) * rz);
+        }
+        glEnd();
+    }
+    glPopAttrib();
+}
+
+namespace {
+unsigned int png_crc32(const unsigned char* data, std::size_t len) {
+    unsigned int crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    crc ^= 0xFFFFFFFFu;
+    return crc;
+}
+void png_put_u32(std::vector<unsigned char>& out, unsigned int v) {
+    out.push_back(static_cast<unsigned char>((v >> 24) & 0xFF));
+    out.push_back(static_cast<unsigned char>((v >> 16) & 0xFF));
+    out.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
+    out.push_back(static_cast<unsigned char>(v & 0xFF));
+}
+void png_put_chunk(std::vector<unsigned char>& out, const char type[4], const unsigned char* data, std::size_t len) {
+    png_put_u32(out, static_cast<unsigned int>(len));
+    const std::size_t crc_start = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (data && len) out.insert(out.end(), data, data + len);
+    png_put_u32(out, png_crc32(&out[crc_start], out.size() - crc_start));
+}
+} // namespace
+
+bool write_rgb_png(const std::string& path, const std::vector<unsigned char>& rgb_top_down, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const std::size_t stride = static_cast<std::size_t>(width) * 3;
+    if (rgb_top_down.size() < stride * static_cast<std::size_t>(height)) return false;
+    // Scanlines with filter byte 0, wrapped in zlib stored DEFLATE blocks.
+    std::vector<unsigned char> raw;
+    raw.reserve(stride * static_cast<std::size_t>(height) + static_cast<std::size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        raw.push_back(0);
+        const unsigned char* row = &rgb_top_down[static_cast<std::size_t>(y) * stride];
+        raw.insert(raw.end(), row, row + stride);
+    }
+    std::vector<unsigned char> zlib;
+    zlib.push_back(0x78); zlib.push_back(0x01); // zlib header: deflate, no/low compression, check bits ok
+    std::size_t off = 0;
+    do {
+        const std::size_t chunk = std::min<std::size_t>(raw.size() - off, 65535);
+        const bool last = (off + chunk >= raw.size());
+        zlib.push_back(last ? 1 : 0); // BFINAL in low bit, BTYPE=00 (stored), byte-aligned
+        const unsigned int len = static_cast<unsigned int>(chunk);
+        const unsigned int nlen = ~len & 0xFFFFu;
+        zlib.push_back(static_cast<unsigned char>(len & 0xFF));
+        zlib.push_back(static_cast<unsigned char>((len >> 8) & 0xFF));
+        zlib.push_back(static_cast<unsigned char>(nlen & 0xFF));
+        zlib.push_back(static_cast<unsigned char>((nlen >> 8) & 0xFF));
+        if (chunk) zlib.insert(zlib.end(), raw.begin() + static_cast<long>(off), raw.begin() + static_cast<long>(off + chunk));
+        off += chunk;
+    } while (off < raw.size());
+    unsigned int adler = 1;
+    {
+        unsigned int a = 1, b = 0;
+        for (unsigned char byte : raw) { a = (a + byte) % 65521u; b = (b + a) % 65521u; }
+        adler = (b << 16) | a;
+    }
+    png_put_u32(zlib, adler);
+    std::vector<unsigned char> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    unsigned char ihdr[13] = {0,0,0,0, 0,0,0,0, 8, 2, 0, 0, 0};
+    ihdr[0] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 24) & 0xFF);
+    ihdr[1] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 16) & 0xFF);
+    ihdr[2] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 8) & 0xFF);
+    ihdr[3] = static_cast<unsigned char>(static_cast<unsigned int>(width) & 0xFF);
+    ihdr[4] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 24) & 0xFF);
+    ihdr[5] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 16) & 0xFF);
+    ihdr[6] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 8) & 0xFF);
+    ihdr[7] = static_cast<unsigned char>(height & 0xFF);
+    png_put_chunk(png, "IHDR", ihdr, 13);
+    png_put_chunk(png, "IDAT", zlib.data(), zlib.size());
+    png_put_chunk(png, "IEND", nullptr, 0);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const std::size_t wrote = std::fwrite(png.data(), 1, png.size(), f);
+    std::fclose(f);
+    return wrote == png.size();
+}
+
+void draw_ground_slab(float size, float r, float g, float b) {
+    const float h = size * 0.5f;
+    glBegin(GL_QUADS);
+    if (quality_is_standard()) { glNormal3f(0.0f, 1.0f, 0.0f); glColor3f(r, g, b); }
+    else { /* primitive: color_tinted defined below via ambient */ glColor3f(r, g, b); }
+    glVertex3f(-h, 0.0f, -h); glVertex3f(h, 0.0f, -h); glVertex3f(h, 0.0f, h); glVertex3f(-h, 0.0f, h);
+    glEnd();
+}
+
 void setup_client_lighting(const crumblt::ecs::RoomSettings& rs) {
     set_ambient_tint(rs);
     const GLfloat model_ambient[4] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z, 1.0f};
@@ -80,10 +208,9 @@ ClientModelAsset* get_client_model(const std::string& path) {
 }
 
 void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh& mesh) {
-    // Light imported meshes with their glTF vertex normals; built-in
-    // primitives keep their hand-painted per-face colors without lighting.
-    glEnable(GL_LIGHTING);
-    glEnable(GL_COLOR_MATERIAL);
+    // Standard: lit models (specular per-primitive). Primitive: flat colors - deliberately NOT identical to Standard so the tier toggle is visible on models too.
+    const bool standard = quality_is_standard();
+    if (standard) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); } else { glDisable(GL_LIGHTING); }
     // A standalone texture assigned in Studio (material_id = assets/textures/...) overrides the glTF material.
     static std::unordered_map<std::string, unsigned int> override_textures;
     unsigned int override_texture_id = 0;
@@ -135,6 +262,7 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
         } else {
             glDisable(GL_TEXTURE_2D);
         }
+        if (standard) specular_from_material(effective.metallic, effective.roughness);
         glColor4f(base_color.x * mesh.tint_color.x,
                   base_color.y * mesh.tint_color.y,
                   base_color.z * mesh.tint_color.z, alpha_use);
@@ -155,8 +283,7 @@ void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh&
             glDisable(GL_TEXTURE_2D);
         }
     }
-    glDisable(GL_COLOR_MATERIAL);
-    glDisable(GL_LIGHTING);
+    if (standard) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 namespace {
@@ -194,8 +321,11 @@ void draw_grid(float size, float step) {
 }
 
 void draw_cube(float s, float r, float g, float b) {
+    const bool std_light = quality_is_standard();
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.25f, 0.7f); }
     float h = s * 0.5f;
     glBegin(GL_QUADS);
+    if (std_light) glNormal3f(0.0f, 0.0f, 1.0f);
     // Front face
     color_tinted(r, g, b);
     glVertex3f(-h, -h,  h);
@@ -203,6 +333,7 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f( h,  h,  h);
     glVertex3f(-h,  h,  h);
 
+    if (std_light) glNormal3f(0.0f, 0.0f, -1.0f);
     // Back face
     color_tinted(r * 0.7f, g * 0.7f, b * 0.7f);
     glVertex3f(-h, -h, -h);
@@ -210,6 +341,7 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f( h,  h, -h);
     glVertex3f( h, -h, -h);
 
+    if (std_light) glNormal3f(0.0f, 1.0f, 0.0f);
     // Top face
     color_tinted(r * 1.15f, g * 1.15f, b * 1.15f);
     glVertex3f(-h,  h, -h);
@@ -217,6 +349,7 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f( h,  h,  h);
     glVertex3f( h,  h, -h);
 
+    if (std_light) glNormal3f(0.0f, -1.0f, 0.0f);
     // Bottom face
     color_tinted(r * 0.5f, g * 0.5f, b * 0.5f);
     glVertex3f(-h, -h, -h);
@@ -224,6 +357,7 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f( h, -h,  h);
     glVertex3f(-h, -h,  h);
 
+    if (std_light) glNormal3f(1.0f, 0.0f, 0.0f);
     // Right face
     color_tinted(r * 0.9f, g * 0.9f, b * 0.9f);
     glVertex3f( h, -h, -h);
@@ -231,6 +365,7 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f( h,  h,  h);
     glVertex3f( h, -h,  h);
 
+    if (std_light) glNormal3f(-1.0f, 0.0f, 0.0f);
     // Left face
     color_tinted(r * 0.8f, g * 0.8f, b * 0.8f);
     glVertex3f(-h, -h, -h);
@@ -238,11 +373,14 @@ void draw_cube(float s, float r, float g, float b) {
     glVertex3f(-h,  h,  h);
     glVertex3f(-h,  h, -h);
     glEnd();
+    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 // Draws a vertical capsule centered on the entity transform. The height is
 // tip-to-tip (capsule total height), matching crumblt::physics::kCapsuleHeight.
 void draw_capsule(float radius, float height, float r, float g, float b) {
+    const bool std_light = quality_is_standard();
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.2f, 0.8f); }
     int segments = 16;
     const float half_h = std::max(0.0f, height * 0.5f - radius);
 
@@ -254,6 +392,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
         float cz = std::sin(theta) * radius;
         float shade = 0.7f + 0.3f * std::cos(theta);
         color_tinted(r * shade, g * shade, b * shade);
+        if (std_light) glNormal3f(std::cos(theta), 0.0f, std::sin(theta));
         glVertex3f(cx, half_h, cz);
         glVertex3f(cx, -half_h, cz);
     }
@@ -262,6 +401,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
     // Top cap
     glBegin(GL_TRIANGLE_FAN);
     color_tinted(r * 1.15f, g * 1.15f, b * 1.15f);
+    if (std_light) glNormal3f(0.0f, 1.0f, 0.0f);
     glVertex3f(0.0f, half_h + radius, 0.0f);
     for (int i = 0; i <= segments; ++i) {
         float theta = static_cast<float>(i) * 2.0f * 3.14159265f / static_cast<float>(segments);
@@ -272,12 +412,14 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
     // Bottom cap
     glBegin(GL_TRIANGLE_FAN);
     color_tinted(r * 0.5f, g * 0.5f, b * 0.5f);
+    if (std_light) glNormal3f(0.0f, -1.0f, 0.0f);
     glVertex3f(0.0f, -half_h - radius, 0.0f);
     for (int i = segments; i >= 0; --i) {
         float theta = static_cast<float>(i) * 2.0f * 3.14159265f / static_cast<float>(segments);
         glVertex3f(std::cos(theta) * radius, -half_h, std::sin(theta) * radius);
     }
     glEnd();
+    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 void apply_rotation(const crumblt::math::Quat& q) {
@@ -291,33 +433,43 @@ void apply_rotation(const crumblt::math::Quat& q) {
 }
 
 void draw_pyramid(float size, float r, float g, float b) {
+    const bool std_light = quality_is_standard();
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.2f, 0.8f); }
     float h = size * 0.5f;
     float top_y = size * 0.7f;
+    auto face_n = [](float az) { const float s = std::sin(az), c = std::cos(az); const float il = 1.0f / std::sqrt(1.0f + 1.96f); glNormal3f(s * 1.4f * il, 1.4f * il, c * 1.4f * il); };
     glBegin(GL_TRIANGLES);
     // Front
+    if (std_light) face_n(0.0f);
     color_tinted(r, g, b);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(-h, -h, h);
     glVertex3f(h, -h, h);
     // Right
+    if (std_light) face_n(1.5707963f);
     color_tinted(r * 0.85f, g * 0.85f, b * 0.85f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(h, -h, h);
     glVertex3f(h, -h, -h);
     // Back
+    if (std_light) face_n(3.14159265f);
     color_tinted(r * 0.7f, g * 0.7f, b * 0.7f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(h, -h, -h);
     glVertex3f(-h, -h, -h);
     // Left
+    if (std_light) face_n(-1.5707963f);
     color_tinted(r * 0.9f, g * 0.9f, b * 0.9f);
     glVertex3f(0.0f, top_y, 0.0f);
     glVertex3f(-h, -h, -h);
     glVertex3f(-h, -h, h);
     glEnd();
+    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 void draw_orb(float radius, float r, float g, float b) {
+    const bool std_light = quality_is_standard();
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.3f, 0.6f); }
     int slices = 12;
     int stacks = 8;
     for (int i = 0; i < stacks; ++i) {
@@ -336,11 +488,14 @@ void draw_orb(float radius, float r, float g, float b) {
             float y = std::sin(lng);
             float shade = 0.7f + 0.3f * x;
             color_tinted(r * shade, g * shade, b * shade);
+            if (std_light) glNormal3f(x * zr0, y * zr0, z0);
             glVertex3f(radius * x * zr0, radius * y * zr0, radius * z0);
+            if (std_light) glNormal3f(x * zr1, y * zr1, z1);
             glVertex3f(radius * x * zr1, radius * y * zr1, radius * z1);
         }
         glEnd();
     }
+    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 

@@ -10,6 +10,7 @@
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
+#include "crumblt/core/render_quality.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "crumblt/core/assets.hpp"
 
@@ -628,6 +629,37 @@ int main() {
         auto r_unknown = resolve_material("materials/custom.mat", &model, 0); CHECK(!r_unknown.is_builtin_override && r_unknown.has_gltf);
         MaterialData out; CHECK(lookup_builtin_material("WOOD", out) && std::fabs(out.base_color.x-0.62f)<1e-6f);
         CHECK(!lookup_builtin_material("nonexistent", out));
+    }
+
+    // --- Quality tiers: parse + ground-plane shadow projection ---
+    {
+        using namespace crumblt::render;
+        QualityTier qt = QualityTier::Standard;
+        CHECK(parse_quality_tier("primitive", qt) && qt == QualityTier::Primitive);
+        CHECK(parse_quality_tier("Standard", qt) && qt == QualityTier::Standard);
+        CHECK(parse_quality_tier("0", qt) && qt == QualityTier::Primitive);
+        CHECK(parse_quality_tier("1", qt) && qt == QualityTier::Standard);
+        CHECK(!parse_quality_tier("ultra", qt));
+        CHECK(!parse_quality_tier("", qt));
+        CHECK(std::string(quality_tier_name(QualityTier::Primitive)) == "Primitive");
+        const auto dir = key_light_direction();
+        CHECK(dir.y > 0.0f); // points toward the key light (GL position vector)
+        CHECK(std::fabs(dir.length() - 1.0f) < 1e-4f);
+        // Downward travel ray from (1,3,2) hits y=0 shifted toward -x,-z side.
+        auto travel = crumblt::math::Vec3(-dir.x, -dir.y, -dir.z);
+        crumblt::math::Vec3 hit;
+        CHECK(project_to_ground_plane({1.0f,3.0f,2.0f}, travel, 0.0f, hit));
+        CHECK(std::fabs(hit.y) < 1e-5f && hit.x > 1.0f && hit.z < 2.0f);
+        // Parallel / upward / away directions are rejected.
+        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, {1.0f,0.0f,0.0f}, 0.0f, hit));
+        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, {0.0f,1.0f,0.0f}, 0.0f, hit));
+        CHECK(!project_to_ground_plane({0.0f,1.0f,0.0f}, travel, 5.0f, hit)); // plane above point: t<0
+        // Blob: offset along shadow travel, floor radius clamp.
+        auto blob = make_shadow_blob({0.0f,2.0f,0.0f}, 1.5f, dir, 0.0f);
+        CHECK(std::fabs(blob.radius - 1.5f) < 1e-5f);
+        CHECK(blob.ground_center.x > 0.0f && blob.ground_center.z < 0.0f);
+        auto tiny = make_shadow_blob({0.0f,1.0f,0.0f}, 0.0f, dir, 0.0f);
+        CHECK(std::fabs(tiny.radius - 0.01f) < 1e-6f);
     }
 
 std::cout << "all tests passed\n";

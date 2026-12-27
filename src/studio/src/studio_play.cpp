@@ -83,10 +83,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
     glDisable(GL_TEXTURE_2D);
     auto draw_loaded_model = [&](AssetCache::ModelEntry& entry, const crumblt::ecs::Mesh& mesh) {
-        // Light imported meshes with their glTF vertex normals. Built-in
-        // primitives use hand-painted per-face colors without lighting.
-        glEnable(GL_LIGHTING);
-        glEnable(GL_COLOR_MATERIAL);
+        const bool standard = crumblt::studio_render::quality_is_standard();
+        if (standard) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); } else { glDisable(GL_LIGHTING); }
         unsigned int override_texture = 0;
         if (!mesh.material_id.empty() && crumblt::assets::is_texture_path(mesh.material_id)) {
             AssetCache::TextureEntry* tex = assets.get_texture(mesh.material_id);
@@ -124,6 +122,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             } else {
                 glDisable(GL_TEXTURE_2D);
             }
+            if (standard) { const GLfloat sp[4] = {effective.metallic * (1.0f - effective.roughness * 0.75f), effective.metallic * (1.0f - effective.roughness * 0.75f), effective.metallic * (1.0f - effective.roughness * 0.75f), 1.0f}; glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, sp); glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - effective.roughness)); }
             glColor4f(base_color.x * mesh.tint_color.x,
                       base_color.y * mesh.tint_color.y,
                       base_color.z * mesh.tint_color.z, alpha_use);
@@ -143,10 +142,10 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 glDisable(GL_TEXTURE_2D);
             }
         }
-        glDisable(GL_COLOR_MATERIAL);
-        glDisable(GL_LIGHTING);
+        if (standard) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
     };
 
+    std::vector<crumblt::render::ShadowBlob> shadow_blobs;
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
         // First-person play mode: do not draw the local player's own avatar
@@ -164,6 +163,18 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             continue;
         }
 
+        if (crumblt::studio_render::quality_is_standard() && mesh && mesh->is_visible && mesh->cast_shadows) {
+            const float bs = std::max({tf.scale.x, tf.scale.y, tf.scale.z});
+            float local_r = 0.87f;
+            if (crumblt::assets::is_model_path(mesh->mesh_asset)) {
+                if (auto* e = assets.get_model(mesh->mesh_asset); e && e->loaded && e->data.has_geometry) {
+                    auto ext = e->data.bounds_max - e->data.bounds_min;
+                    local_r = 0.5f * std::sqrt(ext.x*ext.x + ext.y*ext.y + ext.z*ext.z);
+                }
+            } else if (mesh->mesh_asset.find("orb") != std::string::npos) local_r = 0.5f;
+            else if (avatar || mesh->mesh_asset.find("avatar") != std::string::npos) local_r = 0.9f;
+            crumblt::studio_render::append_shadow_blob(shadow_blobs, tf.position, local_r * bs);
+        }
         glPushMatrix();
         glTranslatef(tf.position.x, tf.position.y, tf.position.z);
         apply_rotation(tf.rotation);
@@ -224,6 +235,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
         glPopMatrix();
     }
+    crumblt::studio_render::draw_shadow_blobs(shadow_blobs);
     glDisable(GL_TEXTURE_2D);
 
     // Selection / hover outlines drawn on top of the scene geometry.

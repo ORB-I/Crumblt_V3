@@ -1,7 +1,8 @@
-#include <iostream>
+﻿#include <iostream>
 #include <iomanip>
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 #include <sstream>
@@ -100,6 +101,8 @@ struct ClientOptions {
     std::string upload_path;
     bool play_local{false};
     bool latency_probe{false};
+    std::string quality_arg;
+    std::string capture_quality_path;
 };
 
 int main(int argc, char* argv[]) {
@@ -131,7 +134,7 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
-    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n"; };
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard>  --capture-quality <png-path> (side-by-side tier proof, no server)\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
@@ -198,6 +201,10 @@ int main(int argc, char* argv[]) {
             opts.play_local = true;
         } else if (arg == "--latency-probe") {
             opts.latency_probe = true;
+        } else if (arg == "--quality") {
+            opts.quality_arg = need_value(arg.c_str());
+        } else if (arg == "--capture-quality") {
+            opts.capture_quality_path = need_value(arg.c_str());
         } else {
             std::cerr << "[Client] Unknown argument: " << arg << "\n"; print_client_usage(); return 2;
         }
@@ -416,6 +423,89 @@ int main(int argc, char* argv[]) {
     }
 
     bool enet_ready = enet_initialize() == 0;
+
+    // Quality tiers: --quality sets the starting tier (runtime toggle stays
+    // available in the Session menu). --capture-quality renders a fixed
+    // built-in scene once per tier into one side-by-side PNG and exits;
+    // no server, no login, no token needed.
+    if (!opts.quality_arg.empty()) {
+        crumblt::render::QualityTier qt;
+        if (!crumblt::render::parse_quality_tier(opts.quality_arg, qt)) {
+            std::cerr << "[Client] Invalid --quality value (want primitive|standard)\n";
+            // Exit directly: SDL_Quit teardown after full init trips a heap
+            // check in SDL_QuitEnvironment (c0000374) on this path.
+            std::cout.flush(); std::cerr.flush();
+            std::_Exit(2);
+        }
+        crumblt::client_render::set_quality_tier(qt);
+        std::cout << "[Client] Quality tier: " << crumblt::render::quality_tier_name(qt) << "\n";
+    }
+    if (!opts.capture_quality_path.empty()) {
+        if (!gl_context) {
+            std::cerr << "[Client] --capture-quality needs a GL context (window creation failed)\n";
+            if (imgui_ready) { ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplSDL3_Shutdown(); ImGui::DestroyContext(); }
+            if (sdl_initialized) SDL_Quit();
+            return 1;
+        }
+        // Hidden window: the frame is never presented; read back with glReadPixels.
+        const int W = 640, H = 480;
+        SDL_SetWindowSize(window, W, H);
+        SDL_HideWindow(window);
+        auto render_one = [&](crumblt::render::QualityTier tier) {
+            crumblt::client_render::set_quality_tier(tier);
+            glViewport(0, 0, W, H);
+            glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
+            crumblt::client_render::setup_perspective(60.0f, static_cast<float>(W) / H, 0.1f, 1000.0f);
+            glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+            crumblt::client_render::setup_client_lighting(crumblt::ecs::RoomSettings{});
+            gluLookAt(6.0, 5.0, 8.0, 0.0, 0.8, 0.0, 0.0, 1.0, 0.0);
+            const bool std_t = tier == crumblt::render::QualityTier::Standard;
+            if (std_t) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); } else { glDisable(GL_LIGHTING); }
+            crumblt::client_render::draw_ground_slab(14.0f);
+            if (std_t) { glDisable(GL_LIGHTING); }
+            glDisable(GL_LIGHTING); crumblt::client_render::draw_grid(7.0f, 1.0f);
+            std::vector<crumblt::render::ShadowBlob> blobs;
+            // Ground slab (receiver) + casters: cube, orb, pyramid, capsule.
+            glPushMatrix(); glTranslatef(-2.4f, 0.51f, -0.6f); glRotatef(20.0f, 0.0f, 1.0f, 0.0f);
+            crumblt::client_render::draw_cube(1.0f, 0.85f, 0.55f, 0.25f); glPopMatrix();
+            crumblt::client_render::append_shadow_blob(blobs, {-2.4f, 0.51f, -0.6f}, 0.71f);
+            glPushMatrix(); glTranslatef(0.0f, 0.55f, 0.9f);
+            crumblt::client_render::draw_orb(0.5f, 0.2f, 0.75f, 0.95f); glPopMatrix();
+            crumblt::client_render::append_shadow_blob(blobs, {0.0f, 0.55f, 0.9f}, 0.5f);
+            glPushMatrix(); glTranslatef(2.2f, 0.71f, -0.8f); glRotatef(35.0f, 0.0f, 1.0f, 0.0f);
+            crumblt::client_render::draw_pyramid(1.0f, 0.85f, 0.25f, 0.85f); glPopMatrix();
+            crumblt::client_render::append_shadow_blob(blobs, {2.2f, 0.71f, -0.8f}, 0.71f);
+            glPushMatrix(); glTranslatef(1.2f, 0.9f, 1.6f);
+            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight, 0.2f, 0.85f, 0.4f); glPopMatrix();
+            crumblt::client_render::append_shadow_blob(blobs, {1.2f, 0.9f, 1.6f}, 0.9f);
+            crumblt::client_render::draw_shadow_blobs(blobs);
+            glFinish();
+            std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
+            glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+        auto left = render_one(crumblt::render::QualityTier::Primitive);
+        auto right = render_one(crumblt::render::QualityTier::Standard);
+        // Stitch side by side (left=Primitive, right=Standard), flip rows for PNG (bottom-up GL -> top-down).
+        std::vector<unsigned char> out(static_cast<size_t>(W * 2) * H * 3);
+        for (int y = 0; y < H; ++y) {
+            const int src_y = H - 1 - y;
+            const unsigned char* lrow = &left[static_cast<size_t>(src_y) * W * 3];
+            const unsigned char* rrow = &right[static_cast<size_t>(src_y) * W * 3];
+            unsigned char* orow = &out[static_cast<size_t>(y) * W * 2 * 3];
+            std::memcpy(orow, lrow, static_cast<size_t>(W) * 3);
+            std::memcpy(orow + static_cast<size_t>(W) * 3, rrow, static_cast<size_t>(W) * 3);
+        }
+        bool wrote = crumblt::client_render::write_rgb_png(opts.capture_quality_path, out, W * 2, H);
+        std::cout << "[Client] Quality capture: " << (wrote ? "wrote " : "FAILED to write ") << opts.capture_quality_path << " (left=Primitive, right=Standard)\n";
+        // Exit directly (see invalid-quality path above): skip SDL teardown
+        // after the hidden-window capture readback.
+        std::cout.flush(); std::cerr.flush();
+        std::_Exit(wrote ? 0 : 1);
+    }
+
     if (!enet_ready) {
         std::cerr << "[" << opts.client_name << "] Failed to initialize network transport!\n";
     }
