@@ -124,6 +124,7 @@ struct ProjectState {
     // lit by exactly what the room will ship with.
     crumblt::ecs::RoomSettings room_settings{};
     bool atmosphere_selected{false}; // Inspector shows Atmosphere singleton editor
+    std::string selected_service; // Hierarchy service selection (empty = none); services are structural nodes, not entities
     std::string status_message;
     bool dirty{false};
 

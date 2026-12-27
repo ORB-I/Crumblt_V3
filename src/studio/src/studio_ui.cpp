@@ -862,6 +862,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             if (ImGui::Selectable(label.c_str(), is_selected, ImGuiSelectableFlags_AllowDoubleClick)) {
                 selected_entity = entity;
                 project.atmosphere_selected = false;
+                project.selected_service.clear();
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     if (entity_is_script_only(registry, entity)) {
                         // Double-click a script object opens its editor.
@@ -976,18 +977,71 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         const std::string display = crumblt::ecs::service_display_name(svc);
         const auto roots = child_list(0, true, svc);
         const std::string label = display + " (" + std::string(svc) + ") [n=" + std::to_string(roots.size()) + "]";
-        const bool svc_open = ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow);
+        const bool is_svc_selected = (project.selected_service == svc);
+        ImGuiTreeNodeFlags svc_flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth;
+        if (is_svc_selected) svc_flags |= ImGuiTreeNodeFlags_Selected;
+        const bool svc_open = ImGui::TreeNodeEx(label.c_str(), svc_flags);
+        // Services are selectable like any other hierarchy entry. Clicking
+        // one selects it (and, for Lighting, the Atmosphere inspector);
+        // right-click offers the same Add/Rename/Delete as entities --
+        // Delete is always refused because services are structural.
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+            project.selected_service = svc;
+            selected_entity = entt::null;
+            if (std::string(svc) == "Lighting") project.atmosphere_selected = true;
+        }
+        if (ImGui::BeginPopupContextItem("##service_ctx")) {
+            {
+                const bool playing = session.is_playing;
+                ImGui::BeginDisabled(playing || std::string(svc) == "Lighting");
+                if (ImGui::MenuItem("Add Part")) {
+                    const float spawn_x = std::round(camera.target.x);
+                    const float spawn_z = std::round(camera.target.z);
+                    entt::entity created = create_part(registry, next_entity_name(registry),
+                                                       crumblt::math::Vec3{spawn_x, 0.5f, spawn_z}, svc);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.dirty = true;
+                    project.status_message = "Added Part to " + display + " (" + std::string(svc) + ")";
+                    begin_rename(created);
+                }
+                if (ImGui::MenuItem("Add Server Script")) {
+                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.dirty = true;
+                    project.status_message = "Added Server Script to " + display + " (" + std::string(svc) + ")";
+                    edit_script_entity = created;
+                    script_editor_open = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::Separator();
+                ImGui::BeginDisabled(playing);
+                if (ImGui::MenuItem("Rename")) {
+                    // Services wear fixed display names from their canonical
+                    // wire name; there is nothing to rename. Keep the entry
+                    // (per request) but explain instead of no-opping silently.
+                    project.status_message = display + " (" + std::string(svc) + ") is a built-in service; its name is fixed.";
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Delete", nullptr, false, !playing)) {
+                    // Services are structural nodes, never entities: they
+                    // cannot be deleted. If a stale selection ever points
+                    // here, re-assert the node instead of removing anything.
+                    project.selected_service = svc;
+                    project.status_message = display + " (" + std::string(svc) + ") is a built-in service and cannot be deleted.";
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndPopup();
+        }
         if (std::string(svc) == "Lighting" && !session.is_playing) {
             ImGui::SameLine();
             if (ImGui::SmallButton("Edit Atmosphere")) {
-                // No entity selected: the inspector shows the Atmosphere
-                // editor when the Lighting service is chosen. We signal it
-                // by selecting the first Workspace entity if any, else by
-                // storing the choice in project state via status message.
                 project.status_message = "Atmosphere: edit lighting in the Inspector (room singleton).";
-                // Trigger the editor by faking a Lighting selection: use the
-                // dedicated flag on ProjectState.
                 project.atmosphere_selected = true;
+                project.selected_service = svc;
+                selected_entity = entt::null;
             }
         }
         // Services are containers to drop INTO, never sources to drag out.
