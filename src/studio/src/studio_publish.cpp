@@ -1,0 +1,204 @@
+#include "studio_all.hpp"
+#include "studio_publish.hpp"
+#include "crumblt/core/http_client.hpp"
+#include "crumblt/core/io.hpp"
+#include "crumblt/core/json.hpp"
+#include "crumblt/core/room_schema.hpp"
+#include "crumblt/core/supabase_client.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <filesystem>
+#include <thread>
+
+// Studio room upload + choosable local save location.
+//
+// Upload: serializes the current registry to the same room JSON the
+// supervisor validates (crumblt::room::validate_room_json), then POSTs
+// it to /api/v1/rooms/upload with a bearer token carrying room:upload.
+// Token source (first hit): remembered Supabase account (shared
+// %LOCALAPPDATA%\Crumblt\supabase_session.json with the client/launcher,
+// verified bridge /api/v1/auth/account -> (owner,user) token), else a
+// fresh guest device token (/api/v1/auth/device, user tier). An explicit
+// bearer override in the modal wins over both. No password is ever asked
+// or stored here; anonymous/guest publishing is allowed by the supervisor.
+namespace crumblt::studio_publish {
+namespace fs = std::filesystem;
+using crumblt::studio_types::ProjectState;
+
+namespace {
+
+std::string trim_str(const std::string& s) {
+    size_t b = 0; while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size(); while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+// Shared session location with the client + launcher (remembered login).
+std::string shared_session_path() {
+#ifdef _WIN32
+    char buf[1024]{};
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) return std::string(buf) + "\\Crumblt\\supabase_session.json";
+#endif
+    return std::string{};
+}
+
+bool mint_account_token(const std::string& supervisor_base,
+                        const std::string& url_override,
+                        const std::string& key_override,
+                        std::string& token_out, std::string& error) {
+    crumblt::supabase::Config cfg;
+    std::string cfg_err;
+    if (!url_override.empty() || !key_override.empty()) {
+        cfg.url = url_override; cfg.anon_key = key_override;
+    } else if (!crumblt::supabase::load_config(cfg, cfg_err)) {
+        error = cfg_err; return false;
+    }
+    const std::string sp = shared_session_path();
+    if (sp.empty()) { error = "no local session path"; return false; }
+    crumblt::supabase::Session session;
+    if (!crumblt::supabase::load_session(session, sp)) {
+        error = "no saved account session (log in via the client/launcher first)"; return false;
+    }
+    if (session.access_token.empty()) { error = "saved account session is empty"; return false; }
+    // Refresh first when stale (rotates the stored session in place).
+    if (!crumblt::supabase::session_fresh(session,
+                                          crumblt::io::unix_now_seconds())) {
+        crumblt::supabase::Session fresh; std::string rerr;
+        if (!crumblt::supabase::refresh_session(cfg, session, fresh, rerr)) {
+            error = rerr.empty() ? "saved account session expired" : rerr; return false;
+        }
+        session = fresh;
+        std::string serr; crumblt::supabase::save_session(session, sp, serr);
+    }
+    crumblt::http::Options opts; opts.timeout_ms = 10000;
+    crumblt::json::Value body = crumblt::json::Value::make_object();
+    body["access_token"] = crumblt::json::Value::make_string(session.access_token);
+    auto resp = crumblt::http::request(
+        "POST", crumblt::http::join_url(supervisor_base, "/api/v1/auth/account"),
+        body.dump(), {{"Content-Type", "application/json"}}, opts);
+    if (!resp.ok()) {
+        error = resp.error.empty() ? "account token mint failed (HTTP " + std::to_string(resp.status) + ")" : resp.error;
+        return false;
+    }
+    crumblt::json::Value root; std::string perr;
+    if (!crumblt::json::Value::parse(resp.body, root, perr) || !root.is_object()) {
+        error = "account token mint returned invalid JSON"; return false;
+    }
+    token_out = root["access_token"].as_string();
+    if (token_out.empty()) token_out = root["device_token"].as_string();
+    if (token_out.empty()) { error = "account token mint returned no token"; return false; }
+    return true;
+}
+
+bool mint_guest_token(const std::string& supervisor_base, std::string& token_out, std::string& error) {
+    crumblt::http::Options opts; opts.timeout_ms = 10000;
+    crumblt::json::Value body = crumblt::json::Value::make_object();
+    body["install_id"] = crumblt::json::Value::make_string("studio");
+    auto resp = crumblt::http::request(
+        "POST", crumblt::http::join_url(supervisor_base, "/api/v1/auth/device"),
+        body.dump(), {{"Content-Type", "application/json"}}, opts);
+    if (!resp.ok()) {
+        error = resp.error.empty() ? "guest token mint failed (HTTP " + std::to_string(resp.status) + ")" : resp.error;
+        return false;
+    }
+    crumblt::json::Value root; std::string perr;
+    if (!crumblt::json::Value::parse(resp.body, root, perr) || !root.is_object()) {
+        error = "guest token mint returned invalid JSON"; return false;
+    }
+    token_out = root["access_token"].as_string();
+    if (token_out.empty()) token_out = root["device_token"].as_string();
+    if (token_out.empty()) { error = "guest token mint returned no token"; return false; }
+    return true;
+}
+
+std::string resolve_supervisor_base(const std::string& raw, std::string& error) {
+    crumblt::http::SupervisorEndpoint ep;
+    if (crumblt::http::resolve_supervisor_endpoint(raw, ep, error)) return ep.base_url;
+    return {};
+}
+
+} // namespace
+
+std::string serialize_room_json(const crumblt::Registry& registry,
+                                const std::string& room_name,
+                                const std::string& error_out_unused) {
+    (void)error_out_unused;
+    const std::string name = room_name.empty() ? "Room-Alpha" : room_name;
+    crumblt::WorldSnapshot snap = crumblt::WorldSnapshot::capture(registry, 0, name);
+    return snap.to_json();
+}
+
+bool upload_room_json(const std::string& supervisor_url,
+                      const std::string& room_name,
+                      const std::string& room_json,
+                      const std::string& bearer_override,
+                      bool use_account,
+                      const std::string& supabase_url_override,
+                      const std::string& supabase_anon_key_override,
+                      std::string& room_id_out, std::string& uploader_out, std::string& error) {
+    room_id_out.clear(); uploader_out.clear();
+    std::string resolve_error;
+    const std::string base = resolve_supervisor_base(supervisor_url, resolve_error);
+    if (base.empty()) { error = resolve_error.empty() ? "invalid supervisor URL" : resolve_error; return false; }
+
+    // Validate locally first so the modal can show the exact supervisor
+    // rule that would reject us, instead of a round trip.
+    std::string verror; crumblt::room::RoomSummary summary;
+    if (!crumblt::room::validate_room_json(room_json, verror, &summary)) {
+        error = "room JSON failed validation: " + verror; return false;
+    }
+
+    // Token: explicit override > remembered account > guest device.
+    std::string token = trim_str(bearer_override);
+    std::string account_error;
+    if (token.empty() && use_account) {
+        std::string t;
+        if (mint_account_token(base, supabase_url_override, supabase_anon_key_override, t, account_error)) {
+            token = t;
+        }
+    }
+    if (token.empty() && use_account && !account_error.empty()) {
+        // fall through to guest mint below; account_error kept for context
+    }
+    if (token.empty()) {
+        std::string gerr;
+        if (!mint_guest_token(base, token, gerr)) {
+            error = gerr;
+            if (!account_error.empty()) error += " (account: " + account_error + ")";
+            return false;
+        }
+    }
+
+    const std::string filename = sanitize_file_stem(room_name.empty() ? "room" : room_name) + ".json";
+    crumblt::http::Options opts; opts.timeout_ms = 120000;
+    std::map<std::string, std::string> hdrs;
+    hdrs["Content-Type"] = "application/json";
+    hdrs["X-Room-Filename"] = filename;
+    hdrs["Authorization"] = "Bearer " + token;
+    auto resp = crumblt::http::request("POST",
+        crumblt::http::join_url(base, "/api/v1/rooms/upload"), room_json, hdrs, opts);
+    if (!resp.ok()) {
+        error = resp.error.empty()
+            ? "upload failed (HTTP " + std::to_string(resp.status) + ")"
+            : resp.error;
+        if (resp.status == 401 || resp.status == 403) {
+            error += " - the token was rejected; try leaving the bearer override blank,";
+            error += " or log in with your account in the client first.";
+        }
+        return false;
+    }
+    crumblt::json::Value root; std::string perr;
+    if (!crumblt::json::Value::parse(resp.body, root, perr) || !root.is_object()) {
+        error = "upload returned invalid JSON"; return false;
+    }
+    room_id_out = root["room_id"].as_string();
+    if (room_id_out.empty()) room_id_out = root["id"].as_string();
+    uploader_out = root["uploaded_by"].as_string();
+    if (room_id_out.empty()) { error = "upload response is missing a room id"; return false; }
+    return true;
+}
+
+} // namespace crumblt::studio_publish

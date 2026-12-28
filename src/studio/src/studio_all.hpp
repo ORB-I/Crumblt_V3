@@ -5,6 +5,7 @@
 #include "studio_play.hpp"
 #include "studio_console.hpp"
 #include "studio_ui.hpp"
+#include "studio_publish.hpp"
 using namespace crumblt::studio_types;
 using namespace crumblt::studio_render;
 using namespace crumblt::studio_scene;

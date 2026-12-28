@@ -242,6 +242,10 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     ? "my_room"
                     : sanitize_file_stem(project.project_name);
             std::snprintf(project.save_name_buffer, sizeof(project.save_name_buffer), "%s", suggested.c_str());
+            {
+                std::string dir = project.save_dir_buffer[0] ? std::string(project.save_dir_buffer) : std::string(kRoomsDirectory);
+                std::snprintf(project.save_dir_buffer, sizeof(project.save_dir_buffer), "%s", dir.c_str());
+            }
             project.save_modal_requested = true;
         } else {
             std::string error;
@@ -298,6 +302,13 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
             if (ImGui::MenuItem("Save Project", "Ctrl+S")) {
                 save_to_current_or_prompt();
+            }
+            if (ImGui::MenuItem("Publish Room...")) {
+                project.publish_message.clear();
+                if (!project.supervisor_url_buffer[0])
+                    std::snprintf(project.supervisor_url_buffer, sizeof(project.supervisor_url_buffer), "%s", "https://crumblt-dev.tuzy.dev");
+                std::snprintf(project.publish_room_name_buffer, sizeof(project.publish_room_name_buffer), "%s", project.room_name.c_str());
+                project.publish_modal_requested = true;
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Import Asset...")) {
@@ -409,12 +420,17 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::OpenPopup("Save Project");
     }
     if (ImGui::BeginPopupModal("Save Project", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::Text("Save the current room as a project file in rooms/.");
+        ImGui::Text("Save the current room as a project file.");
         ImGui::TextUnformatted("Project name:");
         ImGui::SetNextItemWidth(320.0f);
         ImGui::InputText("##project_name", project.save_name_buffer, sizeof(project.save_name_buffer));
+        ImGui::TextUnformatted("Save folder:");
+        ImGui::SetNextItemWidth(420.0f);
+        ImGui::InputText("##save_dir", project.save_dir_buffer, sizeof(project.save_dir_buffer));
+        ImGui::TextDisabled("Absolute or relative folder; created if missing. Default: rooms/.");
         const std::string preview_stem = sanitize_file_stem(project.save_name_buffer);
-        ImGui::TextDisabled("Target: rooms/%s.json", preview_stem.empty() ? "<name>" : preview_stem.c_str());
+        const std::string preview_dir = project.save_dir_buffer[0] ? std::string(project.save_dir_buffer) : std::string(kRoomsDirectory);
+        ImGui::TextDisabled("Target: %s/%s.json", preview_dir.c_str(), preview_stem.empty() ? "<name>" : preview_stem.c_str());
         if (!project.modal_error.empty()) {
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", project.modal_error.c_str());
         }
@@ -424,7 +440,10 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             if (stem.empty()) {
                 project.modal_error = "Enter a project name.";
             } else {
-                const std::string path = std::string(kRoomsDirectory) + "/" + stem + ".json";
+                std::string dir = project.save_dir_buffer;
+                while (!dir.empty() && (dir.back() == '/' || dir.back() == '\\')) dir.pop_back();
+                if (dir.empty()) dir = kRoomsDirectory;
+                const std::string path = dir + "/" + stem + ".json";
                 std::string error;
                 if (save_project_to_file(project, registry, path, error)) {
                     project.modal_error.clear();
@@ -437,6 +456,49 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::SameLine();
         if (ImGui::Button("Cancel", ImVec2(90, 0))) {
             project.modal_error.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (project.publish_modal_requested) {
+        project.publish_modal_requested = false;
+        ImGui::OpenPopup("Publish Room");
+    }
+    if (ImGui::BeginPopupModal("Publish Room", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Upload the current room to the supervisor.");
+        ImGui::TextDisabled("Sends the same room JSON as a local save. Your name on the room comes from your signed-in account when available, otherwise a guest identity.");
+        ImGui::TextUnformatted("Supervisor URL:");
+        ImGui::SetNextItemWidth(420.0f);
+        ImGui::InputText("##supervisor_url", project.supervisor_url_buffer, sizeof(project.supervisor_url_buffer));
+        ImGui::TextUnformatted("Room name:");
+        ImGui::SetNextItemWidth(320.0f);
+        ImGui::InputText("##publish_room_name", project.publish_room_name_buffer, sizeof(project.publish_room_name_buffer));
+        ImGui::TextUnformatted("Bearer token (optional):");
+        ImGui::SetNextItemWidth(420.0f);
+        ImGui::InputText("##bearer_token", project.bearer_buffer, sizeof(project.bearer_buffer), ImGuiInputTextFlags_Password);
+        ImGui::Checkbox("Use my signed-in account when available", &project.publish_use_account);
+        if (!project.publish_message.empty()) {
+            ImGui::TextWrapped("%s", project.publish_message.c_str());
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Upload Room", ImVec2(140, 0))) {
+            const std::string room_name = project.publish_room_name_buffer;
+            const std::string supervisor_url = project.supervisor_url_buffer;
+            const std::string bearer = project.bearer_buffer;
+            const bool use_account = project.publish_use_account;
+            project.publish_message = "Uploading...";
+            const std::string room_json = crumblt::studio_publish::serialize_room_json(registry, room_name);
+            std::string room_id, uploader, error;
+            if (crumblt::studio_publish::upload_room_json(supervisor_url, room_name, room_json, bearer, use_account, "", "", room_id, uploader, error)) {
+                project.publish_message = "Uploaded! Room ID: " + room_id + (uploader.empty() ? std::string{} : " (by " + uploader + ")");
+                project.status_message = project.publish_message;
+            } else {
+                project.publish_message = "Upload failed: " + error;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close", ImVec2(90, 0))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

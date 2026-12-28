@@ -7,6 +7,7 @@ add_executable(crumblt-studio
     src/studio_play.cpp
     src/studio_console.cpp
     src/studio_ui.cpp
+    src/studio_publish.cpp
     src/studio_headless.cpp
 )
 
