@@ -156,6 +156,22 @@ int main(int argc, char* argv[]) {
             uint64_t v = 0; if (!parse_u64("--max-tunnels-per-room", 100000, v)) return 2; cfg.max_tunnels_per_room = static_cast<size_t>(v);
         } else if (arg == "--no-auth") {
             cfg.auth_enabled = false;
+        } else if (arg == "--supabase-url") {
+            cfg.supabase_url = crumblt::io::trim_copy(need_value("--supabase-url"));
+        } else if (arg == "--supabase-anon-key") {
+            cfg.supabase_anon_key = crumblt::io::trim_copy(need_value("--supabase-anon-key"));
+        } else if (arg == "--owner-allowlist") {
+            // Repeatable or comma-separated host-local allowlist entries:
+            // derived supervisor ids ("sb-...") and/or profile UUIDs.
+            std::string list = need_value("--owner-allowlist");
+            size_t pos = 0;
+            while (pos <= list.size()) {
+                size_t comma = list.find(',', pos);
+                std::string item = crumblt::io::trim_copy(list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+                if (!item.empty()) cfg.owner_allowlist.push_back(item);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
         } else if (arg == "--admin-token-ttl") {
             int64_t s = 0;
             if (!crumblt::io::parse_duration(need_value("--admin-token-ttl"), s)) { std::cerr << "[Supervisor] Invalid --admin-token-ttl\n"; return 2; }

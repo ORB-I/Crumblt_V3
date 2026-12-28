@@ -83,6 +83,13 @@ bool sign_up(const Config& cfg, const std::string& email, const std::string& pas
              LoginResult& out);
 bool refresh_session(const Config& cfg, const Session& current, Session& out, std::string& error);
 bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std::string& error);
+// Verifies a Supabase access token with Supabase Auth (GET /auth/v1/user)
+// and returns the auth user id. Used by the SUPERVISOR for the verified
+// account bridge (POST /api/v1/auth/account): grade is NEVER taken from
+// the request body - only a token Supabase confirms, whose derived
+// supervisor_user_id matches the supervisor's host allowlist, elevates.
+bool verify_access_token(const Config& cfg, const std::string& access_token,
+                         std::string& user_id_out, std::string& error);
 
 // Ensures the room_memberships bridge row for this account.
 //  - supervisor_user_id is derived deterministically (see above) and

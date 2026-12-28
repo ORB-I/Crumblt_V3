@@ -1,6 +1,7 @@
 #include "supervisor_app.hpp"
 #include "crumblt/core/sha256.hpp"
 #include "crumblt/core/http_client.hpp"
+#include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include <algorithm>
@@ -34,6 +35,12 @@ namespace {
 std::atomic<bool> g_stop{false};
 int64_t sup_now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 std::string sup_json_error(const std::string& message) { Value root = Value::make_object(); root["error"] = Value::make_string(message); return root.dump(); }
+bool sup_owner_allowlisted(const crumblt::sup_main::Config& cfg, const std::string& sup_uid, const std::string& profile_id) {
+    for (const auto& entry : cfg.owner_allowlist) {
+        if (entry == sup_uid || entry == profile_id) return true;
+    }
+    return false;
+}
 std::string sup_random_hex(size_t bytes) { if(bytes==0) return {}; std::vector<unsigned char> raw(bytes); if(!crumblt::crypto::secure_random_bytes(raw.data(), raw.size())) return {}; static const char digits[] = "0123456789abcdef"; std::string out; out.reserve(bytes*2); for(unsigned char byte: raw){ out.push_back(digits[byte>>4]); out.push_back(digits[byte & 0x0F]); } return out; }
 }
 namespace crumblt::supervisor_app {
@@ -713,6 +720,47 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             root["roles"] = std::move(roles); root["tier"] = Value::make_string(crumblt::auth::tier_name(crumblt::auth::tier_of(rec))); root["created_at"] = Value::make_integer(rec.issued_at);
             if (rec.expires_at) root["expires_at"] = Value::make_integer(rec.expires_at);
             return HttpResponse::json(200, root.dump());
+        }
+        if (path == "/api/v1/auth/account" && req.method == "POST") {
+            // Verified account bridge. The caller presents its Supabase
+            // access_token in the JSON body; the supervisor confirms it
+            // with Supabase Auth ITSELF (never trusting a body-claimed
+            // user_id/tier), derives the sb- id, and only an entry on
+            // the host-local owner allowlist elevates to owner tier.
+            // Everyone else verified gets ordinary user tier (same as
+            // the device mint, but bound to the verified identity).
+            if (cfg_.supabase_url.empty() || cfg_.supabase_anon_key.empty()) {
+                return HttpResponse::json(501, sup_json_error("verified account login is not configured on this supervisor"));
+            }
+            std::string access_token;
+            if (!req.body.empty()) {
+                Value b; std::string pe;
+                if (Value::parse(req.body, b, pe) && b.is_object()) access_token = b["access_token"].as_string();
+            }
+            if (access_token.empty()) {
+                audit("auth_rejected","","",req.remote_ip,"reason=account_missing_token");
+                return HttpResponse::json(401, sup_json_error("missing Supabase access token"));
+            }
+            crumblt::supabase::Config scfg{cfg_.supabase_url, cfg_.supabase_anon_key};
+            std::string profile_id; std::string verr;
+            if (!crumblt::supabase::verify_access_token(scfg, access_token, profile_id, verr)) {
+                audit("auth_rejected","","",req.remote_ip,"reason=account_unverified");
+                return HttpResponse::json(401, sup_json_error("could not verify account with Supabase"));
+            }
+            const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(profile_id);
+            const bool is_owner = sup_owner_allowlisted(cfg_, sup_uid, profile_id);
+            const std::string tier = is_owner ? "owner" : "user";
+            std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(tier);
+            std::string plain;
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
+            audit("account_token_issued", "", sup_uid, req.remote_ip, "tier=" + tier);
+            Value root = Value::make_object();
+            root["access_token"] = Value::make_string(plain);
+            root["token_type"] = Value::make_string("Bearer");
+            root["user_id"] = Value::make_string(sup_uid);
+            root["tier"] = Value::make_string(tier);
+            return HttpResponse::json(201, root.dump());
         }
         if (path == "/api/v1/auth/device" && req.method == "POST") {
             // Stage-1 bridge: anonymous per-install token with join scope.

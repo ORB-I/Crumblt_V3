@@ -29,6 +29,16 @@ struct Config {
     bool auth_enabled{true};
     int64_t admin_token_ttl_seconds{0};
     int64_t join_token_ttl_seconds{3600};
+    // Verified account bridge: when supabase_url + supabase_anon_key are
+    // set, POST /api/v1/auth/account verifies the caller's Supabase
+    // access token server-side. Identities in owner_allowlist (derived
+    // supervisor ids like "sb-..." and/or raw profile UUIDs) receive
+    // owner-tier tokens; everyone else verified receives user tier.
+    // The allowlist is host-local config only - never shipped to the
+    // client, never exposed over the API.
+    std::string supabase_url;
+    std::string supabase_anon_key;
+    std::vector<std::string> owner_allowlist;
 };
 struct RoomRecord {
     std::string id; std::string name; std::string uploaded_by{"anonymous"}; std::string uploaded_ip; std::string uploaded_at; std::string last_active; std::string status{"uploaded"};

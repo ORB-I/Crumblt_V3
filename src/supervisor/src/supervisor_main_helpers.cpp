@@ -199,6 +199,9 @@ void print_usage() {
         << "  --tunnel-idle-timeout <dur>  Close a tunnel with no traffic for this long (default 300s)" << std::endl
         << "  --no-auth                    Disable Stage-1 bearer auth (dev only)" << std::endl
         << "  --admin-token-ttl <dur>      Admin token expiry, e.g. 24h (default: never)" << std::endl
+        << "  --supabase-url <url>         Supabase project origin (verified account bridge)" << std::endl
+        << "  --supabase-anon-key <key>    Supabase anon/publishable key (public, RLS-protected)" << std::endl
+        << "  --owner-allowlist <id,...>   Comma-separated sb- ids / profile UUIDs minted owner tier (host-local only)" << std::endl
         << "  --help                       Show this help\n";
 }
 

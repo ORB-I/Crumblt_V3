@@ -316,6 +316,24 @@ bool sign_up(const Config& cfg, const std::string& email, const std::string& pas
     return auth_with_password(cfg, "/auth/v1/signup", resolve_login_email(email), password, out);
 }
 
+bool verify_access_token(const Config& cfg, const std::string& access_token,
+                         std::string& user_id_out, std::string& error) {
+    user_id_out.clear();
+    error.clear();
+    if (access_token.empty() || cfg.url.empty() || cfg.anon_key.empty()) {
+        error = "missing token or Supabase config"; return false;
+    }
+    http::Options opts; opts.timeout_ms = 10000;
+    auto resp = http::request("GET", http::join_url(base_url(cfg), "/auth/v1/user"), {},
+                              auth_headers(cfg, access_token), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    Value root; std::string pe;
+    if (!Value::parse(resp.body, root, pe) || !root.is_object()) { error = "invalid user response"; return false; }
+    user_id_out = root["id"].as_string();
+    if (user_id_out.empty()) { error = "no user id in response"; return false; }
+    return true;
+}
+
 bool ensure_membership(const Config& cfg, const Session& session,
                        const std::string& supervisor_user_id,
                        const std::string& device_token,

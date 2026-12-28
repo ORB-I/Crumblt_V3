@@ -376,9 +376,35 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     }
     const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(login.session.user_id);
     BearerLogin device;
-    if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
-        out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
-        return false;
+    // Verified bridge first (owner-tier for allowlisted accounts on
+    // supervisors that configure it); older supervisors have no such
+    // endpoint (404/501) - fall back to the device mint, which is
+    // user-tier and bound to this same sup_uid, so existing flows and
+    // room ownership keep working unchanged.
+    bool verified = false;
+    {
+        crumblt::http::Options opts; opts.timeout_ms = 10000;
+        const std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
+        Value body = Value::make_object();
+        body["access_token"] = Value::make_string(login.session.access_token);
+        auto resp = crumblt::http::request("POST",
+            crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/account"), body.dump(), hdrs, opts);
+        if (resp.ok()) {
+            Value root; std::string pe;
+            if (Value::parse(resp.body, root, pe) && root.is_object() && !root["access_token"].as_string().empty()) {
+                const std::string tok = root["access_token"].as_string();
+                BearerLogin validated;
+                if (validate_bearer_token(supervisor_url, tok, validated)) {
+                    device = validated; device.token = tok; device.ok = true; verified = true;
+                }
+            }
+        }
+    }
+    if (!verified) {
+        if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
+            out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
+            return false;
+        }
     }
     std::string muid;
     std::string merr;
