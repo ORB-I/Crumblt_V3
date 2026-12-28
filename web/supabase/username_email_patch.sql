@@ -5,7 +5,7 @@
 --   both:      real email is the Auth identity; username stored in profiles.
 --   email only: real email identity; username auto-derived (existing behaviour).
 --   username only: Auth identity is the reserved synthetic address
---                  "<username>@users.crumblt.invalid" (never mailed to).
+--                  "<username>@users.crumblt.com" (never mailed to).
 --                  The real contact email is added later via the account
 --                  page and verified before benefits unlock.
 -- Benefits (e.g. Crumbl Coins) must check profiles.email_verified = true
@@ -23,7 +23,7 @@ set contact_email = coalesce(p.contact_email, lower(u.email)),
 from auth.users u
 where u.id = p.id
   and u.email is not null
-  and right(u.email, 26) <> '@users.crumblt.invalid'
+  and right(u.email, 18) <> '@users.crumblt.com'
   and (u.email_confirmed_at is not null or u.confirmed_at is not null)
   and not p.email_verified;
 
@@ -56,7 +56,7 @@ begin
     candidate := left(base, 24 - char_length(suffix::text)) || suffix::text;
   end loop;
   contact := nullif(lower(new.raw_user_meta_data ->> 'contact_email'), '');
-  if contact is null and new.email is not null and right(new.email, 22) <> '@users.crumblt.invalid' then
+  if contact is null and new.email is not null and right(new.email, 18) <> '@users.crumblt.com' then
     contact := lower(new.email);
   end if;
   insert into public.profiles (id, username, contact_email, email_verified)
@@ -80,7 +80,7 @@ declare
   has_real boolean;
   confirmed boolean;
 begin
-  has_real := new.email is not null and right(new.email, 22) <> '@users.crumblt.invalid';
+  has_real := new.email is not null and right(new.email, 18) <> '@users.crumblt.com';
   confirmed := new.email_confirmed_at is not null or new.confirmed_at is not null;
   update public.profiles
   set contact_email = case when has_real then lower(new.email) else contact_email end,

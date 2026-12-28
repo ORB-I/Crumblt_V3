@@ -261,7 +261,7 @@ bool is_username_identifier(const std::string& identifier) {
 std::string synthetic_email_for_username(const std::string& username) {
     std::string u = crumblt::io::trim_copy(username);
     for (char& c : u) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    return u + "@users.crumblt.invalid";
+    return u + "@users.crumblt.com";
 }
 
 std::string resolve_login_email(const std::string& identifier) {
@@ -271,7 +271,7 @@ std::string resolve_login_email(const std::string& identifier) {
 }
 
 bool is_synthetic_email(const std::string& email) {
-    static const std::string kDomain = "@users.crumblt.invalid";
+    static const std::string kDomain = "@users.crumblt.com";
     const std::string e = crumblt::io::trim_copy(email);
     return e.size() > kDomain.size() &&
            e.compare(e.size() - kDomain.size(), kDomain.size(), kDomain) == 0;

@@ -73,7 +73,7 @@
   // mapped deterministically to a reserved synthetic address. It is never
   // mailed to; real benefits (e.g. Crumbl Coins) require a verified real
   // contact email added later (profiles.email_verified).
-  var SYNTHETIC_DOMAIN = "@users.crumblt.invalid";
+  var SYNTHETIC_DOMAIN = "@users.crumblt.com";
   function normalizeUsername(u) {
     return String(u || "").trim().toLowerCase();
   }
