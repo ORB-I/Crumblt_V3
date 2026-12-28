@@ -33,7 +33,10 @@ static bool parse_entry(const Value& o, const char* k, AppEntry& out){
 }
 bool parse_manifest(const std::string& body, Manifest& out, std::string& error){
   Value root; std::string pe;
-  if(!Value::parse(body,root,pe)||!root.is_object()){ error="latest.json is not valid JSON: "+pe; return false; }
+  // Tolerate a UTF-8 BOM (PowerShell-written manifests sometimes carry one).
+  std::string_view view=body;
+  if(view.size()>=3 && static_cast<unsigned char>(view[0])==0xEF && static_cast<unsigned char>(view[1])==0xBB && static_cast<unsigned char>(view[2])==0xBF) view.remove_prefix(3);
+  if(!Value::parse(std::string(view),root,pe)||!root.is_object()){ error="latest.json is not valid JSON: "+pe; return false; }
   out.version=crumblt::io::trim_copy(jstr(root,"version"));
   if(out.version.empty()){ error="latest.json has no version"; return false; }
   parse_entry(root,"client",out.client);
@@ -147,7 +150,7 @@ static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
   if(!o.manifest_fallback.empty()) urls.push_back(o.manifest_fallback);
   std::string last;
   for(auto& u0: urls){
-    crumblt::http::Options ho; ho.timeout_ms=15000; ho.max_response_bytes=1024*1024;
+    crumblt::http::Options ho; ho.timeout_ms=15000; ho.max_response_bytes=2*1024*1024;
     std::string u=u0;
     for(int hop=0;hop<6;hop++){
       auto resp=crumblt::http::request("GET",u,{},{},ho);
@@ -158,7 +161,7 @@ static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
         u=loc; continue;
       }
       if(resp.ok()&&parse_manifest(resp.body,m,last)) return true;
-      last=resp.error.empty()?("HTTP "+std::to_string(resp.status)):resp.error;
+      last=resp.error.empty()?("HTTP "+std::to_string(resp.status)+": "+resp.reason):resp.error;
       break;
     }
   }

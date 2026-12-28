@@ -439,6 +439,8 @@ bool read_response(Connection& conn, const Options& options, Response& out, std:
                             return false;
                         }
                         existing->second += ", " + value;
+                        if (line_end == std::string::npos) break;
+                        line_start = line_end + 2;
                         continue;
                     }
                     out.headers[lower_name] = value;
