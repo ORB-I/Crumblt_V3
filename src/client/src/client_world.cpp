@@ -302,6 +302,15 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     int diag_frame_count = 0;
     auto diag_start_time = std::chrono::steady_clock::now();
     auto diag_last_snapshot_time = std::chrono::steady_clock::now();
+    // Baseline-mismatch storm guard: deltas are UNSEQUENCED (channel 1)
+    // while full snapshots are reliable (channel 0), so a delta can beat
+    // the snapshot that rebaselines us. Request ONE resync, then drop
+    // further mismatched deltas until the snapshot lands (or 2s pass and
+    // we re-arm, in case that reliable packet was somehow lost). Sending
+    // a resync per mismatched delta floods the server (observed: 60
+    // resyncs in 14s) and starves the very snapshot that ends the loop.
+    bool resync_pending = false;
+    auto resync_pending_since = std::chrono::steady_clock::now();
 
     // Rendering interpolation (Defect 3):
     //  - Remote entities render between the previous and current received
@@ -700,12 +709,22 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             ? crumblt::ecs::WorldDelta::from_binary(payload, delta)
                             : crumblt::ecs::WorldDelta::from_json(payload, delta);
                         if (delta_ok) {
-                            if (delta.base_tick != current_snapshot.tick) {
-                                crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
-                                    "Replication", "Delta baseline mismatch (have tick " +
-                                    std::to_string(current_snapshot.tick) + ", delta base " +
-                                    std::to_string(delta.base_tick) + "); requesting resync");
-                                send_resync_request(peer, client, my_entity_id, current_snapshot.tick);
+                            if (delta.base_tick < current_snapshot.tick) {
+                                // Stale delta overtaken by a newer snapshot:
+                                // drop it; the chain continues from current tick.
+                            } else if (delta.base_tick != current_snapshot.tick) {
+                                const auto now = std::chrono::steady_clock::now();
+                                if (resync_pending && now - resync_pending_since < std::chrono::seconds(2)) {
+                                    // Already waiting on a full snapshot; drop quietly.
+                                } else {
+                                    crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                                        "Replication", "Delta baseline mismatch (have tick " +
+                                        std::to_string(current_snapshot.tick) + ", delta base " +
+                                        std::to_string(delta.base_tick) + "); requesting resync");
+                                    send_resync_request(peer, client, my_entity_id, current_snapshot.tick);
+                                    resync_pending = true;
+                                    resync_pending_since = now;
+                                }
                             } else {
                                 delta.apply_to_snapshot(current_snapshot);
                                 current_snapshot.apply_to(client_registry);
@@ -759,6 +778,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             ? crumblt::ecs::WorldSnapshot::from_binary(payload, incoming_snapshot)
                             : crumblt::WorldSnapshot::from_json(payload, incoming_snapshot);
                         if (snap_ok) {
+                            resync_pending = false;
                             current_snapshot = incoming_snapshot;
                             current_snapshot.apply_to(client_registry);
                             processed_count++;

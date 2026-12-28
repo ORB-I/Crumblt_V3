@@ -1042,8 +1042,19 @@ int main(int argc, char* argv[]) {
         {
             const std::string bearer = root["bearer_token"].as_string();
             if (join_tokens_loaded) {
+                // Supervisor mints fresh bearers into tokens.json AFTER we
+                // start, so the startup copy misses later mints ("invalid
+                // bearer token" on every join). Re-read on cache miss, retry.
                 crumblt::auth::TokenRecord rec;
-                if (!bearer.empty() && crumblt::auth::authorize(join_tokens, bearer, crumblt::auth::kScopeJoin, crumblt::io::unix_now_seconds(), &rec)) {
+                const int64_t now_s = crumblt::io::unix_now_seconds();
+                bool authed = !bearer.empty() && crumblt::auth::authorize(join_tokens, bearer, crumblt::auth::kScopeJoin, now_s, &rec);
+                if (!authed && !bearer.empty() && !tokens_file_arg.empty()) {
+                    std::string fresh;
+                    if (crumblt::io::read_file(tokens_file_arg, fresh) && crumblt::auth::tokens_from_json(fresh, join_tokens)) {
+                        authed = crumblt::auth::authorize(join_tokens, bearer, crumblt::auth::kScopeJoin, now_s, &rec);
+                    }
+                }
+                if (authed) {
                     identity_secret = rec.user_id;
                     bearer_user_by_peer[target] = rec.user_id;
                 } else if (!bearer.empty()) {
