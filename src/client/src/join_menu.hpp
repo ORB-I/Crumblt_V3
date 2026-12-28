@@ -62,6 +62,7 @@ struct JoinMenuResult {
     std::string ws_url;  // actual join URL, e.g. ws://host:8080/room/<id> or wss://...
     std::string ws_path; // e.g. "/room/<id>" when joining through the supervisor
     std::string username;
+    std::string face_name; // profile display name for UI (empty = use username); never an identity
     std::string error;
 };
 
@@ -149,6 +150,7 @@ private:
     void poll_work();
     std::string current_base_url() const;
     std::string uploader_name() const;
+    std::string face_name() const;
 
     JoinMenuConfig cfg_;
     char host_buf_[128]{};

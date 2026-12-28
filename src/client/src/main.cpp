@@ -872,8 +872,8 @@ int main(int argc, char* argv[]) {
             ImGui::SetNextWindowSize(ImVec2(460, 0), ImGuiCond_FirstUseEver);
             ImGui::Begin("Joining Room", nullptr, ImGuiWindowFlags_NoCollapse);
             ImGui::Text("Room: %s", join_request.room_id.c_str());
-            ImGui::Text("Display name: %s", session.username.empty()
-                ? join_request.username.c_str() : session.username.c_str());
+            ImGui::Text("Display name: %s", !join_request.face_name.empty() ? join_request.face_name.c_str()
+                : (session.username.empty() ? join_request.username.c_str() : session.username.c_str()));
             ImGui::Separator();
             if (session.phase == crumblt::client_session::SessionState::Phase::Connecting) {
                 ImGui::TextUnformatted("Status: connecting...");
@@ -881,7 +881,7 @@ int main(int argc, char* argv[]) {
                 ImGui::TextUnformatted("Status: connected - waiting for join acceptance...");
             } else if (session.phase == crumblt::client_session::SessionState::Phase::AwaitingSnapshot) {
                 ImGui::Text("Status: accepted as %s - waiting for snapshot...",
-                            session.user_id.c_str());
+                            !join_request.face_name.empty() ? join_request.face_name.c_str() : session.user_id.c_str());
             } else if (session.phase == crumblt::client_session::SessionState::Phase::Failed) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
                 ImGui::TextWrapped("Error: %s", session.error.c_str());
@@ -946,6 +946,7 @@ int main(int argc, char* argv[]) {
         wp.win_width = win_width;
         wp.win_height = win_height;
         wp.client_name = opts.client_name;
+        wp.face_name = join_request.face_name;
         wp.initial_chat = opts.initial_chat;
         wp.simulate_wasd = opts.simulate_wasd;
         wp.duration_seconds = opts.duration_seconds;

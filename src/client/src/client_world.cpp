@@ -188,6 +188,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     const uint32_t my_entity_id = session.entity_id;
     const std::string my_user_id = session.user_id;
     const std::string client_name = session.username.empty() ? params.client_name : session.username;
+    const std::string face_label = !params.face_name.empty() ? params.face_name
+        : (!session.face_name.empty() ? session.face_name : session.user_id);
     const std::string room_label = session.resolved_room_id.empty() ? session.room_id : session.resolved_room_id;
     auto& client_registry = session.registry;
     auto& current_snapshot = session.snapshot;
@@ -421,7 +423,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
               << player_pos.y << ", " << player_pos.z << "]\n";
     crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id),
         static_cast<int32_t>(my_entity_id), "ClientPresence",
-        "Joined room " + room_label + " as " + my_user_id + " at [" +
+        "Joined room " + room_label + " as " + face_label + " at [" +
         std::to_string(player_pos.x) + ", " + std::to_string(player_pos.y) + ", " +
         std::to_string(player_pos.z) + "]");
 
@@ -1020,7 +1022,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 ImGui::SetNextWindowSize(ImVec2(330, 0), ImGuiCond_FirstUseEver);
                 ImGui::Begin("Session");
                 ImGui::Text("Room: %s", room_label.c_str());
-                ImGui::Text("User: %s", my_user_id.c_str());
+                ImGui::Text("User: %s", face_label.c_str());
                 ImGui::Text("Entity: %u", my_entity_id);
                 ImGui::Text("Joined space: %zu entities (%d avatars)",
                             current_snapshot.entities.size(), avatar_count);

@@ -16,6 +16,7 @@ struct WorldParams {
     int win_width{1024};
     int win_height{768};
     std::string client_name;
+    std::string face_name; // profile display name for UI labels (never an identity)
     std::string initial_chat;
     bool simulate_wasd{false};
     int duration_seconds{-1};

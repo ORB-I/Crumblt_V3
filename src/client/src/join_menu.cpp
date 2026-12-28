@@ -256,6 +256,12 @@ std::string JoinMenu::current_base_url() const {
     return std::string(secure ? "https://" : "http://") + host + ":" + port;
 }
 
+std::string JoinMenu::face_name() const {
+    if (!cfg_.account_display_name.empty()) return cfg_.account_display_name;
+    if (!cfg_.account_username.empty()) return "@" + cfg_.account_username;
+    return std::string();
+}
+
 std::string JoinMenu::uploader_name() const {
     if (cfg_.account_login && !cfg_.account_user_id.empty()) return cfg_.account_user_id;
     if (cfg_.account_login && !cfg_.login_user_id.empty()) return cfg_.login_user_id;
@@ -664,6 +670,7 @@ void JoinMenu::poll_work() {
                 result.error = "invalid supervisor address: " + parse_error;
             }
             result.username = uploader_name();
+            result.face_name = face_name();
             ready_result_ = result;
         } else {
             error_ = "Could not start room: " + error;
@@ -955,6 +962,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
                     result.error = "invalid supervisor address: " + parse_error;
                 }
                 result.username = uploader_name();
+                result.face_name = face_name();
                 join_now = true;
             } else {
                 start_spawn(selected->id);
@@ -1022,6 +1030,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
     if (ImGui::Button("Play Local / Studio", ImVec2(220, 0))) {
         result.action = JoinMenuResult::Action::PlayLocal;
         result.username = uploader_name();
+        result.face_name = face_name();
     }
     ImGui::SameLine();
     if (ImGui::Button("Quit", ImVec2(100, 0))) {
