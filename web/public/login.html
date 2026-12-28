@@ -142,7 +142,7 @@
         accountView.style.display = "";
         var name = auth.displayNameFor(st.user, st.profile);
         var eligible = auth.benefitsEligible(st.profile, st.user);
-        var contact = (st.profile && st.profile.contact_email) || (auth.isSyntheticEmail(st.user.email) ? "" : st.user.email);
+        var contact = auth.realContactEmail(st.profile, st.user);
         document.getElementById("account-line").textContent = eligible
           ? "Signed in as " + name + " - email verified, benefits unlocked."
           : "Signed in as " + name + " - email not verified (benefits locked).";
@@ -214,7 +214,9 @@
     auth.client().then(function (c) {
       if (!c) return sayV("Could not load Supabase client. Check your connection and try again.");
       return c.auth.updateUser({ email: email }).then(function (r) {
-        if (r.error) return sayV(r.error.message);
+        if (r.error) return sayV(/already|registered|exists/i.test(r.error.message)
+          ? "That email is already tied to another Crumblt account. Log in with it instead, or use a different email here - one email can only belong to one account."
+          : r.error.message);
         sayV("Confirmation sent - verify through your inbox to unlock benefits, then refresh.", true);
       });
     }).catch(function () { sayV("Could not start verification. Try again."); });

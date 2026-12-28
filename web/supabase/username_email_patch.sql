@@ -8,6 +8,11 @@
 --                  "<username>@users.crumblt.com" (never mailed to).
 --                  The real contact email is added later via the account
 --                  page and verified before benefits unlock.
+-- Clean up synthetic values stored as contact_email by earlier patch versions.
+update public.profiles
+set contact_email = null
+where contact_email is not null and right(contact_email, 18) = '@users.crumblt.com';
+
 -- Benefits (e.g. Crumbl Coins) must check profiles.email_verified = true
 -- (plus the rate-limited accrual itself). Username-only users can still
 -- log in, play and publish rooms.
@@ -56,6 +61,9 @@ begin
     candidate := left(base, 24 - char_length(suffix::text)) || suffix::text;
   end loop;
   contact := nullif(lower(new.raw_user_meta_data ->> 'contact_email'), '');
+  if contact is not null and right(contact, 18) = '@users.crumblt.com' then
+    contact := null; -- never store the synthetic address as a real contact
+  end if;
   if contact is null and new.email is not null and right(new.email, 18) <> '@users.crumblt.com' then
     contact := lower(new.email);
   end if;

@@ -104,6 +104,12 @@
       })
       .catch(function () { return resolveLoginEmail(v); });
   }
+  function realContactEmail(profile, user) {
+    var c = (profile && profile.contact_email) || "";
+    if (c && !isSyntheticEmail(c)) return c;
+    if (user && !isSyntheticEmail(user.email)) return user.email;
+    return "";
+  }
   function isSyntheticEmail(email) {
     return !!email && email.slice(-SYNTHETIC_DOMAIN.length) === SYNTHETIC_DOMAIN;
   }
@@ -135,7 +141,8 @@
     resolveLoginEmailForClient: resolveLoginEmailForClient,
     isSyntheticEmail: isSyntheticEmail,
     benefitsEligible: benefitsEligible,
-    displayNameFor: displayNameFor
+    displayNameFor: displayNameFor,
+    realContactEmail: realContactEmail
   };
 
   document.addEventListener("DOMContentLoaded", paintNav);
