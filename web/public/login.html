@@ -143,9 +143,11 @@
         var name = auth.displayNameFor(st.user, st.profile);
         var eligible = auth.benefitsEligible(st.profile, st.user);
         var contact = auth.realContactEmail(st.profile, st.user);
-        document.getElementById("account-line").textContent = eligible
-          ? "Signed in as " + name + " - email verified, benefits unlocked."
-          : "Signed in as " + name + " - email not verified (benefits locked).";
+        document.getElementById("account-line").textContent = !st.profile
+          ? "Signed in as " + name + " - this login has no Crumblt profile (incomplete/ghost account), so benefits stay locked. Log out and sign in with your username to use your real account."
+          : eligible
+            ? "Signed in as " + name + " - email verified, benefits unlocked."
+            : "Signed in as " + name + " - email not verified (benefits locked).";
         document.getElementById("verify-box").style.display = eligible ? "none" : "";
         if (contact) document.getElementById("contact-email").value = contact;
         say("", true);

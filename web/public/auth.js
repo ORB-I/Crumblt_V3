@@ -100,7 +100,8 @@
       .eq("username", normalizeUsername(v)).maybeSingle()
       .then(function (r) {
         var contact = r && r.data && r.data.contact_email;
-        return contact ? String(contact).trim().toLowerCase() : resolveLoginEmail(v);
+        var c = contact ? String(contact).trim().toLowerCase() : "";
+        return (c && !isSyntheticEmail(c)) ? c : resolveLoginEmail(v);
       })
       .catch(function () { return resolveLoginEmail(v); });
   }
@@ -118,7 +119,11 @@
     // Supabase auto-confirms them when email confirmation is off, which
     // would otherwise flip profiles.email_verified and unlock benefits.
     if (user && isSyntheticEmail(user.email)) return false;
-    if (profile && typeof profile.email_verified === "boolean") return profile.email_verified;
+    // A profile row is required: a leftover Auth user whose profile was
+    // deleted ("ghost" account) must never inherit verified benefits
+    // from its raw Auth timestamps.
+    if (!profile) return false;
+    if (typeof profile.email_verified === "boolean") return profile.email_verified;
     if (!user) return false;
     return !!(user.email_confirmed_at || user.confirmed_at);
   }
