@@ -106,7 +106,39 @@ struct ClientOptions {
     std::string capture_quality_path;
 };
 
+
+#ifdef _WIN32
+// Windowed subsystem (WIN32_EXECUTABLE): no console window when launched
+// by the launcher or Explorer. Headless/CLI modes still need stdout, so
+// re-attach to the parent console only when a console flag is present
+// and no usable stdout handle was inherited (e.g. pipe capture).
+static void attach_parent_console_for_cli(int argc, char* argv[]) {
+    static const char* kConsoleFlags[] = {
+        "--headless", "--help", "-h", "--self-test-gravity", "--capture-quality",
+        "--latency-probe", "--simulate-wasd", "--duration", "--max-packets",
+        "--chat", "--upload", "--play-local", "--drop-rate",
+    };
+    bool cli = false;
+    for (int i = 1; i < argc && !cli; ++i) {
+        for (const char* f : kConsoleFlags) {
+            if (std::string(argv[i]) == f) { cli = true; break; }
+        }
+    }
+    if (!cli) return;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE) return; // inherited pipe/console works
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    FILE* dummy = nullptr;
+    freopen_s(&dummy, "CONOUT$", "w", stdout);
+    freopen_s(&dummy, "CONOUT$", "w", stderr);
+    freopen_s(&dummy, "CONIN$", "r", stdin);
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    attach_parent_console_for_cli(argc, argv);
+#endif
     TimerResolutionGuard timer_resolution;
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);

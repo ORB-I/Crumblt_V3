@@ -73,7 +73,35 @@ void signal_handler(int signal) {
 }
 
 } // namespace
+
+#ifdef _WIN32
+// Windowed subsystem (WIN32_EXECUTABLE): no console window when launched
+// by the launcher or Explorer. Headless modes still need stdout, so
+// re-attach to the parent console only when a console flag is present
+// and no usable stdout handle was inherited (e.g. pipe capture).
+static void attach_parent_console_for_cli(int argc, char* argv[]) {
+    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h" };
+    bool cli = false;
+    for (int i = 1; i < argc && !cli; ++i) {
+        for (const char* f : kConsoleFlags) {
+            if (std::string(argv[i]) == f) { cli = true; break; }
+        }
+    }
+    if (!cli) return;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out && out != INVALID_HANDLE_VALUE) return;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    FILE* dummy = nullptr;
+    freopen_s(&dummy, "CONOUT$", "w", stdout);
+    freopen_s(&dummy, "CONOUT$", "w", stderr);
+    freopen_s(&dummy, "CONIN$", "r", stdin);
+}
+#endif
+
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+attach_parent_console_for_cli(argc, argv);
+#endif
 std::signal(SIGINT, signal_handler);
 std::signal(SIGTERM, signal_handler);
 

@@ -31,6 +31,9 @@ target_link_libraries(crumblt-studio
 )
 
 target_compile_features(crumblt-studio PRIVATE cxx_std_20)
+if(WIN32)
+    set_target_properties(crumblt-studio PROPERTIES WIN32_EXECUTABLE TRUE)
+endif()
 
 # Copy SDL3.dll next to crumblt-studio if building shared
 if(TARGET SDL3-shared)
