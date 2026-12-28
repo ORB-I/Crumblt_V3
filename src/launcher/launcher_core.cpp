@@ -1,0 +1,341 @@
+#include "launcher_core.hpp"
+#include "crumblt/core/http_client.hpp"
+#include "crumblt/core/io.hpp"
+#include "crumblt/core/json.hpp"
+#include "crumblt/core/sha256.hpp"
+#include "crumblt/core/supabase_client.hpp"
+#include <windows.h>
+#include <wininet.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+namespace fs = std::filesystem;
+using crumblt::json::Value;
+namespace crumblt::launcher {
+const char* app_dir_name(AppKind a){ return a==AppKind::Studio ? "studio" : "client"; }
+const char* app_exe_name(AppKind a){ return a==AppKind::Studio ? "crumblt-studio.exe" : "crumblt-client.exe"; }
+const char* app_display_name(AppKind a){ return a==AppKind::Studio ? "Crumblt Studio" : "Crumblt Client"; }
+static std::string lower(std::string s){ std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return (char)std::tolower(c);}); return s; }
+static const Value* field(const Value& o, const char* k){ return o.find(k); }
+static std::string jstr(const Value& o, const char* k){ const Value* v=o.find(k); return (v&&v->is_string())?v->as_string():""; }
+static bool parse_entry(const Value& o, const char* k, AppEntry& out){
+  const Value* v=o.find(k); if(!v||!v->is_object()) return false;
+  out.url=crumblt::io::trim_copy(jstr(*v,"url"));
+  out.sha256=lower(crumblt::io::trim_copy(jstr(*v,"sha256")));
+  return !out.url.empty();
+}
+bool parse_manifest(const std::string& body, Manifest& out, std::string& error){
+  Value root; std::string pe;
+  if(!Value::parse(body,root,pe)||!root.is_object()){ error="latest.json is not valid JSON: "+pe; return false; }
+  out.version=crumblt::io::trim_copy(jstr(root,"version"));
+  if(out.version.empty()){ error="latest.json has no version"; return false; }
+  parse_entry(root,"client",out.client);
+  parse_entry(root,"studio",out.studio);
+  out.notes=jstr(root,"notes");
+  if(out.client.url.empty()&&out.studio.url.empty()){ error="latest.json has no download urls"; return false; }
+  return true;
+}
+bool parse_pointer(const std::string& body, CurrentPointer& out){
+  Value root; std::string pe;
+  if(!Value::parse(body,root,pe)||!root.is_object()) return false;
+  out.client_version=crumblt::io::trim_copy(jstr(root,"client"));
+  out.studio_version=crumblt::io::trim_copy(jstr(root,"studio"));
+  if(const Value* v=root.find("installed_at")) out.installed_at=v->as_int64(0);
+  return true;
+}
+std::string dump_pointer(const CurrentPointer& p){
+  Value o=Value::make_object();
+  o["client"]=Value::make_string(p.client_version);
+  o["studio"]=Value::make_string(p.studio_version);
+  o["installed_at"]=Value::make_integer(p.installed_at);
+  return o.dump();
+}
+std::filesystem::path install_root(const Options& o){
+  if(!o.root_override.empty()) return fs::path(o.root_override);
+  if(const char* e=std::getenv("CRUMBLT_LAUNCHER_ROOT"); e&&*e) return fs::path(e);
+  if(const char* la=std::getenv("LOCALAPPDATA"); la&&*la) return fs::path(la)/"Crumblt";
+  wchar_t buf[MAX_PATH]={0};
+  if(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,buf)==S_OK&&buf[0]) return fs::path(buf)/"Crumblt";
+  return fs::current_path()/"CrumbltData";
+}
+std::filesystem::path version_dir(const fs::path& root, AppKind a, const std::string& v){ return root/app_dir_name(a)/v; }
+std::filesystem::path app_exe(const fs::path& root, AppKind a, const std::string& v){ return version_dir(root,a,v)/app_exe_name(a); }
+std::filesystem::path pointer_path(const fs::path& root){ return root/"current.json"; }
+static bool exe_runnable(const fs::path& p){ std::error_code ec; return fs::is_regular_file(p,ec); }
+std::string current_version(const fs::path& root, AppKind a){
+  std::string body; std::string err;
+  if(crumblt::io::read_file(pointer_path(root),body,&err,1024*1024)){
+    CurrentPointer p;
+    if(parse_pointer(body,p)){
+      const std::string& v=(a==AppKind::Studio?p.studio_version:p.client_version);
+      if(!v.empty()&&exe_runnable(app_exe(root,a,v))) return v;
+    }
+  }
+  std::error_code ec; fs::path base=root/app_dir_name(a); std::string best;
+  if(fs::is_directory(base,ec)){
+    for(auto& e: fs::directory_iterator(base,ec)){
+      if(!e.is_directory()) continue;
+      std::string v=e.path().filename().string();
+      if(exe_runnable(e.path()/app_exe_name(a))){
+        if(best.empty()||version_newer(v,best)) best=v;
+      }
+    }
+  }
+  return best;
+}
+static std::vector<long long> vparts(const std::string& s){
+  std::vector<long long> out; std::string cur;
+  for(char c: s){ if(c=='.'){ out.push_back(cur.empty()?0:std::stoll(cur)); cur.clear(); } else if(std::isdigit((unsigned char)c)) cur+=c; }
+  out.push_back(cur.empty()?0:std::stoll(cur));
+  return out;
+}
+bool version_newer(const std::string& a, const std::string& b){
+  if(a.empty()) return false; if(b.empty()) return true;
+  auto x=vparts(a), y=vparts(b); size_t n=std::max(x.size(),y.size());
+  for(size_t i=0;i<n;i++){ long long xv=i<x.size()?x[i]:0, yv=i<y.size()?y[i]:0; if(xv!=yv) return xv>yv; }
+  return false;
+}
+bool download_file(const std::string& url, const fs::path& dest, const std::function<void(double)>& on_frac, std::string& error){
+  std::error_code ec; fs::create_directories(dest.parent_path(),ec);
+  fs::remove(dest,ec);
+  HINTERNET inet=InternetOpenA("CrumbltLauncher/1.0",INTERNET_OPEN_TYPE_PRECONFIG,nullptr,nullptr,0);
+  if(!inet){ error="could not initialise downloader"; return false; }
+  HINTERNET req=InternetOpenUrlA(inet,url.c_str(),nullptr,0,INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_SECURE,0);
+  if(!req){ error="download failed for "+url; InternetCloseHandle(inet); return false; }
+  DWORD clen=0; DWORD clen_size=sizeof(clen);
+  BOOL have_len=HttpQueryInfoA(req,HTTP_QUERY_CONTENT_LENGTH|HTTP_QUERY_FLAG_NUMBER,&clen,&clen_size,nullptr);
+  std::ofstream out(dest,std::ios::binary|std::ios::trunc);
+  if(!out){ error="could not write "+dest.string(); InternetCloseHandle(req); InternetCloseHandle(inet); return false; }
+  char buf[65536]; DWORD got=0; unsigned long long total=0; bool ok=true;
+  while(InternetReadFile(req,buf,sizeof(buf),&got)){
+    if(got==0) break;
+    out.write(buf,got); total+=got;
+    if(on_frac) on_frac(have_len&&clen>0? std::min(1.0,(double)total/(double)clen) : -1.0);
+  }
+  if(GetLastError()!=ERROR_SUCCESS&&total==0) ok=false;
+  out.close();
+  InternetCloseHandle(req); InternetCloseHandle(inet);
+  if(!ok||!out.good()){ error="download interrupted"; fs::remove(dest,ec); return false; }
+  return true;
+}
+std::string sha256_file_hex(const fs::path& path){
+  std::string body; std::string err;
+  if(!crumblt::io::read_file(path,body,&err)) return "";
+  return lower(crumblt::crypto::sha256_hex(body));
+}
+static std::string quote(const fs::path& p){ return "\""+p.string()+"\""; }
+bool extract_zip(const fs::path& zip, const fs::path& dest_dir, std::string& error){
+  std::error_code ec; fs::create_directories(dest_dir,ec);
+  std::string tar="tar.exe";
+  if(const char* sr=std::getenv("SystemRoot"); sr&&*sr){ fs::path cand=fs::path(sr)/"System32"/"tar.exe"; if(fs::exists(cand)) tar=cand.string(); }
+  std::string cmd=quote(fs::path(tar))+" -xf "+quote(zip)+" -C "+quote(dest_dir);
+  int rc=std::system(cmd.c_str());
+  if(rc!=0){ error="extract failed (tar exited "+std::to_string(rc)+")"; return false; }
+  return true;
+}
+static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
+  std::vector<std::string> urls;
+  if(const char* e=std::getenv("CRUMBLT_LAUNCHER_MANIFEST"); e&&*e) urls.push_back(e);
+  if(!o.manifest_url.empty()) urls.push_back(o.manifest_url);
+  if(!o.manifest_fallback.empty()) urls.push_back(o.manifest_fallback);
+  std::string last;
+  for(auto& u0: urls){
+    crumblt::http::Options ho; ho.timeout_ms=15000; ho.max_response_bytes=1024*1024;
+    std::string u=u0;
+    for(int hop=0;hop<6;hop++){
+      auto resp=crumblt::http::request("GET",u,{},{},ho);
+      if(resp.status>=300&&resp.status<400){
+        std::string loc=resp.header("location");
+        if(loc.empty()){ last="redirect without Location"; break; }
+        if(loc.rfind("http",0)!=0) break; // only absolute redirects here
+        u=loc; continue;
+      }
+      if(resp.ok()&&parse_manifest(resp.body,m,last)) return true;
+      last=resp.error.empty()?("HTTP "+std::to_string(resp.status)):resp.error;
+      break;
+    }
+  }
+  err=last; return false;
+}
+static bool install_one(const fs::path& root, AppKind a, const AppEntry& e, const std::string& ver, const ProgressFn& emit, double base, double span, std::string& error){
+  Progress p; p.status="Updating "+std::string(app_display_name(a))+" to v"+ver+"...";
+  if(emit){ p.fraction=base; emit(p); }
+  fs::path tmpdir=root/".tmp";
+  std::error_code ec; fs::create_directories(tmpdir,ec);
+  fs::path zip=tmpdir/(std::string(app_dir_name(a))+"-"+ver+".zip");
+  auto onf=[&](double f){ if(emit){ Progress q; q.status=p.status; q.fraction=(f<0? base+span*0.5 : base+span*0.7*f); emit(q);} };
+  if(!download_file(e.url,zip,onf,error)){ error="download failed: "+error; return false; }
+  if(!e.sha256.empty()){
+    if(emit){ Progress q; q.status="Verifying download..."; q.fraction=base+span*0.75; emit(q); }
+    std::string got=sha256_file_hex(zip);
+    if(got!=e.sha256){ error="checksum mismatch for "+std::string(app_display_name(a))+" (expected "+e.sha256+", got "+got+")"; fs::remove(zip,ec); return false; }
+  }
+  fs::path target=version_dir(root,a,ver);
+  if(exe_runnable(target/app_exe_name(a))){ fs::remove(zip,ec); return true; }
+  fs::path staging=root/app_dir_name(a)/(ver+".tmp-staging");
+  fs::remove_all(staging,ec); fs::create_directories(staging,ec);
+  if(!extract_zip(zip,staging,error)){ fs::remove_all(staging,ec); fs::remove(zip,ec); return false; }
+  fs::remove(zip,ec);
+  if(!exe_runnable(staging/app_exe_name(a))){ error=std::string(app_display_name(a))+" zip did not contain "+app_exe_name(a); fs::remove_all(staging,ec); return false; }
+  fs::remove_all(target,ec);
+  fs::rename(staging,target,ec);
+  if(ec){ // running exe may lock target; if prior copy usable, keep it
+    if(exe_runnable(target/app_exe_name(a))){ fs::remove_all(staging,ec); return true; }
+    error="could not install version dir: "+ec.message(); return false;
+  }
+  return true;
+}
+Progress run_update(const Options& opts, const ProgressFn& emit){
+  Progress res; res.fraction=-1; res.status="Checking for updates...";
+  if(emit) emit(res);
+  fs::path root=install_root(opts);
+  std::error_code ec; fs::create_directories(root,ec);
+  auto fallback=[&](const std::string& why)->Progress{
+    std::string cur=current_version(root,opts.app);
+    Progress p;
+    if(!cur.empty()){
+      p.done=true; p.warning=true;
+      p.status="Warning: "+why+" Launching last known good v"+cur+".";
+      p.launch_exe=app_exe(root,opts.app,cur); p.fraction=1.0;
+    } else { p.failed=true; p.error=why; p.status=why; }
+    if(emit) emit(p);
+    return p;
+  };
+  Manifest m; std::string merr;
+  if(!fetch_manifest(opts,m,merr)) return fallback("could not reach the update server ("+merr+").");
+  std::string cur=current_version(root,opts.app);
+  const AppEntry& mine=(opts.app==AppKind::Studio?m.studio:m.client);
+  bool mine_ok=false, other_ok=false;
+  std::string other_note;
+  if(!cur.empty()&&cur==m.version&&exe_runnable(app_exe(root,opts.app,cur))){
+    mine_ok=true;
+    if(emit){ Progress p; p.status="Up to date! Launching..."; p.fraction=1.0; emit(p); }
+  } else {
+    if(mine.url.empty()) return fallback(std::string("no download for ")+app_display_name(opts.app)+" in latest.json.");
+    std::string ierr;
+    if(!install_one(root,opts.app,mine,m.version,emit,0.0,0.85,ierr)){
+      return fallback(ierr);
+    }
+    mine_ok=true; cur=m.version;
+  }
+  CurrentPointer ptr; ptr.client_version=current_version(root,AppKind::Client); ptr.studio_version=current_version(root,AppKind::Studio);
+  if(opts.app==AppKind::Client) ptr.client_version=m.version; else ptr.studio_version=m.version;
+  if(!opts.skip_other){
+    AppKind other=(opts.app==AppKind::Studio?AppKind::Client:AppKind::Studio);
+    const AppEntry& oe=(other==AppKind::Studio?m.studio:m.client);
+    std::string ocur=current_version(root,other);
+    if(!oe.url.empty()&&ocur!=m.version){
+      std::string oerr;
+      if(install_one(root,other,oe,m.version,emit,0.85,0.15,oerr)){ other_ok=true; }
+      else other_note=" ("+std::string(app_display_name(other))+" update skipped: "+oerr+")";
+    } else other_ok=true;
+    if(other==AppKind::Client) ptr.client_version=other_ok&&!oe.url.empty()?m.version:ptr.client_version;
+    if(other==AppKind::Studio) ptr.studio_version=other_ok&&!oe.url.empty()?m.version:ptr.studio_version;
+  }
+  ptr.installed_at=crumblt::io::unix_now_seconds();
+  std::string werr;
+  // Atomic pointer swap: write tmp then rename (iv::atomic_write_file does this).
+  crumblt::io::atomic_write_file(pointer_path(root),dump_pointer(ptr),&werr);
+  res.done=true; res.warning=!other_note.empty();
+  res.status="Up to date! Launching..."+other_note;
+  res.fraction=1.0; res.launch_exe=app_exe(root,opts.app,cur);
+  if(emit) emit(res);
+  return res;
+}
+bool acquire_launcher_token(const fs::path& supabase_json, const fs::path& session_path, const fs::path& token_out, const std::string& supervisor_url, std::string& error){
+  crumblt::supabase::Config cfg; std::string err;
+  if(!crumblt::supabase::load_config(cfg,err,supabase_json.generic_string())){ error="no Supabase config: "+err; return false; }
+  crumblt::supabase::Session sess;
+  if(!crumblt::supabase::load_session(sess,session_path.generic_string())){ error="no saved account session"; return false; }
+  if(!crumblt::supabase::session_fresh(sess,crumblt::io::unix_now_seconds())){
+    crumblt::supabase::Session fresh; std::string rerr;
+    if(!crumblt::supabase::refresh_session(cfg,sess,fresh,rerr)){ error="saved session expired and refresh failed"; return false; }
+    sess=fresh;
+    std::string serr; crumblt::supabase::save_session(sess,session_path.generic_string(),serr);
+  }
+  Value body=Value::make_object();
+  body["access_token"]=Value::make_string(sess.access_token);
+  crumblt::http::Options ho; ho.timeout_ms=15000;
+  std::map<std::string,std::string> hdrs{{"Content-Type","application/json"}};
+  std::string url=crumblt::http::join_url(supervisor_url,"/api/v1/auth/account");
+  auto resp=crumblt::http::request("POST",url,body.dump(),hdrs,ho);
+  if(!resp.ok()){ error="supervisor did not verify the account (HTTP "+std::to_string(resp.status)+")"; return false; }
+  Value root; std::string pe;
+  if(!Value::parse(resp.body,root,pe)||!root.is_object()){ error="bad supervisor reply"; return false; }
+  std::string tok=jstr(root,"access_token");
+  if(tok.empty()){ error="supervisor returned no token"; return false; }
+  std::string werr;
+  if(!crumblt::io::write_file_owner_only(token_out,tok+"\n",&werr)){ error="could not store token: "+werr; return false; }
+  return true;
+}
+static std::string arp_key_name(AppKind a){ return a==AppKind::Studio?"CrumbltStudioLauncher":"CrumbltClientLauncher"; }
+static std::string arp_display_name(AppKind a){ return a==AppKind::Studio?"Crumblt Studio (Launcher)":"Crumblt Client (Launcher)"; }
+static bool set_reg_str(HKEY root,const char* sub,const char* name,const std::string& val){
+  HKEY k=nullptr; if(RegCreateKeyExA(root,sub,0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)!=ERROR_SUCCESS) return false;
+  LSTATUS s=RegSetValueExA(k,name,0,REG_SZ,(const BYTE*)val.c_str(),(DWORD)val.size()+1);
+  RegCloseKey(k); return s==ERROR_SUCCESS;
+}
+static bool set_reg_dword(HKEY root,const char* sub,const char* name,DWORD val){
+  HKEY k=nullptr; if(RegCreateKeyExA(root,sub,0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)!=ERROR_SUCCESS) return false;
+  LSTATUS s=RegSetValueExA(k,name,0,REG_DWORD,(const BYTE*)&val,sizeof(val));
+  RegCloseKey(k); return s==ERROR_SUCCESS;
+}
+static bool make_shortcut(const fs::path& lnk, const fs::path& target, const std::string& desc){
+  IShellLinkW* sl=nullptr;
+  if(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_IShellLinkW,(void**)&sl)!=S_OK) return false;
+  sl->SetPath(target.wstring().c_str());
+  sl->SetDescription(std::wstring(desc.begin(),desc.end()).c_str());
+  sl->SetWorkingDirectory(target.parent_path().wstring().c_str());
+  IPersistFile* pf=nullptr; bool ok=sl->QueryInterface(IID_IPersistFile,(void**)&pf)==S_OK;
+  if(ok){ std::error_code ec; fs::create_directories(lnk.parent_path(),ec); ok=pf->Save(lnk.wstring().c_str(),TRUE)==S_OK; pf->Release(); }
+  sl->Release(); return ok;
+}
+static bool folder_path(int csidl, fs::path& out){
+  wchar_t buf[MAX_PATH]={0};
+  if(SHGetFolderPathW(nullptr,csidl,nullptr,0,buf)!=S_OK||!buf[0]) return false;
+  out=fs::path(buf); return true;
+}
+static void shortcut_paths(AppKind a, fs::path& desktop, fs::path& startmenu){
+  fs::path d,s;
+  std::string name=std::string(app_display_name(a))+".lnk";
+  if(folder_path(CSIDL_DESKTOPDIRECTORY,d)) desktop=d/name;
+  if(folder_path(CSIDL_PROGRAMS,s)) startmenu=s/"Crumblt"/name;
+}
+bool register_installed_app(const std::filesystem::path& launcher_exe, AppKind app, const std::string& version, std::string& error){
+  HRESULT hrInit=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  bool com_inited=(hrInit==S_OK||hrInit==S_FALSE);
+  std::string sub=std::string("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\")+arp_key_name(app);
+  std::string exe_q="\""+launcher_exe.string()+"\"";
+  bool ok=true;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"DisplayName",arp_display_name(app))&&ok;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"DisplayVersion",version.empty()?"1.0.0":version)&&ok;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"Publisher","Crumblt")&&ok;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"InstallLocation",launcher_exe.parent_path().string())&&ok;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"UninstallString",exe_q+" --uninstall")&&ok;
+  ok=set_reg_str(HKEY_CURRENT_USER,sub.c_str(),"DisplayIcon",exe_q)&&ok;
+  set_reg_dword(HKEY_CURRENT_USER,sub.c_str(),"NoModify",1);
+  set_reg_dword(HKEY_CURRENT_USER,sub.c_str(),"NoRepair",1);
+  fs::path desk,startm; shortcut_paths(app,desk,startm);
+  if(!desk.empty()) make_shortcut(desk,launcher_exe,arp_display_name(app));
+  if(!startm.empty()) make_shortcut(startm,launcher_exe,arp_display_name(app));
+  if(com_inited) CoUninitialize();
+  if(!ok){ error="registry write failed (some entries may be missing)"; return false; }
+  return true;
+}
+bool unregister_installed_app(AppKind app){
+  std::string sub=std::string("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\")+arp_key_name(app);
+  RegDeleteTreeA(HKEY_CURRENT_USER,sub.c_str());
+  fs::path desk,startm; shortcut_paths(app,desk,startm);
+  std::error_code ec;
+  if(!desk.empty()) fs::remove(desk,ec);
+  if(!startm.empty()) fs::remove(startm,ec);
+  return true;
+}
+} // namespace crumblt::launcher

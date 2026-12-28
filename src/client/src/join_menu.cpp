@@ -240,6 +240,8 @@ void JoinMenu::start_login() {
     login_error_.clear();
     auto state = std::make_shared<WorkState>();
     state->action = "login";
+    // Runs when this login was the one-shot handed-bearer auto-validate.
+    state->handed = handed_token_tried_ && !logging_in_;
     state->login_token = tok;
     work_ = state;
     const std::string base = current_base_url();
@@ -473,6 +475,7 @@ void JoinMenu::poll_work() {
     bool login_guest = false;
     bool login_account = false;
     bool login_remembered = false;
+    bool login_handed = false;
     uint16_t spawned_port = 0;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -488,6 +491,7 @@ void JoinMenu::poll_work() {
         login_guest = state->guest;
         login_account = state->account;
         login_remembered = state->remembered;
+        login_handed = state->handed;
         spawned_port = state->room.port;
     }
 
@@ -509,7 +513,7 @@ void JoinMenu::poll_work() {
             // jump straight into the room list
             fetched_once_ = false;
             last_fetch_time_ = -1000.0;
-        } else if (!login_remembered) {
+        } else if (!login_remembered && !login_handed) {
             login_error_ = error.empty() ? "invalid" : error;
         }
         // Remembered-login failure is silent: no saved/expired session
@@ -680,6 +684,14 @@ void JoinMenu::start_remembered_login() {
 JoinMenuResult JoinMenu::draw(float dt) {
     (void)dt;
     if (!logged_in_) {
+        // Launcher/CLI handoff: a bearer was supplied at launch. Validate
+        // it once (fills tier/scopes) instead of sitting on the form, so
+        // the user lands signed in at the verified tier.
+        if (!logging_in_ && !handed_token_tried_ && !cfg_.bearer_token.empty()) {
+            handed_token_tried_ = true;
+            token_buf_ = cfg_.bearer_token;
+            start_login();
+        }
         // One silent remembered-login attempt per launch: restore the
         // saved Supabase session and mint a supervisor token. On failure
         // (no session / refresh refused) fall through to the form.

@@ -98,6 +98,7 @@ struct ClientOptions {
     std::string token_file;
     std::string admin_token;
     std::string bearer_token; // join bearer (device/admin) sent on WS + join
+    std::string bearer_file;  // launcher token handoff (owner-only file)
     std::string upload_path;
     bool play_local{false};
     bool latency_probe{false};
@@ -134,7 +135,7 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
-    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard>  --capture-quality <png-path> (side-by-side tier proof, no server)\n"; };
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard>  --capture-quality <png-path> (side-by-side tier proof, no server)\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
@@ -193,6 +194,8 @@ int main(int argc, char* argv[]) {
             opts.admin_token = need_value(arg.c_str());
         } else if (arg == "--bearer") {
             opts.bearer_token = need_value(arg.c_str());
+        } else if (arg == "--bearer-file") {
+            opts.bearer_file = need_value(arg.c_str());
         } else if (arg == "--token-file") {
             opts.token_file = need_value(arg.c_str());
         } else if (arg == "--upload") {
@@ -216,7 +219,7 @@ int main(int argc, char* argv[]) {
     if (opts.client_name.empty()) opts.client_name = "Player";
     opts.initial_chat = crumblt::io::bounded_ui_text(opts.initial_chat, 512);
     if (opts.supervisor.size() > 4096 || opts.upload_path.size() > 4096 ||
-        opts.token.size() > 256 || opts.admin_token.size() > 512 || opts.bearer_token.size() > 512 || opts.token_file.size() > 4096 ||
+        opts.token.size() > 256 || opts.admin_token.size() > 512 || opts.bearer_token.size() > 512 || opts.token_file.size() > 4096 || opts.bearer_file.size() > 4096 ||
         opts.server_ip.size() > 255 || opts.room_id.size() > 64) {
         std::cerr << "[Client] Argument is too long\n";
         return 2;
@@ -684,6 +687,17 @@ int main(int argc, char* argv[]) {
     menu_cfg.display_name = opts.client_name;
     menu_cfg.token = token;
     menu_cfg.bearer_token = !opts.admin_token.empty() ? opts.admin_token : opts.bearer_token;
+    // Launcher handoff: owner-only file with a verified-account bearer.
+    // Loaded into the login form and auto-validated on first draw, so
+    // the launcher lands you signed in at your real tier (owner etc.)
+    // instead of the silent user-tier fallback.
+    if (!opts.bearer_file.empty() && menu_cfg.bearer_token.empty()) {
+        std::string tok, ferr;
+        if (crumblt::io::read_file(opts.bearer_file, tok, &ferr, 4096)) {
+            tok = crumblt::io::trim_copy(tok);
+            if (!tok.empty() && tok.size() <= 512) menu_cfg.bearer_token = tok;
+        }
+    }
     menu_cfg.skip_login = false;
     menu_cfg.upload_path = opts.upload_path;
     menu_cfg.selected_room = opts.room_id;

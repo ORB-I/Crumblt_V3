@@ -427,8 +427,19 @@ bool read_response(Connection& conn, const Options& options, Response& out, std:
                     const std::string lower_name = lower_ascii(name);
                     auto existing = out.headers.find(lower_name);
                     if (existing != out.headers.end() && existing->second != value) {
-                        error = "conflicting duplicate HTTP response header";
-                        return false;
+                        // Real servers legitimately repeat headers (e.g.
+                        // GitHub Pages sends Cache-Control twice with
+                        // different values; Set-Cookie is also multi-value
+                        // by design). Keep the first value for single-value
+                        // lookups and combine repeats for others; only
+                        // framing headers must stay unambiguous.
+                        if (lower_name == "content-length" || lower_name == "transfer-encoding" ||
+                            lower_name == "location") {
+                            error = "conflicting duplicate HTTP response header";
+                            return false;
+                        }
+                        existing->second += ", " + value;
+                        continue;
                     }
                     out.headers[lower_name] = value;
                     if (line_end == std::string::npos) break;

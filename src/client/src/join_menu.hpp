@@ -116,6 +116,7 @@ private:
         bool guest{false};
         bool account{false};
         bool remembered{false}; // silent restore attempt (failure is quiet)
+        bool handed{false}; // handed-bearer auto-validate (failure is quiet)
     };
 
     bool auth_ready_{false};
@@ -126,6 +127,7 @@ private:
     bool logging_in_{false};
     bool logged_in_{false};
     bool remembered_tried_{false}; // one silent restore attempt per launch
+    bool handed_token_tried_{false}; // one auto-validate of a handed bearer
     void start_login();
     void start_guest_login(); // tokenless continue via /api/v1/auth/device (user tier)
     void start_account_login(); // Supabase email login (Phase 3 public path)

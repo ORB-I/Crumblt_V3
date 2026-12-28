@@ -168,6 +168,9 @@ add_subdirectory(src/studio)
 # Room Supervisor Target
 add_subdirectory(src/supervisor)
 
+# Launcher Targets (client + studio updaters)
+add_subdirectory(src/launcher)
+
 if(CRUMBLT_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

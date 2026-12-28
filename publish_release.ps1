@@ -1,0 +1,60 @@
+# Publish a Crumblt release to GitHub Releases and generate latest.json.
+# Usage (from repo root, after gh auth login):
+#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.3
+# Creates/updates release v<Version> on ORB-I/Crumblt_V3 with:
+#   crumblt-client-v<Version>-win64.zip, crumblt-studio-v<Version>-win64.zip,
+#   crumblt-launcher-setup.zip (stable name), latest.json
+# The launcher prefers https://crumblt.com/latest.json and falls back to
+# https://github.com/ORB-I/Crumblt_V3/releases/latest/download/latest.json
+param(
+  [string]$Version = '1.4.3',
+  [string]$Repo = 'ORB-I/Crumblt_V3',
+  [string]$Notes = 'Luau server scripts, verified account login (owner tier), remember-me persistent login, V1-style launcher with auto-update.'
+)
+$ErrorActionPreference = 'Stop'
+$root = (Get-Location).Path
+$relDir = Join-Path $root 'public-releases'
+$clientZip = Join-Path $relDir "crumblt-client-v$Version-win64.zip"
+$studioZip = Join-Path $relDir "crumblt-studio-v$Version-win64.zip"
+$setupZip  = Join-Path $relDir 'crumblt-launcher-setup.zip'
+$manifest  = Join-Path $relDir 'latest.json'
+foreach ($f in @($clientZip,$studioZip)) { if (-not (Test-Path $f)) { throw "missing $f - package it first (see package_release.ps1)" } }
+if (-not (Test-Path $setupZip)) {
+  # Build the stable setup zip from the two launcher exes if present.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $stage = Join-Path $env:TEMP ('crumblt-setup-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $stage | Out-Null
+  $lc = Join-Path $root 'build\src\launcher\crumblt-launcher-client.exe'
+  $ls = Join-Path $root 'build\src\launcher\crumblt-launcher-studio.exe'
+  if (-not (Test-Path $lc) -or -not (Test-Path $ls)) { throw 'launcher exes not built - build crumblt-launcher-client/crumblt-launcher-studio first' }
+  Copy-Item $lc (Join-Path $stage 'crumblt-launcher-client.exe')
+  Copy-Item $ls (Join-Path $stage 'crumblt-launcher-studio.exe')
+  Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-launcher-client.exe (game) or crumblt-launcher-studio.exe (editor).`r`nThey check crumblt.com/latest.json, download updates to %LOCALAPPDATA%\Crumblt, and register in Add/Remove Programs.`r`n"
+  [IO.Compression.ZipFile]::CreateFromDirectory($stage, $setupZip)
+  Remove-Item $stage -Recurse
+}
+$ch = (Get-FileHash $clientZip -Algorithm SHA256).Hash.ToLower()
+$sh = (Get-FileHash $studioZip -Algorithm SHA256).Hash.ToLower()
+$base = "https://github.com/$Repo/releases/download/v$Version"
+$obj = [ordered]@{
+  version = $Version
+  client = @{ url = "$base/crumblt-client-v$Version-win64.zip"; sha256 = $ch }
+  studio = @{ url = "$base/crumblt-studio-v$Version-win64.zip"; sha256 = $sh }
+  notes = $Notes
+}
+$obj | ConvertTo-Json -Depth 5 | Set-Content $manifest -Encoding UTF8
+echo "latest.json written:"
+Get-Content $manifest
+gh auth status | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'gh is not logged in - run: gh auth login' }
+$existing = gh release view "v$Version" --repo $Repo 2>$null
+if ($LASTEXITCODE -eq 0) {
+  echo "Release v$Version exists - uploading assets (clobber)"
+  gh release upload "v$Version" $clientZip $studioZip $setupZip $manifest --repo $Repo --clobber
+} else {
+  echo "Creating release v$Version"
+  gh release create "v$Version" $clientZip $studioZip $setupZip $manifest --repo $Repo --title "Crumblt v$Version" --notes $Notes
+}
+echo "Done. Verify: https://github.com/$Repo/releases/tag/v$Version"
+echo "Then copy latest.json to the website (crumblt.com/latest.json) so the launcher finds it without a rebuild:"
+echo "  copy public-releases\latest.json web\public\latest.json  (then publish the site)"
