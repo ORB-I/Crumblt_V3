@@ -137,6 +137,7 @@ struct ProjectState {
     bool confirm_modal_requested{false};
     bool import_modal_requested{false};
     bool publish_modal_requested{false};
+    bool login_modal_requested{false};
     int pending_after_confirm{0}; // 1 = New Project, 2 = Edit Existing Project
 
     char path_buffer[512]{};
@@ -146,6 +147,13 @@ struct ProjectState {
     char supervisor_url_buffer[512]{};
     char publish_room_name_buffer[128]{};
     char bearer_buffer[512]{};
+    char login_email_buffer[256]{};
+    char login_password_buffer[256]{};
+    std::string account_email;
+    std::string account_username;
+    std::string account_user_id;
+    bool account_signed_in{false};
+    std::string login_message;
     bool publish_use_account{true};
     std::string publish_message;
     std::string modal_error;

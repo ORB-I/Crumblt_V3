@@ -199,6 +199,18 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     static bool script_editor_open = false;
     static std::string script_editor_feedback;
 
+    static bool account_restore_tried = false;
+    if (!account_restore_tried) {
+        account_restore_tried = true;
+        crumblt::studio_publish::AccountInfo info;
+        if (crumblt::studio_publish::restore_account(info)) {
+            project.account_signed_in = true;
+            project.account_email = info.email;
+            project.account_username = info.username;
+            project.account_user_id = info.user_id;
+        }
+    }
+
     // Asset browser listing (refreshed after imports / when the folder changes).
     static bool asset_list_dirty = true;
     static AssetListing asset_listing;
@@ -309,6 +321,23 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     std::snprintf(project.supervisor_url_buffer, sizeof(project.supervisor_url_buffer), "%s", "https://crumblt-dev.tuzy.dev");
                 std::snprintf(project.publish_room_name_buffer, sizeof(project.publish_room_name_buffer), "%s", project.room_name.c_str());
                 project.publish_modal_requested = true;
+            }
+            if (project.account_signed_in) {
+                const std::string label = project.account_username.empty()
+                    ? "Signed in as " + project.account_email
+                    : "Signed in as @" + project.account_username;
+                ImGui::MenuItem(label.c_str(), nullptr, false, false);
+                if (ImGui::MenuItem("Log Out")) {
+                    crumblt::studio_publish::sign_out_account();
+                    project.account_signed_in = false;
+                    project.account_email.clear();
+                    project.account_username.clear();
+                    project.account_user_id.clear();
+                    project.status_message = "Signed out. Publishing will use a guest identity.";
+                }
+            } else if (ImGui::MenuItem("Log In...")) {
+                project.login_message.clear();
+                project.login_modal_requested = true;
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Import Asset...")) {
@@ -461,6 +490,48 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::EndPopup();
     }
 
+    if (project.login_modal_requested) {
+        project.login_modal_requested = false;
+        ImGui::OpenPopup("Log In");
+    }
+    if (ImGui::BeginPopupModal("Log In", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::Text("Log in with your Crumblt account.");
+        ImGui::TextDisabled("Same account as the website and client. Your login is remembered on this PC.");
+        ImGui::TextUnformatted("Email or username:");
+        ImGui::SetNextItemWidth(320.0f);
+        ImGui::InputText("##login_email", project.login_email_buffer, sizeof(project.login_email_buffer));
+        ImGui::TextUnformatted("Password:");
+        ImGui::SetNextItemWidth(320.0f);
+        ImGui::InputText("##login_password", project.login_password_buffer, sizeof(project.login_password_buffer), ImGuiInputTextFlags_Password);
+        if (!project.login_message.empty()) {
+            ImGui::TextWrapped("%s", project.login_message.c_str());
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Log In", ImVec2(120, 0))) {
+            crumblt::studio_publish::AccountInfo info;
+            std::string error;
+            if (crumblt::studio_publish::sign_in_account(project.login_email_buffer, project.login_password_buffer, info, error)) {
+                project.account_signed_in = true;
+                project.account_email = info.email;
+                project.account_username = info.username;
+                project.account_user_id = info.user_id;
+                project.login_message.clear();
+                project.status_message = info.username.empty() ? ("Signed in as " + info.email) : ("Signed in as @" + info.username);
+                std::fill(std::begin(project.login_password_buffer), std::end(project.login_password_buffer), char{0});
+                ImGui::CloseCurrentPopup();
+            } else {
+                project.login_message = "Login failed: " + error;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(90, 0))) {
+            project.login_message.clear();
+            std::fill(std::begin(project.login_password_buffer), std::end(project.login_password_buffer), char{0});
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     if (project.publish_modal_requested) {
         project.publish_modal_requested = false;
         ImGui::OpenPopup("Publish Room");
@@ -477,6 +548,12 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::TextUnformatted("Bearer token (optional):");
         ImGui::SetNextItemWidth(420.0f);
         ImGui::InputText("##bearer_token", project.bearer_buffer, sizeof(project.bearer_buffer), ImGuiInputTextFlags_Password);
+        if (project.account_signed_in) {
+            const std::string who = project.account_username.empty() ? project.account_email : ("@" + project.account_username);
+            ImGui::TextDisabled("Signed in as %s - rooms you publish will be yours.", who.c_str());
+        } else {
+            ImGui::TextDisabled("Not signed in - publishing as a guest. Log in from File > Log In... to own your rooms.");
+        }
         ImGui::Checkbox("Use my signed-in account when available", &project.publish_use_account);
         if (!project.publish_message.empty()) {
             ImGui::TextWrapped("%s", project.publish_message.c_str());

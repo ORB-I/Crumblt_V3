@@ -21,8 +21,9 @@
 // %LOCALAPPDATA%\Crumblt\supabase_session.json with the client/launcher,
 // verified bridge /api/v1/auth/account -> (owner,user) token), else a
 // fresh guest device token (/api/v1/auth/device, user tier). An explicit
-// bearer override in the modal wins over both. No password is ever asked
-// or stored here; anonymous/guest publishing is allowed by the supervisor.
+// bearer override in the modal wins over both. Studio also has its own
+// account login (File > Log In...): password sign-in saves to this same
+// shared session file. The password itself is never stored.
 namespace crumblt::studio_publish {
 namespace fs = std::filesystem;
 using crumblt::studio_types::ProjectState;
@@ -36,7 +37,7 @@ std::string trim_str(const std::string& s) {
 }
 
 // Shared session location with the client + launcher (remembered login).
-std::string shared_session_path() {
+std::string shared_session_path_impl() {
 #ifdef _WIN32
     char buf[1024]{};
     DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, static_cast<DWORD>(sizeof(buf)));
@@ -56,11 +57,11 @@ bool mint_account_token(const std::string& supervisor_base,
     } else if (!crumblt::supabase::load_config(cfg, cfg_err)) {
         error = cfg_err; return false;
     }
-    const std::string sp = shared_session_path();
+    const std::string sp = shared_session_path_impl();
     if (sp.empty()) { error = "no local session path"; return false; }
     crumblt::supabase::Session session;
     if (!crumblt::supabase::load_session(session, sp)) {
-        error = "no saved account session (log in via the client/launcher first)"; return false;
+        error = "no saved account session (use File > Log In... in Studio, or log in via the client/launcher first)"; return false;
     }
     if (session.access_token.empty()) { error = "saved account session is empty"; return false; }
     // Refresh first when stale (rotates the stored session in place).
@@ -121,6 +122,69 @@ std::string resolve_supervisor_base(const std::string& raw, std::string& error) 
 }
 
 } // namespace
+
+std::string shared_session_path() {
+    return shared_session_path_impl();
+}
+
+bool sign_in_account(const std::string& email, const std::string& password,
+                     AccountInfo& out, std::string& error) {
+    out = AccountInfo{};
+    crumblt::supabase::Config cfg;
+    std::string cfg_err;
+    if (!crumblt::supabase::load_config(cfg, cfg_err)) { error = cfg_err; return false; }
+    const std::string sp = shared_session_path_impl();
+    if (sp.empty()) { error = "no local session path"; return false; }
+    crumblt::supabase::LoginResult login;
+    if (!crumblt::supabase::sign_in(cfg, trim_str(email), password, login)) {
+        error = login.error.empty() ? "invalid email/username or password" : login.error;
+        return false;
+    }
+    std::string serr;
+    if (!crumblt::supabase::save_session(login.session, sp, serr)) {
+        error = serr.empty() ? "could not save your session" : serr; return false;
+    }
+    out.signed_in = true;
+    out.email = login.session.email;
+    out.user_id = login.session.user_id;
+    out.supervisor_user_id = crumblt::supabase::supervisor_user_id_for(login.session.user_id);
+    out.username = login.profile.username;
+    return true;
+}
+
+bool restore_account(AccountInfo& out) {
+    out = AccountInfo{};
+    const std::string sp = shared_session_path_impl();
+    if (sp.empty()) return false;
+    crumblt::supabase::Config cfg;
+    std::string cfg_err;
+    if (!crumblt::supabase::load_config(cfg, cfg_err)) return false;
+    crumblt::supabase::Session session;
+    if (!crumblt::supabase::load_session(session, sp)) return false;
+    if (session.access_token.empty()) return false;
+    if (!crumblt::supabase::session_fresh(session, crumblt::io::unix_now_seconds())) {
+        crumblt::supabase::Session fresh; std::string rerr;
+        if (!crumblt::supabase::refresh_session(cfg, session, fresh, rerr)) {
+            crumblt::supabase::clear_session(sp); return false;
+        }
+        session = fresh;
+        std::string serr; crumblt::supabase::save_session(session, sp, serr);
+    }
+    out.signed_in = true;
+    out.email = session.email;
+    out.user_id = session.user_id;
+    out.supervisor_user_id = crumblt::supabase::supervisor_user_id_for(session.user_id);
+    crumblt::supabase::Profile profile; std::string perr;
+    if (crumblt::supabase::fetch_profile(cfg, session, profile, perr)) out.username = profile.username;
+    return true;
+}
+
+bool sign_out_account() {
+    const std::string sp = shared_session_path_impl();
+    if (sp.empty()) return false;
+    crumblt::supabase::clear_session(sp);
+    return true;
+}
 
 std::string serialize_room_json(const crumblt::Registry& registry,
                                 const std::string& room_name,
@@ -186,7 +250,7 @@ bool upload_room_json(const std::string& supervisor_url,
             : resp.error;
         if (resp.status == 401 || resp.status == 403) {
             error += " - the token was rejected; try leaving the bearer override blank,";
-            error += " or log in with your account in the client first.";
+            error += " or log in with your account (File > Log In...).";
         }
         return false;
     }
