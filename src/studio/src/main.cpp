@@ -39,6 +39,7 @@
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/imgui_style.hpp"
 #include "crumblt/core/physics.hpp"
 #include "studio_types.hpp"
 #include "studio_all.hpp"
@@ -194,6 +195,7 @@ io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 
 // Setup Dear ImGui style
 ImGui::StyleColorsDark();
+crumblt::ui_theme::apply_v1_dark_style();
 
 // Setup Platform/Renderer backends
 if (!ImGui_ImplSDL3_InitForOpenGL(window, gl_context)) {

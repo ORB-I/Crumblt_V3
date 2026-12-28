@@ -45,6 +45,7 @@
 #include "crumblt/core/auth.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/http_client.hpp"
+#include "crumblt/core/imgui_style.hpp"
 
 #include "join_menu.hpp"
 #include "client_render.hpp"
@@ -430,6 +431,7 @@ int main(int argc, char* argv[]) {
                     ImGuiIO& io = ImGui::GetIO();
                     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
                     ImGui::StyleColorsDark();
+                    crumblt::ui_theme::apply_v1_dark_style();
                     if (!ImGui_ImplSDL3_InitForOpenGL(window, gl_context)) {
                         std::cerr << "[" << opts.client_name << "] ImGui SDL3 backend init failed: "
                                   << SDL_GetError() << ". Falling back to headless mode.\n";

@@ -552,8 +552,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         auto gizmo_mode_button = [&](const char* label, ImGuizmo::OPERATION operation) {
             const bool active = (gizmo.operation == operation);
             if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.26f, 0.52f, 0.86f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.58f, 0.94f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.90f, 0.22f, 0.27f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.96f, 0.30f, 0.35f, 1.0f));
             }
             if (ImGui::SmallButton(label)) {
                 gizmo.operation = operation;
