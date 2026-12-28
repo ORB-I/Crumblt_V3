@@ -29,6 +29,7 @@ struct Config {
     bool auth_enabled{true};
     int64_t admin_token_ttl_seconds{0};
     int64_t join_token_ttl_seconds{3600};
+    int64_t account_token_ttl_seconds{7 * 24 * 3600}; // verified accounts: 7d bearer
     // Verified account bridge: when supabase_url + supabase_anon_key are
     // set, POST /api/v1/auth/account verifies the caller's Supabase
     // access token server-side. Identities in owner_allowlist (derived

@@ -752,7 +752,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             const std::string tier = is_owner ? "owner" : "user";
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(tier);
             std::string plain;
-            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.account_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
             audit("account_token_issued", "", sup_uid, req.remote_ip, "tier=" + tier);
             Value root = Value::make_object();

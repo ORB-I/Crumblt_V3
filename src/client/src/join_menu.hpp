@@ -115,6 +115,7 @@ private:
         std::vector<std::string> login_scopes;
         bool guest{false};
         bool account{false};
+        bool remembered{false}; // silent restore attempt (failure is quiet)
     };
 
     bool auth_ready_{false};
@@ -124,9 +125,11 @@ private:
     std::string login_error_;
     bool logging_in_{false};
     bool logged_in_{false};
+    bool remembered_tried_{false}; // one silent restore attempt per launch
     void start_login();
     void start_guest_login(); // tokenless continue via /api/v1/auth/device (user tier)
     void start_account_login(); // Supabase email login (Phase 3 public path)
+    void start_remembered_login(); // silent restore on launch (saved session)
     bool has_scope(const std::string& scope) const;
     bool can_inspect(const SupervisorRoom& room) const;
     bool can_take_down(const SupervisorRoom& room) const;

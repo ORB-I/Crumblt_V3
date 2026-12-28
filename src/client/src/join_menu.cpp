@@ -472,6 +472,7 @@ void JoinMenu::poll_work() {
     std::vector<std::string> login_scopes;
     bool login_guest = false;
     bool login_account = false;
+    bool login_remembered = false;
     uint16_t spawned_port = 0;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -486,6 +487,7 @@ void JoinMenu::poll_work() {
         login_scopes = state->login_scopes;
         login_guest = state->guest;
         login_account = state->account;
+        login_remembered = state->remembered;
         spawned_port = state->room.port;
     }
 
@@ -507,9 +509,11 @@ void JoinMenu::poll_work() {
             // jump straight into the room list
             fetched_once_ = false;
             last_fetch_time_ = -1000.0;
-        } else {
+        } else if (!login_remembered) {
             login_error_ = error.empty() ? "invalid" : error;
         }
+        // Remembered-login failure is silent: no saved/expired session
+        // just leaves the normal login form up.
     } else if (action == "takedown") {
         spawning_ = false;
         if (ok) {
@@ -624,6 +628,9 @@ JoinMenuResult JoinMenu::draw_login() {
         ImGui::End();
         return result;
     }
+    if (logging_in_) {
+        ImGui::TextDisabled("Welcome back - restoring your saved login...");
+    }
     if (!login_error_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
         ImGui::TextWrapped("%s", login_error_.c_str());
@@ -635,9 +642,61 @@ JoinMenuResult JoinMenu::draw_login() {
     return result;
 }
 
+void JoinMenu::start_remembered_login() {
+    if (logging_in_ || cfg_.skip_login) return;
+    if (worker_.joinable()) worker_.join();
+    logging_in_ = true;
+    login_error_.clear();
+    auto state = std::make_shared<WorkState>();
+    state->action = "login";
+    state->account = true;
+    state->remembered = true;
+    work_ = state;
+    const std::string base = current_base_url();
+    const std::string session_path = supabase_session_path();
+    worker_ = std::thread([state, base, session_path]() {
+        SupabasePublicConfig pc = load_supabase_public_config();
+        crumblt::supervisor_client::BearerLogin login;
+        bool ok = false;
+        if (!pc.url.empty() && !pc.anon_key.empty()) {
+            ok = crumblt::supervisor_client::acquire_remembered_login(
+                base, pc.url, pc.anon_key, session_path, login);
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->ok = ok;
+            state->error = ok ? std::string() : std::string();
+            if (ok) {
+                state->login_token = login.token;
+                state->login_user_id = login.user_id;
+                state->login_tier = login.tier;
+                state->login_scopes = login.scopes;
+            }
+        }
+        state->done.store(true);
+    });
+}
+
 JoinMenuResult JoinMenu::draw(float dt) {
     (void)dt;
-    if (!logged_in_) return draw_login();
+    if (!logged_in_) {
+        // One silent remembered-login attempt per launch: restore the
+        // saved Supabase session and mint a supervisor token. On failure
+        // (no session / refresh refused) fall through to the form.
+        if (!logging_in_ && !remembered_tried_) {
+            remembered_tried_ = true;
+            const std::string saved_email = [&]() {
+                crumblt::supabase::Session s;
+                return crumblt::supabase::load_session(s, supabase_session_path()) ? s.email : std::string();
+            }();
+            if (!saved_email.empty()) email_buf_ = saved_email;
+            start_remembered_login();
+            if (!logging_in_) {
+                // No usable saved session: show the normal form.
+            }
+        }
+        return draw_login();
+    }
     if (ready_result_) {
         JoinMenuResult result = std::move(*ready_result_);
         ready_result_.reset();

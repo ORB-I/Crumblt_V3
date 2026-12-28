@@ -26,6 +26,15 @@ bool acquire_device_login(const std::string& supervisor_url, const std::string& 
 // room_memberships bridge row, then mints + validates a supervisor
 // device token for the linked supervisor_user_id (hashed into the
 // membership row; the raw token is never sent to Supabase).
+// "Remember me": restores the saved Supabase session, refreshes it if
+// stale, and silently mints a fresh supervisor token (verified bridge
+// first, device fallback) WITHOUT asking for a password. Returns false
+// (and clears the saved session) when there's nothing usable to restore.
+bool acquire_remembered_login(const std::string& supervisor_url,
+                              const std::string& supabase_url,
+                              const std::string& supabase_anon_key,
+                              const std::string& session_path,
+                              BearerLogin& out);
 bool acquire_account_login(const std::string& supervisor_url,
                           const std::string& supabase_url,
                           const std::string& supabase_anon_key,
