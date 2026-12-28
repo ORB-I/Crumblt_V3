@@ -61,7 +61,7 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"script run <inline...>", "Inline evaluation is not supported; use load + attach + tick/play."},
         {"room / room info", "Show current room/project details."},
         {"room <name>", "Switch/load a saved room from rooms/<name>.json."},
-        {"save [path]", "Save the current room (defaults to current path or rooms/<name>.json)."},
+        {"save <path>.json", "Save the current room to <path>.json (any folder, relative or absolute; .json auto-added). No path: current file or rooms/<name>.json."},
         {"load <path> [--force]", "Load a saved room (asks for confirmation without --force)."},
         {"new [--force]", "Create a new starter project (asks for confirmation without --force)."},
         {"autosave [on|off]", "Inspect or toggle 60-second autosave for saved projects."},
@@ -713,8 +713,12 @@ void DeveloperConsole::execute(const std::string& raw_line) {
         } else if (std::filesystem::path(path).extension().empty()) {
             path += ".json";
         }
-        if (!is_safe_subpath(kRoomsDirectory, path, { ".json" })) {
-            error("Save blocked: room files must stay inside rooms/ and end with .json.");
+        // Any folder is fine now (mirrors the Save modal's choosable
+        // folder); the only hard rule is .json, matching the format
+        // `save <path>.json`. Parent folders are created on save.
+        if (!std::filesystem::path(path).has_filename() ||
+            std::filesystem::path(path).extension().string() != ".json") {
+            error("Save blocked: path must end with .json (e.g. save myroom.json or save C:/rooms/myroom.json).");
             return;
         }
         std::string err;

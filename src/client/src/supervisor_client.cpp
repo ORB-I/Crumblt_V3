@@ -4,6 +4,7 @@
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/supabase_client.hpp"
+#include "crumblt/core/logger.hpp"
 #include <SDL3/SDL_process.h>
 #include <algorithm>
 #include <cctype>
@@ -373,6 +374,7 @@ bool mint_for_session(const std::string& supervisor_url,
     const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(session.user_id);
     crumblt::supervisor_client::BearerLogin device;
     bool verified = false;
+    std::string bridge_error;
     {
         crumblt::http::Options opts; opts.timeout_ms = 10000;
         const std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
@@ -380,18 +382,27 @@ bool mint_for_session(const std::string& supervisor_url,
         body["access_token"] = Value::make_string(session.access_token);
         auto resp = crumblt::http::request("POST",
             crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/account"), body.dump(), hdrs, opts);
-        if (resp.ok()) {
+        if (!resp.ok()) {
+            bridge_error = "HTTP " + std::to_string(resp.status) + (resp.error.empty() ? std::string{} : " " + resp.error);
+        } else {
             Value root; std::string pe;
             if (Value::parse(resp.body, root, pe) && root.is_object() && !root["access_token"].as_string().empty()) {
                 const std::string tok = root["access_token"].as_string();
                 crumblt::supervisor_client::BearerLogin validated;
                 if (crumblt::supervisor_client::validate_bearer_token(supervisor_url, tok, validated)) {
                     device = validated; device.token = tok; device.ok = true; verified = true;
+                } else {
+                    bridge_error = validated.error.empty() ? "minted token failed validation" : validated.error;
                 }
+            } else {
+                bridge_error = "bridge response missing access_token";
             }
         }
     }
     if (!verified) {
+        crumblt::log::warn(0, -1, -1, "AccountLogin",
+            "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
+
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
             out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
             return false;
@@ -462,6 +473,7 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     // user-tier and bound to this same sup_uid, so existing flows and
     // room ownership keep working unchanged.
     bool verified = false;
+    std::string bridge_error;
     {
         crumblt::http::Options opts; opts.timeout_ms = 10000;
         const std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
@@ -469,18 +481,27 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
         body["access_token"] = Value::make_string(login.session.access_token);
         auto resp = crumblt::http::request("POST",
             crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/account"), body.dump(), hdrs, opts);
-        if (resp.ok()) {
+        if (!resp.ok()) {
+            bridge_error = "HTTP " + std::to_string(resp.status) + (resp.error.empty() ? std::string{} : " " + resp.error);
+        } else {
             Value root; std::string pe;
             if (Value::parse(resp.body, root, pe) && root.is_object() && !root["access_token"].as_string().empty()) {
                 const std::string tok = root["access_token"].as_string();
                 BearerLogin validated;
                 if (validate_bearer_token(supervisor_url, tok, validated)) {
                     device = validated; device.token = tok; device.ok = true; verified = true;
+                } else {
+                    bridge_error = validated.error.empty() ? "minted token failed validation" : validated.error;
                 }
+            } else {
+                bridge_error = "bridge response missing access_token";
             }
         }
     }
     if (!verified) {
+        crumblt::log::warn(0, -1, -1, "AccountLogin",
+            "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
+
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
             out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
             return false;

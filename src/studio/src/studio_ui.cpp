@@ -572,9 +572,9 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             const bool use_account = project.publish_use_account;
             project.publish_message = "Uploading...";
             const std::string room_json = crumblt::studio_publish::serialize_room_json(registry, room_name);
-            std::string room_id, uploader, error;
-            if (crumblt::studio_publish::upload_room_json(supervisor_url, room_name, room_json, bearer, use_account, "", "", room_id, uploader, error)) {
-                project.publish_message = "Uploaded! Room ID: " + room_id + (uploader.empty() ? std::string{} : " (by " + uploader + ")");
+            std::string room_id, uploader, error, listing_note;
+            if (crumblt::studio_publish::upload_room_json(supervisor_url, room_name, room_json, bearer, use_account, "", "", room_id, uploader, error, &listing_note)) {
+                project.publish_message = "Uploaded! Room ID: " + room_id + (uploader.empty() ? std::string{} : " (by " + uploader + ")") + (listing_note.empty() ? std::string{} : "\n" + listing_note);
                 project.status_message = project.publish_message;
             } else {
                 project.publish_message = "Upload failed: " + error;

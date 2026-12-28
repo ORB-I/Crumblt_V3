@@ -49,7 +49,9 @@ std::string shared_session_path_impl() {
 bool mint_account_token(const std::string& supervisor_base,
                         const std::string& url_override,
                         const std::string& key_override,
-                        std::string& token_out, std::string& error) {
+                        std::string& token_out, std::string& error,
+                        crumblt::supabase::Config* cfg_out = nullptr,
+                        crumblt::supabase::Session* session_out = nullptr) {
     crumblt::supabase::Config cfg;
     std::string cfg_err;
     if (!url_override.empty() || !key_override.empty()) {
@@ -91,6 +93,8 @@ bool mint_account_token(const std::string& supervisor_base,
     token_out = root["access_token"].as_string();
     if (token_out.empty()) token_out = root["device_token"].as_string();
     if (token_out.empty()) { error = "account token mint returned no token"; return false; }
+    if (cfg_out) *cfg_out = cfg;
+    if (session_out) *session_out = session;
     return true;
 }
 
@@ -219,8 +223,10 @@ bool upload_room_json(const std::string& supervisor_url,
                       bool use_account,
                       const std::string& supabase_url_override,
                       const std::string& supabase_anon_key_override,
-                      std::string& room_id_out, std::string& uploader_out, std::string& error) {
+                      std::string& room_id_out, std::string& uploader_out, std::string& error,
+                      std::string* listing_note_out) {
     room_id_out.clear(); uploader_out.clear();
+    if (listing_note_out) listing_note_out->clear();
     std::string resolve_error;
     const std::string base = resolve_supervisor_base(supervisor_url, resolve_error);
     if (base.empty()) { error = resolve_error.empty() ? "invalid supervisor URL" : resolve_error; return false; }
@@ -235,10 +241,14 @@ bool upload_room_json(const std::string& supervisor_url,
     // Token: explicit override > remembered account > guest device.
     std::string token = trim_str(bearer_override);
     std::string account_error;
+    crumblt::supabase::Config account_cfg;
+    crumblt::supabase::Session account_session;
+    bool have_account = false;
     if (token.empty() && use_account) {
         std::string t;
-        if (mint_account_token(base, supabase_url_override, supabase_anon_key_override, t, account_error)) {
+        if (mint_account_token(base, supabase_url_override, supabase_anon_key_override, t, account_error, &account_cfg, &account_session)) {
             token = t;
+            have_account = true;
         }
     }
     if (token.empty() && use_account && !account_error.empty()) {
@@ -279,6 +289,24 @@ bool upload_room_json(const std::string& supervisor_url,
     if (room_id_out.empty()) room_id_out = root["id"].as_string();
     uploader_out = root["uploaded_by"].as_string();
     if (room_id_out.empty()) { error = "upload response is missing a room id"; return false; }
+
+    // Phase 3 #1: with an account token the room is also a website
+    // listing. Best-effort - the room is already live on the supervisor;
+    // a listing failure is reported, never fatal to the upload.
+    if (listing_note_out) {
+        if (have_account) {
+            std::string gid, lerr;
+            if (crumblt::supabase::ensure_published_room(account_cfg, account_session, room_name, room_id_out, gid, lerr)) {
+                *listing_note_out = "Listed on crumblt.com (My Games).";
+            } else {
+                *listing_note_out = "Room is live, but the website listing failed: " + lerr;
+            }
+        } else if (use_account) {
+            *listing_note_out = "Uploaded as guest (account unavailable) - no website listing.";
+        } else {
+            *listing_note_out = "Uploaded as guest - no website listing (sign in to list it).";
+        }
+    }
     return true;
 }
 

@@ -423,4 +423,73 @@ bool ensure_membership(const Config& cfg, const Session& session,
     return true;
 }
 
+bool ensure_published_room(const Config& cfg, const Session& session,
+                           const std::string& room_name,
+                           const std::string& supervisor_room_id,
+                           std::string& game_id_out, std::string& error) {
+    game_id_out.clear();
+    if (session.user_id.empty() || supervisor_room_id.empty()) {
+        error = "missing account session or room id"; return false;
+    }
+    const std::string title = room_name.empty() ? std::string("Untitled room") : room_name;
+    http::Options opts; opts.timeout_ms = 10000;
+    auto hdrs = auth_headers(cfg, session.access_token);
+
+    // Existing listing for this room (unique partial index on
+    // supervisor_room_id, so at most one row)? Reuse its id and only
+    // refresh the title - never clobber status/visibility the user
+    // set on the website.
+    {
+        const std::string url = http::join_url(base_url(cfg),
+            "/rest/v1/games?select=id&supervisor_room_id=eq(" +
+                http::url_encode_component(supervisor_room_id) + ")&limit=1");
+        auto resp = http::request("GET", url, {}, hdrs, opts);
+        if (!resp.ok()) { error = error_from(resp); return false; }
+        Value root; std::string pe;
+        if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty()) {
+            game_id_out = root.as_array().front()["id"].as_string();
+            if (!game_id_out.empty()) {
+                Value patch = Value::make_object();
+                patch["title"] = Value::make_string(title);
+                const std::string purl = http::join_url(base_url(cfg),
+                    "/rest/v1/games?id=eq(" + http::url_encode_component(game_id_out));
+                (void)http::request("PATCH", purl, patch.dump(), hdrs, opts);
+            }
+        }
+    }
+    if (game_id_out.empty()) {
+        Value row = Value::make_object();
+        row["owner_id"] = Value::make_string(session.user_id);
+        row["title"] = Value::make_string(title);
+        row["supervisor_room_id"] = Value::make_string(supervisor_room_id);
+        row["status"] = Value::make_string("published");
+        row["visibility"] = Value::make_string("private");
+        Value rows = Value::make_array(); rows.push_back(row);
+        auto ihdrs = hdrs; ihdrs["Prefer"] = "return=representation";
+        const std::string url = http::join_url(base_url(cfg), "/rest/v1/games");
+        auto resp = http::request("POST", url, rows.dump(), ihdrs, opts);
+        if (!resp.ok()) { error = error_from(resp); return false; }
+        Value root; std::string pe;
+        if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty())
+            game_id_out = root.as_array().front()["id"].as_string();
+        if (game_id_out.empty()) { error = "games insert returned no id"; return false; }
+    }
+
+    // Room instance row (unique on supervisor_room_id): link + refresh.
+    {
+        Value row = Value::make_object();
+        row["game_id"] = Value::make_string(game_id_out);
+        row["owner_id"] = Value::make_string(session.user_id);
+        row["supervisor_room_id"] = Value::make_string(supervisor_room_id);
+        row["status"] = Value::make_string("uploaded");
+        Value rows = Value::make_array(); rows.push_back(row);
+        auto uhdrs = hdrs; uhdrs["Prefer"] = "resolution=merge-duplicates,return=minimal";
+        const std::string url = http::join_url(base_url(cfg),
+            "/rest/v1/room_instances?on_conflict=supervisor_room_id");
+        auto resp = http::request("POST", url, rows.dump(), uhdrs, opts);
+        if (!resp.ok()) { error = error_from(resp); return false; }
+    }
+    return true;
+}
+
 } // namespace crumblt::supabase

@@ -110,6 +110,17 @@ bool ensure_membership(const Config& cfg, const Session& session,
                        const std::string& device_token,
                        std::string& supervisor_user_id_out, std::string& error);
 
+// Phase 3 #1: publish listing sync. After the supervisor accepts a
+// room upload under the caller's account, Studio ensures the website
+// rows so the game shows in My Games / Recommended: find-or-create the
+// games row keyed by supervisor_room_id (draft/private unless the row
+// already carries a status the user set on the web), then upsert the
+// matching room_instances row. Returns the games row id.
+bool ensure_published_room(const Config& cfg, const Session& session,
+                           const std::string& room_name,
+                           const std::string& supervisor_room_id,
+                           std::string& game_id_out, std::string& error);
+
 // Session is usable right now (has an access token and is not within
 // 30 s of expiry). Sessions with expires_at == 0 count as usable.
 bool session_fresh(const Session& session, int64_t now_seconds);

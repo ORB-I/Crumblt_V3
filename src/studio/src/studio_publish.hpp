@@ -42,6 +42,7 @@ bool upload_room_json(const std::string& supervisor_url,
                       bool use_account,
                       const std::string& supabase_url_override,
                       const std::string& supabase_anon_key_override,
-                      std::string& room_id_out, std::string& uploader_out, std::string& error);
+                      std::string& room_id_out, std::string& uploader_out, std::string& error,
+                      std::string* listing_note_out = nullptr);
 
 } // namespace crumblt::studio_publish
