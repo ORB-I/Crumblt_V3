@@ -236,8 +236,8 @@ bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std:
     http::Options opts;
     opts.timeout_ms = 10000;
     const std::string url = http::join_url(base_url(cfg),
-        "/rest/v1/profiles?select=id,username,display_name,bio&id=eq(" +
-            http::url_encode_component(session.user_id) + ")&limit=1");
+        "/rest/v1/profiles?select=id,username,display_name,bio&id=eq." +
+            http::url_encode_component(session.user_id) + "&limit=1");
     auto resp = http::request("GET", url, {}, auth_headers(cfg, session.access_token), opts);
     if (!resp.ok()) { error = error_from(resp); return false; }
     if (!parse_profile_body(resp.body, out)) { error = "profile not found"; return false; }
@@ -338,9 +338,9 @@ bool lookup_contact_email(const Config& cfg, const std::string& username, std::s
     http::Options opts;
     opts.timeout_ms = 10000;
     const std::string url = http::join_url(base_url(cfg),
-        "/rest/v1/profiles?select=contact_email&username=eq(" +
+        "/rest/v1/profiles?select=contact_email&username=eq." +
             http::url_encode_component(synthetic_email_for_username(username).substr(0, synthetic_email_for_username(username).find('@'))) +
-            ")&limit=1");
+            "&limit=1");
     auto resp = http::request("GET", url, {}, auth_headers(cfg), opts);
     if (!resp.ok()) return false;
     Value root;
