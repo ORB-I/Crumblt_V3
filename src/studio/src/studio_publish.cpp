@@ -54,7 +54,7 @@ bool mint_account_token(const std::string& supervisor_base,
     std::string cfg_err;
     if (!url_override.empty() || !key_override.empty()) {
         cfg.url = url_override; cfg.anon_key = key_override;
-    } else if (!crumblt::supabase::load_config(cfg, cfg_err)) {
+    } else if (!crumblt::supabase::load_config_anywhere(cfg, cfg_err)) {
         error = cfg_err; return false;
     }
     const std::string sp = shared_session_path_impl();
@@ -132,7 +132,7 @@ bool sign_in_account(const std::string& email, const std::string& password,
     out = AccountInfo{};
     crumblt::supabase::Config cfg;
     std::string cfg_err;
-    if (!crumblt::supabase::load_config(cfg, cfg_err)) { error = cfg_err; return false; }
+    if (!crumblt::supabase::load_config_anywhere(cfg, cfg_err)) { error = cfg_err; return false; }
     const std::string sp = shared_session_path_impl();
     if (sp.empty()) { error = "no local session path"; return false; }
     crumblt::supabase::LoginResult login;
@@ -158,7 +158,7 @@ bool restore_account(AccountInfo& out) {
     if (sp.empty()) return false;
     crumblt::supabase::Config cfg;
     std::string cfg_err;
-    if (!crumblt::supabase::load_config(cfg, cfg_err)) return false;
+    if (!crumblt::supabase::load_config_anywhere(cfg, cfg_err)) return false;
     crumblt::supabase::Session session;
     if (!crumblt::supabase::load_session(session, sp)) return false;
     if (session.access_token.empty()) return false;

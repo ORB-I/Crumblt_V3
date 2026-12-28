@@ -53,6 +53,13 @@ struct LoginResult {
 // Returns false with a short error when nothing usable is configured.
 bool load_config(Config& out, std::string& error, const std::string& json_path = {});
 
+// Like load_config, but when no explicit path + env vars fail it also
+// tries supabase.json next to the running executable and in the shared
+// %LOCALAPPDATA%\Crumblt folder (where the client/launcher installs
+// keep theirs). Launcher-installed Studio/Client run from versioned
+// dirs with a random CWD, so CWD-only lookup misses them.
+bool load_config_anywhere(Config& out, std::string& error);
+
 // Loads the local session file written by save_session(). Returns true
 // when a plausible session was read (tokens may still be expired;
 // callers should refresh_session() first when in doubt).

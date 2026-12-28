@@ -7,7 +7,15 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace crumblt::supabase {
 namespace {
@@ -131,6 +139,53 @@ bool load_config(Config& out, std::string& error, const std::string& json_path) 
     }
     out = std::move(cfg);
     return true;
+}
+
+std::string exe_dir_supabase_json() {
+#ifdef _WIN32
+    char buf[1024]{};
+    DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) {
+        std::filesystem::path p(buf);
+        if (p.has_parent_path()) return (p.parent_path() / "supabase.json").generic_string();
+    }
+#endif
+    return {};
+}
+
+std::string localappdata_crumblt_dir() {
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA")) {
+        if (*local) return std::string(local) + "\\Crumblt";
+    }
+#endif
+    return {};
+}
+
+bool load_config_anywhere(Config& out, std::string& error) {
+    std::string err;
+    if (load_config(out, err)) return true;
+    const std::string exe_json = exe_dir_supabase_json();
+    if (!exe_json.empty() && load_config(out, err, exe_json)) return true;
+    const std::string dir = localappdata_crumblt_dir();
+    if (!dir.empty()) {
+        const std::string p = dir + "\\supabase.json";
+        if (load_config(out, err, p)) return true;
+        // Versioned launcher installs: client/<ver>/ and studio/<ver>/.
+        std::error_code ec;
+        const std::filesystem::path base(dir);
+        for (const char* sub : {"client", "studio"}) {
+            const std::filesystem::path subdir = base / sub;
+            if (!std::filesystem::is_directory(subdir, ec)) continue;
+            for (const auto& entry : std::filesystem::directory_iterator(subdir, ec)) {
+                if (!entry.is_directory(ec)) continue;
+                const std::string cand = (entry.path() / "supabase.json").generic_string();
+                if (load_config(out, err, cand)) return true;
+            }
+        }
+    }
+    error = err.empty() ? "Supabase is not configured" : err;
+    return false;
 }
 
 bool load_session(Session& out, const std::string& path) {
