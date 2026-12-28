@@ -150,6 +150,7 @@ struct ProjectState {
     char login_email_buffer[256]{};
     char login_password_buffer[256]{};
     std::string account_email;
+    std::string account_display_name;
     std::string account_username;
     std::string account_user_id;
     bool account_signed_in{false};

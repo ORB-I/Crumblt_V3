@@ -68,6 +68,7 @@ bool parse_profile_body(const std::string& body, Profile& out) {
     out.id = (*obj)["id"].as_string();
     out.username = (*obj)["username"].as_string();
     out.display_name = (*obj)["display_name"].as_string();
+    out.bio = (*obj)["bio"].as_string();
     return !out.id.empty();
 }
 
@@ -235,7 +236,7 @@ bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std:
     http::Options opts;
     opts.timeout_ms = 10000;
     const std::string url = http::join_url(base_url(cfg),
-        "/rest/v1/profiles?select=id,username,display_name&id=eq(" +
+        "/rest/v1/profiles?select=id,username,display_name,bio&id=eq(" +
             http::url_encode_component(session.user_id) + ")&limit=1");
     auto resp = http::request("GET", url, {}, auth_headers(cfg, session.access_token), opts);
     if (!resp.ok()) { error = error_from(resp); return false; }

@@ -40,6 +40,8 @@ struct JoinMenuConfig {
     // On success the supervisor bearer is minted internally for the
     // linked supervisor_user_id; account_email is shown in the UI.
     std::string account_email;
+    std::string account_display_name; // profile face name (UI only)
+    std::string account_username;     // profile @handle (UI only)
     std::string account_user_id; // linked supervisor_user_id (== login_user_id)
     bool account_login{false};
     std::string upload_path;
@@ -110,6 +112,8 @@ private:
         SupervisorRoom room;
         std::string uploaded_room_id;
         std::string login_token;
+        std::string login_display_name;
+        std::string login_username;
         std::string login_user_id;
         std::string login_tier;
         std::vector<std::string> login_scopes;

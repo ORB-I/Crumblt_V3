@@ -149,6 +149,14 @@ bool sign_in_account(const std::string& email, const std::string& password,
     out.user_id = login.session.user_id;
     out.supervisor_user_id = crumblt::supabase::supervisor_user_id_for(login.session.user_id);
     out.username = login.profile.username;
+    out.display_name = login.profile.display_name;
+    if (out.display_name.empty() && out.username.empty()) {
+        crumblt::supabase::Profile profile; std::string perr;
+        if (crumblt::supabase::fetch_profile(cfg, login.session, profile, perr)) {
+            out.display_name = profile.display_name;
+            out.username = profile.username;
+        }
+    }
     return true;
 }
 
@@ -175,8 +183,17 @@ bool restore_account(AccountInfo& out) {
     out.user_id = session.user_id;
     out.supervisor_user_id = crumblt::supabase::supervisor_user_id_for(session.user_id);
     crumblt::supabase::Profile profile; std::string perr;
-    if (crumblt::supabase::fetch_profile(cfg, session, profile, perr)) out.username = profile.username;
+    if (crumblt::supabase::fetch_profile(cfg, session, profile, perr)) {
+        out.username = profile.username;
+        out.display_name = profile.display_name;
+    }
     return true;
+}
+
+std::string account_face_name(const AccountInfo& info) {
+    if (!info.display_name.empty()) return info.display_name;
+    if (!info.username.empty()) return "@" + info.username;
+    return info.email;
 }
 
 bool sign_out_account() {

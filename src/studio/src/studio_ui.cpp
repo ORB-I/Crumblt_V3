@@ -207,6 +207,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             project.account_signed_in = true;
             project.account_email = info.email;
             project.account_username = info.username;
+            project.account_display_name = info.display_name;
             project.account_user_id = info.user_id;
         }
     }
@@ -323,15 +324,17 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 project.publish_modal_requested = true;
             }
             if (project.account_signed_in) {
-                const std::string label = project.account_username.empty()
-                    ? "Signed in as " + project.account_email
-                    : "Signed in as @" + project.account_username;
+                const std::string label = "Signed in as " +
+                    (project.account_display_name.empty()
+                        ? (project.account_username.empty() ? project.account_email : ("@" + project.account_username))
+                        : project.account_display_name);
                 ImGui::MenuItem(label.c_str(), nullptr, false, false);
                 if (ImGui::MenuItem("Log Out")) {
                     crumblt::studio_publish::sign_out_account();
                     project.account_signed_in = false;
                     project.account_email.clear();
                     project.account_username.clear();
+                    project.account_display_name.clear();
                     project.account_user_id.clear();
                     project.status_message = "Signed out. Publishing will use a guest identity.";
                 }
@@ -514,9 +517,10 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 project.account_signed_in = true;
                 project.account_email = info.email;
                 project.account_username = info.username;
-                project.account_user_id = info.user_id;
+            project.account_display_name = info.display_name;
+            project.account_user_id = info.user_id;
                 project.login_message.clear();
-                project.status_message = info.username.empty() ? ("Signed in as " + info.email) : ("Signed in as @" + info.username);
+                project.status_message = "Signed in as " + crumblt::studio_publish::account_face_name(info);
                 std::fill(std::begin(project.login_password_buffer), std::end(project.login_password_buffer), char{0});
                 ImGui::CloseCurrentPopup();
             } else {
@@ -549,7 +553,9 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::SetNextItemWidth(420.0f);
         ImGui::InputText("##bearer_token", project.bearer_buffer, sizeof(project.bearer_buffer), ImGuiInputTextFlags_Password);
         if (project.account_signed_in) {
-            const std::string who = project.account_username.empty() ? project.account_email : ("@" + project.account_username);
+            const std::string who = project.account_display_name.empty()
+                ? (project.account_username.empty() ? project.account_email : ("@" + project.account_username))
+                : project.account_display_name;
             ImGui::TextDisabled("Signed in as %s - rooms you publish will be yours.", who.c_str());
         } else {
             ImGui::TextDisabled("Not signed in - publishing as a guest. Log in from File > Log In... to own your rooms.");

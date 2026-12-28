@@ -14,6 +14,8 @@ struct BearerLogin {
     std::string tier; // user | tester | owner ("" if server omitted it)
     std::vector<std::string> scopes;
     std::string token; // minted device token (acquire_device_login only; empty for pasted-token validation)
+    std::string display_name; // profile face name (account logins only; empty otherwise)
+    std::string username;     // profile @handle (account logins only; empty otherwise)
     std::string error;
 };
 

@@ -408,6 +408,13 @@ bool mint_for_session(const std::string& supervisor_url,
     }
     out = device;
     out.user_id = muid.empty() ? sup_uid : muid;
+    {
+        crumblt::supabase::Profile profile; std::string perr;
+        if (crumblt::supabase::fetch_profile(cfg, session, profile, perr)) {
+            out.display_name = profile.display_name;
+            out.username = profile.username;
+        }
+    }
     out.ok = true;
     return true;
 }
@@ -491,6 +498,15 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     }
     out = device;
     out.user_id = muid.empty() ? sup_uid : muid;
+    out.display_name = login.profile.display_name;
+    out.username = login.profile.username;
+    if (out.display_name.empty() && out.username.empty()) {
+        crumblt::supabase::Profile profile; std::string perr;
+        if (crumblt::supabase::fetch_profile(cfg, login.session, profile, perr)) {
+            out.display_name = profile.display_name;
+            out.username = profile.username;
+        }
+    }
     out.ok = true;
     return true;
 }

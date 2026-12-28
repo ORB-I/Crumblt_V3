@@ -317,6 +317,8 @@ void JoinMenu::start_account_login() {
             state->error = ok ? std::string() : (login.error.empty() ? "invalid email or password" : login.error);
             if (ok) {
                 state->login_token = login.token;
+                state->login_display_name = login.display_name;
+                state->login_username = login.username;
                 state->login_user_id = login.user_id;
                 state->login_tier = login.tier;
                 state->login_scopes = login.scopes;
@@ -348,6 +350,8 @@ void JoinMenu::start_guest_login() {
             state->error = ok ? std::string() : (login.error.empty() ? "invalid" : login.error);
             if (ok) {
                 state->login_token = login.token;
+                state->login_display_name = login.display_name;
+                state->login_username = login.username;
                 state->login_user_id = login.user_id;
                 state->login_tier = login.tier;
                 state->login_scopes = login.scopes;
@@ -469,6 +473,8 @@ void JoinMenu::poll_work() {
     std::vector<SupervisorRoom> rooms;
     std::string uploaded_id;
     std::string login_token;
+    std::string login_display_name;
+    std::string login_username;
     std::string login_user_id;
     std::string login_tier;
     std::vector<std::string> login_scopes;
@@ -485,6 +491,8 @@ void JoinMenu::poll_work() {
         rooms = state->rooms;
         uploaded_id = state->uploaded_room_id;
         login_token = state->login_token;
+        login_display_name = state->login_display_name;
+        login_username = state->login_username;
         login_user_id = state->login_user_id;
         login_tier = state->login_tier;
         login_scopes = state->login_scopes;
@@ -503,6 +511,8 @@ void JoinMenu::poll_work() {
             cfg_.account_login = login_account;
             if (login_account) {
                 cfg_.account_user_id = login_user_id;
+                cfg_.account_display_name = login_display_name;
+                cfg_.account_username = login_username;
                 cfg_.account_email = crumblt::io::trim_copy(email_buf_);
             }
             cfg_.login_user_id = login_user_id;
@@ -672,6 +682,8 @@ void JoinMenu::start_remembered_login() {
             state->error = ok ? std::string() : std::string();
             if (ok) {
                 state->login_token = login.token;
+                state->login_display_name = login.display_name;
+                state->login_username = login.username;
                 state->login_user_id = login.user_id;
                 state->login_tier = login.tier;
                 state->login_scopes = login.scopes;
@@ -775,7 +787,13 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::TextDisabled("id: %s", cfg_.token.empty() ? "(pending)" : crumblt::identity::token_tag(cfg_.token).substr(0, 8).c_str());
     if (logged_in_ && !cfg_.login_user_id.empty()) {
         ImGui::SameLine();
-        ImGui::Text("Signed in as %s (%s%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str(), cfg_.guest_login ? ", guest" : (cfg_.account_login ? ", account" : ""));
+        {
+            const std::string face = cfg_.account_login
+                ? (!cfg_.account_display_name.empty() ? cfg_.account_display_name
+                   : (!cfg_.account_username.empty() ? ("@" + cfg_.account_username) : cfg_.login_user_id))
+                : cfg_.login_user_id;
+            ImGui::Text("Signed in as %s (%s%s)", face.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str(), cfg_.guest_login ? ", guest" : (cfg_.account_login ? ", account" : ""));
+        }
     }
     if (!error_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));

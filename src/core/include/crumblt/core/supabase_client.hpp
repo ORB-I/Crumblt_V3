@@ -36,6 +36,7 @@ struct Profile {
     std::string id;
     std::string username;
     std::string display_name;
+    std::string bio;
 };
 
 struct LoginResult {

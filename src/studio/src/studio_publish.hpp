@@ -13,7 +13,12 @@ struct AccountInfo {
     std::string user_id;
     std::string supervisor_user_id;
     std::string username;
+    std::string display_name;
 };
+
+// Face name for account UI: profile display_name, else @username, else
+// email. Display only — never used as an identity/token.
+std::string account_face_name(const AccountInfo& info);
 bool sign_in_account(const std::string& email, const std::string& password,
                      AccountInfo& out, std::string& error);
 bool restore_account(AccountInfo& out);
