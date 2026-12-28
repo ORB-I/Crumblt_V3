@@ -342,6 +342,22 @@ code, .code {
 .dash-gamesel { width: 150px; }
 .dash-mygames { margin-top: 6px; }
 @media (max-width: 860px) { .dash-top { grid-template-columns: 1fr; } .dash-profile { flex-direction: column; align-items: center; text-align: center; } .dash-badges { justify-content: center; } }
+
+/* ---------- Public profile (V1 layout) ---------- */
+.prof-banner { background: radial-gradient(700px 260px at 30% 0%, rgba(230,57,70,0.20), transparent 70%), var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 26px 28px 22px; margin-bottom: 18px; }
+.prof-head { display: flex; gap: 26px; align-items: flex-start; }
+.prof-avatar { width: 140px; height: 140px; flex: none; border-radius: 50%; border: 3px solid var(--red); background: var(--bg); display: flex; align-items: center; justify-content: center; font-size: 58px; font-weight: 800; color: var(--red); }
+.prof-name { font-size: 32px; margin: 6px 0 0; }
+.prof-handle { color: var(--text-faint); margin: 0 0 10px; }
+.prof-badges { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.prof-stats { display: flex; gap: 26px; flex-wrap: wrap; }
+.prof-stat strong { display: block; font-size: 19px; }
+.prof-stat span { font-size: 11px; letter-spacing: 1px; text-transform: uppercase; color: var(--text-faint); }
+.prof-actions { margin-left: auto; display: flex; gap: 10px; flex: none; }
+.prof-about { margin-bottom: 30px; }
+.prof-about-label { font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase; color: var(--text-faint); margin: 0 0 8px; }
+.prof-about p { margin: 0; color: var(--text); }
+@media (max-width: 860px) { .prof-head { flex-direction: column; align-items: center; text-align: center; } .prof-actions { margin-left: 0; } .prof-stats { justify-content: center; } }
 /* ---------- Responsive ---------- */
 
 @media (max-width: 640px) {

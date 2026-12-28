@@ -47,6 +47,7 @@
             </div>
             <div class="dash-ident">
               <h1 class="dash-name" id="dash-displayname">Player</h1>
+              <p class="small" style="margin:2px 0 0;"><a id="dash-view-profile" href="/dashboard.html">View public profile</a></p>
               <p class="dash-handle" id="dash-username">@player</p>
               <div class="dash-badges">
                 <span class="v1badge v1badge-coin" id="dash-crumb-badge" style="display:none;">&#9679; 0 Crumbs</span>
@@ -211,6 +212,8 @@
     document.getElementById("dash-avatar").textContent = (name || "C").charAt(0).toUpperCase();
     document.getElementById("dash-joined-badge").textContent = "Joined " + fmtDate(profile.created_at || st.user.created_at);
     if (profile.bio) document.getElementById("dash-bio-line").textContent = profile.bio;
+    var vp = document.getElementById("dash-view-profile");
+    if (vp && profile.username) vp.href = "/profile.html?u=" + encodeURIComponent(profile.username);
     document.getElementById("pf-display").value = profile.display_name || "";
     document.getElementById("pf-bio").value = profile.bio || "";
     if (auth.benefitsEligible(st.profile, st.user)) {
@@ -285,8 +288,9 @@
             var status = f.status === "accepted" ? "Friend" : (f.requester_id === uid ? "Request sent" : "Wants to be friends");
             var row = document.createElement("div");
             row.className = "dash-friendrow";
+            var pname = p.username || otherId;
             row.innerHTML = '<span class="dash-friendavatar">' + esc((label || "P").charAt(0).toUpperCase()) + "</span>" +
-              '<span class="dash-friendmeta"><strong>' + esc(label) + "</strong><br><small>" + esc(status) + "</small></span>";
+              '<span class="dash-friendmeta"><strong><a href="/profile.html?u=' + encodeURIComponent(pname) + '">' + esc(label) + "</a></strong><br><small>" + esc(status) + "</small></span>";
             if (f.status === "pending" && f.addressee_id === uid) {
               var b = document.createElement("button");
               b.className = "btn btn-primary btn-sm"; b.textContent = "Accept";
