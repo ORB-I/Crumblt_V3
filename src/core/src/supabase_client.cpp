@@ -441,8 +441,8 @@ bool ensure_published_room(const Config& cfg, const Session& session,
     // set on the website.
     {
         const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/games?select=id&supervisor_room_id=eq(" +
-                http::url_encode_component(supervisor_room_id) + ")&limit=1");
+            "/rest/v1/games?select=id&supervisor_room_id=eq.%22" +
+                http::url_encode_component(supervisor_room_id) + "%22&limit=1");
         auto resp = http::request("GET", url, {}, hdrs, opts);
         if (!resp.ok()) { error = error_from(resp); return false; }
         Value root; std::string pe;
@@ -452,7 +452,7 @@ bool ensure_published_room(const Config& cfg, const Session& session,
                 Value patch = Value::make_object();
                 patch["title"] = Value::make_string(title);
                 const std::string purl = http::join_url(base_url(cfg),
-                    "/rest/v1/games?id=eq(" + http::url_encode_component(game_id_out));
+                    "/rest/v1/games?id=eq.%22" + http::url_encode_component(game_id_out) + "%22");
                 (void)http::request("PATCH", purl, patch.dump(), hdrs, opts);
             }
         }
