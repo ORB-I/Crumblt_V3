@@ -114,6 +114,7 @@ private:
         std::string login_token;
         std::string login_display_name;
         std::string login_username;
+        std::string login_email;
         std::string login_user_id;
         std::string login_tier;
         std::vector<std::string> login_scopes;

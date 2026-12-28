@@ -122,6 +122,39 @@ void sync_rooms_best_effort(const std::string& supervisor_base,
     (void)crumblt::supabase::sync_rooms_with_supervisor(
         cfg, session, supervisor_base, bearer_token, created, updated, deleted, error);
 }
+
+// Handed/launcher (and pasted) token face-name enrichment: validate_bearer_token
+// only knows the supervisor identity ("sb-..."), never the website profile.
+// If the shared saved Supabase session derives to the SAME supervisor id
+// as the validated token, fetch the profile so the header can show the
+// real display name / @handle. Face-only: user_id/tier/scopes untouched,
+// and a non-matching or absent session leaves everything unchanged.
+bool enrich_login_from_saved_session(crumblt::supervisor_client::BearerLogin& login, std::string* email_out = nullptr) {
+    if (login.user_id.empty()) return false;
+    SupabasePublicConfig pc = load_supabase_public_config();
+    crumblt::supabase::Config cfg;
+    if (!pc.url.empty() && !pc.anon_key.empty()) cfg = crumblt::supabase::Config{pc.url, pc.anon_key};
+    else { std::string cerr; if (!crumblt::supabase::load_config_anywhere(cfg, cerr)) return false; }
+    if (cfg.url.empty() || cfg.anon_key.empty()) return false;
+    const std::string session_path = supabase_session_path();
+    crumblt::supabase::Session session;
+    if (!crumblt::supabase::load_session(session, session_path)) return false;
+    if (!crumblt::supabase::session_fresh(session, crumblt::io::unix_now_seconds())) {
+        crumblt::supabase::Session refreshed; std::string rerr;
+        if (!crumblt::supabase::refresh_session(cfg, session, refreshed, rerr)) return false;
+        session = refreshed;
+        std::string serr;
+        (void)crumblt::supabase::save_session(session, session_path, serr);
+    }
+    if (session.user_id.empty()) return false;
+    if (crumblt::supabase::supervisor_user_id_for(session.user_id) != login.user_id) return false;
+    crumblt::supabase::Profile profile; std::string perr;
+    if (!crumblt::supabase::fetch_profile(cfg, session, profile, perr)) return false;
+    login.display_name = profile.display_name;
+    login.username = profile.username;
+    if (email_out) *email_out = session.email;
+    return true;
+}
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -271,6 +304,9 @@ void JoinMenu::start_login() {
     worker_ = std::thread([state, base, tok]() {
         crumblt::supervisor_client::BearerLogin login;
         const bool ok = validate_bearer_token(base, tok, login);
+        std::string enriched_email;
+        const bool enriched = ok && enrich_login_from_saved_session(login, &enriched_email);
+        if (enriched) sync_rooms_best_effort(base, tok);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;
@@ -279,6 +315,10 @@ void JoinMenu::start_login() {
                 state->login_user_id = login.user_id;
                 state->login_tier = login.tier;
                 state->login_scopes = login.scopes;
+                state->login_display_name = login.display_name;
+                state->login_username = login.username;
+                state->login_email = enriched_email;
+                if (enriched) state->account = true;
             }
         }
         state->done.store(true);
@@ -500,6 +540,7 @@ void JoinMenu::poll_work() {
     std::string login_token;
     std::string login_display_name;
     std::string login_username;
+    std::string login_email;
     std::string login_user_id;
     std::string login_tier;
     std::vector<std::string> login_scopes;
@@ -518,6 +559,7 @@ void JoinMenu::poll_work() {
         login_token = state->login_token;
         login_display_name = state->login_display_name;
         login_username = state->login_username;
+        login_email = state->login_email;
         login_user_id = state->login_user_id;
         login_tier = state->login_tier;
         login_scopes = state->login_scopes;
@@ -538,7 +580,9 @@ void JoinMenu::poll_work() {
                 cfg_.account_user_id = login_user_id;
                 cfg_.account_display_name = login_display_name;
                 cfg_.account_username = login_username;
-                cfg_.account_email = crumblt::io::trim_copy(email_buf_);
+                // Handed/launcher token has no typed email; the enriched
+                // session carries it. Typed logins keep the typed value.
+                cfg_.account_email = login_email.empty() ? crumblt::io::trim_copy(email_buf_) : login_email;
             }
             cfg_.login_user_id = login_user_id;
             cfg_.login_tier = login_tier;
