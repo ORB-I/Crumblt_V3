@@ -1013,3 +1013,22 @@ existing `load_runtime`/tick loop.
   over the wire through reconcile_play_camera (continuity asserted);
   pre-existing Play checks (avatar follows, ServerModules survival,
   gravity/jump core, console relay) pass; unit tests pass.
+
+## 19. Jump rubber-band was velocity reset + swallowed jump packets
+
+- Report (after sec19-style Studio port): jumping still rubber-banded
+  and teleported in BOTH Studio Play and the standalone client.
+- Root causes (shared): reconcile restarted vertical velocity at 0,
+  so every airborne snapshot re-fell from rest and snapped; the
+  standalone client omitted zero move_delta on standing jumps (server
+  fell to chase mode, ack never advanced) and its 15ms send throttle
+  could swallow the jump edge packet entirely, so the server never
+  jumped and reconcile yanked the player back to the ground.
+- Fix: seed replay velocity from the last acked input body_after
+  (client + Studio reconcile); always send move_delta (even zero);
+  record every predicted step as pending while throttling wire sends
+  with accumulated delta + latched jump, jump packets bypass the
+  throttle; standalone + embedded servers ack zero-delta queued
+  inputs.
+- Verified: headless `Play jump velocity-seed: ok` (err 0.006) plus
+  wire `Play jump reconcile: ok`; unit tests pass.

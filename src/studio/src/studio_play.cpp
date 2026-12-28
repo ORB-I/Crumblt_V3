@@ -1293,7 +1293,21 @@ bool reconcile_play_camera(PlaySession& session, Camera& camera,
     if (acked > 0 && acked >= session.play_last_acked_seq && !session.play_pending_inputs.empty()) {
         crumblt::math::Vec3 replay_pos = mine->transform.position;
         crumblt::physics::PlayerBody replay_body;
-        replay_body.grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+        const bool auth_grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+        replay_body.grounded = auth_grounded;
+        // Seed vertical velocity from the last acked input's predicted
+        // body (vy=0 restart snapped mid-air every snapshot).
+        for (const auto& pend : session.play_pending_inputs) {
+            if (pend.seq > acked) break;
+            replay_body.vertical_velocity = pend.body_after.vertical_velocity;
+            replay_body.grounded = pend.body_after.grounded;
+        }
+        if (auth_grounded) {
+            replay_body.grounded = true;
+            replay_body.vertical_velocity = 0.0f;
+        } else {
+            replay_body.grounded = false;
+        }
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(registry);
         const auto colliders = crumblt::physics::collect_static_colliders(registry);
         for (const auto& pend : session.play_pending_inputs) {

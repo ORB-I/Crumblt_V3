@@ -168,7 +168,10 @@ static void send_player_input(ENetPeer* peer, ENetHost* client, uint32_t entity_
     // Phase 2b: relative horizontal displacement for this input (dx,dz).
     // New servers apply it authoritatively and ack it; old servers ignore
     // the field and use the absolute position chase path.
-    if (move_delta_in && (std::fabs(move_delta_in->x) > 1e-8f || std::fabs(move_delta_in->z) > 1e-8f)) {
+    // Always include move_delta when provided, even when zero: a standing
+    // jump has no horizontal displacement, and omitting the field left the
+    // server in chase mode where the jump ack/arc diverged (rubber-band).
+    if (move_delta_in) {
         Value md = Value::make_array();
         md.push_back(Value::make_number(move_delta_in->x));
         md.push_back(Value::make_number(move_delta_in->z));
@@ -236,6 +239,13 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
         crumblt::physics::PlayerBody body_after;
     };
     std::deque<PendingInput> pending_inputs;
+    // Packet-send accumulator: every predicted frame step is recorded in
+    // pending_inputs (so replay reproduces prediction exactly), while wire
+    // packets are throttled and carry the summed delta + latched jump +
+    // newest step seq since the last send.
+    crumblt::math::Vec3 send_accum_delta{0.0f, 0.0f, 0.0f};
+    bool send_accum_jump{false};
+    uint64_t send_accum_seq{0};
     uint64_t last_acked_seq = 0;
     bool reconcile_active = false;
     uint64_t reconcile_count = 0;
@@ -364,7 +374,22 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             // replays re-derive velocity from the jump flag.
             crumblt::math::Vec3 replay_pos = auth_pos;
             crumblt::physics::PlayerBody replay_body;
-            replay_body.grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+            const bool auth_grounded = mine->has_avatar ? mine->avatar.is_grounded : true;
+            replay_body.grounded = auth_grounded;
+            // Seed vertical velocity from the last acked input's predicted
+            // body. Restarting vy=0 mid-arc made every snapshot re-fall
+            // from rest (visible snap/teleport while airborne).
+            for (const auto& pend : pending_inputs) {
+                if (pend.seq > acked) break;
+                replay_body.vertical_velocity = pend.body_after.vertical_velocity;
+                replay_body.grounded = pend.body_after.grounded;
+            }
+            if (auth_grounded) {
+                replay_body.grounded = true;
+                replay_body.vertical_velocity = 0.0f;
+            } else {
+                replay_body.grounded = false;
+            }
             const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
             const auto colliders = crumblt::physics::collect_static_colliders(client_registry);
             for (const auto& pend : pending_inputs) {
@@ -599,23 +624,38 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 std::cout << ss.str();
             }
             if (moved) {
+                // Record EVERY predicted step (seq per step) so replay after
+                // an ack reproduces prediction exactly; wire sends are
+                // throttled below and carry the accumulated delta.
+                const uint64_t seq = ++input_seq;
+                // Actual displacement this frame (post-collision) is
+                // what the server can authoritatively reproduce.
+                const crumblt::math::Vec3 actual_delta(player_pos.x - before.x, 0.0f,
+                                                        player_pos.z - before.z);
+                pending_inputs.push_back(PendingInput{seq, actual_delta, jump_requested, dt, player_body});
+                if (pending_inputs.size() > 512) pending_inputs.pop_front();
+                send_accum_delta.x += actual_delta.x;
+                send_accum_delta.z += actual_delta.z;
+                if (jump_requested) send_accum_jump = true;
+                send_accum_seq = seq;
                 auto now = std::chrono::steady_clock::now();
                 // Keep fresh targets flowing at least once per 60 Hz frame
                 // while moving. A 30 ms throttle could leave a 50 ms server
                 // tick with no newer target, producing a stationary tick and
                 // an empty delta (a 50 ms hole in replication cadence).
-                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time).count() >= 15) {
+                // Jump packets bypass the throttle: a throttled-away jump
+                // edge was lost forever and reconcile teleported the player
+                // back to the ground (rubber-band).
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_input_time).count() >= 15 ||
+                    send_accum_jump) {
                     last_input_time = now;
                     const int64_t sent_ms = wall_clock_ms();
-                    const uint64_t seq = ++input_seq;
-                    // Actual displacement this frame (post-collision) is
-                    // what the server can authoritatively reproduce.
-                    const crumblt::math::Vec3 actual_delta(player_pos.x - before.x, 0.0f,
-                                                            player_pos.z - before.z);
+                    const uint64_t ack_seq = send_accum_seq;
                     send_player_input(peer, client, my_entity_id, my_user_id, player_pos,
-                                      jump_requested, sent_ms, seq, &actual_delta);
-                    pending_inputs.push_back(PendingInput{seq, actual_delta, jump_requested, dt, player_body});
-                    if (pending_inputs.size() > 512) pending_inputs.pop_front();
+                                      send_accum_jump, sent_ms, ack_seq, &send_accum_delta);
+                    send_accum_delta = crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
+                    send_accum_jump = false;
+                    const uint64_t seq_log = ack_seq;
                     // Sends run at frame cadence; keep the flushed input log
                     // at the previous 30 ms cadence so logging cannot stall
                     // the render frame every tick.
@@ -623,7 +663,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         last_input_log_time = now;
                         crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id),
                             static_cast<int32_t>(my_entity_id), "ClientInput",
-                            "Sent player_input seq=" + std::to_string(seq) +
+                            "Sent player_input seq=" + std::to_string(seq_log) +
                             " sent_ms=" + std::to_string(sent_ms) +
                             " position=[" + std::to_string(player_pos.x) + ", " +
                             std::to_string(player_pos.y) + ", " + std::to_string(player_pos.z) + "]");

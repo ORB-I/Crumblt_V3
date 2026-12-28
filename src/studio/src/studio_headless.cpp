@@ -235,6 +235,55 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
                       << " (airborne=" << (saw_airborne ? 1 : 0)
                       << ", reconcile=" << (jump_session.play_reconcile_active ? 1 : 0)
                       << ", max_snap=" << max_snap << ").\n";
+            // Deterministic velocity-seed regression (no network): author a
+            // snapshot whose acked input carried upward velocity, replay a
+            // few unacked zero-delta steps, and assert the reconciled Y
+            // stays on the rising arc. The old vy=0 restart re-fell from
+            // rest here (the teleport), independent of wire timing.
+            {
+                PlaySession seed_session;
+                seed_session.my_avatar_id = jid;
+                seed_session.player_body.grounded = true;
+                seed_session.player_body.vertical_velocity = 0.0f;
+                Camera seed_camera;
+                seed_camera.pos = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
+                seed_camera.target = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 3.0f);
+                crumblt::math::Vec3 seed_pos = seed_camera.pos;
+                const auto seed_colliders = crumblt::physics::collect_static_colliders(play_reg);
+                for (int i = 0; i < 8; ++i) {
+                    const bool sj = (i == 0);
+                    crumblt::physics::step_player(seed_session.player_body, seed_pos,
+                                                  j_gravity, 1.0f / 60.0f, sj, seed_colliders,
+                                                  crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+                    seed_session.play_pending_inputs.push_back(
+                        PlaySession::PlayPendingInput{static_cast<uint64_t>(i + 1),
+                                                      crumblt::math::Vec3(0.0f, 0.0f, 0.0f),
+                                                      sj, 1.0f / 60.0f, seed_session.player_body});
+                }
+                const float predicted_y = seed_pos.y;
+                // Server acked the jump input (seq 1) but is still near the
+                // ground: authoritative Y ~ ground truth with vy seeded.
+                crumblt::WorldSnapshot seed_snap;
+                crumblt::EntitySnapshot se;
+                se.id = jid;
+                se.has_transform = true;
+                se.transform = crumblt::ecs::Transform(
+                    crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY + 0.10f, 4.0f));
+                se.has_avatar = true;
+                se.avatar = crumblt::ecs::Avatar("StudioUser", "StudioPlayer", 1u);
+                se.avatar.acked_input_seq = 1;
+                se.avatar.is_grounded = false;
+                seed_snap.entities.push_back(se);
+                seed_camera.pos = seed_pos;
+                crumblt::studio_play::reconcile_play_camera(seed_session, seed_camera, play_reg, seed_snap);
+                const float seed_err = std::fabs(seed_camera.pos.y - predicted_y);
+                const bool seed_ok = seed_session.play_reconcile_active && seed_err < 0.25f &&
+                                     seed_camera.pos.y > crumblt::physics::kPlayerGroundY + 0.30f;
+                std::cout << "[Studio] Play jump velocity-seed: " << (seed_ok ? "ok" : "FAIL")
+                          << " (predicted_y=" << predicted_y
+                          << ", reconciled_y=" << seed_camera.pos.y
+                          << ", err=" << seed_err << ").\n";
+            }
         }
 
         stop_play_mode(play_session, &play_reg);

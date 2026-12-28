@@ -1659,7 +1659,9 @@ int main(int argc, char* argv[]) {
                 // speed-capped to the same 8 u/s budget as the chase path.
                 const float queued_len = std::sqrt(sim.pending_move_delta.x * sim.pending_move_delta.x +
                                                    sim.pending_move_delta.z * sim.pending_move_delta.z);
-                if (queued_len > 1e-8f) {
+                // Zero-horizontal queued inputs (standing jump) still count
+                // as applied so the ack advances for airborne replay.
+                if (queued_len > 1e-8f || sim.pending_move_seq > avatar.acked_input_seq) {
                     delta.x = sim.pending_move_delta.x;
                     delta.z = sim.pending_move_delta.z;
                     constexpr float kMaxTickStep = 0.8f; // 8 units/s * 50ms tick * 2 tolerance
