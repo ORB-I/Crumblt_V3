@@ -276,10 +276,38 @@ bool is_synthetic_email(const std::string& email) {
     return e.size() > kDomain.size() &&
            e.compare(e.size() - kDomain.size(), kDomain.size(), kDomain) == 0;
 }
+namespace {
+
+bool lookup_contact_email(const Config& cfg, const std::string& username, std::string& out) {
+    http::Options opts;
+    opts.timeout_ms = 10000;
+    const std::string url = http::join_url(base_url(cfg),
+        "/rest/v1/profiles?select=contact_email&username=eq(" +
+            http::url_encode_component(synthetic_email_for_username(username).substr(0, synthetic_email_for_username(username).find('@'))) +
+            ")&limit=1");
+    auto resp = http::request("GET", url, {}, auth_headers(cfg), opts);
+    if (!resp.ok()) return false;
+    Value root;
+    std::string pe;
+    if (!Value::parse(resp.body, root, pe) || !root.is_array() || root.as_array().empty()) return false;
+    out = crumblt::io::trim_copy(root.as_array().front()["contact_email"].as_string());
+    return !out.empty() && out.find('@') != std::string::npos;
+}
+
+} // namespace
+
 bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
              LoginResult& out) {
     out = LoginResult{};
-    return auth_with_password(cfg, "/auth/v1/token?grant_type=password", resolve_login_email(email), password, out);
+    std::string login_email = resolve_login_email(email);
+    // Accounts created with a real email use it as the Auth identity, so
+    // a bare username resolves through profiles.contact_email first;
+    // username-only accounts fall back to the synthetic address.
+    if (is_username_identifier(email)) {
+        std::string contact;
+        if (lookup_contact_email(cfg, email, contact)) login_email = contact;
+    }
+    return auth_with_password(cfg, "/auth/v1/token?grant_type=password", login_email, password, out);
 }
 
 bool sign_up(const Config& cfg, const std::string& email, const std::string& password,

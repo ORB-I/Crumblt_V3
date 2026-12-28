@@ -18,7 +18,8 @@ alter table public.profiles add column if not exists email_verified boolean not 
 -- Backfill: existing real-email accounts with a confirmed address count
 -- as verified; synthetic-address accounts stay unverified.
 update public.profiles p
-set email_verified = true
+set contact_email = coalesce(p.contact_email, lower(u.email)),
+    email_verified = true
 from auth.users u
 where u.id = p.id
   and u.email is not null

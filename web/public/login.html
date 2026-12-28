@@ -161,10 +161,13 @@
     e.preventDefault();
     auth.client().then(function (c) {
       if (!c) return say("Could not load Supabase client. Check your connection and try again.");
-      return c.auth.signInWithPassword({
-        email: auth.resolveLoginEmail(document.getElementById("login-id").value),
-        password: document.getElementById("password").value
-      }).then(function (r) {
+      return auth.resolveLoginEmailForClient(c, document.getElementById("login-id").value)
+        .then(function (loginEmail) {
+          return c.auth.signInWithPassword({
+            email: loginEmail,
+            password: document.getElementById("password").value
+          });
+        }).then(function (r) {
         if (r.error) return say("Invalid login - check your email/username and password.");
         say("Signed in. Welcome back!", true);
         refresh();

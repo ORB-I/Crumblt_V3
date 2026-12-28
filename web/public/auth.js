@@ -89,6 +89,21 @@
     if (v.indexOf("@") !== -1) return v;
     return syntheticEmailForUsername(v);
   }
+  // Accounts created with a real email keep that email as the Auth
+  // identity, so a bare username must resolve to it (via the public
+  // profiles row) instead of the synthetic address. Username-only
+  // accounts have no contact_email and fall back to the synthetic one.
+  function resolveLoginEmailForClient(client, identifier) {
+    var v = String(identifier || "").trim();
+    if (v.indexOf("@") !== -1 || !client) return Promise.resolve(resolveLoginEmail(v));
+    return client.from("profiles").select("contact_email")
+      .eq("username", normalizeUsername(v)).maybeSingle()
+      .then(function (r) {
+        var contact = r && r.data && r.data.contact_email;
+        return contact ? String(contact).trim().toLowerCase() : resolveLoginEmail(v);
+      })
+      .catch(function () { return resolveLoginEmail(v); });
+  }
   function isSyntheticEmail(email) {
     return !!email && email.slice(-SYNTHETIC_DOMAIN.length) === SYNTHETIC_DOMAIN;
   }
@@ -113,6 +128,7 @@
     isUsernameIdentifier: isUsernameIdentifier,
     syntheticEmailForUsername: syntheticEmailForUsername,
     resolveLoginEmail: resolveLoginEmail,
+    resolveLoginEmailForClient: resolveLoginEmailForClient,
     isSyntheticEmail: isSyntheticEmail,
     benefitsEligible: benefitsEligible,
     displayNameFor: displayNameFor
