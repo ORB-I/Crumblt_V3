@@ -1032,3 +1032,24 @@ existing `load_runtime`/tick loop.
   inputs.
 - Verified: headless `Play jump velocity-seed: ok` (err 0.006) plus
   wire `Play jump reconcile: ok`; unit tests pass.
+
+## 20. Physics rendering interpolated (local + remote, client + Studio)
+
+- Remote entities in the standalone client already interpolated
+  between buffered samples (50 ms behind, nlerp rotation). The gaps:
+  the local avatar rendered at raw prediction (every reconcile step
+  visible), and Studio Play rendered everything at the raw 20 Hz
+  registry transform (script props and remote avatars stepped).
+- Fix: shared display-only helpers in physics.hpp
+  (smooth_damp_position exponential toward target, nlerp_rotation;
+  client now calls the shared nlerp). Client local render position
+  and camera follow damp toward player_pos (snap on spawn/teleport
+  > 4u). Studio: PlaySession buffers prev/curr authoritative samples
+  pushed on snapshot apply; render_scene_3d draws remote entities
+  from the 50 ms-delayed interpolation; the local avatar transform
+  syncs from the damped render copy. Physics/reconcile inputs are
+  untouched - smoothing is render-only.
+- Verified: client builds; Studio sources compile to objects (exe
+  link blocked while the editor is running - not killed); headless
+  interp smoothing regression added (midpoint between samples +
+  damp convergence, runs on next linked headless); unit tests pass.

@@ -240,6 +240,24 @@ struct PlaySession {
     uint64_t play_input_seq{0};
     uint64_t play_last_acked_seq{0};
     bool play_reconcile_active{false};
+    // Display-only smoothing/interpolation (never feeds physics). Local
+    // camera/avatar render toward the predicted position with
+    // smooth_damp; remote entities buffer prev/curr authoritative
+    // transforms and render 50 ms behind, like the standalone client.
+    crumblt::math::Vec3 play_render_pos{};
+    bool play_render_pos_init{false};
+    struct PlayInterpSample {
+        std::chrono::steady_clock::time_point time;
+        crumblt::math::Vec3 position;
+        crumblt::math::Quat rotation;
+        crumblt::math::Vec3 scale;
+    };
+    struct PlayInterpState {
+        PlayInterpSample prev;
+        PlayInterpSample curr;
+        bool has_prev{false};
+    };
+    std::unordered_map<uint32_t, PlayInterpState> play_entity_interp;
     // Luau output relayed from the Play Mode server thread: drained
     // into the Developer Console by the UI thread each frame
     // (receive() is not thread-safe, so the sim thread never touches it).

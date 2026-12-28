@@ -103,33 +103,8 @@ namespace {
         camera.pos = pivot - look_dir * distance;
     }
 
-    crumblt::math::Quat nlerp_rotation(const crumblt::math::Quat& a,
-                                       const crumblt::math::Quat& b, float t) {
-        crumblt::math::Quat bb = b;
-        const float dot = a.x * bb.x + a.y * bb.y + a.z * bb.z + a.w * bb.w;
-        if (dot < 0.0f) {
-            bb.x = -bb.x;
-            bb.y = -bb.y;
-            bb.z = -bb.z;
-            bb.w = -bb.w;
-        }
-        crumblt::math::Quat out(
-            a.x + (bb.x - a.x) * t,
-            a.y + (bb.y - a.y) * t,
-            a.z + (bb.z - a.z) * t,
-            a.w + (bb.w - a.w) * t);
-        const float len = std::sqrt(out.x * out.x + out.y * out.y +
-                                    out.z * out.z + out.w * out.w);
-        if (len > 1e-8f) {
-            out.x /= len;
-            out.y /= len;
-            out.z /= len;
-            out.w /= len;
-        } else {
-            out = crumblt::math::Quat::identity();
-        }
-        return out;
-    }
+    // Shared helpers live in crumblt::physics (nlerp_rotation,
+    // smooth_damp_position) so client and Studio interpolate identically.
 } // namespace
 static void send_chat_message(ENetPeer* peer, ENetHost* client, const std::string& sender, const std::string& text) {
     using crumblt::json::Value;
@@ -299,9 +274,14 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     // the previous eye offset (0,6,10) relative to the spawn position.
     camera.target = player_pos;
     camera.pos = player_pos + crumblt::math::Vec3(0.0f, 6.0f, 10.0f);
-    crumblt::math::Vec3 camera_follow_anchor = player_pos;
     crumblt::physics::PlayerBody player_body;
     player_body.grounded = true;
+    // Display-only smoothed copy of player_pos for the local avatar and
+    // camera follow. Physics/reconcile always use player_pos; this only
+    // absorbs sub-tick reconcile steps so prediction renders smoothly.
+    crumblt::math::Vec3 player_render_pos = player_pos;
+    bool player_render_pos_init = false;
+    crumblt::math::Vec3 camera_follow_anchor = player_render_pos;
     bool space_was_down = false;
     bool in_chat_mode = false;
     bool show_session_menu = false;
@@ -867,10 +847,23 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             break;
         }
 
+        // Smooth the local render position toward the predicted/reconciled
+        // position (display only). Snap on first frame / large teleports.
+        if (!player_render_pos_init ||
+            (player_pos - player_render_pos).length() > 4.0f) {
+            player_render_pos = player_pos;
+            player_render_pos_init = true;
+        } else {
+            player_render_pos = crumblt::physics::smooth_damp_position(
+                player_render_pos, player_pos, dt);
+            if ((player_pos - player_render_pos).length() < 1e-4f) {
+                player_render_pos = player_pos;
+            }
+        }
         // TEMP diagnostics: capture authoritative snapshot position and the
         // transform actually passed to the renderer for the local avatar.
         crumblt::math::Vec3 diag_server_pos = player_pos;
-        crumblt::math::Vec3 diag_render_pos = player_pos;
+        crumblt::math::Vec3 diag_render_pos = player_render_pos;
         bool diag_have_server_pos = false;
         bool diag_have_render_pos = false;
         (void)diag_have_server_pos; (void)diag_have_render_pos;
@@ -884,11 +877,11 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
         // 3. Render 3D OpenGL scene + ImGui overlay.
         if (gui) {
-            const crumblt::math::Vec3 follow_delta = player_pos - camera_follow_anchor;
+            const crumblt::math::Vec3 follow_delta = player_render_pos - camera_follow_anchor;
             if (follow_delta.length() > 1e-6f) {
                 camera.pos = camera.pos + follow_delta;
                 camera.target = camera.target + follow_delta;
-                camera_follow_anchor = player_pos;
+                camera_follow_anchor = player_render_pos;
             }
             glViewport(0, 0, params.win_width, params.win_height);
             { const auto& rs = current_snapshot.room_settings; glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
@@ -928,7 +921,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     crumblt::ecs::Transform render_transform = entity.transform;
                     if (entity.id == my_entity_id) {
                         // Local avatar: smooth local prediction + gentle server correction.
-                        render_transform.position = player_pos;
+                        render_transform.position = player_render_pos;
                         diag_render_pos = render_transform.position;
                         diag_have_render_pos = true;
                     } else {
@@ -949,7 +942,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             render_transform.position =
                                 state.prev.position + (state.curr.position - state.prev.position) * alpha;
                             render_transform.rotation =
-                                nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
+                                crumblt::physics::nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
                             render_transform.scale =
                                 state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
                         }

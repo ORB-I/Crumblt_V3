@@ -252,6 +252,8 @@ while (g_running) {
                             auth_acked = e.has_avatar ? e.avatar.acked_input_seq : 0;
                         }
                     }
+                    crumblt::studio_play::push_play_interp_transform(
+                        session, incoming_snap, std::chrono::steady_clock::now());
                     if (session.preserved_play_entity_ids.empty())
                         incoming_snap.apply_to(registry);
                     else
@@ -339,7 +341,7 @@ while (g_running) {
         render_scene_3d(registry, asset_cache, camera, display_w, display_h,
                         vx, vy_gl, vw, vh,
                         session.is_playing.load(), session.my_avatar_id,
-                        selected_entity, hovered_entity);
+                        selected_entity, hovered_entity, &session);
     }
 
     // 5. Draw ImGui windows/controls on top of the 3D scene

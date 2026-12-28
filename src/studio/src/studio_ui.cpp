@@ -681,10 +681,22 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             const auto colliders = crumblt::physics::collect_static_colliders(registry);
             crumblt::physics::step_player(session.player_body, camera.pos, gravity, dt,
                                           play_jump_pressed, colliders, horizontal_delta);
+            // Display smoothing toward the predicted camera position
+            // (camera.pos is the physics position; the gizmo/render path
+            // uses the registry avatar fed below). Keep render copy close:
+            // snap on first frame / teleport-sized steps.
+            if (!session.play_render_pos_init ||
+                (camera.pos - session.play_render_pos).length() > 4.0f) {
+                session.play_render_pos = camera.pos;
+                session.play_render_pos_init = true;
+            } else {
+                session.play_render_pos = crumblt::physics::smooth_damp_position(
+                    session.play_render_pos, camera.pos, dt);
+            }
             // Link the StudioPlayer avatar entity to the predicted player (camera)
             // position every frame; incoming authoritative snapshots may overwrite
             // the entity (apply_to), so re-sync the transform + Avatar/Mesh here.
-            crumblt::studio_play::sync_local_play_avatar(registry, session, camera.pos);
+            crumblt::studio_play::sync_local_play_avatar(registry, session, session.play_render_pos);
             const crumblt::math::Vec3 gravity_delta = camera.pos - old_pos;
             const bool camera_moved = gravity_delta.length() > 0.0001f ||
                                       play_jump_pressed || horizontal_delta.length() > 0.0001f;

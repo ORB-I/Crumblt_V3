@@ -63,7 +63,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                      int viewport_x, int viewport_y, int viewport_width, int viewport_height,
                      bool hide_local_avatar, uint32_t local_avatar_id,
                          entt::entity selected_entity,
-                         entt::entity hovered_entity) {
+                         entt::entity hovered_entity,
+                         PlaySession* play_session) {
     if (framebuffer_width <= 0 || framebuffer_height <= 0) return;
     if (viewport_width <= 0 || viewport_height <= 0) return;
 
@@ -190,11 +191,22 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         if (!avatar && mesh && !mesh->is_visible) {
             continue;
         }
+        // Play Mode remote interpolation (50 ms behind): script-driven and
+        // remote transforms render smoothly between the last two
+        // authoritative samples instead of stepping at 20 Hz.
+        crumblt::ecs::Transform render_tf = tf;
+        if (play_session && play_session->is_playing.load()) {
+            crumblt::ecs::Transform interp_tf;
+            if (play_interp_transform(*play_session, static_cast<uint32_t>(entity),
+                                      interp_tf, std::chrono::steady_clock::now())) {
+                render_tf = interp_tf;
+            }
+        }
 
         glPushMatrix();
-        glTranslatef(tf.position.x, tf.position.y, tf.position.z);
-        apply_rotation(tf.rotation);
-        glScalef(tf.scale.x, tf.scale.y, tf.scale.z);
+        glTranslatef(render_tf.position.x, render_tf.position.y, render_tf.position.z);
+        apply_rotation(render_tf.rotation);
+        glScalef(render_tf.scale.x, render_tf.scale.y, render_tf.scale.z);
         g_last_draw_calls++;
 
         // Mirror the client renderer (client_world.cpp): an entity is an avatar
@@ -1337,6 +1349,44 @@ bool reconcile_play_camera(PlaySession& session, Camera& camera,
     if (correction.length() <= 1e-5f) return false;
     camera.pos = before + correction;
     camera.target = camera.target + correction;
+    return true;
+}
+
+void push_play_interp_transform(PlaySession& session, const crumblt::WorldSnapshot& snap,
+                                std::chrono::steady_clock::time_point when) {
+    for (const auto& e : snap.entities) {
+        if (e.id == session.my_avatar_id || !e.has_transform) continue;
+        auto& state = session.play_entity_interp[e.id];
+        PlaySession::PlayInterpSample sample{when, e.transform.position,
+                                             e.transform.rotation, e.transform.scale};
+        if (!state.has_prev) {
+            state.prev = sample;
+            state.curr = sample;
+            state.has_prev = true;
+        } else {
+            state.prev = state.curr;
+            state.curr = sample;
+        }
+    }
+}
+
+bool play_interp_transform(PlaySession& session, uint32_t entity_id,
+                           crumblt::ecs::Transform& out,
+                           std::chrono::steady_clock::time_point now) {
+    const auto it = session.play_entity_interp.find(entity_id);
+    if (it == session.play_entity_interp.end() || !it->second.has_prev) return false;
+    const auto& state = it->second;
+    const auto sample_time = now - std::chrono::milliseconds(50);
+    float alpha = 0.0f;
+    const auto span = state.curr.time - state.prev.time;
+    if (span > std::chrono::steady_clock::duration::zero()) {
+        const double elapsed = std::chrono::duration<double, std::milli>(sample_time - state.prev.time).count();
+        const double total = std::chrono::duration<double, std::milli>(span).count();
+        alpha = static_cast<float>(std::max(0.0, std::min(1.0, elapsed / total)));
+    }
+    out.position = state.prev.position + (state.curr.position - state.prev.position) * alpha;
+    out.rotation = crumblt::physics::nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
+    out.scale = state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
     return true;
 }
 

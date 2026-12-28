@@ -286,6 +286,38 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
             }
         }
 
+        // Interpolation smoothing regression (display only): remote
+        // samples interpolate between ticks, and the shared damp helper
+        // converges without overshoot.
+        {
+            PlaySession interp_session;
+            const uint32_t jid = play_session.my_avatar_id;
+            interp_session.my_avatar_id = jid;
+            crumblt::WorldSnapshot s1;
+            crumblt::EntitySnapshot e1;
+            e1.id = jid + 77;
+            e1.has_transform = true;
+            e1.transform = crumblt::ecs::Transform(crumblt::math::Vec3(0.0f, 1.0f, 0.0f));
+            s1.entities.push_back(e1);
+            crumblt::WorldSnapshot s2 = s1;
+            s2.entities[0].transform = crumblt::ecs::Transform(crumblt::math::Vec3(0.0f, 3.0f, 0.0f));
+            const auto t0 = std::chrono::steady_clock::now();
+            crumblt::studio_play::push_play_interp_transform(interp_session, s1, t0);
+            crumblt::studio_play::push_play_interp_transform(interp_session, s2, t0 + std::chrono::milliseconds(50));
+            crumblt::ecs::Transform out_tf;
+            const bool have_mid = crumblt::studio_play::play_interp_transform(
+                interp_session, jid + 77, out_tf, t0 + std::chrono::milliseconds(75));
+            const bool interp_ok = have_mid && out_tf.position.y > 1.2f && out_tf.position.y < 2.8f;
+            crumblt::math::Vec3 damped(0.0f, 0.0f, 0.0f);
+            const crumblt::math::Vec3 damp_target(0.0f, 2.0f, 0.0f);
+            for (int i = 0; i < 120; ++i) {
+                damped = crumblt::physics::smooth_damp_position(damped, damp_target, 1.0f / 60.0f);
+            }
+            const bool damp_ok = std::fabs(damped.y - 2.0f) < 1e-3f;
+            std::cout << "[Studio] Play interp smoothing: " << ((interp_ok && damp_ok) ? "ok" : "FAIL")
+                      << " (mid_y=" << out_tf.position.y << ", damped_y=" << damped.y << ").\n";
+        }
+
         stop_play_mode(play_session, &play_reg);
         std::cout << "[Studio] Play Mode local avatar: spawned="
                   << (avatar_found ? "ok" : "FAIL")

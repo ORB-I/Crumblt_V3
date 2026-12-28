@@ -13,7 +13,7 @@ void queue_play_script_reload(PlaySession& session, const crumblt::Registry& reg
 std::unordered_set<uint32_t> collect_preserved_play_entity_ids(
     const crumblt::Registry& registry);
 std::string resolve_script_path_studio(const std::string& raw);
-void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera, int framebuffer_width, int framebuffer_height, int viewport_x, int viewport_y, int viewport_width, int viewport_height, bool hide_local_avatar = false, uint32_t local_avatar_id = 0, entt::entity selected_entity = entt::null, entt::entity hovered_entity = entt::null);
+void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera, int framebuffer_width, int framebuffer_height, int viewport_x, int viewport_y, int viewport_width, int viewport_height, bool hide_local_avatar = false, uint32_t local_avatar_id = 0, entt::entity selected_entity = entt::null, entt::entity hovered_entity = entt::null, PlaySession* play_session = nullptr);
 void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id, crumblt::WorldSnapshot initial_state, PlaySession& session);
 uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap, uint32_t start_id = 888, uint32_t limit = 100000u);
 // Link the local Play Mode avatar entity to the predicted player position:
@@ -34,4 +34,13 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry = nullptr)
 bool reconcile_play_camera(PlaySession& session, Camera& camera,
                            const crumblt::Registry& registry,
                            const crumblt::WorldSnapshot& snap);
+// Push one authoritative transform sample for remote-entity interpolation
+// (UI thread, on snapshot apply). Local avatar is skipped (predicted).
+void push_play_interp_transform(PlaySession& session, const crumblt::WorldSnapshot& snap,
+                                std::chrono::steady_clock::time_point when);
+// Interpolated transform for an entity at render time (50 ms behind now),
+// or false when no usable sample exists (caller uses the registry value).
+bool play_interp_transform(PlaySession& session, uint32_t entity_id,
+                           crumblt::ecs::Transform& out,
+                           std::chrono::steady_clock::time_point now);
 } // namespace crumblt::studio_play
