@@ -297,6 +297,11 @@ bool upload_room_json(const std::string& supervisor_url,
         if (have_account) {
             std::string gid, lerr;
             if (crumblt::supabase::ensure_published_room(account_cfg, account_session, room_name, room_id_out, gid, lerr)) {
+                // Full reconcile too: picks up renames/deletions of
+                // other rooms since the last sync.
+                int created = 0, updated = 0, deleted = 0; std::string serr;
+                (void)crumblt::supabase::sync_rooms_with_supervisor(
+                    account_cfg, account_session, base, token, created, updated, deleted, serr);
                 *listing_note_out = "Listed on crumblt.com (My Games).";
             } else {
                 *listing_note_out = "Room is live, but the website listing failed: " + lerr;

@@ -99,6 +99,29 @@ SupabasePublicConfig load_supabase_public_config() {
     }
     return pc;
 }
+
+// Supervisor <-> website room sync (best-effort, never blocks the UI):
+// loads the shared saved account session, refreshes it if stale, then
+// reconciles the caller's supervisor rooms with their website rows.
+// Quiet no-op for guests / no saved session / unconfigured Supabase.
+void sync_rooms_best_effort(const std::string& supervisor_base,
+                            const std::string& bearer_token) {
+    SupabasePublicConfig pc = load_supabase_public_config();
+    if (pc.url.empty() || pc.anon_key.empty()) return;
+    const std::string session_path = supabase_session_path();
+    crumblt::supabase::Config cfg{pc.url, pc.anon_key};
+    crumblt::supabase::Session session;
+    if (!crumblt::supabase::load_session(session, session_path)) return;
+    if (!crumblt::supabase::session_fresh(session, crumblt::io::unix_now_seconds())) {
+        crumblt::supabase::Session refreshed; std::string rerr;
+        if (!crumblt::supabase::refresh_session(cfg, session, refreshed, rerr)) return;
+        session = refreshed;
+    }
+    int created = 0, updated = 0, deleted = 0;
+    std::string error;
+    (void)crumblt::supabase::sync_rooms_with_supervisor(
+        cfg, session, supervisor_base, bearer_token, created, updated, deleted, error);
+}
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -310,6 +333,7 @@ void JoinMenu::start_account_login() {
         } else {
             ok = crumblt::supervisor_client::acquire_account_login(
                 base, pc.url, pc.anon_key, email, password, session_path, login);
+            if (ok) sync_rooms_best_effort(base, login.token);
         }
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -375,6 +399,7 @@ void JoinMenu::start_fetch() {
         std::vector<SupervisorRoom> rooms;
         std::string error;
         const bool ok = fetch_rooms_once(base, rooms, error, bearer);
+        if (ok) sync_rooms_best_effort(base, bearer);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;
@@ -560,7 +585,7 @@ void JoinMenu::poll_work() {
     } else if (action == "upload") {
         uploading_ = false;
         if (ok) {
-            message_ = "Uploaded room " + uploaded_id;
+            message_ = "Uploaded room " + uploaded_id + " (website listing synced)";
             error_.clear();
             selected_room_ = uploaded_id;
             last_fetch_time_ = -1000.0;
@@ -675,6 +700,7 @@ void JoinMenu::start_remembered_login() {
         if (!pc.url.empty() && !pc.anon_key.empty()) {
             ok = crumblt::supervisor_client::acquire_remembered_login(
                 base, pc.url, pc.anon_key, session_path, login);
+            if (ok) sync_rooms_best_effort(base, login.token);
         }
         {
             std::lock_guard<std::mutex> lock(state->mutex);

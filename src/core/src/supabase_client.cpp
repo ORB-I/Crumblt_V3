@@ -492,4 +492,142 @@ bool ensure_published_room(const Config& cfg, const Session& session,
     return true;
 }
 
+bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
+                                const std::string& supervisor_url,
+                                const std::string& bearer_token,
+                                int& created_out, int& updated_out,
+                                int& deleted_out, std::string& error) {
+    created_out = 0; updated_out = 0; deleted_out = 0;
+    error.clear();
+    if (session.user_id.empty() || session.access_token.empty()) { error = "missing account session"; return false; }
+    if (supervisor_url.empty()) { error = "missing supervisor url"; return false; }
+
+    http::Options opts; opts.timeout_ms = 10000;
+    auto hdrs = auth_headers(cfg, session.access_token);
+
+    // 1) Supervisor rooms for this caller. The bearer carries the
+    // caller's supervisor tier, so the full room_to_json (including
+    // uploaded_by) comes back for rooms they may inspect; public rooms
+    // they cannot inspect come back redacted without uploaded_by and
+    // are skipped - sync only ever touches the caller's own rooms.
+    struct SupRoom { std::string id; std::string name; std::string status; bool faulted{false}; };
+    std::vector<SupRoom> sup_rooms;
+    {
+        std::map<std::string, std::string> sh;
+        sh["Accept"] = "application/json";
+        if (!bearer_token.empty()) sh["Authorization"] = "Bearer " + bearer_token;
+        const std::string url = http::join_url(supervisor_url, "/api/v1/rooms");
+        auto resp = http::request("GET", url, {}, sh, opts);
+        if (!resp.ok()) { error = "supervisor rooms: " + error_from(resp); return false; }
+        Value root; std::string pe;
+        if (!Value::parse(resp.body, root, pe) || !root.is_array()) { error = "supervisor rooms: invalid response"; return false; }
+        const std::string me = supervisor_user_id_for(session.user_id);
+        for (const auto& el : root.as_array()) {
+            if (!el.is_object()) continue;
+            const std::string by = el["uploaded_by"].as_string();
+            if (by.empty() || by != me) continue; // redacted or someone else's
+            SupRoom sr;
+            sr.id = el["id"].as_string();
+            sr.name = el["name"].as_string();
+            sr.status = el["status"].as_string();
+            sr.faulted = el["faulted"].as_bool();
+            if (!sr.id.empty()) sup_rooms.push_back(std::move(sr));
+        }
+    }
+
+    // 2) Website rows for this caller (games carrying a supervisor id,
+    // plus their instances for status).
+    struct WebGame { std::string id; std::string supervisor_room_id; std::string title; };
+    std::vector<WebGame> web_games;
+    std::map<std::string, std::string> web_instance_status; // supervisor_room_id -> status
+    {
+        const std::string url = http::join_url(base_url(cfg),
+            "/rest/v1/games?select=id,title,supervisor_room_id&owner_id=eq." + http::url_encode_component(session.user_id));
+        auto resp = http::request("GET", url, {}, hdrs, opts);
+        if (!resp.ok()) { error = "website games: " + error_from(resp); return false; }
+        Value root; std::string pe;
+        if (!Value::parse(resp.body, root, pe) || !root.is_array()) { error = "website games: invalid response"; return false; }
+        for (const auto& el : root.as_array()) {
+            if (!el.is_object()) continue;
+            WebGame g;
+            g.id = el["id"].as_string();
+            g.supervisor_room_id = el["supervisor_room_id"].as_string();
+            g.title = el["title"].as_string();
+            if (!g.id.empty() && !g.supervisor_room_id.empty()) web_games.push_back(std::move(g));
+        }
+    }
+    {
+        const std::string url = http::join_url(base_url(cfg),
+            "/rest/v1/room_instances?select=supervisor_room_id,status&owner_id=eq." + http::url_encode_component(session.user_id));
+        auto resp = http::request("GET", url, {}, hdrs, opts);
+        if (!resp.ok()) { error = "website instances: " + error_from(resp); return false; }
+        Value root; std::string pe;
+        if (!Value::parse(resp.body, root, pe) || !root.is_array()) { error = "website instances: invalid response"; return false; }
+        for (const auto& el : root.as_array()) {
+            if (!el.is_object()) continue;
+            const std::string rid = el["supervisor_room_id"].as_string();
+            if (!rid.empty()) web_instance_status[rid] = el["status"].as_string();
+        }
+    }
+
+    std::map<std::string, const WebGame*> by_room_id;
+    for (const auto& g : web_games) by_room_id[g.supervisor_room_id] = &g;
+
+    auto upsert_instance = [&](const std::string& game_id, const std::string& room_id,
+                               const std::string& status) {
+        Value row = Value::make_object();
+        row["game_id"] = Value::make_string(game_id);
+        row["owner_id"] = Value::make_string(session.user_id);
+        row["supervisor_room_id"] = Value::make_string(room_id);
+        row["status"] = Value::make_string(status);
+        Value rows = Value::make_array(); rows.push_back(row);
+        auto uhdrs = hdrs; uhdrs["Prefer"] = "resolution=merge-duplicates,return=minimal";
+        const std::string url = http::join_url(base_url(cfg),
+            "/rest/v1/room_instances?on_conflict=supervisor_room_id");
+        return http::request("POST", url, rows.dump(), uhdrs, opts).ok();
+    };
+
+    // 3) Supervisor -> website.
+    for (const auto& sr : sup_rooms) {
+        const std::string want = sr.faulted ? std::string("faulted") : std::string("uploaded");
+        auto it = by_room_id.find(sr.id);
+        if (it == by_room_id.end()) {
+            std::string gid, gerr;
+            if (ensure_published_room(cfg, session, sr.name, sr.id, gid, gerr)) {
+                ++created_out;
+                if (sr.faulted) (void)upsert_instance(gid, sr.id, want);
+            }
+        } else {
+            const WebGame* g = it->second;
+            bool changed = false;
+            const std::string title = sr.name.empty() ? std::string("Untitled room") : sr.name;
+            if (g->title != title) {
+                Value patch = Value::make_object();
+                patch["title"] = Value::make_string(title);
+                const std::string purl = http::join_url(base_url(cfg),
+                    "/rest/v1/games?id=eq." + http::url_encode_component(g->id));
+                if (http::request("PATCH", purl, patch.dump(), hdrs, opts).ok()) changed = true;
+            }
+            const std::string cur = web_instance_status.count(sr.id) ? web_instance_status[sr.id] : std::string();
+            if (cur != want && cur != "deleted") {
+                if (upsert_instance(g->id, sr.id, want)) changed = true;
+            }
+            if (changed) ++updated_out;
+        }
+    }
+
+    // 4) Website -> supervisor: instances whose room vanished from the
+    // supervisor get marked deleted (the games row itself stays).
+    std::map<std::string, bool> live;
+    for (const auto& sr : sup_rooms) live[sr.id] = true;
+    for (const auto& g : web_games) {
+        if (live.count(g.supervisor_room_id)) continue;
+        const std::string cur = web_instance_status.count(g.supervisor_room_id) ? web_instance_status[g.supervisor_room_id] : std::string();
+        if (!cur.empty() && cur != "deleted") {
+            if (upsert_instance(g.id, g.supervisor_room_id, "deleted")) ++deleted_out;
+        }
+    }
+    return true;
+}
+
 } // namespace crumblt::supabase

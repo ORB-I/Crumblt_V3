@@ -121,6 +121,19 @@ bool ensure_published_room(const Config& cfg, const Session& session,
                            const std::string& supervisor_room_id,
                            std::string& game_id_out, std::string& error);
 
+// Supervisor <-> website room sync: reconciles the caller's rooms
+// between the supervisor room list and the games/room_instances rows.
+// New supervisor rooms get website rows; renames update titles; faulted
+// rooms mark their instance faulted; rooms deleted on the supervisor
+// mark their instance deleted (games rows are never auto-deleted).
+// owner_id in the synced rows is session.user_id, so this only ever
+// touches the caller's own listings. Counts are reported via the outs.
+bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
+                                const std::string& supervisor_url,
+                                const std::string& bearer_token,
+                                int& created_out, int& updated_out,
+                                int& deleted_out, std::string& error);
+
 // Session is usable right now (has an access token and is not within
 // 30 s of expiry). Sessions with expires_at == 0 count as usable.
 bool session_fresh(const Session& session, int64_t now_seconds);
