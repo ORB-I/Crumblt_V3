@@ -304,7 +304,7 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
     if (!expect_string(root, "room_name", "$", error, 512)) return false;
     if (!expect_number(root, "tick", "$", error, true, true, kMaxExactUint)) return false;
     if (const Value* sv = root.find("schema_version")) {
-        if (!sv->is_number() || std::floor(sv->as_number()) != sv->as_number() || sv->as_number() > 2.0)
+        if (!sv->is_number() || std::floor(sv->as_number()) != sv->as_number() || sv->as_number() > static_cast<double>(ecs::kSupportedSchemaVersion))
             return fail(error, "schema_version", "unsupported_schema_version");
     }
     if (const Value* rs = root.find("room_settings")) {
