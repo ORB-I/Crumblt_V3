@@ -57,6 +57,11 @@
           var span = document.createElement("span");
           span.className = "nav-user";
           span.textContent = name + " ";
+          var dash = document.createElement("a");
+          dash.href = "/dashboard.html";
+          dash.textContent = "Dashboard";
+          span.appendChild(dash);
+          span.appendChild(document.createTextNode(" "));
           var a = document.createElement("a");
           a.href = "/login.html";
           a.textContent = "Account";
