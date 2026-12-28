@@ -1,6 +1,11 @@
 # Package client+studio zips (and stable launcher setup zip) for a release.
-# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.3
-param([string]$Version = '1.4.3')
+# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.7
+# IMPORTANT: version is just a label for the zip names + latest.json.
+# It does NOT rebuild anything - the zips bundle whatever exes already
+# exist in build/. Rebuild only when code actually changed, then run
+# this to re-zip. Same-version re-publish is fine for content fixes:
+# the launcher re-downloads when latest.json's sha256 differs.
+param([string]$Version = '1.4.7')
 $ErrorActionPreference='Stop'
 $root=(Get-Location).Path
 Add-Type -AssemblyName System.IO.Compression.FileSystem

@@ -231,7 +231,9 @@ Progress run_update(const Options& opts, const ProgressFn& emit){
   const AppEntry& mine=(opts.app==AppKind::Studio?m.studio:m.client);
   bool mine_ok=false, other_ok=false;
   std::string other_note;
-  if(!cur.empty()&&cur==m.version&&exe_runnable(app_exe(root,opts.app,cur))){
+  const bool cur_runnable=!cur.empty()&&cur==m.version&&exe_runnable(app_exe(root,opts.app,cur));
+  const bool cur_fresh=cur_runnable&&(mine.sha256.empty()||sha256_file_hex(app_exe(root,opts.app,cur))==mine.sha256);
+  if(cur_fresh){
     mine_ok=true;
     if(emit){ Progress p; p.status="Up to date! Launching..."; p.fraction=1.0; emit(p); }
   } else {
@@ -248,7 +250,8 @@ Progress run_update(const Options& opts, const ProgressFn& emit){
     AppKind other=(opts.app==AppKind::Studio?AppKind::Client:AppKind::Studio);
     const AppEntry& oe=(other==AppKind::Studio?m.studio:m.client);
     std::string ocur=current_version(root,other);
-    if(!oe.url.empty()&&ocur!=m.version){
+    const bool other_stale=oe.url.empty()?false:((ocur!=m.version)||(!oe.sha256.empty()&&sha256_file_hex(app_exe(root,other,ocur))!=oe.sha256));
+    if(other_stale){
       std::string oerr;
       if(install_one(root,other,oe,m.version,emit,0.85,0.15,oerr)){ other_ok=true; }
       else other_note=" ("+std::string(app_display_name(other))+" update skipped: "+oerr+")";
