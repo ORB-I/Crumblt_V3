@@ -13,6 +13,7 @@
 #include <cctype>
 #include <fstream>
 #include <sstream>
+#include <vector>
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -138,9 +139,22 @@ bool extract_zip(const fs::path& zip, const fs::path& dest_dir, std::string& err
   std::error_code ec; fs::create_directories(dest_dir,ec);
   std::string tar="tar.exe";
   if(const char* sr=std::getenv("SystemRoot"); sr&&*sr){ fs::path cand=fs::path(sr)/"System32"/"tar.exe"; if(fs::exists(cand)) tar=cand.string(); }
+  // Spawn tar.exe directly: std::system() via cmd.exe mangles a quoted
+  // leading program path, which tar then cannot execute.
   std::string cmd=quote(fs::path(tar))+" -xf "+quote(zip)+" -C "+quote(dest_dir);
-  int rc=std::system(cmd.c_str());
-  if(rc!=0){ error="extract failed (tar exited "+std::to_string(rc)+")"; return false; }
+  std::vector<char> mutable_cmd(cmd.begin(),cmd.end());
+  mutable_cmd.push_back('\0');
+  STARTUPINFOA si{}; si.cb=sizeof(si);
+  PROCESS_INFORMATION pi{};
+  BOOL ok=CreateProcessA(tar.c_str(),mutable_cmd.data(),nullptr,nullptr,FALSE,0,nullptr,
+                         dest_dir.string().c_str(),&si,&pi);
+  if(!ok){ error="could not start tar.exe (Win32 "+std::to_string((unsigned long)GetLastError())+")"; return false; }
+  WaitForSingleObject(pi.hProcess,INFINITE);
+  DWORD rc=1;
+  GetExitCodeProcess(pi.hProcess,&rc);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if(rc!=0){ error="extract failed (tar exited "+std::to_string((unsigned long)rc)+")"; return false; }
   return true;
 }
 static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
