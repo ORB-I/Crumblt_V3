@@ -49,7 +49,7 @@
               <h1 class="dash-name" id="dash-displayname">Player</h1>
               <p class="dash-handle" id="dash-username">@player</p>
               <div class="dash-badges">
-                <span class="v1badge v1badge-coin" id="dash-crumb-badge">&#9679; 0 Crumbs</span>
+                <span class="v1badge v1badge-coin" id="dash-crumb-badge" style="display:none;">&#9679; 0 Crumbs</span>
                 <span class="v1badge v1badge-join" id="dash-joined-badge">Joined -</span>
                 <span class="v1badge v1badge-verified" id="dash-verified-badge" style="display:none;">Email verified</span>
               </div>
@@ -86,7 +86,8 @@
               </div>
             </div>
 
-            <div class="v1panel v1panel-gold">
+            <!-- Daily Crumbs hidden until badges/wallet are set up.
+<div class="v1panel v1panel-gold">
               <div class="v1panel-head">
                 <span>&#9679; Daily Crumbs</span>
                 <span id="daily-balance">&#9679; 0</span>
@@ -100,6 +101,7 @@
                 <p class="muted small" id="daily-note">Verify your email to earn Crumbs.</p>
               </div>
             </div>
+          -->
           </aside>
         </div>
 
@@ -222,18 +224,18 @@
     var bal = profile.crumb_balance || 0;
     var streak = profile.crumb_streak || 0;
     var eligible = auth.benefitsEligible(profile, st.user);
-    document.getElementById("dash-crumb-badge").innerHTML = "&#9679; " + bal + " Crumbs";
-    document.getElementById("daily-balance").innerHTML = "&#9679; " + bal;
-    document.getElementById("daily-streak").textContent = "Streak: " + streak + (streak === 1 ? " day" : " days");
-    document.getElementById("daily-next").innerHTML = "Next: +" + nextRewardFor(streak) + " &#9679;";
+    var _cb = document.getElementById("dash-crumb-badge"); if (_cb) _cb.innerHTML = "&#9679; " + bal + " Crumbs";
+    (document.getElementById("daily-balance")||{set innerHTML(v){}}).innerHTML = "&#9679; " + bal;
+    var _ds = document.getElementById("daily-streak"); if (_ds) _ds.textContent = "Streak: " + streak + (streak === 1 ? " day" : " days");
+    var _dn = document.getElementById("daily-next"); if (_dn) _dn.innerHTML = "Next: +" + nextRewardFor(streak) + " &#9679;";
     var pct = Math.min(100, (streak % 14) / 14 * 100);
-    document.getElementById("daily-bar-fill").style.width = pct + "%";
+    var _db = document.getElementById("daily-bar-fill"); if (_db) _db.style.width = pct + "%";
     var btn = document.getElementById("daily-claim-btn");
-    document.getElementById("daily-note").textContent = eligible
+    var _dnote = document.getElementById("daily-note"); if (_dnote) _dnote.textContent = eligible
       ? "One claim per day. Come back tomorrow to keep your streak."
       : "Verify your email on the account page to earn Crumbs.";
-    btn.disabled = !eligible;
-    btn.textContent = eligible ? "Claim today's Crumbs" : "Verify email to earn Crumbs";
+    if (btn) btn.disabled = !eligible;
+    if (btn) btn.textContent = eligible ? "Claim today's Crumbs" : "Verify email to earn Crumbs";
   }
 
   function loadDashboard(st) {
@@ -401,7 +403,7 @@
           setTimeout(function () { location.reload(); }, 700);
         });
     });
-    document.getElementById("daily-claim-btn").addEventListener("click", function () {
+    var _dcb = document.getElementById("daily-claim-btn"); if (_dcb) _dcb.addEventListener("click", function () {
       var msg = document.getElementById("daily-msg");
       function say(t, ok) { msg.textContent = t; msg.className = "auth-msg " + (ok ? "ok" : "err"); }
       client.rpc("claim_daily_crumbs").then(function (r) {
