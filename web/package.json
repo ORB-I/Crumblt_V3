@@ -1,0 +1,15 @@
+{
+  "name": "crumblt-web",
+  "version": "1.4.1",
+  "private": true,
+  "description": "Crumblt website - Node.js, V1 theme (dark / red), real v1.4.1 downloads.",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

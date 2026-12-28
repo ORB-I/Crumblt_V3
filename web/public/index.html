@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Crumblt - Build. Play. Crumble.</title>
+  <meta name="description" content="Crumblt is a small spatial game engine: build worlds in Studio, script them with WASM or Luau, and play with friends in multiplayer rooms.">
+  <link rel="stylesheet" href="/styles/global.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23141416'/%3E%3Ccircle cx='32' cy='32' r='14' fill='%23e63946'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="nav">
+  <div class="nav-inner">
+    <a class="wordmark" href="/">Crumblt<span class="dot">.</span></a>
+    <nav class="nav-links">
+      <a href="/" class="active">Home</a>
+      <a href="/download.html">Download</a>
+      <a href="/docs.html">Scripting</a>
+      <span data-auth-nav></span>
+      <a href="https://github.com/ORB-I/Crumblt_V3" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Build. Play. <span class="accent">Crumble.</span></h1>
+    <p class="lead">
+      Crumblt is a small spatial game engine. Make worlds in Studio,
+      script them with WASM or Luau, and play together in multiplayer
+      rooms - right from the editor with Play Mode.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-primary btn-lg" href="/download.html">Download v1.4.1</a>
+      <a class="btn btn-ghost btn-lg" href="/docs.html">Scripting API</a>
+    </div>
+    <p class="hero-note">Free for personal, hobby, educational and charitable use. Windows 10/11 64-bit.</p>
+  </section>
+
+  <section class="section-tight">
+    <div class="container">
+      <img class="shot" src="/images/quality-tiers.png" alt="Crumblt Studio editor showing a scene with dynamic shadows at different quality tiers">
+      <p class="shot-caption">Crumblt Studio - real-time shadows, quality tiers, scene hierarchy and inspector.</p>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="container">
+      <h2 class="section-title">What you can do today</h2>
+      <p class="section-sub">Everything below is in the v1.4.1 release - no roadmap promises, no placeholders.</p>
+      <div class="grid">
+        <div class="card">
+          <h3>Studio editor</h3>
+          <p>Scene hierarchy, inspector, materials, lighting and a built-in script editor. Press Play and your world runs on an embedded multiplayer server.</p>
+        </div>
+        <div class="card">
+          <h3>Script with WASM or Luau</h3>
+          <p>Server scripts in WebAssembly or Luau share one host API - spawn props, move entities, react to players. Sandboxed with capability limits.</p>
+        </div>
+        <div class="card">
+          <h3>Multiplayer rooms</h3>
+          <p>A supervisor hosts room servers over HTTPS/WebSocket. Clients join with predicted movement and server reconciliation - jumping just works.</p>
+        </div>
+        <div class="card">
+          <h3>Real-time shadows</h3>
+          <p>Dynamic shadow maps with quality tiers, from off to high - rendered in the Studio viewport and the game client.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-tight">
+    <div class="container">
+      <div class="card download-card">
+        <div class="dl-info">
+          <h3 style="margin:0 0 4px;">Get Crumblt v1.4.1</h3>
+          <p class="muted" style="margin:0;">Studio for building, Client for playing. Both zips include all runtime DLLs - unzip and run.</p>
+        </div>
+        <a class="btn btn-primary" href="/download.html">Download</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <span>Crumblt<span style="color:var(--red)">.</span> v1.4.1</span>
+    <span>
+      <a href="/download.html">Download</a> &middot;
+      <a href="/docs.html">Scripting API</a> &middot;
+      <a href="https://github.com/ORB-I/Crumblt_V3" target="_blank" rel="noopener">GitHub</a> &middot;
+      PolyForm Noncommercial 1.0.0
+    </span>
+  </div>
+</footer>
+
+<script src="/config.js"></script>
+<script src="/auth.js"></script>
+</body>
+</html>

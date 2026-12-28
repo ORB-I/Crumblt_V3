@@ -22,6 +22,17 @@ struct BearerLogin {
 // using a stable local install_id, then validates it exactly like a pasted
 // token. This is the hook Phase 2 user accounts will replace.
 bool acquire_device_login(const std::string& supervisor_url, const std::string& install_id, BearerLogin& out);
+// Phase 3 account login: verifies Supabase credentials, ensures the
+// room_memberships bridge row, then mints + validates a supervisor
+// device token for the linked supervisor_user_id (hashed into the
+// membership row; the raw token is never sent to Supabase).
+bool acquire_account_login(const std::string& supervisor_url,
+                          const std::string& supabase_url,
+                          const std::string& supabase_anon_key,
+                          const std::string& email,
+                          const std::string& password,
+                          const std::string& session_path,
+                          BearerLogin& out);
 // Validates a bearer token against GET /api/v1/auth/me.
 bool validate_bearer_token(const std::string& supervisor_url, const std::string& token, BearerLogin& out);
 // POST /rooms/<id>/<action> (stop|delete|spawn) with the bearer token.

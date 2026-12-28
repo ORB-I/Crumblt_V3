@@ -3,6 +3,7 @@
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/supabase_client.hpp"
 #include <SDL3/SDL_process.h>
 #include <algorithm>
 #include <cctype>
@@ -355,6 +356,42 @@ bool crumblt::supervisor_client::acquire_device_login(const std::string& supervi
     }
     out = validated;
     out.token = tok;
+    out.ok = true;
+    return true;
+}
+
+bool crumblt::supervisor_client::acquire_account_login(const std::string& supervisor_url,
+                                                      const std::string& supabase_url,
+                                                      const std::string& supabase_anon_key,
+                                                      const std::string& email,
+                                                      const std::string& password,
+                                                      const std::string& session_path,
+                                                      BearerLogin& out) {
+    out = BearerLogin{};
+    crumblt::supabase::Config cfg{supabase_url, supabase_anon_key};
+    crumblt::supabase::LoginResult login;
+    if (!crumblt::supabase::sign_in(cfg, email, password, login)) {
+        out.error = login.error.empty() ? "invalid email or password" : login.error;
+        return false;
+    }
+    const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(login.session.user_id);
+    BearerLogin device;
+    if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
+        out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
+        return false;
+    }
+    std::string muid;
+    std::string merr;
+    if (!crumblt::supabase::ensure_membership(cfg, login.session, sup_uid, device.token, muid, merr)) {
+        out.error = merr.empty() ? "could not link this account to a supervisor identity" : merr;
+        return false;
+    }
+    if (!session_path.empty()) {
+        std::string serr;
+        crumblt::supabase::save_session(login.session, session_path, serr);
+    }
+    out = device;
+    out.user_id = muid.empty() ? sup_uid : muid;
     out.ok = true;
     return true;
 }

@@ -1,0 +1,292 @@
+#include "crumblt/core/supabase_client.hpp"
+
+#include "crumblt/core/http_client.hpp"
+#include "crumblt/core/io.hpp"
+#include "crumblt/core/json.hpp"
+#include "crumblt/core/sha256.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+
+namespace crumblt::supabase {
+namespace {
+
+using crumblt::json::Value;
+
+std::string strip_trailing_slash(std::string s) {
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+std::string base_url(const Config& cfg) {
+    std::string u = strip_trailing_slash(crumblt::io::trim_copy(cfg.url));
+    // Config must be the bare project origin; tolerate a pasted
+    // /rest/v1 or /auth/v1 suffix by trimming it (the client appends).
+    const std::string rest = "/rest/v1";
+    const std::string auth = "/auth/v1";
+    if (u.size() > rest.size() && u.compare(u.size() - rest.size(), rest.size(), rest) == 0)
+        u.erase(u.size() - rest.size());
+    if (u.size() > auth.size() && u.compare(u.size() - auth.size(), auth.size(), auth) == 0)
+        u.erase(u.size() - auth.size());
+    return strip_trailing_slash(u);
+}
+
+std::map<std::string, std::string> auth_headers(const Config& cfg, const std::string& bearer = {}) {
+    std::map<std::string, std::string> h;
+    h["apikey"] = cfg.anon_key;
+    h["Authorization"] = "Bearer " + (bearer.empty() ? cfg.anon_key : bearer);
+    h["Content-Type"] = "application/json";
+    return h;
+}
+
+std::string error_from(const http::Response& resp) {
+    if (!resp.error.empty()) return crumblt::io::sanitize_log_text(resp.error);
+    const std::string msg = resp.error_message();
+    if (!msg.empty()) return crumblt::io::sanitize_log_text(msg);
+    return "HTTP " + std::to_string(resp.status);
+}
+
+bool parse_profile_body(const std::string& body, Profile& out) {
+    Value root;
+    std::string pe;
+    if (!Value::parse(body, root, pe)) return false;
+    const Value* obj = &root;
+    if (root.is_array()) {
+        if (root.as_array().empty()) return false;
+        obj = &root.as_array().front();
+    }
+    if (!obj->is_object()) return false;
+    out.id = (*obj)["id"].as_string();
+    out.username = (*obj)["username"].as_string();
+    out.display_name = (*obj)["display_name"].as_string();
+    return !out.id.empty();
+}
+
+bool session_from_token_body(const std::string& body, Session& out) {
+    return parse_auth_session(body, out);
+}
+
+} // namespace
+
+std::string supervisor_user_id_for(const std::string& profile_id) {
+    const std::string h = crumblt::crypto::sha256_hex(profile_id);
+    return "sb-" + h.substr(0, 16);
+}
+
+bool parse_auth_session(const std::string& body, Session& out) {
+    Value root;
+    std::string pe;
+    if (!Value::parse(body, root, pe) || !root.is_object()) return false;
+    Session s;
+    s.access_token = root["access_token"].as_string();
+    s.refresh_token = root["refresh_token"].as_string();
+    if (const Value* user = root.find("user")) {
+        if (user->is_object()) {
+            s.user_id = (*user)["id"].as_string();
+            s.email = (*user)["email"].as_string();
+        }
+    }
+    if (s.user_id.empty()) s.user_id = root["user_id"].as_string();
+    const int64_t expires_in = root["expires_in"].as_int64(0);
+    if (expires_in > 0) s.expires_at = crumblt::io::unix_now_seconds() + expires_in;
+    if (s.access_token.empty() || s.user_id.empty()) return false;
+    out = std::move(s);
+    return true;
+}
+
+bool load_config(Config& out, std::string& error, const std::string& json_path) {
+    Config cfg;
+    if (const char* u = std::getenv("CRUMBLT_SUPABASE_URL")) cfg.url = u;
+    if (const char* k = std::getenv("CRUMBLT_SUPABASE_ANON_KEY")) cfg.anon_key = k;
+    cfg.url = crumblt::io::trim_copy(cfg.url);
+    cfg.anon_key = crumblt::io::trim_copy(cfg.anon_key);
+
+    if ((cfg.url.empty() || cfg.anon_key.empty()) && !json_path.empty()) {
+        std::string text;
+        if (crumblt::io::read_file(json_path, text, nullptr, 64 * 1024)) {
+            Value root;
+            std::string pe;
+            if (Value::parse(text, root, pe) && root.is_object()) {
+                if (cfg.url.empty()) cfg.url = crumblt::io::trim_copy(root["url"].as_string());
+                if (cfg.anon_key.empty()) {
+                    cfg.anon_key = crumblt::io::trim_copy(root["anon_key"].as_string());
+                    if (cfg.anon_key.empty())
+                        cfg.anon_key = crumblt::io::trim_copy(root["anonKey"].as_string());
+                }
+            }
+        }
+    }
+    cfg.url = base_url(cfg);
+    if (cfg.url.empty() || cfg.anon_key.empty() ||
+        cfg.url.find("YOUR-") != std::string::npos ||
+        cfg.anon_key.find("YOUR-") != std::string::npos) {
+        error = "Supabase is not configured (set CRUMBLT_SUPABASE_URL / "
+                "CRUMBLT_SUPABASE_ANON_KEY or a supabase.json next to the client)";
+        return false;
+    }
+    if (cfg.url.rfind("https://", 0) != 0 && cfg.url.rfind("http://", 0) != 0) {
+        error = "Supabase URL must start with https://";
+        return false;
+    }
+    out = std::move(cfg);
+    return true;
+}
+
+bool load_session(Session& out, const std::string& path) {
+    if (path.empty()) return false;
+    std::string text;
+    if (!crumblt::io::read_file(path, text, nullptr, 64 * 1024)) return false;
+    Value root;
+    std::string pe;
+    if (!Value::parse(text, root, pe) || !root.is_object()) return false;
+    Session s;
+    s.access_token = root["access_token"].as_string();
+    s.refresh_token = root["refresh_token"].as_string();
+    s.user_id = root["user_id"].as_string();
+    s.email = root["email"].as_string();
+    s.expires_at = root["expires_at"].as_int64(0);
+    if (s.access_token.empty() || s.user_id.empty()) return false;
+    out = std::move(s);
+    return true;
+}
+
+bool save_session(const Session& session, const std::string& path, std::string& error) {
+    if (path.empty()) { error = "no local session path"; return false; }
+    Value root = Value::make_object();
+    root["access_token"] = Value::make_string(session.access_token);
+    root["refresh_token"] = Value::make_string(session.refresh_token);
+    root["user_id"] = Value::make_string(session.user_id);
+    root["email"] = Value::make_string(session.email);
+    root["expires_at"] = Value::make_integer(session.expires_at);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    return crumblt::io::write_file_owner_only(path, root.dump(), &error);
+}
+
+void clear_session(const std::string& path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+bool session_fresh(const Session& session, int64_t now_seconds) {
+    if (session.access_token.empty()) return false;
+    if (session.expires_at == 0) return true;
+    return session.expires_at > now_seconds + 30;
+}
+
+bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std::string& error) {
+    http::Options opts;
+    opts.timeout_ms = 10000;
+    const std::string url = http::join_url(base_url(cfg),
+        "/rest/v1/profiles?select=id,username,display_name&id=eq(" +
+            http::url_encode_component(session.user_id) + ")&limit=1");
+    auto resp = http::request("GET", url, {}, auth_headers(cfg, session.access_token), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    if (!parse_profile_body(resp.body, out)) { error = "profile not found"; return false; }
+    return true;
+}
+
+bool refresh_session(const Config& cfg, const Session& current, Session& out, std::string& error) {
+    if (current.refresh_token.empty()) { error = "no refresh token"; return false; }
+    Value body = Value::make_object();
+    body["grant_type"] = Value::make_string("refresh_token");
+    body["refresh_token"] = Value::make_string(current.refresh_token);
+    http::Options opts;
+    opts.timeout_ms = 10000;
+    auto resp = http::request("POST",
+        http::join_url(base_url(cfg), "/auth/v1/token?grant_type=refresh_token"),
+        body.dump(), auth_headers(cfg), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    if (!session_from_token_body(resp.body, out)) { error = "refresh returned invalid session"; return false; }
+    if (out.refresh_token.empty()) out.refresh_token = current.refresh_token;
+    if (out.user_id.empty()) out.user_id = current.user_id;
+    if (out.email.empty()) out.email = current.email;
+    return true;
+}
+
+namespace {
+
+bool auth_with_password(const Config& cfg, const std::string& path, const std::string& email,
+                        const std::string& password, LoginResult& out) {
+    Value body = Value::make_object();
+    body["email"] = Value::make_string(email);
+    body["password"] = Value::make_string(password);
+    http::Options opts;
+    opts.timeout_ms = 15000;
+    auto resp = http::request("POST", http::join_url(base_url(cfg), path),
+                              body.dump(), auth_headers(cfg), opts);
+    if (!resp.ok()) {
+        out.error = error_from(resp);
+        if (resp.status == 400 || resp.status == 401 || resp.status == 403)
+            out.error = "invalid email or password";
+        return false;
+    }
+    // Sign-up with email confirmation enabled returns no session yet.
+    if (!session_from_token_body(resp.body, out.session)) {
+        Value root;
+        std::string pe;
+        if (Value::parse(resp.body, root, pe) && root.is_object()) {
+            out.needs_email_confirmation = true;
+            out.error = "check your email to confirm your account, then log in";
+            return false;
+        }
+        out.error = "login returned invalid session";
+        return false;
+    }
+    std::string perr;
+    Profile p;
+    if (fetch_profile(cfg, out.session, p, perr)) out.profile = p;
+    out.ok = true;
+    return true;
+}
+
+} // namespace
+
+bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
+             LoginResult& out) {
+    out = LoginResult{};
+    return auth_with_password(cfg, "/auth/v1/token?grant_type=password", email, password, out);
+}
+
+bool sign_up(const Config& cfg, const std::string& email, const std::string& password,
+             LoginResult& out) {
+    out = LoginResult{};
+    return auth_with_password(cfg, "/auth/v1/signup", email, password, out);
+}
+
+bool ensure_membership(const Config& cfg, const Session& session,
+                       const std::string& supervisor_user_id,
+                       const std::string& device_token,
+                       std::string& supervisor_user_id_out, std::string& error) {
+    supervisor_user_id_out = supervisor_user_id;
+    Value row = Value::make_object();
+    row["profile_id"] = Value::make_string(session.user_id);
+    row["supervisor_user_id"] = Value::make_string(supervisor_user_id);
+    if (!device_token.empty())
+        row["device_token_hash"] = Value::make_string(crumblt::crypto::sha256_hex(device_token));
+
+    Value rows = Value::make_array();
+    rows.push_back(row);
+
+    http::Options opts;
+    opts.timeout_ms = 10000;
+    auto hdrs = auth_headers(cfg, session.access_token);
+    hdrs["Prefer"] = "resolution=merge-duplicates,return=representation";
+    const std::string url = http::join_url(base_url(cfg),
+        "/rest/v1/room_memberships?on_conflict=profile_id");
+    auto resp = http::request("POST", url, rows.dump(), hdrs, opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+
+    Value root;
+    std::string pe;
+    if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty()) {
+        const Value& first = root.as_array().front();
+        const std::string stored = first["supervisor_user_id"].as_string();
+        if (!stored.empty()) supervisor_user_id_out = stored;
+    }
+    return true;
+}
+
+} // namespace crumblt::supabase

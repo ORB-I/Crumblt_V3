@@ -13,6 +13,7 @@
 #include "crumblt/core/ecs/component_schema.hpp"
 #include "crumblt/core/render_quality.hpp"
 #include "crumblt/core/native_plugin.hpp"
+#include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
 
 #include <cmath>
@@ -76,6 +77,25 @@ int main() {
         // Bare host defaults to plaintext -> refused remotely, allowed loopback.
         CHECK(!http::resolve_supervisor_endpoint("example.com:9000", ep, e));
         CHECK(http::resolve_supervisor_endpoint("localhost:9000", ep, e));
+    }
+    // Supabase Phase 3 client: pure helpers (no network)
+    {
+        CHECK(supabase::supervisor_user_id_for("4c247be3-1234-4000-8000-000000000000").size() == 19);
+        CHECK(supabase::supervisor_user_id_for("4c247be3-1234-4000-8000-000000000000").rfind("sb-", 0) == 0);
+        CHECK(supabase::supervisor_user_id_for("profile-a") == supabase::supervisor_user_id_for("profile-a"));
+        CHECK(supabase::supervisor_user_id_for("profile-a") != supabase::supervisor_user_id_for("profile-b"));
+        supabase::Session s;
+        CHECK(supabase::parse_auth_session("{\"access_token\":\"at\",\"refresh_token\":\"rt\",\"expires_in\":3600,\"user\":{\"id\":\"u1\",\"email\":\"a@b.c\"}}", s));
+        CHECK(s.access_token == "at" && s.refresh_token == "rt" && s.user_id == "u1" && s.email == "a@b.c" && s.expires_at > 0);
+        CHECK(!supabase::parse_auth_session("{\"access_token\":\"x\"}", s));
+        CHECK(!supabase::parse_auth_session("not json", s));
+        CHECK(!supabase::session_fresh(supabase::Session{}, 100));
+        supabase::Session fresh; fresh.access_token = "at"; fresh.expires_at = 10000;
+        CHECK(supabase::session_fresh(fresh, 100));
+        CHECK(!supabase::session_fresh(fresh, 9990));
+        supabase::Config nocfg; std::string cerr;
+        CHECK(!supabase::load_config(nocfg, cerr, std::string()));
+        CHECK(!cerr.empty());
     }
     // Auth hooks default allow; installed hook can deny
     {

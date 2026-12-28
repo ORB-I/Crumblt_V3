@@ -19,6 +19,7 @@ add_library(crumblt-core STATIC
     src/identity.cpp
     src/room_schema.cpp
     src/http_client.cpp
+    src/supabase_client.cpp
     src/http_url.cpp
     src/sha256.cpp
     src/tokens.cpp
@@ -44,6 +45,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/identity.hpp
     include/crumblt/core/room_schema.hpp
     include/crumblt/core/http_client.hpp
+    include/crumblt/core/supabase_client.hpp
     include/crumblt/core/tls.hpp
     include/crumblt/core/auth.hpp
     include/crumblt/core/sha256.hpp

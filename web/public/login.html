@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in - Crumblt</title>
+  <meta name="description" content="Log in to Crumblt with your Supabase account.">
+  <link rel="stylesheet" href="/styles/global.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23141416'/%3E%3Ccircle cx='32' cy='32' r='14' fill='%23e63946'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<header class="nav">
+  <div class="nav-inner">
+    <a class="wordmark" href="/">Crumblt<span class="dot">.</span></a>
+    <nav class="nav-links">
+      <a href="/">Home</a>
+      <a href="/download.html">Download</a>
+      <a href="/docs.html">Scripting</a>
+      <span data-auth-nav></span>
+      <a href="https://github.com/ORB-I/Crumblt_V3" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Your <span class="accent">account</span></h1>
+    <p class="lead">One Crumblt account for the website, Studio publishing, and room ownership.</p>
+  </section>
+
+  <section class="section-tight">
+    <div class="container">
+      <div class="card auth-card" id="authcard">
+        <div id="demo-note" style="display:none;">
+          <h3 style="margin-top:0;">Demo mode - Supabase not connected yet</h3>
+          <p class="muted">Accounts are wired up and waiting on a Supabase project:</p>
+          <ol class="muted" style="line-height:1.7;">
+            <li>Create a project at supabase.com</li>
+            <li>Run <code>web/supabase/phase3_schema.sql</code> in the SQL Editor</li>
+            <li>Enable the Email provider under Authentication</li>
+            <li>Put the Project URL + anon key in <code>web/public/config.js</code></li>
+          </ol>
+          <p class="muted small">Full steps: <code>web/supabase/README.md</code>. When you are ready, tell Freecode "connected" and this page goes live - no code changes needed.</p>
+        </div>
+
+        <div id="forms" style="display:none;">
+          <h3 style="margin-top:0;" id="form-title">Log in</h3>
+          <form id="login-form">
+            <label for="email">Email</label>
+            <input class="auth-field" id="email" type="email" required autocomplete="email">
+            <label for="password">Password</label>
+            <input class="auth-field" id="password" type="password" required autocomplete="current-password">
+            <div class="auth-row">
+              <button class="btn btn-primary" type="submit">Log in</button>
+              <button class="btn btn-ghost" type="button" id="signup-btn">Create account</button>
+              <button class="btn btn-ghost" type="button" id="logout-btn" style="display:none;">Log out</button>
+            </div>
+            <p class="auth-msg" id="auth-msg"></p>
+          </form>
+          <div id="account-view" style="display:none;">
+            <p class="muted" id="account-line"></p>
+            <p class="muted small">Your profile, games, friends and room ownership live here next. Publishing from Studio will use your linked supervisor identity so your rooms stay yours across the website and the client.</p>
+            <div class="auth-row">
+              <button class="btn btn-ghost" type="button" id="logout-btn-2">Log out</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="container footer-inner">
+    <span>Crumblt<span style="color:var(--red)">.</span> v1.4.1</span>
+    <span>
+      <a href="/">Home</a> &middot;
+      <a href="/download.html">Download</a> &middot;
+      <a href="/docs.html">Scripting API</a> &middot;
+      <a href="https://github.com/ORB-I/Crumblt_V3" target="_blank" rel="noopener">GitHub</a>
+    </span>
+  </div>
+</footer>
+
+<script src="/config.js"></script>
+<script src="/auth.js"></script>
+<script>
+(function () {
+  var msg = document.getElementById("auth-msg");
+  function say(text, ok) {
+    msg.textContent = text || "";
+    msg.className = "auth-msg " + (ok ? "ok" : "err");
+  }
+  var auth = window.CRUMBLT_AUTH;
+  if (!auth || !auth.configured) {
+    document.getElementById("demo-note").style.display = "";
+    return;
+  }
+  document.getElementById("forms").style.display = "";
+  var loginForm = document.getElementById("login-form");
+  var accountView = document.getElementById("account-view");
+  var logoutBtn = document.getElementById("logout-btn");
+  var logoutBtn2 = document.getElementById("logout-btn-2");
+
+  function refresh() {
+    auth.state().then(function (st) {
+      if (st.user) {
+        loginForm.style.display = "none";
+        accountView.style.display = "";
+        var name = (st.profile && (st.profile.display_name || st.profile.username)) || st.user.email;
+        document.getElementById("account-line").textContent = "Signed in as " + name + " (" + st.user.email + ")";
+        say("", true);
+      } else {
+        loginForm.style.display = "";
+        accountView.style.display = "none";
+        logoutBtn.style.display = "none";
+      }
+    });
+  }
+
+  loginForm.addEventListener("submit", function (e) {
+    e.preventDefault();
+    auth.client().then(function (c) {
+      if (!c) return say("Could not load Supabase client. Check your connection and try again.");
+      return c.auth.signInWithPassword({
+        email: document.getElementById("email").value.trim(),
+        password: document.getElementById("password").value
+      }).then(function (r) {
+        if (r.error) return say(r.error.message);
+        say("Signed in. Welcome back!", true);
+        refresh();
+      });
+    }).catch(function () { say("Sign-in failed. Try again."); });
+  });
+
+  document.getElementById("signup-btn").addEventListener("click", function () {
+    auth.client().then(function (c) {
+      if (!c) return say("Could not load Supabase client. Check your connection and try again.");
+      return c.auth.signUp({
+        email: document.getElementById("email").value.trim(),
+        password: document.getElementById("password").value
+      }).then(function (r) {
+        if (r.error) return say(r.error.message);
+        say("Account created. Check your email to confirm, then log in.", true);
+        refresh();
+      });
+    }).catch(function () { say("Sign-up failed. Try again."); });
+  });
+
+  function logout() {
+    auth.client().then(function (c) { if (c) return c.auth.signOut(); })
+      .then(refresh).catch(refresh);
+  }
+  logoutBtn.addEventListener("click", logout);
+  logoutBtn2.addEventListener("click", logout);
+  refresh();
+})();
+</script>
+
+</body>
+</html>

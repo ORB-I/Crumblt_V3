@@ -1,0 +1,93 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace crumblt::supabase {
+
+// Phase 3 account client: talks to Supabase Auth + PostgREST over the
+// shared HTTPS client. The browser/anon key is a *public* identifier
+// (Row Level Security protects the data) - the service_role key must
+// never be used here.
+//
+// Bridge to the supervisor: after a successful account login the
+// client ensures a room_memberships row linking the Supabase profile
+// to a stable supervisor_user_id, then mints a normal supervisor
+// device token for that user_id and stores only its SHA-256 hash.
+// Supervisor ownership (token.user_id == room.uploaded_by) then treats
+// the website account as owner of everything it publishes - with no
+// supervisor code change.
+
+struct Config {
+    std::string url;     // project origin only, e.g. https://<ref>.supabase.co
+    std::string anon_key;
+};
+
+struct Session {
+    std::string access_token;
+    std::string refresh_token;
+    std::string user_id; // auth.users uuid
+    std::string email;
+    int64_t expires_at{0}; // unix seconds (0 = unknown)
+};
+
+struct Profile {
+    std::string id;
+    std::string username;
+    std::string display_name;
+};
+
+struct LoginResult {
+    bool ok{false};
+    bool needs_email_confirmation{false};
+    Session session;
+    Profile profile;
+    std::string error; // sanitized, safe to show in UI
+};
+
+// Loads config from, in order: explicit args, environment variables
+// (CRUMBLT_SUPABASE_URL / CRUMBLT_SUPABASE_ANON_KEY), then a
+// {"url": ..., "anon_key"/"anonKey": ...} JSON file at the given path
+// (default: supabase.json next to the given config dir / CWD).
+// Returns false with a short error when nothing usable is configured.
+bool load_config(Config& out, std::string& error, const std::string& json_path = {});
+
+// Loads the local session file written by save_session(). Returns true
+// when a plausible session was read (tokens may still be expired;
+// callers should refresh_session() first when in doubt).
+bool load_session(Session& out, const std::string& path);
+bool save_session(const Session& session, const std::string& path, std::string& error);
+void clear_session(const std::string& path);
+
+// Stable, non-secret supervisor identity for a Supabase profile id:
+// "sb-" + first 16 hex chars of sha256(profile_id).
+std::string supervisor_user_id_for(const std::string& profile_id);
+
+// Parses a Supabase Auth token response body into `out.session`.
+// Public for tests; returns false on malformed/empty token fields.
+bool parse_auth_session(const std::string& body, Session& out);
+
+bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
+             LoginResult& out);
+bool sign_up(const Config& cfg, const std::string& email, const std::string& password,
+             LoginResult& out);
+bool refresh_session(const Config& cfg, const Session& current, Session& out, std::string& error);
+bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std::string& error);
+
+// Ensures the room_memberships bridge row for this account.
+//  - supervisor_user_id is derived deterministically (see above) and
+//    sent on upsert conflict on profile_id.
+//  - When device_token is non-empty its SHA-256 hex is stored in
+//    device_token_hash; the raw token is never sent to Supabase.
+// Returns the effective supervisor_user_id in `supervisor_user_id_out`.
+bool ensure_membership(const Config& cfg, const Session& session,
+                       const std::string& supervisor_user_id,
+                       const std::string& device_token,
+                       std::string& supervisor_user_id_out, std::string& error);
+
+// Session is usable right now (has an access token and is not within
+// 30 s of expiry). Sessions with expires_at == 0 count as usable.
+bool session_fresh(const Session& session, int64_t now_seconds);
+
+} // namespace crumblt::supabase

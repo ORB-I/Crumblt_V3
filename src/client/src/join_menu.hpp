@@ -36,6 +36,12 @@ struct JoinMenuConfig {
     std::vector<std::string> login_scopes;
     bool skip_login{false}; // CLI/headless already supplied a bearer: no login gate
     bool guest_login{false}; // tokenless continue: silent device token (user tier), hook for Phase 2 accounts
+    // Phase 3 account login (public path): Supabase email + password.
+    // On success the supervisor bearer is minted internally for the
+    // linked supervisor_user_id; account_email is shown in the UI.
+    std::string account_email;
+    std::string account_user_id; // linked supervisor_user_id (== login_user_id)
+    bool account_login{false};
     std::string upload_path;
     std::string selected_room;
 };
@@ -108,15 +114,19 @@ private:
         std::string login_tier;
         std::vector<std::string> login_scopes;
         bool guest{false};
+        bool account{false};
     };
 
     bool auth_ready_{false};
     std::string token_buf_;
+    std::string email_buf_;
+    std::string password_buf_;
     std::string login_error_;
     bool logging_in_{false};
     bool logged_in_{false};
     void start_login();
     void start_guest_login(); // tokenless continue via /api/v1/auth/device (user tier)
+    void start_account_login(); // Supabase email login (Phase 3 public path)
     bool has_scope(const std::string& scope) const;
     bool can_inspect(const SupervisorRoom& room) const;
     bool can_take_down(const SupervisorRoom& room) const;

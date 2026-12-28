@@ -5,6 +5,7 @@
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/supabase_client.hpp"
 
 #include <SDL3/SDL_process.h>
 
@@ -74,6 +75,30 @@ std::string load_or_create_install_id() {
     return fresh;
 }
 
+std::string supabase_session_path() {
+    const std::string dir = guest_install_dir();
+    if (dir.empty()) return std::string();
+    return (fs::path(dir) / "supabase_session.json").generic_string();
+}
+
+struct SupabasePublicConfig { std::string url; std::string anon_key; };
+SupabasePublicConfig load_supabase_public_config() {
+    SupabasePublicConfig pc;
+    crumblt::supabase::Config cfg;
+    std::string error;
+    const std::vector<std::string> candidates = {
+        "supabase.json",
+        guest_install_dir().empty() ? std::string() : (fs::path(guest_install_dir()) / "supabase.json").generic_string()};
+    for (const auto& c : candidates) {
+        if (!c.empty() && crumblt::supabase::load_config(cfg, error, c)) {
+            pc.url = cfg.url; pc.anon_key = cfg.anon_key; return pc;
+        }
+    }
+    if (crumblt::supabase::load_config(cfg, error, std::string())) {
+        pc.url = cfg.url; pc.anon_key = cfg.anon_key;
+    }
+    return pc;
+}
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -176,6 +201,8 @@ std::string JoinMenu::current_base_url() const {
 }
 
 std::string JoinMenu::uploader_name() const {
+    if (cfg_.account_login && !cfg_.account_user_id.empty()) return cfg_.account_user_id;
+    if (cfg_.account_login && !cfg_.login_user_id.empty()) return cfg_.login_user_id;
     std::string name = crumblt::io::bounded_ui_text(crumblt::io::trim_copy(name_buf_),
                                       kMaxDisplayNameBytes);
     if (name.empty()) name = "anonymous";
@@ -258,6 +285,44 @@ void JoinMenu::start_take_down(const std::string& room_id, const std::string& ac
     });
 }
 
+void JoinMenu::start_account_login() {
+    if (logging_in_ || fetching_ || uploading_ || spawning_) return;
+    const std::string email = crumblt::io::trim_copy(email_buf_);
+    if (email.empty() || password_buf_.empty()) { login_error_ = "enter your email and password"; return; }
+    if (worker_.joinable()) worker_.join();
+    logging_in_ = true;
+    login_error_.clear();
+    auto state = std::make_shared<WorkState>();
+    state->action = "login";
+    state->account = true;
+    work_ = state;
+    const std::string base = current_base_url();
+    const std::string password = password_buf_;
+    const std::string session_path = supabase_session_path();
+    worker_ = std::thread([state, base, email, password, session_path]() {
+        SupabasePublicConfig pc = load_supabase_public_config();
+        crumblt::supervisor_client::BearerLogin login;
+        bool ok = false;
+        if (pc.url.empty() || pc.anon_key.empty()) {
+            login.error = "account login is not configured in this build";
+        } else {
+            ok = crumblt::supervisor_client::acquire_account_login(
+                base, pc.url, pc.anon_key, email, password, session_path, login);
+        }
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->ok = ok;
+            state->error = ok ? std::string() : (login.error.empty() ? "invalid email or password" : login.error);
+            if (ok) {
+                state->login_token = login.token;
+                state->login_user_id = login.user_id;
+                state->login_tier = login.tier;
+                state->login_scopes = login.scopes;
+            }
+        }
+        state->done.store(true);
+    });
+}
 // Tokenless continue: mint a guest (user-tier) device token silently.
 // Same validation path as a pasted token afterwards (/api/v1/auth/me), so
 // tier/scopes/user_id flow through identically; cfg_.guest_login marks it.
@@ -406,6 +471,7 @@ void JoinMenu::poll_work() {
     std::string login_tier;
     std::vector<std::string> login_scopes;
     bool login_guest = false;
+    bool login_account = false;
     uint16_t spawned_port = 0;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -419,6 +485,7 @@ void JoinMenu::poll_work() {
         login_tier = state->login_tier;
         login_scopes = state->login_scopes;
         login_guest = state->guest;
+        login_account = state->account;
         spawned_port = state->room.port;
     }
 
@@ -427,6 +494,11 @@ void JoinMenu::poll_work() {
         if (ok) {
             cfg_.bearer_token = login_token;
             cfg_.guest_login = login_guest;
+            cfg_.account_login = login_account;
+            if (login_account) {
+                cfg_.account_user_id = login_user_id;
+                cfg_.account_email = crumblt::io::trim_copy(email_buf_);
+            }
             cfg_.login_user_id = login_user_id;
             cfg_.login_tier = login_tier;
             cfg_.login_scopes = login_scopes;
@@ -522,7 +594,7 @@ JoinMenuResult JoinMenu::draw_login() {
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(560, 330), ImGuiCond_Appearing);
     ImGui::Begin("Crumblt - Login", nullptr, ImGuiWindowFlags_NoCollapse);
-    ImGui::TextUnformatted("Sign in with a bearer token, or continue without one as a guest.");
+    ImGui::TextUnformatted("Sign in with your Crumblt account, or continue as a guest.");
     ImGui::Separator();
     ImGui::TextUnformatted("Supervisor");
     ImGui::SetNextItemWidth(200);
@@ -533,15 +605,16 @@ JoinMenuResult JoinMenu::draw_login() {
     ImGui::SameLine();
     ImGui::Checkbox("TLS (https + wss)", &secure_);
     ImGui::Separator();
-    ImGui::TextUnformatted("Bearer token");
+    ImGui::TextUnformatted("Email");
     ImGui::SetNextItemWidth(-1);
-    const bool enter = ImGui::InputText("##bearer_token", &token_buf_, ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool acct_enter = ImGui::InputText("##crumblt_email", &email_buf_) ||
+                            ImGui::InputText("Password", &password_buf_, ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::BeginDisabled(logging_in_);
-    if (ImGui::Button(logging_in_ ? "Checking..." : "Log in", ImVec2(140, 0)) || enter) {
-        start_login();
+    if (ImGui::Button(logging_in_ ? "Signing in..." : "Log in", ImVec2(140, 0)) || acct_enter) {
+        start_account_login();
     }
     ImGui::SameLine();
-    if (ImGui::Button(logging_in_ ? "Getting guest token..." : "Continue without a token", ImVec2(210, 0))) {
+    if (ImGui::Button(logging_in_ ? "Getting guest token..." : "Continue as Guest", ImVec2(200, 0))) {
         start_guest_login();
     }
     ImGui::EndDisabled();
@@ -556,7 +629,8 @@ JoinMenuResult JoinMenu::draw_login() {
         ImGui::TextWrapped("%s", login_error_.c_str());
         ImGui::PopStyleColor();
     }
-    ImGui::TextDisabled("No token? Continue as Guest!");
+    ImGui::TextDisabled("New here? Create a free account at crumblt.com, then log in above.");
+    ImGui::TextDisabled("No account yet? Continue as Guest!");
     ImGui::End();
     return result;
 }
@@ -630,7 +704,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::TextDisabled("id: %s", cfg_.token.empty() ? "(pending)" : crumblt::identity::token_tag(cfg_.token).substr(0, 8).c_str());
     if (logged_in_ && !cfg_.login_user_id.empty()) {
         ImGui::SameLine();
-        ImGui::Text("Signed in as %s (%s%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str(), cfg_.guest_login ? ", guest" : "");
+        ImGui::Text("Signed in as %s (%s%s)", cfg_.login_user_id.c_str(), cfg_.login_tier.empty() ? "user" : cfg_.login_tier.c_str(), cfg_.guest_login ? ", guest" : (cfg_.account_login ? ", account" : ""));
     }
     if (!error_.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.40f, 1.0f));
