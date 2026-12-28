@@ -244,16 +244,48 @@ bool auth_with_password(const Config& cfg, const std::string& path, const std::s
 
 } // namespace
 
+bool is_username_identifier(const std::string& identifier) {
+    const std::string v = crumblt::io::trim_copy(identifier);
+    if (v.size() < 3 || v.size() > 24) return false;
+    if (v.find('@') != std::string::npos) return false;
+    for (char c : v) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+    }
+    const char first = v.front();
+    return (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') ||
+           (first >= '0' && first <= '9') || first == '_';
+}
+
+std::string synthetic_email_for_username(const std::string& username) {
+    std::string u = crumblt::io::trim_copy(username);
+    for (char& c : u) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return u + "@users.crumblt.invalid";
+}
+
+std::string resolve_login_email(const std::string& identifier) {
+    const std::string v = crumblt::io::trim_copy(identifier);
+    if (v.find('@') != std::string::npos) return v;
+    return synthetic_email_for_username(v);
+}
+
+bool is_synthetic_email(const std::string& email) {
+    static const std::string kDomain = "@users.crumblt.invalid";
+    const std::string e = crumblt::io::trim_copy(email);
+    return e.size() > kDomain.size() &&
+           e.compare(e.size() - kDomain.size(), kDomain.size(), kDomain) == 0;
+}
 bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
              LoginResult& out) {
     out = LoginResult{};
-    return auth_with_password(cfg, "/auth/v1/token?grant_type=password", email, password, out);
+    return auth_with_password(cfg, "/auth/v1/token?grant_type=password", resolve_login_email(email), password, out);
 }
 
 bool sign_up(const Config& cfg, const std::string& email, const std::string& password,
              LoginResult& out) {
     out = LoginResult{};
-    return auth_with_password(cfg, "/auth/v1/signup", email, password, out);
+    return auth_with_password(cfg, "/auth/v1/signup", resolve_login_email(email), password, out);
 }
 
 bool ensure_membership(const Config& cfg, const Session& session,

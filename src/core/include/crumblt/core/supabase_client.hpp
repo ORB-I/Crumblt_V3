@@ -68,6 +68,15 @@ std::string supervisor_user_id_for(const std::string& profile_id);
 // Public for tests; returns false on malformed/empty token fields.
 bool parse_auth_session(const std::string& body, Session& out);
 
+// Identifier helpers for email-or-username login (mirrors web/public/auth.js):
+// Supabase Auth is email-based, so a bare username maps to a reserved
+// synthetic address that is never mailed to. Real-email benefits require
+// profiles.email_verified (verified contact email added later).
+bool is_username_identifier(const std::string& identifier);
+std::string resolve_login_email(const std::string& identifier);
+std::string synthetic_email_for_username(const std::string& username);
+bool is_synthetic_email(const std::string& email);
+
 bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
              LoginResult& out);
 bool sign_up(const Config& cfg, const std::string& email, const std::string& password,

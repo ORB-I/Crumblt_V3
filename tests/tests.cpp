@@ -94,6 +94,16 @@ int main() {
         CHECK(supabase::session_fresh(fresh, 100));
         CHECK(!supabase::session_fresh(fresh, 9990));
         supabase::Config nocfg; std::string cerr;
+        CHECK(supabase::is_username_identifier("nerd_player1"));
+        CHECK(supabase::is_username_identifier("ab1"));
+        CHECK(!supabase::is_username_identifier("ab"));
+        CHECK(!supabase::is_username_identifier("has space"));
+        CHECK(!supabase::is_username_identifier("user@example.com"));
+        CHECK(supabase::synthetic_email_for_username("Nerd_Player1") == "nerd_player1@users.crumblt.invalid");
+        CHECK(supabase::resolve_login_email("nerd_player1") == "nerd_player1@users.crumblt.invalid");
+        CHECK(supabase::resolve_login_email("user@example.com") == "user@example.com");
+        CHECK(supabase::is_synthetic_email("nerd_player1@users.crumblt.invalid"));
+        CHECK(!supabase::is_synthetic_email("user@example.com"));
         CHECK(!supabase::load_config(nocfg, cerr, std::string()));
         CHECK(!cerr.empty());
     }

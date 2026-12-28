@@ -287,8 +287,8 @@ void JoinMenu::start_take_down(const std::string& room_id, const std::string& ac
 
 void JoinMenu::start_account_login() {
     if (logging_in_ || fetching_ || uploading_ || spawning_) return;
-    const std::string email = crumblt::io::trim_copy(email_buf_);
-    if (email.empty() || password_buf_.empty()) { login_error_ = "enter your email and password"; return; }
+    const std::string email = crumblt::supabase::resolve_login_email(crumblt::io::trim_copy(email_buf_));
+    if (crumblt::io::trim_copy(email_buf_).empty() || password_buf_.empty()) { login_error_ = "enter your email or username, and your password"; return; }
     if (worker_.joinable()) worker_.join();
     logging_in_ = true;
     login_error_.clear();
@@ -605,9 +605,9 @@ JoinMenuResult JoinMenu::draw_login() {
     ImGui::SameLine();
     ImGui::Checkbox("TLS (https + wss)", &secure_);
     ImGui::Separator();
-    ImGui::TextUnformatted("Email");
+    ImGui::TextUnformatted("Email or username");
     ImGui::SetNextItemWidth(-1);
-    const bool acct_enter = ImGui::InputText("##crumblt_email", &email_buf_) ||
+    const bool acct_enter = ImGui::InputText("##crumblt_identifier", &email_buf_) ||
                             ImGui::InputText("Password", &password_buf_, ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::BeginDisabled(logging_in_);
     if (ImGui::Button(logging_in_ ? "Signing in..." : "Log in", ImVec2(140, 0)) || acct_enter) {
@@ -629,7 +629,7 @@ JoinMenuResult JoinMenu::draw_login() {
         ImGui::TextWrapped("%s", login_error_.c_str());
         ImGui::PopStyleColor();
     }
-    ImGui::TextDisabled("New here? Create a free account at crumblt.com, then log in above.");
+    ImGui::TextDisabled("New here? Create a free account (username and/or email) at crumblt.com, then log in above.");
     ImGui::TextDisabled("No account yet? Continue as Guest!");
     ImGui::End();
     return result;

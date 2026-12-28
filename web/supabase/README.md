@@ -8,6 +8,9 @@ the public **anon** key only - Row Level Security does the protecting.
 
 1. Create a project at https://supabase.com
 2. Dashboard -> **SQL Editor** -> paste all of `phase3_schema.sql` -> Run.
+   Then run `username_email_patch.sql` the same way (username + optional
+   email sign-up; adds `profiles.contact_email` / `email_verified` -
+   benefits such as Crumbl Coins require `email_verified = true`).
 3. Dashboard -> **Authentication -> Providers** -> enable **Email**.
 4. Dashboard -> **Authentication -> URL Configuration** -> add your site
    URL to Site URL / Redirect URLs, e.g. `https://crumblt.com/**`

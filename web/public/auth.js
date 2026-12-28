@@ -52,7 +52,7 @@
     authState().then(function (st) {
       nodes.forEach(function (el) {
         if (st.user) {
-          var name = (st.profile && (st.profile.display_name || st.profile.username)) || st.user.email || "Account";
+          var name = displayNameFor(st.user, st.profile);
           el.innerHTML = "";
           var span = document.createElement("span");
           span.className = "nav-user";
@@ -69,10 +69,53 @@
     });
   }
 
+  // Username-only accounts: Supabase Auth is email-based, so a username is
+  // mapped deterministically to a reserved synthetic address. It is never
+  // mailed to; real benefits (e.g. Crumbl Coins) require a verified real
+  // contact email added later (profiles.email_verified).
+  var SYNTHETIC_DOMAIN = "@users.crumblt.invalid";
+  function normalizeUsername(u) {
+    return String(u || "").trim().toLowerCase();
+  }
+  function isUsernameIdentifier(idf) {
+    var v = String(idf || "").trim();
+    return v.length >= 3 && v.indexOf("@") === -1 && /^[a-z0-9_][a-z0-9_.\-]*$/.test(v.toLowerCase());
+  }
+  function syntheticEmailForUsername(u) {
+    return normalizeUsername(u) + SYNTHETIC_DOMAIN;
+  }
+  function resolveLoginEmail(identifier) {
+    var v = String(identifier || "").trim();
+    if (v.indexOf("@") !== -1) return v;
+    return syntheticEmailForUsername(v);
+  }
+  function isSyntheticEmail(email) {
+    return !!email && email.slice(-SYNTHETIC_DOMAIN.length) === SYNTHETIC_DOMAIN;
+  }
+  function benefitsEligible(profile, user) {
+    if (profile && typeof profile.email_verified === "boolean") return profile.email_verified;
+    if (!user || isSyntheticEmail(user.email)) return false;
+    return !!(user.email_confirmed_at || user.confirmed_at);
+  }
+  function displayNameFor(user, profile) {
+    if (profile && (profile.display_name || profile.username)) return profile.display_name || profile.username;
+    if (!user) return "Account";
+    if (user.user_metadata && user.user_metadata.username) return user.user_metadata.username;
+    if (isSyntheticEmail(user.email)) return user.email.slice(0, -SYNTHETIC_DOMAIN.length);
+    return user.email || "Account";
+  }
+
   window.CRUMBLT_AUTH = {
     configured: configured,
     client: ready,
-    state: authState
+    state: authState,
+    normalizeUsername: normalizeUsername,
+    isUsernameIdentifier: isUsernameIdentifier,
+    syntheticEmailForUsername: syntheticEmailForUsername,
+    resolveLoginEmail: resolveLoginEmail,
+    isSyntheticEmail: isSyntheticEmail,
+    benefitsEligible: benefitsEligible,
+    displayNameFor: displayNameFor
   };
 
   document.addEventListener("DOMContentLoaded", paintNav);
