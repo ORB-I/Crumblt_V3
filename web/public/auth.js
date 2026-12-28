@@ -108,8 +108,12 @@
     return !!email && email.slice(-SYNTHETIC_DOMAIN.length) === SYNTHETIC_DOMAIN;
   }
   function benefitsEligible(profile, user) {
+    // Synthetic addresses (@users.crumblt.com) are never real mailboxes:
+    // Supabase auto-confirms them when email confirmation is off, which
+    // would otherwise flip profiles.email_verified and unlock benefits.
+    if (user && isSyntheticEmail(user.email)) return false;
     if (profile && typeof profile.email_verified === "boolean") return profile.email_verified;
-    if (!user || isSyntheticEmail(user.email)) return false;
+    if (!user) return false;
     return !!(user.email_confirmed_at || user.confirmed_at);
   }
   function displayNameFor(user, profile) {

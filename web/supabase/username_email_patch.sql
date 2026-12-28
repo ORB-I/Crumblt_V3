@@ -64,7 +64,7 @@ begin
     new.id,
     candidate,
     contact,
-    (contact is not null and new.email_confirmed_at is not null)
+    (contact is not null and right(new.email, 18) <> '@users.crumblt.com')
   )
   on conflict (id) do nothing;
   return new;
@@ -84,7 +84,7 @@ begin
   confirmed := new.email_confirmed_at is not null or new.confirmed_at is not null;
   update public.profiles
   set contact_email = case when has_real then lower(new.email) else contact_email end,
-      email_verified = has_real and confirmed
+      email_verified = has_real and confirmed -- synthetic never verified
   where id = new.id;
   return new;
 end;
