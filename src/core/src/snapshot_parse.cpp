@@ -136,6 +136,9 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         if (!read_float_array(*rs, "lighting_ambient", 3, &result.room_settings.lighting_ambient.x)) return false;
         if (!read_float_array(*rs, "lighting_key_ambient", 3, &result.room_settings.lighting_key_ambient.x)) return false;
         if (!read_float_array(*rs, "lighting_sky", 3, &result.room_settings.lighting_sky.x)) return false;
+        if (!read_float_array(*rs, "fog_color", 3, &result.room_settings.fog_color.x)) return false;
+        { double fd = result.room_settings.fog_density; if (!read_number(*rs, "fog_density", fd)) return false; if (fd < 0.0 || !std::isfinite(fd) || fd > 10.0) return false; result.room_settings.fog_density = static_cast<float>(fd); }
+        { double vs2 = result.room_settings.vignette_strength; if (!read_number(*rs, "vignette_strength", vs2)) return false; if (vs2 < 0.0 || !std::isfinite(vs2) || vs2 > 2.0) return false; result.room_settings.vignette_strength = static_cast<float>(vs2); }
         { double ir = result.room_settings.interest_radius; if (!read_number(*rs, "interest_radius", ir)) return false; if (ir < 0.0 || !std::isfinite(ir) || ir > 100000.0) return false; result.room_settings.interest_radius = static_cast<float>(ir); }
     }
     if (!read_string(root, "room_name", result.room_name, kMaxStringBytes, false)) return false;
@@ -298,6 +301,25 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             uint64_t occupants = e.space.max_occupants;
             if (!read_uint(*space, "max_occupants", 100000.0, occupants, false)) return false;
             e.space.max_occupants = static_cast<uint32_t>(occupants);
+        }
+
+        if (const json::Value* sun = ent.find("sun")) {
+            if (!sun->is_object()) return false;
+            e.has_sun = true;
+            { double iv = e.sun.intensity; if (!read_number(*sun, "intensity", iv)) return false; if (iv < 0.0 || !std::isfinite(iv) || iv > 100.0) return false; e.sun.intensity = static_cast<float>(iv); }
+            if (!read_float_array(*sun, "color", 3, &e.sun.color.x)) return false;
+            if (const json::Value* cs = sun->find("cast_shadows")) { if (!cs->is_bool()) return false; e.sun.cast_shadows = cs->as_bool(); }
+        }
+
+        if (const json::Value* pe = ent.find("post_effect")) {
+            if (!pe->is_object()) return false;
+            e.has_post = true;
+            if (!read_string(*pe, "kind", e.post.kind, kMaxStringBytes, false)) return false;
+            if (e.post.kind.empty() || e.post.kind.size() > 32) return false;
+            if (const json::Value* en = pe->find("enabled")) { if (!en->is_bool()) return false; e.post.enabled = en->as_bool(); }
+            { double sv = e.post.strength; if (!read_number(*pe, "strength", sv)) return false; if (sv < -10.0 || !std::isfinite(sv) || sv > 100.0) return false; e.post.strength = static_cast<float>(sv); }
+            if (!read_float_array(*pe, "color", 3, &e.post.color.x)) return false;
+            { double pv = e.post.priority; if (!read_number(*pe, "priority", pv)) return false; if (pv < -1000000.0 || pv > 1000000.0) return false; e.post.priority = static_cast<int>(pv); }
         }
 
         if (const json::Value* owner = ent.find("ugc_owner")) {

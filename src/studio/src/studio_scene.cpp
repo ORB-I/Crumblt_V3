@@ -303,6 +303,12 @@ entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source) 
     } else if (registry.try_get<crumblt::ecs::Mesh>(copy)) {
         registry.emplace<crumblt::ecs::BoxCollider>(copy);
     }
+    if (const auto* sun = registry.try_get<crumblt::ecs::SunField>(source)) {
+        registry.emplace<crumblt::ecs::SunField>(copy, *sun);
+    }
+    if (const auto* post = registry.try_get<crumblt::ecs::PostEffect>(source)) {
+        registry.emplace<crumblt::ecs::PostEffect>(copy, *post);
+    }
     if (const auto* script = registry.try_get<crumblt::ecs::Script>(source)) {
         registry.emplace<crumblt::ecs::Script>(copy, *script);
     }
@@ -412,6 +418,28 @@ entt::entity create_part(crumblt::Registry& registry, const std::string& name, c
     registry.emplace<crumblt::ecs::Mesh>(entity);
     registry.emplace<crumblt::ecs::BoxCollider>(entity);
     registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, service});
+    return entity;
+}
+
+entt::entity create_sun(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position) {
+    entt::entity entity = registry.create();
+    registry.emplace<crumblt::ecs::Name>(entity, name);
+    registry.emplace<crumblt::ecs::Transform>(entity, position);
+    registry.emplace<crumblt::ecs::SunField>(entity);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
+    return entity;
+}
+
+entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name, const std::string& kind) {
+    entt::entity entity = registry.create();
+    registry.emplace<crumblt::ecs::Name>(entity, name);
+    crumblt::ecs::PostEffect pe;
+    pe.kind = kind;
+    if (kind == "fog") { pe.strength = 0.35f; pe.color = crumblt::math::Vec3{0.55f, 0.62f, 0.75f}; }
+    else if (kind == "colorgrade") { pe.strength = 0.6f; pe.color = crumblt::math::Vec3{1.08f, 0.96f, 0.82f}; }
+    else if (kind == "invert") { pe.strength = 1.0f; }
+    registry.emplace<crumblt::ecs::PostEffect>(entity, pe);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
     return entity;
 }
 

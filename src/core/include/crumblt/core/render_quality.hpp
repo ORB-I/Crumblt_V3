@@ -13,8 +13,13 @@ inline bool parse_quality_tier(const std::string& text, QualityTier& out) {
     if (s == "standard" || s == "1") { out = QualityTier::Standard; return true; }
     return false; }
 // World-space direction TOWARD the key light.
+inline crumblt::math::Vec3 g_sun_direction{-0.45f, 0.65f, 1.0f};
+inline float g_sun_intensity{1.0f};
+inline float g_sun_color_r{0.82f}, g_sun_color_g{0.82f}, g_sun_color_b{0.80f};
+inline bool g_sun_cast_shadows{true};
+
 inline crumblt::math::Vec3 key_light_direction() {
-    const crumblt::math::Vec3 d{-0.45f, 0.65f, 1.0f};
+    const crumblt::math::Vec3 d = g_sun_direction;
     const float len = d.length();
     return len > 1e-6f ? d * (1.0f / len) : crumblt::math::Vec3(0.0f, 1.0f, 0.0f); }
 inline crumblt::math::Vec3 vec_cross(const crumblt::math::Vec3& a, const crumblt::math::Vec3& b) {
@@ -81,6 +86,16 @@ inline constexpr float kShadowHalfExtent = 30.0f;
 // only needs ~10 units of coverage, so texels stay crisp; zoomed out,
 // coverage grows to the 30-unit cap. Extent and near/far scale together
 // (roughly) so shadow-depth precision is spent on what's on screen.
+inline void set_sun_state(const crumblt::math::Vec3& dir_toward_sun, float intensity,
+                  float r, float g, float b, bool cast_shadows) {
+    const float len = dir_toward_sun.length();
+    g_sun_direction = len > 1e-6f ? dir_toward_sun * (1.0f / len) : crumblt::math::Vec3{-0.45f, 0.65f, 1.0f};
+    g_sun_intensity = intensity; g_sun_color_r = r; g_sun_color_g = g; g_sun_color_b = b;
+    g_sun_cast_shadows = cast_shadows;
+}
+inline void reset_sun_state() {
+    set_sun_state(crumblt::math::Vec3{-0.45f, 0.65f, 1.0f}, 1.0f, 0.82f, 0.82f, 0.80f, true);
+}
 inline constexpr float kShadowMinHalfExtent = 8.0f;
 inline constexpr float kShadowNearBase = 20.0f;
 inline constexpr float kShadowFarBase = 160.0f;

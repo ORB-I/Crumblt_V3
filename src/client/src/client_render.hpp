@@ -31,8 +31,24 @@ void lit_begin_frame(const crumblt::render::LitFrame& frame, unsigned int shadow
 crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow);
 bool lit_begin_frame_with(unsigned int shadow_depth_tex, const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow);
 void lit_end_frame();
+// Unlit drawing escape hatch (sun disc, picker colors): while suspended, primitive draws use the fixed-function path even in Standard/lit frames.
+void lit_suspend(bool on);
 const crumblt::render::LitFrame& lit_current_frame();
 float lit_shadow_texel_size();
+// Sun object (SunField entity): direction/intensity/color for the frame.
+// Call before shadow_begin_depth_pass each frame; empty snapshot = defaults.
+void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap);
+// Post-processing (PostEffect entities + RoomSettings fog/vignette defaults).
+// Returned by value; highest-priority enabled effect wins per kind.
+struct PostState {
+    bool has_vignette{false}; float vignette{0.0f};
+    bool has_grade{false}; float grade{0.0f}; float grade_r{1.0f}, grade_g{1.0f}, grade_b{1.0f};
+    bool has_gray{false}; float gray{0.0f};
+    bool has_invert{false}; float invert{0.0f};
+    bool has_fog{false}; float fog_density{0.0f}; float fog_r{0.55f}, fog_g{0.62f}, fog_b{0.75f};
+};
+PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap);
+void apply_post_state(const PostState& st);
 // Built-in primitives use the same Atmosphere ambient tint as Studio so the
 // Baseplate/grid respond to lighting settings (mirrors studio_render).
 void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);

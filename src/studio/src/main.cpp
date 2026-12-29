@@ -81,7 +81,7 @@ void signal_handler(int signal) {
 // re-attach to the parent console only when a console flag is present
 // and no usable stdout handle was inherited (e.g. pipe capture).
 static void attach_parent_console_for_cli(int argc, char* argv[]) {
-    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h" };
+    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h", "--capture-quality" };
     bool cli = false;
     for (int i = 1; i < argc && !cli; ++i) {
         for (const char* f : kConsoleFlags) {
@@ -109,6 +109,7 @@ std::signal(SIGTERM, signal_handler);
 int duration_seconds = -1;
 int max_frames = -1;
 bool headless = false;
+std::string capture_quality_path;
 
 for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -118,6 +119,8 @@ for (int i = 1; i < argc; ++i) {
         max_frames = std::stoi(argv[++i]);
     } else if (arg == "--headless") {
         headless = true;
+    } else if (arg == "--capture-quality" && i + 1 < argc) {
+        capture_quality_path = argv[++i];
     }
 }
 
@@ -228,6 +231,91 @@ entt::entity hovered_entity = entt::null;
 ViewportRect viewport_rect;
 DeveloperConsole console(registry, asset_cache, selected_entity, session, camera, viewport_rect,
                          project, gizmo, hovered_entity);
+// --capture-quality: Studio edit-viewport shadow proof (mirrors the client
+// harness). Renders the real render_scene_3d scene (default snapshot + one
+// floating cube) in Primitive and Standard, stitches side by side, and
+// checks the Standard panel carries a real cast shadow on the ground
+// (pixels darkened vs the caster-hidden render, outside the cube's own
+// screen footprint). Exits before the editor loop so no project/login
+// state is touched; local_avatar_id is 888 to match the real UI default
+// (any other value risks misclassifying scene entities as the avatar).
+if (!capture_quality_path.empty()) {
+    const int W = 640, H = 480;
+    SDL_SetWindowSize(window, W, H);
+    SDL_HideWindow(window);
+    { entt::entity cube = registry.create();
+      registry.emplace<crumblt::ecs::Name>(cube, std::string("CaptureCube"));
+      registry.emplace<crumblt::ecs::Transform>(cube, crumblt::math::Vec3{0.0f, 1.2f, 0.0f}, crumblt::math::Quat::identity(), crumblt::math::Vec3{1.0f, 1.0f, 1.0f});
+      crumblt::ecs::Mesh cm;
+      cm.cast_shadows = true;
+      cm.is_visible = true;
+      registry.emplace<crumblt::ecs::Mesh>(cube, cm); }
+    Camera cap_cam;
+    cap_cam.pos = crumblt::math::Vec3{5.0f, 4.5f, 7.0f};
+    cap_cam.target = crumblt::math::Vec3{0.3f, 0.5f, -0.6f};
+    auto render_one = [&](crumblt::render::QualityTier tier) {
+        crumblt::studio_render::set_quality_tier(tier);
+        glGetError();
+        crumblt::studio_play::render_scene_3d(registry, asset_cache, cap_cam, W, H, 0, 0, W, H, false, 888u, entt::null, entt::null, nullptr);
+        glFinish();
+        std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
+        glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    (void)render_one(crumblt::render::QualityTier::Standard); // warmup: first-frame GL state can swallow draws
+    auto right = render_one(crumblt::render::QualityTier::Standard);
+    std::vector<unsigned char> right_nocast;
+    { auto view = registry.view<crumblt::ecs::Name>();
+      for (auto e : view) { auto* nm = registry.try_get<crumblt::ecs::Name>(e); auto* cm = registry.try_get<crumblt::ecs::Mesh>(e); if (nm && nm->value == "CaptureCube" && cm) cm->is_visible = false; }
+      right_nocast = render_one(crumblt::render::QualityTier::Standard);
+      for (auto e : view) { auto* nm = registry.try_get<crumblt::ecs::Name>(e); auto* cm = registry.try_get<crumblt::ecs::Mesh>(e); if (nm && nm->value == "CaptureCube" && cm) cm->is_visible = true; } }
+    auto left = render_one(crumblt::render::QualityTier::Primitive);
+    std::vector<unsigned char> out(static_cast<size_t>(W * 2) * H * 3);
+    for (int y = 0; y < H; ++y) {
+        const int src_y = H - 1 - y;
+        const unsigned char* lrow = &left[static_cast<size_t>(src_y) * W * 3];
+        const unsigned char* rrow = &right[static_cast<size_t>(src_y) * W * 3];
+        unsigned char* orow = &out[static_cast<size_t>(y) * W * 2 * 3];
+        std::memcpy(orow, lrow, static_cast<size_t>(W) * 3);
+        std::memcpy(orow + static_cast<size_t>(W) * 3, rrow, static_cast<size_t>(W) * 3);
+    }
+    auto lum = [](const unsigned char* p) { return (static_cast<int>(p[0]) + p[1] + p[2]) / 3; };
+    long left_nonsky = 0, right_nonsky = 0;
+    for (int i = 0; i < W * H; ++i) {
+        if (std::abs(lum(&left[static_cast<size_t>(i) * 3]) - 40) > 12) ++left_nonsky;
+        if (std::abs(lum(&right[static_cast<size_t>(i) * 3]) - 40) > 12) ++right_nonsky;
+    }
+    // Cube footprint: pixels where hiding the caster changed the image a lot.
+    long occ_x0 = 99999, occ_x1 = 0, occ_y0 = 99999, occ_y1 = 0;
+    for (int i = 0; i < W * H; ++i) {
+        const unsigned char* cp = &right_nocast[static_cast<size_t>(i) * 3];
+        const unsigned char* rp = &right[static_cast<size_t>(i) * 3];
+        if (std::abs((int)cp[0] - (int)rp[0]) > 40 || std::abs((int)cp[1] - (int)rp[1]) > 40 || std::abs((int)cp[2] - (int)rp[2]) > 40) {
+            long px = i % W, py = i / W;
+            occ_x0 = std::min(occ_x0, px); occ_x1 = std::max(occ_x1, px);
+            occ_y0 = std::min(occ_y0, py); occ_y1 = std::max(occ_y1, py);
+        }
+    }
+    // Cast shadow: ground pixels outside the cube footprint that darkened
+    // when the caster was shown (soft PCF edges drop luminance by ~8-35).
+    long outside_darkened = 0;
+    const bool have_occupier = occ_x1 >= occ_x0 && occ_y1 >= occ_y0;
+    if (have_occupier) {
+        for (int i = 0; i < W * H; ++i) {
+            long px = i % W, py = i / W;
+            if (px >= occ_x0 - 3 && px <= occ_x1 + 3 && py >= occ_y0 - 3 && py <= occ_y1 + 3) continue;
+            long drop = lum(&right_nocast[static_cast<size_t>(i) * 3]) - lum(&right[static_cast<size_t>(i) * 3]);
+            if (drop > 8) ++outside_darkened;
+        }
+    }
+    constexpr long kMinShadowPixels = 200;
+    const bool shadow_ok = have_occupier && outside_darkened >= kMinShadowPixels && left_nonsky > W * H / 8 && right_nonsky > W * H / 8;
+    bool wrote = crumblt::studio_render::write_rgb_png(capture_quality_path, out, W * 2, H);
+    std::cout << "[Studio] Quality capture: " << (wrote ? "wrote " : "FAILED to write ") << capture_quality_path << " (left=Primitive, right=Standard)\n";
+    std::cout << "[Studio] Shadow check: cast-shadow pixels outside cube=" << outside_darkened << " (min " << kMinShadowPixels << "), non-sky L/R=" << left_nonsky << "/" << right_nonsky << " -> " << (shadow_ok ? "PASS" : "FAIL") << "\n";
+    std::cout.flush(); std::cerr.flush();
+    std::_Exit((wrote && shadow_ok) ? 0 : 1);
+}
 
 auto start_time = std::chrono::steady_clock::now();
 auto last_frame_time = std::chrono::steady_clock::now();

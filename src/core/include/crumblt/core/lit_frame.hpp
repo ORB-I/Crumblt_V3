@@ -18,6 +18,12 @@ struct LitFrame {
     float shadow_texel{1.0f / 2048.0f};
     bool use_shadow{false};
     bool valid{false};
+    // Camera + post (filled by the app before lit_begin_frame).
+    float cam_pos[3]{};
+    float fog_density{0.0f}; float fog_color[3]{};
+    float gray{0.0f}; float invert{0.0f};
+    float grade{0.0f}; float grade_tint[3]{1.0f, 1.0f, 1.0f};
+    float vignette{0.0f}; float viewport[2]{1.0f, 1.0f};
 };
 inline void mat4_perspective_fov(float fov_deg, float aspect, float near_z, float far_z, float m[16]) {
     mat4_identity(m);

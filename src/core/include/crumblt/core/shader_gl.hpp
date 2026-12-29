@@ -85,23 +85,23 @@ inline const char* kLitVertexShader =
     "uniform mat4 u_model;\n"
     "in vec3 a_normal;\n"
     "out vec3 v_normal;\n"
-    "out vec4 v_light_pos;\n"
+    "out vec4 v_light_pos;\n"    "out vec3 v_world;\n"
     "void main() {\n"
     "  vec4 world = u_model * vec4(a_pos, 1.0);\n"
     "  v_normal = mat3(u_model) * a_normal;\n"
-    "  v_light_pos = u_light_mvp * world;\n"
+    "  v_light_pos = u_light_mvp * world;\n"    "  v_world = world.xyz;\n"
     "  gl_Position = u_mvp * world;\n"
     "}\n";
 inline const char* kLitFragmentShader =
     "#version 130\n"
-    "uniform vec3 u_base_color;\n"
+    "uniform vec3 u_base_color;\n"    "uniform vec3 u_key_color;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_ambient;\n"
     "uniform vec3 u_fill_dir;\n"
     "uniform vec3 u_fill_color;\n"
     "uniform sampler2D u_shadow_map;\n"
     "uniform float u_shadow_texel;\n"
-    "uniform float u_use_shadow;\n"
+    "uniform float u_use_shadow;\n"    "uniform vec3 u_camera_pos;\n"    "uniform float u_fog_density;\n"    "uniform vec3 u_fog_color;\n"    "uniform float u_gray;\n"    "uniform float u_invert;\n"    "uniform float u_grade;\n"    "uniform vec3 u_grade_tint;\n"    "uniform float u_vignette;\n"    "uniform vec2 u_viewport;\n"    "in vec3 v_world;\n"
     "in vec3 v_normal;\n"
     "in vec4 v_light_pos;\n"
     "out vec4 frag_color;\n"
@@ -122,7 +122,17 @@ inline const char* kLitFragmentShader =
     "  float kd = clamp(dot(n, u_light_dir), 0.0, 1.0);\n"
     "  float fd = clamp(dot(n, u_fill_dir), 0.0, 1.0);\n"
     "  float sh = u_use_shadow > 0.5 ? shadow_factor(n) : 1.0;\n"
-    "  vec3 col = u_base_color * (u_light_ambient + vec3(0.82, 0.82, 0.80) * kd * sh + u_fill_color * fd);\n"
+    "  vec3 col = u_base_color * (u_light_ambient + u_key_color * kd * sh + u_fill_color * fd);\n"
+
+
+
+
+
+    "  if (u_fog_density > 0.0) { float d = length(v_world - u_camera_pos); float f = 1.0 - exp(-d * d * u_fog_density * u_fog_density); col = mix(col, u_fog_color, clamp(f, 0.0, 1.0)); }\n"
+    "  if (u_grade > 0.0) col = mix(col, col * u_grade_tint, clamp(u_grade, 0.0, 1.0));\n"
+    "  if (u_gray > 0.0) { float g = dot(col, vec3(0.299, 0.587, 0.114)); col = mix(col, vec3(g), clamp(u_gray, 0.0, 1.0)); }\n"
+    "  if (u_vignette > 0.0) { vec2 uv = gl_FragCoord.xy / max(u_viewport, vec2(1.0)); vec2 c = uv - 0.5; float v = 1.0 - clamp(u_vignette, 0.0, 2.0) * dot(c, c) * 2.2; col *= clamp(v, 0.0, 1.0); }\n"
+    "  if (u_invert > 0.0) col = mix(col, vec3(1.0) - col, clamp(u_invert, 0.0, 1.0));\n"
     "  frag_color = vec4(col, 1.0);\n"
     "}\n";
 struct LitProgram {
@@ -130,7 +140,8 @@ struct LitProgram {
     bool ok{false}, tried{false};
     int u_mvp{-1}, u_model{-1}, u_light_mvp{-1}, u_base{-1}, u_light_dir{-1}, u_light_amb{-1};
     int a_pos_loc{0}, a_normal_loc{1};
-    int u_fill_dir{-1}, u_fill_color{-1}, u_shadow{-1}, u_texel{-1}, u_use{-1};
+    int u_fill_dir{-1}, u_fill_color{-1}, u_shadow{-1}, u_texel{-1}, u_use{-1}, u_key_color{-1};
+    int u_cam{-1}, u_fogd{-1}, u_fogc{-1}, u_gray{-1}, u_inv{-1}, u_grade{-1}, u_gtint{-1}, u_vig{-1}, u_vport{-1};
 #ifdef _WIN32
     PFNGLCREATEPROGRAM pCreate{nullptr};
     PFNGLCREATESHADER pCreateShader{nullptr};
@@ -147,6 +158,8 @@ struct LitProgram {
     PFNGLUNIFORM3F pUniform3{nullptr};
     PFNGLUNIFORM1F pUniform1f{nullptr};
     PFNGLUNIFORM1I pUniform1i{nullptr};
+    typedef void (APIENTRY *PFNGLUNIFORM2F)(int, float, float);
+    PFNGLUNIFORM2F pUniform2f{nullptr};
     PFNGLGETPROGRAMIV pGetProgIv{nullptr};
     PFNGLGETSHADERIV pGetShaderIv{nullptr};
     PFNGLGETPROGRAMINFOLOG pGetProgLog{nullptr};
@@ -179,6 +192,7 @@ struct LitProgram {
         pUniform3 = reinterpret_cast<PFNGLUNIFORM3F>(get("glUniform3f"));
         pUniform1f = reinterpret_cast<PFNGLUNIFORM1F>(get("glUniform1f"));
         pUniform1i = reinterpret_cast<PFNGLUNIFORM1I>(get("glUniform1i"));
+        pUniform2f = reinterpret_cast<PFNGLUNIFORM2F>(get("glUniform2f"));
         pDetach = reinterpret_cast<PFNGLDETACHSHADER>(get("glDetachShader"));
         pDeleteShader = reinterpret_cast<PFNGLDELETESHADER>(get("glDeleteShader"));
         pDeleteProgram = reinterpret_cast<PFNGLDELETEPROGRAM>(get("glDeleteProgram"));
@@ -251,6 +265,10 @@ struct LitProgram {
         u_shadow = pGetLoc(program, "u_shadow_map");
         u_texel = pGetLoc(program, "u_shadow_texel");
         u_use = pGetLoc(program, "u_use_shadow");
+        u_key_color = pGetLoc(program, "u_key_color");
+        u_cam = pGetLoc(program, "u_camera_pos"); u_fogd = pGetLoc(program, "u_fog_density"); u_fogc = pGetLoc(program, "u_fog_color");
+        u_gray = pGetLoc(program, "u_gray"); u_inv = pGetLoc(program, "u_invert"); u_grade = pGetLoc(program, "u_grade");
+        u_gtint = pGetLoc(program, "u_grade_tint"); u_vig = pGetLoc(program, "u_vignette"); u_vport = pGetLoc(program, "u_viewport");
         { void* gp = shader_gl_proc("glGetAttribLocation"); if (gp) { typedef int (APIENTRY *PFN)(unsigned int, const char*); auto f = reinterpret_cast<PFN>(gp); int lp = f(program, "a_pos"); int ln = f(program, "a_normal"); if (lp >= 0) a_pos_loc = lp; if (ln >= 0) a_normal_loc = ln; } }
         pGenVAO(1, &vao);
         if (!vao) { std::fprintf(stderr, "[Shader] VAO gen failed, fixed fallback\n"); return false; }
@@ -267,6 +285,7 @@ struct LitProgram {
     void set_3(int loc, float x, float y, float z) { if (ok && loc >= 0 && pUniform3) pUniform3(loc, x, y, z); }
     void set_1f(int loc, float v) { if (ok && loc >= 0 && pUniform1f) pUniform1f(loc, v); }
     void set_1i(int loc, int v) { if (ok && loc >= 0 && pUniform1i) pUniform1i(loc, v); }
+    void set_2f(int loc, float x, float y) { if (ok && loc >= 0 && pUniform2f) pUniform2f(loc, x, y); }
     // Draw interleaved [pos(3), normal(3)] vertices. Uploads into the
     // scratch VBO each call (primitives are tiny; simplicity first).
     void draw_interleaved(const float* verts, int count, int stride_bytes, int pos_off, int norm_off) {

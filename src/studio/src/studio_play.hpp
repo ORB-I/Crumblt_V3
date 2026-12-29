@@ -13,7 +13,13 @@ void queue_play_script_reload(PlaySession& session, const crumblt::Registry& reg
 std::unordered_set<uint32_t> collect_preserved_play_entity_ids(
     const crumblt::Registry& registry);
 std::string resolve_script_path_studio(const std::string& raw);
-void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera, int framebuffer_width, int framebuffer_height, int viewport_x, int viewport_y, int viewport_width, int viewport_height, bool hide_local_avatar = false, uint32_t local_avatar_id = 0, entt::entity selected_entity = entt::null, entt::entity hovered_entity = entt::null, PlaySession* play_session = nullptr);
+void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Camera& camera,
+                     int framebuffer_width, int framebuffer_height,
+                     int viewport_x, int viewport_y, int viewport_width, int viewport_height,
+                     bool hide_local_avatar = false, uint32_t local_avatar_id = 0,
+                     entt::entity selected_entity = entt::null,
+                     entt::entity hovered_entity = entt::null,
+                     PlaySession* play_session = nullptr);
 void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id, crumblt::WorldSnapshot initial_state, PlaySession& session);
 uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap, uint32_t start_id = 888, uint32_t limit = 100000u);
 // Link the local Play Mode avatar entity to the predicted player position:

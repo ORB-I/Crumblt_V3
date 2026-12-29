@@ -141,4 +141,35 @@ struct Placement {
     std::string service{"Workspace"};
 };
 
+// 9. SunField Component: the room key light as a placeable object. When a
+// SunField entity exists in Workspace, its Transform direction (eye -
+// target, normalized) replaces the fixed key_light_direction() for BOTH
+// the fixed-function lights and the shader light matrix; intensity
+// multiplies the key diffuse. At most one SunField matters (first by id).
+struct SunField {
+    float intensity{1.0f};
+    math::Vec3 color{0.82f, 0.82f, 0.80f};
+    bool cast_shadows{true};
+    SunField() = default;
+    SunField(float i, const math::Vec3& c, bool cs) : intensity(i), color(c), cast_shadows(cs) {}
+};
+
+// 10. PostEffect Component: full-screen post-processing, driven by
+// entities of this component anywhere in Workspace. Renderers resolve
+// the highest-priority enabled effect of each kind per frame:
+//   "vignette"   darken screen edges (a = strength)
+//   "colorgrade" lift/gamma/gain tint (color = tint, a = strength)
+//   "grayscale"  desaturate by strength
+//   "invert"     invert colors by strength (1 = full invert)
+//   "fog"        depth fog toward fog_color (a = density)
+struct PostEffect {
+    std::string kind{"vignette"};
+    bool enabled{true};
+    float strength{0.45f};
+    math::Vec3 color{0.85f, 0.88f, 1.0f};
+    int priority{0};
+    PostEffect() = default;
+    PostEffect(std::string k, bool e, float s, const math::Vec3& c, int p)
+        : kind(std::move(k)), enabled(e), strength(s), color(c), priority(p) {}
+};
 } // namespace crumblt::ecs

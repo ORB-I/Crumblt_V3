@@ -24,6 +24,8 @@ void rename_entity(crumblt::Registry& registry, entt::entity entity, const std::
 entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source);
 void delete_entity(crumblt::Registry& registry, entt::entity entity);
 entt::entity create_part(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position, const std::string& service);
+entt::entity create_sun(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position);
+entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name, const std::string& kind);
 entt::entity create_server_script(crumblt::Registry& registry, const std::string& name, const std::string& service,
                                  const std::string& runtime = "wasm");
 bool entity_is_script_only(const crumblt::Registry& registry, entt::entity entity);

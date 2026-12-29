@@ -67,7 +67,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
     ss << "  \"schema_version\": " << schema_version << ",\n";
-    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "], \"interest_radius\": " << room_settings.interest_radius << " },\n";
+    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "], \"fog_color\": [" << room_settings.fog_color.x << ", " << room_settings.fog_color.y << ", " << room_settings.fog_color.z << "], \"fog_density\": " << room_settings.fog_density << ", \"vignette_strength\": " << room_settings.vignette_strength << ", \"interest_radius\": " << room_settings.interest_radius << " },\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
     ss << "  \"entities\": [\n";
@@ -147,6 +147,14 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             e_snap.script = *script;
         }
 
+        if (auto* sun = registry.try_get<SunField>(entity)) {
+            e_snap.has_sun = true;
+            e_snap.sun = *sun;
+        }
+        if (auto* post = registry.try_get<PostEffect>(entity)) {
+            e_snap.has_post = true;
+            e_snap.post = *post;
+        }
         if (auto* space = registry.try_get<Space>(entity)) {
             e_snap.has_space = true;
             e_snap.space = *space;
@@ -306,6 +314,16 @@ void apply_snapshot_impl(const WorldSnapshot& snap, entt::registry& registry,
             registry.emplace_or_replace<Script>(entity, e_snap.script);
         } else {
             registry.remove<Script>(entity);
+        }
+        if (e_snap.has_sun) {
+            registry.emplace_or_replace<SunField>(entity, e_snap.sun);
+        } else {
+            registry.remove<SunField>(entity);
+        }
+        if (e_snap.has_post) {
+            registry.emplace_or_replace<PostEffect>(entity, e_snap.post);
+        } else {
+            registry.remove<PostEffect>(entity);
         }
         if (e_snap.has_space) {
             registry.emplace_or_replace<Space>(entity, e_snap.space);

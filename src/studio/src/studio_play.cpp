@@ -93,6 +93,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         camera.target.x, camera.target.y, camera.target.z,
         0.0, 1.0, 0.0
     );
+    { auto snap_now = crumblt::ecs::WorldSnapshot::capture(registry, 0, ""); crumblt::studio_render::apply_sun_state(&snap_now); crumblt::studio_render::apply_post_state(crumblt::studio_render::resolve_post_state(&snap_now)); }
     setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
 
     g_last_draw_calls = 0;
@@ -176,6 +177,9 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 static_cast<uint32_t>(entity) != 0;
             const auto* cname = registry.try_get<crumblt::ecs::Name>(entity);
             if (!caster || !(cavatar || cmesh->cast_shadows) || (cname && cname->value == "Baseplate")) continue;
+            // Depth replay: draw the primitive shape directly (imported-model 
+            // replay under the shadow FBO is unreliable); imported models 
+            // fall back to their unit cube for shadow purposes.
         }
         // First-person play mode: do not draw the local player's own avatar
         // capsule at the camera eye position, as it would fill/obstruct the view.
@@ -213,10 +217,48 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         // if it has the Avatar component, is the local player id, or carries the
         // avatar_capsule mesh -- and always draws the client capsule primitive,
         // never the orange fallback cube. Local teal, remote green (client colors).
+        if (depth_only) {
+            // Caster replay: same shape the lit pass draws, depth only.
+            if (avatar) {
+                draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight, 0.9f, 0.9f, 0.9f);
+            } else if (mesh) {
+                if (mesh->mesh_asset.find("orb") != std::string::npos) draw_orb(0.5f, 0.9f, 0.9f, 0.9f);
+                else if (mesh->mesh_asset.find("pyramid") != std::string::npos) draw_pyramid(1.0f, 0.9f, 0.9f, 0.9f);
+                else if (crumblt::assets::is_model_path(mesh->mesh_asset)) {
+                    // Imported model: replay geometry if cached (best effort).
+                    AssetCache::ModelEntry* imp = assets.get_model(mesh->mesh_asset);
+                    if (imp && imp->loaded) { draw_loaded_model(*imp, *mesh); }
+                    else draw_cube(1.0f, 0.9f, 0.9f, 0.9f);
+                }
+                else draw_cube(1.0f, 0.9f, 0.9f, 0.9f);
+            } else {
+                draw_cube(1.0f, 0.9f, 0.9f, 0.9f);
+            }
+            glPopMatrix();
+            continue;
+        }
         const bool is_avatar = avatar != nullptr ||
             static_cast<uint32_t>(entity) == local_avatar_id ||
             (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
-        if (is_avatar) {
+        const auto* sunf = registry.try_get<crumblt::ecs::SunField>(entity);
+        if (sunf) {
+            crumblt::studio_render::lit_suspend(true);
+            glDisable(GL_LIGHTING);
+            { const float sc = sunf->intensity > 0.0f ? sunf->intensity : 1.0f;
+              const float cr = sunf->color.x * sc > 1.0f ? 1.0f : sunf->color.x * sc;
+              const float cg = sunf->color.y * sc > 1.0f ? 1.0f : sunf->color.y * sc;
+              const float cb = sunf->color.z * sc > 1.0f ? 1.0f : sunf->color.z * sc;
+              draw_orb(1.4f, cr, cg, cb); }
+            glDisable(GL_DEPTH_TEST);
+            glColor3f(1.0f, 0.95f, 0.7f);
+            glBegin(GL_LINES);
+            for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
+                const float dx = std::cos(a), dy = std::sin(a);
+                glVertex3f(dx * 1.8f, dy * 1.8f, 0.0f); glVertex3f(dx * 2.4f, dy * 2.4f, 0.0f); }
+            glEnd();
+            glEnable(GL_DEPTH_TEST);
+            crumblt::studio_render::lit_suspend(false);
+        } else if (is_avatar) {
             if (static_cast<uint32_t>(entity) == local_avatar_id) {
                 draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
                              0.1f, 0.9f, 0.8f);

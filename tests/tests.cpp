@@ -615,7 +615,7 @@ int main() {
     // --- Phase 2b item 4: component schema covers all 9 components, offsets sane ---
     {
         const auto& schemas = crumblt::ecs::component_schemas();
-        CHECK(schemas.size() == 9);
+        CHECK(schemas.size() == 11);
         auto find_schema = [&](const char* n) -> const crumblt::ecs::ComponentSchema* { for (const auto& s : schemas) if (std::string(s.name) == n) return &s; return nullptr; };
         CHECK(find_schema("Transform") && find_schema("Transform")->field_count == 3);
         CHECK(find_schema("Mesh") && find_schema("Mesh")->field_count == 5);

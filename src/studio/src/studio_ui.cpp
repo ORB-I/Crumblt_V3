@@ -929,6 +929,23 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         }
         ImGui::Text("Entities (%zu total)", placed_count);
     }
+    // Quick-add Sun / post-processing entities (Workspace).
+    if (!session.is_playing) {
+        if (ImGui::SmallButton("Sun")) {
+            // Direction above/offset from origin so the default sun matches the fixed rig roughly.
+            entt::entity sun_ent = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
+            selected_entity = sun_ent;
+            project.dirty = true;
+            project.status_message = "Added Sun (move/rotate it to change light direction)";
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Post FX")) {
+            entt::entity pe_ent = create_post_effect(registry, "Vignette", "vignette");
+            selected_entity = pe_ent;
+            project.dirty = true;
+            project.status_message = "Added Vignette post effect (edit Kind in Inspector)";
+        }
+    }
     ImGui::BeginDisabled(session.is_playing);
     if (ImGui::SmallButton("+ Add")) {
         const float spawn_x = std::round(camera.target.x);
@@ -1080,6 +1097,27 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                             project.status_message = std::string("Add ") + runtime + " Server Script rejected: " + err;
                         }
                     };
+                    if (ImGui::MenuItem("Add Sun")) {
+                        entt::entity created = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
+                        std::string err;
+                        if (set_entity_parent(registry, created, eid, err)) {
+                            selected_entity = created; project.dirty = true;
+                            project.status_message = "Added Sun under " + label;
+                        } else { delete_entity(registry, created); project.status_message = "Add Sun rejected: " + err; }
+                    }
+                    if (ImGui::BeginMenu("Add Post FX##ent")) {
+                        for (const char* kind : {"vignette", "colorgrade", "grayscale", "invert", "fog"}) {
+                            if (ImGui::MenuItem(kind)) {
+                                entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind);
+                                std::string err;
+                                if (set_entity_parent(registry, created, eid, err)) {
+                                    selected_entity = created; project.dirty = true;
+                                    project.status_message = std::string("Added ") + kind + " post effect under " + label;
+                                } else { delete_entity(registry, created); project.status_message = "Add Post FX rejected: " + err; }
+                            }
+                        }
+                        ImGui::EndMenu();
+                    }
                     if (ImGui::MenuItem("Add WASM Server Script")) add_server_script("wasm");
                     if (ImGui::MenuItem("Add Luau Server Script")) add_server_script("luau");
                     ImGui::EndDisabled();
@@ -1169,6 +1207,21 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     edit_script_entity = created;
                     script_editor_open = true;
                 };
+                if (ImGui::MenuItem("Add Sun")) {
+                    entt::entity created = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
+                    selected_entity = created; project.selected_service.clear(); project.dirty = true;
+                    project.status_message = "Added Sun to " + display + " (" + std::string(svc) + ")";
+                }
+                if (ImGui::BeginMenu("Add Post FX##svc")) {
+                    for (const char* kind : {"vignette", "colorgrade", "grayscale", "invert", "fog"}) {
+                        if (ImGui::MenuItem(kind)) {
+                            entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind);
+                            selected_entity = created; project.selected_service.clear(); project.dirty = true;
+                            project.status_message = std::string("Added ") + kind + " post effect to " + display + " (" + std::string(svc) + ")";
+                        }
+                    }
+                    ImGui::EndMenu();
+                }
                 if (ImGui::MenuItem("Add WASM Server Script")) add_service_script("wasm");
                 if (ImGui::MenuItem("Add Luau Server Script")) add_service_script("luau");
                 ImGui::EndDisabled();
@@ -1382,6 +1435,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             else if (cname == "BoxCollider") comp = registry.try_get<crumblt::ecs::BoxCollider>(selected_entity);
             else if (cname == "UgcOwner") comp = registry.try_get<crumblt::ecs::UgcOwner>(selected_entity);
             else if (cname == "Placement") comp = registry.try_get<crumblt::ecs::Placement>(selected_entity);
+            else if (cname == "SunField") comp = registry.try_get<crumblt::ecs::SunField>(selected_entity);
+            else if (cname == "PostEffect") comp = registry.try_get<crumblt::ecs::PostEffect>(selected_entity);
             if (!comp) continue;
             bool comp_dirty = false;
             if (cname == "Transform") draw_component_fields<crumblt::ecs::Transform>(schema, static_cast<crumblt::ecs::Transform*>(comp), selected_entity, comp_dirty);
@@ -1393,6 +1448,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             else if (cname == "BoxCollider") draw_component_fields<crumblt::ecs::BoxCollider>(schema, static_cast<crumblt::ecs::BoxCollider*>(comp), selected_entity, comp_dirty);
             else if (cname == "UgcOwner") draw_component_fields<crumblt::ecs::UgcOwner>(schema, static_cast<crumblt::ecs::UgcOwner*>(comp), selected_entity, comp_dirty);
             else if (cname == "Placement") draw_component_fields<crumblt::ecs::Placement>(schema, static_cast<crumblt::ecs::Placement*>(comp), selected_entity, comp_dirty);
+            else if (cname == "SunField") draw_component_fields<crumblt::ecs::SunField>(schema, static_cast<crumblt::ecs::SunField*>(comp), selected_entity, comp_dirty);
+            else if (cname == "PostEffect") draw_component_fields<crumblt::ecs::PostEffect>(schema, static_cast<crumblt::ecs::PostEffect*>(comp), selected_entity, comp_dirty);
             if (comp_dirty) project.dirty = true;
         }
         }

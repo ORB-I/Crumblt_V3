@@ -31,6 +31,11 @@ struct RoomSettings {
     math::Vec3 lighting_ambient{0.14f, 0.15f, 0.17f};
     math::Vec3 lighting_key_ambient{0.16f, 0.17f, 0.19f};
     math::Vec3 lighting_sky{0.12f, 0.15f, 0.22f};
+    // Post-processing defaults (from PostEffect entities; wire form in
+    // room JSON as room_settings.post_*, absent = these defaults).
+    math::Vec3 fog_color{0.55f, 0.62f, 0.75f};
+    float fog_density{0.0f};
+    float vignette_strength{0.0f};
 };
 
 // Service placement + replication predicate (amendment §1-2). Unknown/future
@@ -106,6 +111,10 @@ struct EntitySnapshot {
     Script script;
     bool has_space{false};
     Space space;
+    bool has_sun{false};
+    SunField sun;
+    bool has_post{false};
+    PostEffect post;
     bool has_ugc_owner{false};
     UgcOwner ugc_owner;
     uint32_t parent_id{0};

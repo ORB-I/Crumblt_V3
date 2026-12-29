@@ -59,6 +59,18 @@ const FieldSchema kUgcOwnerFields[] = {
     {"Instance Generation", FieldKind::UInt64, offsetof(UgcOwner, instance_generation)},
     {"Owner Entity ID", FieldKind::UInt32, offsetof(UgcOwner, owner_entity_id)},
 };
+const FieldSchema kSunFields[] = {
+    {"Intensity", FieldKind::Float, offsetof(SunField, intensity), 0.05f, 0.0f, 4.0f, true},
+    {"Color", FieldKind::Color3, offsetof(SunField, color)},
+    {"Cast Shadows", FieldKind::Bool, offsetof(SunField, cast_shadows)},
+};
+const FieldSchema kPostFields[] = {
+    {"Kind", FieldKind::String, offsetof(PostEffect, kind)},
+    {"Enabled", FieldKind::Bool, offsetof(PostEffect, enabled)},
+    {"Strength", FieldKind::Float, offsetof(PostEffect, strength), 0.02f, 0.0f, 4.0f, true},
+    {"Color", FieldKind::Color3, offsetof(PostEffect, color)},
+    {"Priority", FieldKind::Int64, offsetof(PostEffect, priority)},
+};
 const FieldSchema kPlacementFields[] = {
     {"Parent ID", FieldKind::UInt32, offsetof(Placement, parent_id)},
     {"Has Parent", FieldKind::Bool, offsetof(Placement, has_parent)},
@@ -82,6 +94,8 @@ const std::vector<ComponentSchema>& component_schemas() {
         make_schema("BoxCollider", kColliderFields),
         make_schema("UgcOwner", kUgcOwnerFields),
         make_schema("Placement", kPlacementFields),
+        make_schema("SunField", kSunFields),
+        make_schema("PostEffect", kPostFields),
     };
     return schemas;
 }

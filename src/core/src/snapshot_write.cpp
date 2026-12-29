@@ -34,7 +34,7 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
         a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
         a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
         a.has_script != b.has_script || a.has_space != b.has_space ||
-        a.has_ugc_owner != b.has_ugc_owner) {
+        a.has_ugc_owner != b.has_ugc_owner || a.has_sun != b.has_sun || a.has_post != b.has_post) {
         return false;
     }
     if (a.has_name && a.name.value != b.name.value) {
@@ -89,6 +89,12 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
             a.space.max_occupants != b.space.max_occupants) {
             return false;
         }
+    }
+    if (a.has_sun) {
+        if (a.sun.intensity != b.sun.intensity || !vec3_equal(a.sun.color, b.sun.color) || a.sun.cast_shadows != b.sun.cast_shadows) return false;
+    }
+    if (a.has_post) {
+        if (a.post.kind != b.post.kind || a.post.enabled != b.post.enabled || a.post.strength != b.post.strength || !vec3_equal(a.post.color, b.post.color) || a.post.priority != b.post.priority) return false;
     }
     if (a.has_ugc_owner) {
         if (a.ugc_owner.script_id != b.ugc_owner.script_id ||
@@ -174,6 +180,22 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         ss << "      }";
     }
 
+    if (e.has_sun) {
+        ss << ",\n      \"sun\": {\n";
+        ss << "        \"intensity\": " << e.sun.intensity << ",\n";
+        ss << "        \"color\": [" << e.sun.color.x << ", " << e.sun.color.y << ", " << e.sun.color.z << "],\n";
+        ss << "        \"cast_shadows\": " << (e.sun.cast_shadows ? "true" : "false") << "\n";
+        ss << "      }";
+    }
+    if (e.has_post) {
+        ss << ",\n      \"post_effect\": {\n";
+        ss << "        \"kind\": \"" << json_escape(e.post.kind) << "\",\n";
+        ss << "        \"enabled\": " << (e.post.enabled ? "true" : "false") << ",\n";
+        ss << "        \"strength\": " << e.post.strength << ",\n";
+        ss << "        \"color\": [" << e.post.color.x << ", " << e.post.color.y << ", " << e.post.color.z << "],\n";
+        ss << "        \"priority\": " << e.post.priority << "\n";
+        ss << "      }";
+    }
     if (e.has_ugc_owner) {
         ss << ",\n      \"ugc_owner\": {\n";
         ss << "        \"script_id\": \"" << json_escape(e.ugc_owner.script_id) << "\",\n";

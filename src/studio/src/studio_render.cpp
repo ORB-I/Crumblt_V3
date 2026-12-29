@@ -51,6 +51,7 @@ const crumblt::ecs::RoomSettings& ambient_tint() { return g_ambient_tint; }
 
 namespace {
 crumblt::render::LitProgram g_lit_prog;
+bool g_lit_suspend{false};
 } // namespace
 namespace {
 // --- Shader lit helpers (phased migration step 1) ---
@@ -249,7 +250,7 @@ crumblt::math::Quat euler_deg_to_quat(const crumblt::math::Vec3& euler_deg) {
 
 void draw_cube(float s, float r, float g, float b) {
     const bool std_light = quality_is_standard();
-    if (std_light && lit_frame_valid()) {
+    if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float h = s * 0.5f;
         struct F { float n[3]; float v[12]; float mul; };
         const F faces[6] = {
@@ -347,7 +348,7 @@ void draw_textured_cube(float s, float r, float g, float b) {
 // tip-to-tip (capsule total height), matching crumblt::physics::kCapsuleHeight.
 void draw_capsule(float radius, float height, float r, float g, float b) {
     const bool std_light = quality_is_standard();
-    if (std_light && lit_frame_valid()) {
+    if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float half_h = std::max(0.0f, height * 0.5f - radius);
         const int segments = 16;
         LitVert verts[256]; int n = 0;
@@ -411,7 +412,7 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
 
 void draw_orb(float radius, float r, float g, float b) {
     const bool std_light = quality_is_standard();
-    if (std_light && lit_frame_valid()) {
+    if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const int slices = 12, stacks = 8;
         LitVert verts[12 * 8 * 6]; int n = 0;
         auto pv = [&](int i, int j, float& x, float& y, float& z, float& nx, float& ny, float& nz) {
@@ -455,7 +456,7 @@ void draw_orb(float radius, float r, float g, float b) {
 
 void draw_pyramid(float size, float r, float g, float b) {
     const bool std_light = quality_is_standard();
-    if (std_light && lit_frame_valid()) {
+    if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float h = size * 0.5f;
         const float top_y = size * 0.7f;
         auto fn = [](float az, float n[3]) { const float s = std::sin(az), c = std::cos(az); const float il = 1.0f / std::sqrt(1.0f + 1.96f); n[0] = s * 1.4f * il; n[1] = 1.4f * il; n[2] = c * 1.4f * il; };
@@ -497,9 +498,42 @@ void specular_from_material(float metallic, float roughness) {
     glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - roughness));
 }
 } // namespace
+void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap) {
+    crumblt::render::reset_sun_state();
+    if (!snap) return;
+    for (const auto& e : snap->entities) {
+        if (!e.has_sun || !e.has_transform) continue;
+        const crumblt::math::Vec3 dir = e.transform.position; // target is room origin
+        crumblt::render::set_sun_state(dir, e.sun.intensity, e.sun.color.x, e.sun.color.y, e.sun.color.z, e.sun.cast_shadows);
+        break;
+    }
+}
+namespace { PostState g_post_state; }
+void apply_post_state(const PostState& st) { g_post_state = st; }
+PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap) {
+    PostState st;
+    if (!snap) return st;
+    const crumblt::ecs::RoomSettings& rs = snap->room_settings;
+    st.has_fog = rs.fog_density > 0.0f; st.fog_density = rs.fog_density;
+    st.fog_r = rs.fog_color.x; st.fog_g = rs.fog_color.y; st.fog_b = rs.fog_color.z;
+    st.has_vignette = rs.vignette_strength > 0.0f; st.vignette = rs.vignette_strength;
+    int best_prio = -2000000000;
+    for (const auto& e : snap->entities) {
+        if (!e.has_post || !e.post.enabled) continue;
+        if (e.post.priority < best_prio) continue;
+        const std::string& k = e.post.kind;
+        if (k == "vignette") { st.has_vignette = true; st.vignette = e.post.strength; best_prio = e.post.priority; }
+        else if (k == "colorgrade") { st.has_grade = true; st.grade = e.post.strength; st.grade_r = e.post.color.x; st.grade_g = e.post.color.y; st.grade_b = e.post.color.z; best_prio = e.post.priority; }
+        else if (k == "grayscale") { st.has_gray = true; st.gray = e.post.strength; best_prio = e.post.priority; }
+        else if (k == "invert") { st.has_invert = true; st.invert = e.post.strength; best_prio = e.post.priority; }
+        else if (k == "fog") { st.has_fog = true; st.fog_density = e.post.strength; st.fog_r = e.post.color.x; st.fog_g = e.post.color.y; st.fog_b = e.post.color.z; best_prio = e.post.priority; }
+    }
+    return st;
+}
 bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center, const crumblt::math::Vec3& cam_eye) {
     if (!quality_is_standard()) return false;
     const float dist = (cam_eye - target_center).length();
+    if (!crumblt::render::g_sun_cast_shadows) return false;
     return g_shadow_map.begin_depth_pass(target_center, crumblt::render::key_light_direction(),
                                          crumblt::render::shadow_half_extent_for_distance(dist));
 }
@@ -527,6 +561,19 @@ void lit_set_frame_uniforms() {
     g_lit_prog.set_1f(g_lit_prog.u_texel, g_lit_frame.shadow_texel);
     g_lit_prog.set_1f(g_lit_prog.u_use, g_lit_frame.use_shadow ? 1.0f : 0.0f);
     g_lit_prog.set_1i(g_lit_prog.u_shadow, static_cast<int>(lit_unit()));
+    g_lit_prog.set_3(g_lit_prog.u_key_color,
+        crumblt::render::g_sun_color_r * crumblt::render::g_sun_intensity,
+        crumblt::render::g_sun_color_g * crumblt::render::g_sun_intensity,
+        crumblt::render::g_sun_color_b * crumblt::render::g_sun_intensity);
+    g_lit_prog.set_3(g_lit_prog.u_cam, g_lit_frame.cam_pos[0], g_lit_frame.cam_pos[1], g_lit_frame.cam_pos[2]);
+    g_lit_prog.set_1f(g_lit_prog.u_fogd, g_lit_frame.fog_density);
+    g_lit_prog.set_3(g_lit_prog.u_fogc, g_lit_frame.fog_color[0], g_lit_frame.fog_color[1], g_lit_frame.fog_color[2]);
+    g_lit_prog.set_1f(g_lit_prog.u_gray, g_lit_frame.gray);
+    g_lit_prog.set_1f(g_lit_prog.u_inv, g_lit_frame.invert);
+    g_lit_prog.set_1f(g_lit_prog.u_grade, g_lit_frame.grade);
+    g_lit_prog.set_3(g_lit_prog.u_gtint, g_lit_frame.grade_tint[0], g_lit_frame.grade_tint[1], g_lit_frame.grade_tint[2]);
+    g_lit_prog.set_1f(g_lit_prog.u_vig, g_lit_frame.vignette);
+    { GLint vp[4] = {0,0,1,1}; glGetIntegerv(GL_VIEWPORT, vp); g_lit_prog.set_2f(g_lit_prog.u_vport, static_cast<float>(vp[2] > 0 ? vp[2] : 1), static_cast<float>(vp[3] > 0 ? vp[3] : 1)); }
 }
 unsigned int lit_unit() {
     GLint units = 0; glGetIntegerv(GL_MAX_TEXTURE_UNITS, &units);
@@ -535,6 +582,8 @@ unsigned int lit_unit() {
 } // namespace
 bool lit_program_ready() { return g_lit_prog.ensure(); }
 bool lit_frame_valid() { return g_lit_frame.valid && g_lit_prog.ok; }
+// Temporarily drop lit routing (unlit sun disc, outlines): draws fall back to fixed-function until cleared.
+void lit_suspend(bool on) { g_lit_suspend = on; }
 const crumblt::render::LitFrame& lit_current_frame() { return g_lit_frame; }
 float lit_shadow_texel_size() { return g_lit_frame.shadow_texel; }
 void lit_begin_frame(const crumblt::render::LitFrame& frame, unsigned int shadow_depth_tex) {
@@ -562,6 +611,14 @@ crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, con
                                      crumblt::render::key_light_direction(),
                                      crumblt::math::Vec3{0.75f, -0.10f, 0.45f},
                                      ambient, fill_rgb, use_shadow, map_size, frame);
+    frame.cam_pos[0] = cam_eye.x; frame.cam_pos[1] = cam_eye.y; frame.cam_pos[2] = cam_eye.z;
+    frame.fog_density = g_post_state.has_fog ? g_post_state.fog_density * 0.02f : 0.0f;
+    frame.fog_color[0] = g_post_state.fog_r; frame.fog_color[1] = g_post_state.fog_g; frame.fog_color[2] = g_post_state.fog_b;
+    frame.gray = g_post_state.has_gray ? g_post_state.gray : 0.0f;
+    frame.invert = g_post_state.has_invert ? g_post_state.invert : 0.0f;
+    frame.grade = g_post_state.has_grade ? g_post_state.grade : 0.0f;
+    frame.grade_tint[0] = g_post_state.grade_r; frame.grade_tint[1] = g_post_state.grade_g; frame.grade_tint[2] = g_post_state.grade_b;
+    frame.vignette = g_post_state.has_vignette ? g_post_state.vignette : 0.0f;
     return frame;
 }
 bool lit_begin_frame_with(unsigned int shadow_depth_tex, const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow) {
@@ -579,6 +636,84 @@ void lit_end_frame() {
     g_lit_frame.valid = false;
 }
 
+namespace {
+unsigned int png_crc32(const unsigned char* data, std::size_t len) {
+    unsigned int crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    crc ^= 0xFFFFFFFFu;
+    return crc;
+}
+void png_put_u32(std::vector<unsigned char>& out, unsigned int v) {
+    out.push_back(static_cast<unsigned char>((v >> 24) & 0xFF));
+    out.push_back(static_cast<unsigned char>((v >> 16) & 0xFF));
+    out.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
+    out.push_back(static_cast<unsigned char>(v & 0xFF));
+}
+void png_put_chunk(std::vector<unsigned char>& out, const char type[4], const unsigned char* data, std::size_t len) {
+    png_put_u32(out, static_cast<unsigned int>(len));
+    const std::size_t crc_start = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (data && len) out.insert(out.end(), data, data + len);
+    png_put_u32(out, png_crc32(&out[crc_start], out.size() - crc_start));
+}
+} // namespace
+
+bool write_rgb_png(const std::string& path, const std::vector<unsigned char>& rgb_top_down, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const std::size_t stride = static_cast<std::size_t>(width) * 3;
+    if (rgb_top_down.size() < stride * static_cast<std::size_t>(height)) return false;
+    std::vector<unsigned char> raw;
+    raw.reserve(stride * static_cast<std::size_t>(height) + static_cast<std::size_t>(height));
+    for (int y = 0; y < height; ++y) {
+        raw.push_back(0);
+        const unsigned char* row = &rgb_top_down[static_cast<std::size_t>(y) * stride];
+        raw.insert(raw.end(), row, row + stride);
+    }
+    std::vector<unsigned char> zlib;
+    zlib.push_back(0x78); zlib.push_back(0x01);
+    std::size_t off = 0;
+    do {
+        const std::size_t chunk = std::min<std::size_t>(raw.size() - off, 65535);
+        const bool last = (off + chunk >= raw.size());
+        zlib.push_back(last ? 1 : 0);
+        const unsigned int len = static_cast<unsigned int>(chunk);
+        const unsigned int nlen = ~len & 0xFFFFu;
+        zlib.push_back(static_cast<unsigned char>(len & 0xFF));
+        zlib.push_back(static_cast<unsigned char>((len >> 8) & 0xFF));
+        zlib.push_back(static_cast<unsigned char>(nlen & 0xFF));
+        zlib.push_back(static_cast<unsigned char>((nlen >> 8) & 0xFF));
+        if (chunk) zlib.insert(zlib.end(), raw.begin() + static_cast<long>(off), raw.begin() + static_cast<long>(off + chunk));
+        off += chunk;
+    } while (off < raw.size());
+    unsigned int adler = 1;
+    {
+        unsigned int a = 1, b = 0;
+        for (unsigned char byte : raw) { a = (a + byte) % 65521u; b = (b + a) % 65521u; }
+        adler = (b << 16) | a;
+    }
+    png_put_u32(zlib, adler);
+    std::vector<unsigned char> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    unsigned char ihdr[13] = {0,0,0,0, 8, 2, 0, 0, 0};
+    ihdr[0] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 24) & 0xFF);
+    ihdr[1] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 16) & 0xFF);
+    ihdr[2] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 8) & 0xFF);
+    ihdr[3] = static_cast<unsigned char>(static_cast<unsigned int>(width) & 0xFF);
+    ihdr[4] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 24) & 0xFF);
+    ihdr[5] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 16) & 0xFF);
+    ihdr[6] = static_cast<unsigned char>((static_cast<unsigned int>(height) >> 8) & 0xFF);
+    ihdr[7] = static_cast<unsigned char>(height & 0xFF);
+    png_put_chunk(png, "IHDR", ihdr, 13);
+    png_put_chunk(png, "IDAT", zlib.data(), zlib.size());
+    png_put_chunk(png, "IEND", nullptr, 0);
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const std::size_t wrote = std::fwrite(png.data(), 1, png.size(), f);
+    std::fclose(f);
+    return wrote == png.size();
+}
 bool is_shadow_caster_entity() { return quality_is_standard(); }
 void set_quality_tier(crumblt::render::QualityTier tier) { g_quality_tier = tier; }
 crumblt::render::QualityTier quality_tier() { return g_quality_tier; }
@@ -618,7 +753,9 @@ void setup_model_lighting(const crumblt::ecs::RoomSettings& rs, const crumblt::m
     const GLfloat fill_pos[4] = {fd.x, fd.y, fd.z, 0.0f};
 
     const GLfloat key_ambient[4] = {rs.lighting_key_ambient.x, rs.lighting_key_ambient.y, rs.lighting_key_ambient.z, 1.0f};
-    const GLfloat key_diffuse[4] = {0.82f, 0.82f, 0.80f, 1.0f};
+    const GLfloat key_diffuse[4] = {crumblt::render::g_sun_color_r * crumblt::render::g_sun_intensity,
+                              crumblt::render::g_sun_color_g * crumblt::render::g_sun_intensity,
+                              crumblt::render::g_sun_color_b * crumblt::render::g_sun_intensity, 1.0f};
     glLightfv(GL_LIGHT0, GL_POSITION, key_pos);
     glLightfv(GL_LIGHT0, GL_AMBIENT, key_ambient);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, key_diffuse);

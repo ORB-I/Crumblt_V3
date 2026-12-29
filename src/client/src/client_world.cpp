@@ -918,6 +918,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
                       camera.target.x, camera.target.y, camera.target.z,
                       0.0, 1.0, 0.0);
+            crumblt::client_render::apply_sun_state(&current_snapshot);
+            crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&current_snapshot));
             crumblt::client_render::setup_client_lighting(current_snapshot.room_settings, &camera.pos, &camera.target);
 
             crumblt::client_render::draw_grid(20.0f, 1.0f);
@@ -976,7 +978,24 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
                     const bool is_avatar = entity.has_avatar || entity.id == my_entity_id ||
                         (entity.has_mesh && entity.mesh.mesh_asset.find("avatar") != std::string::npos);
-                    if (is_avatar) {
+                    if (entity.has_sun) {
+                        crumblt::client_render::lit_suspend(true);
+                        glDisable(GL_LIGHTING);
+                        { const float sc = entity.sun.intensity > 0.0f ? entity.sun.intensity : 1.0f;
+                          const float cr = entity.sun.color.x * sc > 1.0f ? 1.0f : entity.sun.color.x * sc;
+                          const float cg = entity.sun.color.y * sc > 1.0f ? 1.0f : entity.sun.color.y * sc;
+                          const float cb = entity.sun.color.z * sc > 1.0f ? 1.0f : entity.sun.color.z * sc;
+                          crumblt::client_render::draw_orb(1.4f, cr, cg, cb); }
+                        glDisable(GL_DEPTH_TEST);
+                        glColor3f(1.0f, 0.95f, 0.7f);
+                        glBegin(GL_LINES);
+                        for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
+                            const float dx = std::cos(a), dy = std::sin(a);
+                            glVertex3f(dx * 1.8f, dy * 1.8f, 0.0f); glVertex3f(dx * 2.4f, dy * 2.4f, 0.0f); }
+                        glEnd();
+                        glEnable(GL_DEPTH_TEST);
+                        crumblt::client_render::lit_suspend(false);
+                    } else if (is_avatar) {
                         if (entity.id == my_entity_id) {
                             crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
                                          0.1f, 0.9f, 0.8f);
