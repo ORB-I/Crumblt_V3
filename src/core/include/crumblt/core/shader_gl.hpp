@@ -1,0 +1,285 @@
+// Shader shadow receiver (GLSL 130 under a 2.1-requested compat
+// context; works on the same GL drivers as ImGui #version 130). Phased
+// migration step 1: primitives + ground slab only; models/textures stay
+// on the fixed-function path until they move over in later steps.
+//
+// The depth pass is UNCHANGED (shadow_gl.hpp renders casters into the
+// same 2048 depth texture with texture compare left OFF during capture,
+// so stored depths are raw). The receiver does a real 3x3 PCF kernel
+// with a normal-offset bias (slope-scaled), which is the part the
+// fixed-function path could never do.
+#pragma once
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef unsigned int GLuint_alias;
+// GL function pointer types (MinGW gl.h is 1.1-only; resolve at runtime).
+typedef unsigned int (APIENTRY *PFNGLCREATEPROGRAM)(void);
+typedef unsigned int (APIENTRY *PFNGLCREATESHADER)(unsigned int);
+typedef void (APIENTRY *PFNGLSHADERSOURCE)(unsigned int, int, const char* const*, const int*);
+typedef void (APIENTRY *PFNGLCOMPILESHADER)(unsigned int);
+typedef void (APIENTRY *PFNGLATTACHSHADER)(unsigned int, unsigned int);
+typedef void (APIENTRY *PFNGLLINKPROGRAM)(unsigned int);
+typedef void (APIENTRY *PFNGLUSEPROGRAM)(unsigned int);
+typedef void (APIENTRY *PFNGLDETACHSHADER)(unsigned int, unsigned int);
+typedef void (APIENTRY *PFNGLDELETESHADER)(unsigned int);
+typedef void (APIENTRY *PFNGLDELETEPROGRAM)(unsigned int);
+typedef int (APIENTRY *PFNGLGETUNIFORMLOCATION)(unsigned int, const char*);
+typedef void (APIENTRY *PFNGLUNIFORMMATRIX4FV)(int, int, unsigned char, const float*);
+typedef void (APIENTRY *PFNGLUNIFORM3F)(int, float, float, float);
+typedef void (APIENTRY *PFNGLUNIFORM1F)(int, float);
+typedef void (APIENTRY *PFNGLUNIFORM1I)(int, int);
+typedef void (APIENTRY *PFNGLGETPROGRAMIV)(unsigned int, unsigned int, int*);
+typedef void (APIENTRY *PFNGLGETSHADERIV)(unsigned int, unsigned int, int*);
+typedef void (APIENTRY *PFNGLGETPROGRAMINFOLOG)(unsigned int, int, int*, char*);
+typedef void (APIENTRY *PFNGLGETSHADERINFOLOG)(unsigned int, int, int*, char*);
+typedef void (APIENTRY *PFNGLGENVERTEXARRAYS)(int, unsigned int*);
+typedef void (APIENTRY *PFNGLBINDVERTEXARRAY)(unsigned int);
+typedef void (APIENTRY *PFNGLDELETEVERTEXARRAYS)(int, const unsigned int*);
+typedef void (APIENTRY *PFNGLENABLEVERTEXATTRIBARRAY)(unsigned int);
+typedef void (APIENTRY *PFNGLDISABLEVERTEXATTRIBARRAY)(unsigned int);
+typedef void (APIENTRY *PFNGLVERTEXATTRIBPOINTER)(unsigned int, int, unsigned int, unsigned char, int, const void*);
+typedef void (APIENTRY *PFNGLDRAWARRAYS)(unsigned int, int, int);
+typedef void (APIENTRY *PFNGLGENBUFFERS)(int, unsigned int*);
+typedef void (APIENTRY *PFNGLBINDBUFFER)(unsigned int, unsigned int);
+typedef void (APIENTRY *PFNGLBUFFERDATA)(unsigned int, int, const void*, unsigned int);
+typedef void (APIENTRY *PFNGLDELETEBUFFERS)(int, const unsigned int*);
+#endif
+#include <GL/gl.h>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include "crumblt/core/render_quality.hpp"
+namespace crumblt::render {
+// Minimal proc-address resolver shared with shadow_gl (SDL first, then
+// wgl, then opengl32). Duplicated small helper: shader_gl is included
+// only by the two app renderers, same as shadow_gl.
+inline void* shader_gl_proc(const char* name) {
+#ifdef _WIN32
+    typedef void* (WINAPI *PFNSDLGETPROC)(const char*);
+    static PFNSDLGETPROC sdl_get = nullptr;
+    static bool sdl_tried = false;
+    if (!sdl_tried) {
+        sdl_tried = true;
+        HMODULE sdl = GetModuleHandleA("SDL3.dll");
+        if (sdl) sdl_get = reinterpret_cast<PFNSDLGETPROC>(GetProcAddress(sdl, "SDL_GL_GetProcAddress"));
+    }
+    void* wp = reinterpret_cast<void*>(wglGetProcAddress(name));
+    if (wp) return wp;
+    if (sdl_get) { void* p = sdl_get(name); if (p) return p; }
+    HMODULE opengl = GetModuleHandleA("opengl32.dll");
+    if (opengl) { void* p = reinterpret_cast<void*>(GetProcAddress(opengl, name)); if (p) return p; }
+    return nullptr;
+#else
+    (void)name; return nullptr;
+#endif
+}
+inline const char* kLitVertexShader =
+    "#version 130\n"
+    "uniform mat4 u_mvp;\n"
+    "uniform mat4 u_light_mvp;\n"
+    "in vec3 a_pos;\n"
+    "uniform mat4 u_model;\n"
+    "in vec3 a_normal;\n"
+    "out vec3 v_normal;\n"
+    "out vec4 v_light_pos;\n"
+    "void main() {\n"
+    "  vec4 world = u_model * vec4(a_pos, 1.0);\n"
+    "  v_normal = mat3(u_model) * a_normal;\n"
+    "  v_light_pos = u_light_mvp * world;\n"
+    "  gl_Position = u_mvp * world;\n"
+    "}\n";
+inline const char* kLitFragmentShader =
+    "#version 130\n"
+    "uniform vec3 u_base_color;\n"
+    "uniform vec3 u_light_dir;\n"
+    "uniform vec3 u_light_ambient;\n"
+    "uniform vec3 u_fill_dir;\n"
+    "uniform vec3 u_fill_color;\n"
+    "uniform sampler2D u_shadow_map;\n"
+    "uniform float u_shadow_texel;\n"
+    "uniform float u_use_shadow;\n"
+    "in vec3 v_normal;\n"
+    "in vec4 v_light_pos;\n"
+    "out vec4 frag_color;\n"
+    "float shadow_factor(vec3 n) {\n"
+    "  vec3 proj = v_light_pos.xyz / max(v_light_pos.w, 1e-5);\n"
+    "  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;\n"
+    "  float ndotl = clamp(dot(n, u_light_dir), 0.0, 1.0);\n"
+    "  float bias = 0.0015 + 0.0045 * (1.0 - ndotl);\n"
+    "  float lit = 0.0;\n"
+    "  for (int x = -1; x <= 1; ++x) for (int y = -1; y <= 1; ++y) {\n"
+    "    float d = texture(u_shadow_map, proj.xy + vec2(float(x), float(y)) * u_shadow_texel).r;\n"
+    "    lit += (proj.z - bias <= d) ? 1.0 : 0.0;\n"
+    "  }\n"
+    "  return lit / 9.0;\n"
+    "}\n"
+    "void main() {\n"
+    "  vec3 n = normalize(v_normal);\n"
+    "  float kd = clamp(dot(n, u_light_dir), 0.0, 1.0);\n"
+    "  float fd = clamp(dot(n, u_fill_dir), 0.0, 1.0);\n"
+    "  float sh = u_use_shadow > 0.5 ? shadow_factor(n) : 1.0;\n"
+    "  vec3 col = u_base_color * (u_light_ambient + vec3(0.82, 0.82, 0.80) * kd * sh + u_fill_color * fd);\n"
+    "  frag_color = vec4(col, 1.0);\n"
+    "}\n";
+struct LitProgram {
+    unsigned int program{0};
+    bool ok{false}, tried{false};
+    int u_mvp{-1}, u_model{-1}, u_light_mvp{-1}, u_base{-1}, u_light_dir{-1}, u_light_amb{-1};
+    int a_pos_loc{0}, a_normal_loc{1};
+    int u_fill_dir{-1}, u_fill_color{-1}, u_shadow{-1}, u_texel{-1}, u_use{-1};
+#ifdef _WIN32
+    PFNGLCREATEPROGRAM pCreate{nullptr};
+    PFNGLCREATESHADER pCreateShader{nullptr};
+    PFNGLSHADERSOURCE pShaderSource{nullptr};
+    PFNGLCOMPILESHADER pCompile{nullptr};
+    PFNGLATTACHSHADER pAttach{nullptr};
+    PFNGLLINKPROGRAM pLink{nullptr};
+    PFNGLUSEPROGRAM pUse{nullptr};
+    PFNGLDETACHSHADER pDetach{nullptr};
+    PFNGLDELETESHADER pDeleteShader{nullptr};
+    PFNGLDELETEPROGRAM pDeleteProgram{nullptr};
+    PFNGLGETUNIFORMLOCATION pGetLoc{nullptr};
+    PFNGLUNIFORMMATRIX4FV pUniformM4{nullptr};
+    PFNGLUNIFORM3F pUniform3{nullptr};
+    PFNGLUNIFORM1F pUniform1f{nullptr};
+    PFNGLUNIFORM1I pUniform1i{nullptr};
+    PFNGLGETPROGRAMIV pGetProgIv{nullptr};
+    PFNGLGETSHADERIV pGetShaderIv{nullptr};
+    PFNGLGETPROGRAMINFOLOG pGetProgLog{nullptr};
+    PFNGLGETSHADERINFOLOG pGetShaderLog{nullptr};
+    PFNGLGENVERTEXARRAYS pGenVAO{nullptr};
+    PFNGLBINDVERTEXARRAY pBindVAO{nullptr};
+    PFNGLDELETEVERTEXARRAYS pDeleteVAO{nullptr};
+    PFNGLENABLEVERTEXATTRIBARRAY pEnableAttrib{nullptr};
+    PFNGLDISABLEVERTEXATTRIBARRAY pDisableAttrib{nullptr};
+    PFNGLVERTEXATTRIBPOINTER pAttribPointer{nullptr};
+    PFNGLDRAWARRAYS pDrawArrays{nullptr};
+    PFNGLGENBUFFERS pGenBuffers{nullptr};
+    PFNGLBINDBUFFER pBindBuffer{nullptr};
+    PFNGLBUFFERDATA pBufferData{nullptr};
+    PFNGLDELETEBUFFERS pDeleteBuffers{nullptr};
+    unsigned int vao{0}, vbo{0};
+#endif
+    bool load() {
+#ifdef _WIN32
+        auto get = [](const char* n) { return shader_gl_proc(n); };
+        pCreate = reinterpret_cast<PFNGLCREATEPROGRAM>(get("glCreateProgram"));
+        pCreateShader = reinterpret_cast<PFNGLCREATESHADER>(get("glCreateShader"));
+        pShaderSource = reinterpret_cast<PFNGLSHADERSOURCE>(get("glShaderSource"));
+        pCompile = reinterpret_cast<PFNGLCOMPILESHADER>(get("glCompileShader"));
+        pAttach = reinterpret_cast<PFNGLATTACHSHADER>(get("glAttachShader"));
+        pLink = reinterpret_cast<PFNGLLINKPROGRAM>(get("glLinkProgram"));
+        pUse = reinterpret_cast<PFNGLUSEPROGRAM>(get("glUseProgram"));
+        pGetLoc = reinterpret_cast<PFNGLGETUNIFORMLOCATION>(get("glGetUniformLocation"));
+        pUniformM4 = reinterpret_cast<PFNGLUNIFORMMATRIX4FV>(get("glUniformMatrix4fv"));
+        pUniform3 = reinterpret_cast<PFNGLUNIFORM3F>(get("glUniform3f"));
+        pUniform1f = reinterpret_cast<PFNGLUNIFORM1F>(get("glUniform1f"));
+        pUniform1i = reinterpret_cast<PFNGLUNIFORM1I>(get("glUniform1i"));
+        pDetach = reinterpret_cast<PFNGLDETACHSHADER>(get("glDetachShader"));
+        pDeleteShader = reinterpret_cast<PFNGLDELETESHADER>(get("glDeleteShader"));
+        pDeleteProgram = reinterpret_cast<PFNGLDELETEPROGRAM>(get("glDeleteProgram"));
+        pGetProgIv = reinterpret_cast<PFNGLGETPROGRAMIV>(get("glGetProgramiv"));
+        pGetShaderIv = reinterpret_cast<PFNGLGETSHADERIV>(get("glGetShaderiv"));
+        pGetProgLog = reinterpret_cast<PFNGLGETPROGRAMINFOLOG>(get("glGetProgramInfoLog"));
+        pGetShaderLog = reinterpret_cast<PFNGLGETSHADERINFOLOG>(get("glGetShaderInfoLog"));
+        pGenVAO = reinterpret_cast<PFNGLGENVERTEXARRAYS>(get("glGenVertexArrays"));
+        pBindVAO = reinterpret_cast<PFNGLBINDVERTEXARRAY>(get("glBindVertexArray"));
+        pDeleteVAO = reinterpret_cast<PFNGLDELETEVERTEXARRAYS>(get("glDeleteVertexArrays"));
+        pEnableAttrib = reinterpret_cast<PFNGLENABLEVERTEXATTRIBARRAY>(get("glEnableVertexAttribArray"));
+        pDisableAttrib = reinterpret_cast<PFNGLDISABLEVERTEXATTRIBARRAY>(get("glDisableVertexAttribArray"));
+        pAttribPointer = reinterpret_cast<PFNGLVERTEXATTRIBPOINTER>(get("glVertexAttribPointer"));
+        pDrawArrays = reinterpret_cast<PFNGLDRAWARRAYS>(get("glDrawArrays"));
+        pGenBuffers = reinterpret_cast<PFNGLGENBUFFERS>(get("glGenBuffers"));
+        pBindBuffer = reinterpret_cast<PFNGLBINDBUFFER>(get("glBindBuffer"));
+        pBufferData = reinterpret_cast<PFNGLBUFFERDATA>(get("glBufferData"));
+        pDeleteBuffers = reinterpret_cast<PFNGLDELETEBUFFERS>(get("glDeleteBuffers"));
+        return pCreate && pCreateShader && pShaderSource && pCompile && pAttach && pLink && pUse && pGetLoc && pUniformM4 && pUniform3 && pUniform1f && pUniform1i && pGenVAO && pBindVAO && pEnableAttrib && pDisableAttrib && pAttribPointer && pDrawArrays;
+#else
+        return false;
+#endif
+    }
+    bool compile_one(unsigned int type, const char* src, unsigned int& out) {
+#ifdef _WIN32
+        out = pCreateShader(type);
+        if (!out) return false;
+        pShaderSource(out, 1, &src, nullptr);
+        pCompile(out);
+        int status = 0; pGetShaderIv(out, 0x8B81 /*GL_COMPILE_STATUS*/, &status);
+        if (!status) {
+            char buf[1024]{}; pGetShaderLog(out, 1024, nullptr, buf);
+            std::fprintf(stderr, "[Shader] compile failed: %s\n", buf);
+            return false;
+        }
+        return true;
+#else
+        (void)type; (void)src; (void)out; return false;
+#endif
+    }
+    bool ensure() {
+        if (tried) return ok;
+        tried = true;
+#ifdef _WIN32
+        unsigned int vs = 0, fs = 0;
+        if (!load()) { std::fprintf(stderr, "[Shader] shader entry points unavailable, falling back to fixed-function\n"); return false; }
+        if (!compile_one(0x8B31 /*GL_VERTEX_SHADER*/, kLitVertexShader, vs)) return false;
+        if (!compile_one(0x8B30 /*GL_FRAGMENT_SHADER*/, kLitFragmentShader, fs)) return false;
+        program = pCreate();
+        // Attribute locations resolved after link via glGetAttribLocation (stored below).
+        pAttach(program, vs); pAttach(program, fs);
+        pLink(program);
+        int status = 0; pGetProgIv(program, 0x8B82 /*GL_LINK_STATUS*/, &status);
+
+        if (!status) {
+            char buf[1024]{}; pGetProgLog(program, 1024, nullptr, buf);
+            std::fprintf(stderr, "[Shader] link failed: %s\n", buf);
+            return false;
+        }
+        pDetach(program, vs); pDetach(program, fs);
+        pDeleteShader(vs); pDeleteShader(fs);
+        u_mvp = pGetLoc(program, "u_mvp");
+        u_model = pGetLoc(program, "u_model");
+        u_light_mvp = pGetLoc(program, "u_light_mvp");
+        u_base = pGetLoc(program, "u_base_color");
+        u_light_dir = pGetLoc(program, "u_light_dir");
+        u_light_amb = pGetLoc(program, "u_light_ambient");
+        u_fill_dir = pGetLoc(program, "u_fill_dir");
+        u_fill_color = pGetLoc(program, "u_fill_color");
+        u_shadow = pGetLoc(program, "u_shadow_map");
+        u_texel = pGetLoc(program, "u_shadow_texel");
+        u_use = pGetLoc(program, "u_use_shadow");
+        { void* gp = shader_gl_proc("glGetAttribLocation"); if (gp) { typedef int (APIENTRY *PFN)(unsigned int, const char*); auto f = reinterpret_cast<PFN>(gp); int lp = f(program, "a_pos"); int ln = f(program, "a_normal"); if (lp >= 0) a_pos_loc = lp; if (ln >= 0) a_normal_loc = ln; } }
+        pGenVAO(1, &vao);
+        if (!vao) { std::fprintf(stderr, "[Shader] VAO gen failed, fixed fallback\n"); return false; }
+        if (pGenBuffers) { pGenBuffers(1, &vbo); pBindBuffer(0x8892 /*GL_ARRAY_BUFFER*/, vbo); pBindBuffer(0x8892, 0); }
+        ok = true;
+        return true;
+#else
+        return false;
+#endif
+    }
+    void bind() { if (ok && pUse) pUse(program); }
+    void unbind() { if (ok && pUse) pUse(0); }
+    void set_m4(int loc, const float* m) { if (ok && loc >= 0 && pUniformM4) pUniformM4(loc, 1, 0, m); }
+    void set_3(int loc, float x, float y, float z) { if (ok && loc >= 0 && pUniform3) pUniform3(loc, x, y, z); }
+    void set_1f(int loc, float v) { if (ok && loc >= 0 && pUniform1f) pUniform1f(loc, v); }
+    void set_1i(int loc, int v) { if (ok && loc >= 0 && pUniform1i) pUniform1i(loc, v); }
+    // Draw interleaved [pos(3), normal(3)] vertices. Uploads into the
+    // scratch VBO each call (primitives are tiny; simplicity first).
+    void draw_interleaved(const float* verts, int count, int stride_bytes, int pos_off, int norm_off) {
+        if (!ok || !vao || count <= 0 || !pBindVAO || !pDrawArrays || !pAttribPointer) return;
+        pBindVAO(vao);
+        if (vbo && pBufferData) { pBindBuffer(0x8892, vbo); pBufferData(0x8892, stride_bytes * count, verts, 0x88E0 /*GL_STREAM_DRAW*/); }
+        pEnableAttrib(static_cast<unsigned int>(a_pos_loc)); pEnableAttrib(static_cast<unsigned int>(a_normal_loc));
+        const void* base = vbo ? nullptr : verts;
+        pAttribPointer(static_cast<unsigned int>(a_pos_loc), 3, 0x1406 /*GL_FLOAT*/, 0, stride_bytes, reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(base) + pos_off));
+        pAttribPointer(static_cast<unsigned int>(a_normal_loc), 3, 0x1406, 0, stride_bytes, reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(base) + norm_off));
+        pDrawArrays(0x0004 /*GL_TRIANGLES*/, 0, count);
+        pDisableAttrib(static_cast<unsigned int>(a_pos_loc)); pDisableAttrib(static_cast<unsigned int>(a_normal_loc));
+        pBindVAO(0);
+    }
+};
+} // namespace crumblt::render

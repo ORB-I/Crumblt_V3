@@ -2,6 +2,7 @@
 #include "studio_types.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/render_quality.hpp"
+#include "crumblt/core/lit_frame.hpp"
 #include <vector>
 namespace crumblt::studio_render {
 using crumblt::studio_types::Mat4;
@@ -28,7 +29,16 @@ bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center, const cru
 void shadow_end_depth_pass();
 void shadow_apply_receiver(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, const crumblt::math::Vec3& target_center);
 void shadow_remove_receiver();
+unsigned int shadow_depth_texture();
 bool is_shadow_caster_entity();
+bool lit_program_ready();
+bool lit_frame_valid();
+void lit_begin_frame(const crumblt::render::LitFrame& frame, unsigned int shadow_depth_tex);
+crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow);
+bool lit_begin_frame_with(unsigned int shadow_depth_tex, const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow);
+void lit_end_frame();
+const crumblt::render::LitFrame& lit_current_frame();
+float lit_shadow_texel_size();
 // Built-in primitives (cube/capsule/orb/pyramid) are drawn through the same
 // Atmosphere ambient tint so the Baseplate/grid respond to lighting settings
 // exactly like imported meshes (amber-lit faces were indistinguishable before).

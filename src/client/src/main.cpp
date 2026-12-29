@@ -525,12 +525,19 @@ int main(int argc, char* argv[]) {
                 gluLookAt(6.0, 5.0, 8.0, 0.0, 0.8, 0.0, 0.0, 1.0, 0.0);
                 crumblt::client_render::shadow_apply_receiver(cam_eye, cam_tgt, cam_tgt);
             }
-            if (std_t) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); } else { glDisable(GL_LIGHTING); }
+            bool lit_ok = false;
+            if (std_t) {
+                lit_ok = crumblt::client_render::lit_begin_frame_with(
+                    crumblt::client_render::shadow_depth_texture(), cam_eye, cam_tgt,
+                    static_cast<float>(W) / H, crumblt::ecs::RoomSettings{}, shadow_pass);
+                if (!lit_ok) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); }
+            } else { glDisable(GL_LIGHTING); }
             crumblt::client_render::draw_ground_slab(14.0f);
-            if (std_t) { glDisable(GL_LIGHTING); }
+            if (std_t && !lit_ok) { glDisable(GL_LIGHTING); }
             glDisable(GL_LIGHTING); crumblt::client_render::draw_grid(7.0f, 1.0f);
             // Ground slab (receiver) + casters: cube, orb, pyramid, capsule.
             draw_casters();
+            if (lit_ok) crumblt::client_render::lit_end_frame();
             if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
             glFinish();
             std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
@@ -561,7 +568,10 @@ int main(int argc, char* argv[]) {
             const int ll = lum(lp), rl = lum(rp);
             if (std::abs(ll - rl) > 10) ++tier_diff;
             const bool on_shadow_floor = approx(rp[0], 0.32f) && approx(rp[1], 0.33f) && approx(rp[2], 0.36f);
-            if (on_shadow_floor && ll > rl + 30) ++dark_delta;
+            // Accept either the fixed-floor colour (shader unavailable,
+            // fixed receiver) or a clearly-darker PCF shadow (lit path:
+            // ground darkens by the key-light share, not to a flat grey).
+            if ((on_shadow_floor && ll > rl + 30) || (ll > rl + 40 && rl < ll)) ++dark_delta;
         }
         constexpr long kMinShadowPixels = 200;
         const bool shadow_ok = dark_delta >= kMinShadowPixels;

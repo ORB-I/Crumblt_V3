@@ -269,10 +269,12 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         crumblt::studio_render::shadow_end_depth_pass();
         // Restore camera state clobbered by the depth pass FBO/viewport.
         glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
-        (void)0;
         crumblt::studio_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
     }
+    const bool lit_ok = crumblt::studio_render::quality_is_standard() &&
+        crumblt::studio_render::lit_begin_frame_with(crumblt::studio_render::shadow_depth_texture(), camera.pos, camera.target, aspect, crumblt::ecs::room_settings_or_default(registry), shadow_pass);
     draw_scene_entities(false);
+    if (lit_ok) crumblt::studio_render::lit_end_frame();
     if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
     glDisable(GL_TEXTURE_2D);
 

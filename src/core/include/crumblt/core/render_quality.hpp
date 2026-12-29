@@ -128,6 +128,21 @@ inline crumblt::math::Vec3 build_shadow_light_matrix(const crumblt::math::Vec3& 
     mat4_multiply(bias, tmp, out_bias_ortho_view);
     return eye;
 }
+// World-space light matrix (bias * ortho * viewLight) used by the shader
+// receiver: maps a world position to shadow-map UVW in [0,1] so the shader
+// can compare against the depth texture with a per-fragment
+// slope-scaled normal offset computed from the interpolated normal.
+inline void build_shadow_world_light_matrix(const crumblt::math::Vec3& target_center,
+                                            const crumblt::math::Vec3& light_dir,
+                                            float half_extent,
+                                            float out_bias_ortho_view_world[16]) {
+    // build_shadow_light_matrix already returns bias*ortho*viewLight with
+    // viewLight mapping WORLD -> light eye space, so the composition is
+    // exactly world -> shadow UVW. No inverse needed. (An earlier draft
+    // composed with inverse(view); that double-transformed vertices and
+    // put every shadow sample outside the frustum.)
+    build_shadow_light_matrix(target_center, light_dir, out_bias_ortho_view_world, half_extent);
+}
 inline void build_shadow_texgen_matrix(const crumblt::math::Vec3& target_center,
                                        const crumblt::math::Vec3& light_dir,
                                        const crumblt::math::Vec3& cam_eye,

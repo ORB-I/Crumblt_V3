@@ -1010,7 +1010,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 crumblt::client_render::shadow_end_depth_pass();
                 crumblt::client_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
             }
+            const bool lit_ok = crumblt::client_render::quality_is_standard() &&
+                crumblt::client_render::lit_begin_frame_with(crumblt::client_render::shadow_depth_texture(), camera.pos, camera.target, aspect, current_snapshot.room_settings, shadow_pass);
             draw_entities(false);
+            if (lit_ok) crumblt::client_render::lit_end_frame();
             if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
 
             int avatar_count = 0;
