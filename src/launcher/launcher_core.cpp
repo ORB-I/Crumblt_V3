@@ -134,6 +134,16 @@ std::string sha256_file_hex(const fs::path& path){
   if(!crumblt::io::read_file(path,body,&err)) return "";
   return lower(crumblt::crypto::sha256_hex(body));
 }
+static fs::path zip_marker_path(const fs::path& version_directory){
+  return version_directory / ".crumblt-zipsha256";
+}
+static bool installed_content_matches(const fs::path& version_directory, const std::string& zip_sha256){
+  if(zip_sha256.empty()) return exe_runnable(version_directory / app_exe_name(AppKind::Client)) || exe_runnable(version_directory / app_exe_name(AppKind::Studio));
+  std::string body; std::string err;
+  if(!crumblt::io::read_file(zip_marker_path(version_directory),body,&err)) return false;
+  while(!body.empty() && (body.back()=='\n' || body.back()=='\r' || body.back()==' ' || body.back()=='\t')) body.pop_back();
+  return lower(body)==lower(zip_sha256);
+}
 static std::string quote(const fs::path& p){ return "\""+p.string()+"\""; }
 bool extract_zip(const fs::path& zip, const fs::path& dest_dir, std::string& error){
   std::error_code ec; fs::create_directories(dest_dir,ec);
@@ -195,12 +205,15 @@ static bool install_one(const fs::path& root, AppKind a, const AppEntry& e, cons
     if(got!=e.sha256){ error="checksum mismatch for "+std::string(app_display_name(a))+" (expected "+e.sha256+", got "+got+")"; fs::remove(zip,ec); return false; }
   }
   fs::path target=version_dir(root,a,ver);
-  if(exe_runnable(target/app_exe_name(a))){ fs::remove(zip,ec); return true; }
+  // Already the exact zip content we verified? Then nothing to swap.
+  if(installed_content_matches(target,e.sha256)){ fs::remove(zip,ec); return true; }
   fs::path staging=root/app_dir_name(a)/(ver+".tmp-staging");
   fs::remove_all(staging,ec); fs::create_directories(staging,ec);
   if(!extract_zip(zip,staging,error)){ fs::remove_all(staging,ec); fs::remove(zip,ec); return false; }
   fs::remove(zip,ec);
   if(!exe_runnable(staging/app_exe_name(a))){ error=std::string(app_display_name(a))+" zip did not contain "+app_exe_name(a); fs::remove_all(staging,ec); return false; }
+  // Stamp the verified zip hash BEFORE the swap commits.
+  { std::string werr; crumblt::io::atomic_write_file(zip_marker_path(staging), e.sha256+"\n", &werr); }
   fs::remove_all(target,ec);
   fs::rename(staging,target,ec);
   if(ec){ // running exe may lock target; if prior copy usable, keep it
@@ -232,7 +245,7 @@ Progress run_update(const Options& opts, const ProgressFn& emit){
   bool mine_ok=false, other_ok=false;
   std::string other_note;
   const bool cur_runnable=!cur.empty()&&cur==m.version&&exe_runnable(app_exe(root,opts.app,cur));
-  const bool cur_fresh=cur_runnable&&(mine.sha256.empty()||sha256_file_hex(app_exe(root,opts.app,cur))==mine.sha256);
+  const bool cur_fresh=cur_runnable&&installed_content_matches(version_dir(root,opts.app,cur),mine.sha256);
   if(cur_fresh){
     mine_ok=true;
     if(emit){ Progress p; p.status="Up to date! Launching..."; p.fraction=1.0; emit(p); }
@@ -250,7 +263,7 @@ Progress run_update(const Options& opts, const ProgressFn& emit){
     AppKind other=(opts.app==AppKind::Studio?AppKind::Client:AppKind::Studio);
     const AppEntry& oe=(other==AppKind::Studio?m.studio:m.client);
     std::string ocur=current_version(root,other);
-    const bool other_stale=oe.url.empty()?false:((ocur!=m.version)||(!oe.sha256.empty()&&sha256_file_hex(app_exe(root,other,ocur))!=oe.sha256));
+    const bool other_stale=oe.url.empty()?false:((ocur!=m.version)||(ocur==m.version&&!installed_content_matches(version_dir(root,other,ocur),oe.sha256)));
     if(other_stale){
       std::string oerr;
       if(install_one(root,other,oe,m.version,emit,0.85,0.15,oerr)){ other_ok=true; }
