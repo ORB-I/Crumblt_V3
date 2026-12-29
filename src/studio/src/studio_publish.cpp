@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <thread>
+#include <ctime>
 
 // Studio room upload + choosable local save location.
 //
@@ -34,6 +35,40 @@ std::string trim_str(const std::string& s) {
     size_t b = 0; while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
     size_t e = s.size(); while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
     return s.substr(b, e - b);
+}
+
+
+std::string format_expiry_readable(const std::string& iso) {
+    const std::string s = trim_str(iso);
+    if (s.size() < 16 || s[4] != '-' || s[7] != '-') return s;
+    auto num = [&](size_t pos, size_t len) -> int {
+        int v = 0;
+        for (size_t i = pos; i < pos + len && i < s.size(); ++i) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            v = v * 10 + (s[i] - '0');
+        }
+        return v;
+    };
+    const int year = num(0, 4), mon = num(5, 2), day = num(8, 2), hour = num(11, 2), min = num(14, 2);
+    if (year < 1970 || mon < 1 || mon > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59) return s;
+    std::tm tmv{};
+    tmv.tm_year = year - 1900; tmv.tm_mon = mon - 1; tmv.tm_mday = day;
+    tmv.tm_hour = hour; tmv.tm_min = min; tmv.tm_isdst = -1;
+#ifdef _WIN32
+    const std::time_t utc = _mkgmtime(&tmv);
+#else
+    const std::time_t utc = timegm(&tmv);
+#endif
+    std::tm local{};
+    localtime_s(&local, &utc);
+    char buf[64]{};
+    std::strftime(buf, sizeof(buf), "%b %d, %I:%M %p", &local);
+    std::string out(buf);
+    const size_t comma = out.find(", ");
+    if (comma != std::string::npos && comma + 2 < out.size() && out[comma + 2] == '0') out.erase(comma + 2, 1);
+    const size_t colon = out.find(':');
+    if (colon != std::string::npos && colon >= 2 && out[colon - 2] == '0') out.erase(colon - 2, 1);
+    return out;
 }
 
 // Shared session location with the client + launcher (remembered login).
@@ -90,11 +125,9 @@ bool mint_account_token(const std::string& supervisor_base,
             crumblt::json::Value rb; std::string rpe;
             if (crumblt::json::Value::parse(resp.body, rb, rpe) && rb.is_object()
                 && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
-                const std::string when = rb["expires_at"].as_string();
-                const std::string why  = rb["reason"].as_string();
                 error = std::string("PUNISHED|") + rb["kind"].as_string()
-                    + (when.empty() ? std::string{} : "|until " + when)
-                    + (why.empty() ? std::string{} : ": " + why);
+                    + "|" + rb["expires_at"].as_string()
+                    + "|" + rb["reason"].as_string();
                 return false;
             }
         }
@@ -267,9 +300,17 @@ bool upload_room_json(const std::string& supervisor_url,
         }
     }
     if (token.empty() && use_account && account_error.rfind("PUNISHED|", 0) == 0) {
-        const std::string kind = account_error.substr(9, account_error.find('|', 9) - 9);
-        error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
-            + account_error.substr(9 + kind.size()) + " - it cannot publish rooms.";
+        const size_t p1 = account_error.find('|', 9);
+        const size_t p2 = p1 == std::string::npos ? std::string::npos : account_error.find('|', p1 + 1);
+        const std::string kind = account_error.substr(9, p1 - 9);
+        const std::string when = p2 == std::string::npos ? "" : account_error.substr(p1 + 1, p2 - p1 - 1);
+        const std::string why = p2 == std::string::npos ? "" : account_error.substr(p2 + 1);
+        error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended");
+        if (!when.empty()) error += " until " + format_expiry_readable(when);
+        else if (kind == "ban") error += " permanently";
+        error += ".";
+        if (!why.empty()) error += " Reason: " + why;
+        error += " It cannot publish rooms.";
         return false;
     }
     if (token.empty() && use_account && !account_error.empty()) {

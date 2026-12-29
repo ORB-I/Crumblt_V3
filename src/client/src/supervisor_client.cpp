@@ -13,6 +13,7 @@
 #include <system_error>
 #include <thread>
 #include <chrono>
+#include <ctime>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -90,6 +91,57 @@ bool parse_room_json(const Value& obj, SupervisorRoom& room) {
     parsed.port = (port > 0 && port <= 65535) ? static_cast<uint16_t>(port) : 0;
     room = std::move(parsed);
     return true;
+}
+
+
+std::string format_punishment_expiry(const std::string& iso) {
+    // "2026-12-30T02:41:14.547591+00:00" -> "Dec 30, 2:41 AM"
+    // (local time). Unparseable/date-only input passes through trimmed.
+    const std::string s = crumblt::io::trim_copy(iso);
+    if (s.size() < 16 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != ' ')) return s;
+    auto num = [&](size_t pos, size_t len) -> int {
+        int v = 0;
+        for (size_t i = pos; i < pos + len && i < s.size(); ++i) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            v = v * 10 + (s[i] - '0');
+        }
+        return v;
+    };
+    const int year = num(0, 4), mon = num(5, 2), day = num(8, 2);
+    const int hour = num(11, 2), min = num(14, 2);
+    if (year < 1970 || mon < 1 || mon > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59) return s;
+    // Convert the UTC wall time to local display via mktime on a tm
+    // built from the parsed fields (input carries +00:00 from Postgres;
+    // offsets other than that are rare enough to display as-given).
+    std::tm tmv{};
+    tmv.tm_year = year - 1900; tmv.tm_mon = mon - 1; tmv.tm_mday = day;
+    tmv.tm_hour = hour; tmv.tm_min = min; tmv.tm_sec = 0; tmv.tm_isdst = -1;
+#ifdef _WIN32
+    const std::time_t utc = _mkgmtime(&tmv);
+#else
+    const std::time_t utc = timegm(&tmv);
+#endif
+    std::tm local{};
+    localtime_s(&local, &utc);
+    char buf[64]{};
+    std::strftime(buf, sizeof(buf), "%b %d, %I:%M %p", &local);
+    std::string out(buf);
+    // strftime %d zero-pads ("Dec 05"); drop the leading zero.
+    const size_t comma = out.find(", ");
+    if (comma != std::string::npos && comma + 2 < out.size() && out[comma + 2] == '0') out.erase(comma + 2, 1);
+    // %I zero-pads the 12-hour ("02:41 PM"); drop it for friendliness.
+    const size_t colon = out.find(':');
+    if (colon != std::string::npos && colon >= 2 && out[colon - 2] == '0') out.erase(colon - 2, 1);
+    return out;
+}
+
+std::string punishment_message(const std::string& kind, const std::string& expires_at, const std::string& reason) {
+    std::string msg = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended");
+    if (!expires_at.empty()) msg += " until " + format_punishment_expiry(expires_at) + ".";
+    else if (kind == "ban") msg += " permanently.";
+    else msg += ".";
+    if (!reason.empty()) msg += " Reason: " + reason;
+    return msg;
 }
 
 std::string response_error(const crumblt::http::Response& resp) {
@@ -392,11 +444,7 @@ bool mint_for_session(const std::string& supervisor_url,
             Value rb; std::string rpe;
             if (Value::parse(resp.body, rb, rpe) && rb.is_object()
                 && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
-                const std::string when = rb["expires_at"].as_string();
-                const std::string why  = rb["reason"].as_string();
-                bridge_error = "PUNISHED|" + rb["kind"].as_string()
-                    + (when.empty() ? std::string{} : "|until " + when)
-                    + (why.empty() ? std::string{} : ": " + why);
+                bridge_error = "PUNISHED|" + punishment_message(rb["kind"].as_string(), rb["expires_at"].as_string(), rb["reason"].as_string());
             }
         }
 
@@ -419,9 +467,7 @@ bool mint_for_session(const std::string& supervisor_url,
         crumblt::log::warn(0, -1, -1, "AccountLogin",
             "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
         if (bridge_error.rfind("PUNISHED|", 0) == 0) {
-            const std::string kind = bridge_error.substr(9, bridge_error.find('|', 9) - 9);
-            out.error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
-                + bridge_error.substr(9 + kind.size()) + ".";
+            out.error = bridge_error.substr(9);
             return false;
         }
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
@@ -512,11 +558,7 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
             Value rb; std::string rpe;
             if (Value::parse(resp.body, rb, rpe) && rb.is_object()
                 && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
-                const std::string when = rb["expires_at"].as_string();
-                const std::string why  = rb["reason"].as_string();
-                bridge_error = "PUNISHED|" + rb["kind"].as_string()
-                    + (when.empty() ? std::string{} : "|until " + when)
-                    + (why.empty() ? std::string{} : ": " + why);
+                bridge_error = "PUNISHED|" + punishment_message(rb["kind"].as_string(), rb["expires_at"].as_string(), rb["reason"].as_string());
             }
         }
 
@@ -539,9 +581,7 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
         crumblt::log::warn(0, -1, -1, "AccountLogin",
             "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
         if (bridge_error.rfind("PUNISHED|", 0) == 0) {
-            const std::string kind = bridge_error.substr(9, bridge_error.find('|', 9) - 9);
-            out.error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
-                + bridge_error.substr(9 + kind.size()) + ".";
+            out.error = bridge_error.substr(9);
             return false;
         }
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
