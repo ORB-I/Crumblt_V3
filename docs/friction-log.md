@@ -1,8 +1,16 @@
 # Phase 2a Creator Friction Log
 
-Status: **Pending — mid-phase non-team tester session has not yet been conducted.**
-Do not invent results here. This file is the tracked place to record observations from the
-non-team tester session required by `Specifications/Crumblt_Phased_Development_Plan_v3.2.pdf`.
+Status: **Still pending — no non-team tester session has been conducted yet.**
+This was honestly deferred through Phase 2b and the Phase 3 account work: the
+editor, scripting (WASM + Luau), publishing, and account flows shipped without
+the planned mid-phase usability session. Do not invent results here. This file
+remains the tracked place to record observations from the non-team tester
+session required by `Specifications/Crumblt_Phased_Development_Plan_v3.2.pdf`.
+
+Recommended next run: once Crumblt Coins (Phase 4) lands, run the session
+against the current Studio build (publish flow included), record the
+time-to-playable-room against the 2-hour target, and close this log honestly
+— either with real entries or with an explicit decision to retire the metric.
 
 ## Protocol
 

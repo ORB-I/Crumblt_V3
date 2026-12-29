@@ -27,6 +27,10 @@ struct TunnelResult { bool timed_out{false}; int64_t duration_ms{0}; uint64_t cl
 TunnelResult forward_tunnel(sup_socket_t client, sup_socket_t upstream, int64_t idle_timeout_seconds);
 sup_socket_t connect_loopback(uint16_t port, int timeout_ms);
 void close_socket(sup_socket_t sock);
+// Half-close for writes: wakes a forward_tunnel blocked in select()
+// on this socket (used to kick punished users mid-session). The
+// tunnel thread owns the final close.
+void shutdown_socket(sup_socket_t sock);
 bool send_all(sup_socket_t s, const char* data, size_t n);
 std::string make_audit_line(const std::string& event, const std::string& room_id, const std::string& uploader, const std::string& ip, const std::string& detail);
 struct TunnelIpTracker { std::mutex mutex; std::map<std::string, size_t> counts; bool try_acquire(const std::string& ip, size_t max_per_ip); void release(const std::string& ip); };

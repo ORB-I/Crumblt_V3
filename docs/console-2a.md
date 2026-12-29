@@ -38,10 +38,15 @@ command emits one JSON object per line with `command`, `level`, and `message`.
 - C++ hook: `DeveloperConsole::register_command(name, help, fn)` (used by built-ins/tests;
   no public macro/WASM registration yet).
 
-## Deferred to Phase 2b
+## Status since Phase 2b
 
-- `script run` inline evaluation: explicitly rejected with a Phase 2b notice; use
-  `script load` + `script attach` + `tick`/`play` for WAT/WASM modules in 2a.
+- `script run` inline evaluation: deferred as planned; use
+  `script load` + `script attach` + `tick`/`play` for WAT/WASM modules
+  (still no inline eval surface; Luau server scripts run as entity
+  `Script` components under the same lifecycle).
+
+## Deferred
+
 - Registration of console commands from macros or WASM modules.
 - Client-side console toggle (console is Studio-only in 2a).
 - Deeper validation/reflection beyond the hardcoded five MVP components and script-path checks.

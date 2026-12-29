@@ -435,6 +435,35 @@ bool check_active_punishment(const Config& cfg, const std::string& access_token,
     return false;
 }
 
+bool punishment_for_supervisor_user(const Config& cfg, const std::string& supervisor_user_id,
+                                    std::string& kind_out, std::string& expires_at_out,
+                                    std::string& error) {
+    kind_out.clear(); expires_at_out.clear(); error.clear();
+    if (supervisor_user_id.empty() || cfg.url.empty() || cfg.anon_key.empty()) {
+        error = "missing supervisor id or Supabase config"; return false;
+    }
+    http::Options opts; opts.timeout_ms = 8000;
+    Value body = Value::make_object();
+    body["p_supervisor_user_id"] = Value::make_string(supervisor_user_id);
+    auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/punishment_for_supervisor_user"),
+                              body.dump(), auth_headers(cfg), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    Value root; std::string pe;
+    if (!Value::parse(resp.body, root, pe)) { error = "invalid punishment lookup response"; return false; }
+    if (root.is_array() && !root.as_array().empty()) {
+        const Value& first = root.as_array().front();
+        kind_out = first["kind"].as_string();
+        expires_at_out = first["expires_at"].as_string();
+        return !kind_out.empty();
+    }
+    if (root.is_object() && !root["kind"].as_string().empty()) {
+        kind_out = root["kind"].as_string();
+        expires_at_out = root["expires_at"].as_string();
+        return true;
+    }
+    return false;
+}
+
 bool ensure_membership(const Config& cfg, const Session& session,
                        const std::string& supervisor_user_id,
                        const std::string& device_token,

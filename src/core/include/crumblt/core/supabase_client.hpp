@@ -109,6 +109,15 @@ bool check_active_punishment(const Config& cfg, const std::string& access_token,
                              std::string& kind_out, std::string& reason_out,
                              std::string& expires_at_out, std::string& error);
 
+// Server-side variant for the SUPERVISOR's mid-session sweep: asks
+// whether a derived sb- supervisor id is currently punished, using
+// only the anon key (the supervisor holds bearers, not Supabase
+// JWTs). Returns true when punished; error non-empty on transport
+// failure (caller fails open).
+bool punishment_for_supervisor_user(const Config& cfg, const std::string& supervisor_user_id,
+                                    std::string& kind_out, std::string& expires_at_out,
+                                    std::string& error);
+
 // Ensures the room_memberships bridge row for this account.
 //  - supervisor_user_id is derived deterministically (see above) and
 //    sent on upsert conflict on profile_id.

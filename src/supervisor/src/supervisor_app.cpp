@@ -95,6 +95,11 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             server_.poll(50, handler);
             poll_children();
             enforce_idle();
+            {
+                static int64_t last_punish_sweep = 0;
+                const int64_t now_ms = sup_now_ms();
+                if (now_ms - last_punish_sweep >= 30000) { last_punish_sweep = now_ms; enforce_punishments(); }
+            }
             const int64_t now = sup_now_ms();
             if (registry_dirty_ && now - last_registry_save >= 1000) {
                 persist_registry();
@@ -554,6 +559,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             error = HttpResponse::json(400, sup_json_error("invalid Sec-WebSocket-Key"));
             return false;
         }
+        std::string tunnel_user;
         if (cfg_.auth_enabled) {
             // Strip any ?token= from the forwarded upgrade so the room server
             // sees a clean path; the client also sends Bearer + join token.
@@ -565,6 +571,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                 error = HttpResponse::json(401, sup_json_error("bearer token with room:join scope required"));
                 return false;
             }
+            tunnel_user = crumblt::io::sanitize_display_name(rec.user_id, "");
         }
 
         const std::string remote_ip = req.remote_ip.empty() ? std::string("unknown") : req.remote_ip;
@@ -623,13 +630,35 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         auto global_tunnels = active_tunnels_;
         auto ip_tracker = ip_tunnels_;
         auto sink = audit_sink_;
+        auto live_tunnels = live_tunnels_;
+        const crumblt::sup_tunnel::sup_socket_t kick_socket = client;
+        const std::string kick_user = tunnel_user;
+        if (!kick_user.empty()) {
+            std::lock_guard<std::mutex> lk(tunnels_mutex_);
+            (*live_tunnels)[kick_user].push_back(LiveTunnel{client, id});
+        }
+        // The sweep needs the same mutex the registry uses; capture a
+        // pointer to this Supervisor's mutex via the shared registry
+        // owner's lifetime (Supervisor outlives its tunnels in run()).
+        auto* tunnels_mu = &tunnels_mutex_;
         const std::string uploader = room.uploaded_by;
         const std::string path = req.path;
         const uint16_t room_port = room.port;
         const int64_t idle_timeout = cfg_.tunnel_idle_timeout_seconds;
         std::thread([client, upstream, room_tunnels, global_tunnels, ip_tracker, sink,
-                     id, uploader, remote_ip, path, room_port, idle_timeout]() {
+                     id, uploader, remote_ip, path, room_port, idle_timeout, live_tunnels, kick_user, kick_socket, tunnels_mu]() {
             crumblt::sup_tunnel::TunnelResult result = crumblt::sup_tunnel::forward_tunnel(client, upstream, idle_timeout);
+            if (!kick_user.empty()) {
+                std::lock_guard<std::mutex> lk(*tunnels_mu);
+                auto it = live_tunnels->find(kick_user);
+                if (it != live_tunnels->end()) {
+                    auto& vec = it->second;
+                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                        [kick_socket](const LiveTunnel& t) { return t.client_socket == kick_socket; }),
+                        vec.end());
+                    if (vec.empty()) live_tunnels->erase(it);
+                }
+            }
             const uint32_t room_left = room_tunnels->fetch_sub(1) - 1;
             const size_t global_left = global_tunnels->fetch_sub(1) - 1;
             ip_tracker->release(remote_ip);
@@ -1310,6 +1339,50 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             crumblt::sup::close_child(room.child);
             Supervisor::mark_dirty();
             Supervisor::persist_registry();
+        }
+    }
+
+
+    void Supervisor::enforce_punishments() {
+        // Mid-session punishment kick. Every ~30s (called from run()),
+        // re-check each account user (sb- id) with a live room
+        // tunnel against Supabase via punishment_for_supervisor_user
+        // (anon key; the supervisor holds bearers, not Supabase JWTs,
+        // so lookup is keyed by the derived sb- id). Punished users
+        // get their tokens revoked and their live tunnel sockets
+        // shut down, so the forward thread ends and the room server
+        // sees a disconnect. Supabase failures fail OPEN (outage
+        // must not kick everyone). Owners/guests exempt.
+        // Snapshot live sb- users (device/guest ids are not sb- and
+        // are never punished; owners are exempt).
+        std::map<std::string, std::vector<LiveTunnel>> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(tunnels_mutex_);
+            for (const auto& [user, tunnels] : *live_tunnels_) {
+                if (user.rfind("sb-", 0) != 0) continue;
+                if (sup_owner_allowlisted(cfg_, user, "")) continue;
+                snapshot[user] = tunnels;
+            }
+        }
+        if (snapshot.empty()) return;
+        crumblt::supabase::Config scfg{cfg_.supabase_url, cfg_.supabase_anon_key};
+        if (scfg.url.empty() || scfg.anon_key.empty()) return;
+        for (const auto& [user, tunnels] : snapshot) {
+            std::string p_kind, p_expires, p_err;
+            const bool punished = crumblt::supabase::punishment_for_supervisor_user(scfg, user, p_kind, p_expires, p_err);
+            if (!p_err.empty()) {
+                audit("punishment_sweep_failed", "", user, "", "error=" + p_err);
+                continue; // fail open: a Supabase outage must not kick everyone
+            }
+            if (!punished) continue;
+            { std::lock_guard<std::mutex> lk(tokens_mutex_);
+              const int rev = crumblt::auth::revoke_tokens_for_user(tokens_, user, crumblt::io::unix_now_seconds());
+              if (rev > 0) { persist_tokens(); audit("account_tokens_revoked", "", user, "", "count=" + std::to_string(rev) + " reason=mid_session_punishment"); } }
+            // Kick the live tunnels: shutdown wakes the forward select loop.
+            audit("punishment_kick", "", user, "", "kind=" + p_kind + " tunnels=" + std::to_string(tunnels.size()));
+            for (const auto& t : tunnels) {
+                crumblt::sup_tunnel::shutdown_socket(t.client_socket);
+            }
         }
     }
 

@@ -164,3 +164,34 @@ $$;
 
 revoke all on function public.active_punishments() from public;
 grant execute on function public.active_punishments() to anon, authenticated;
+
+-- Supervisor mid-session sweep lookup: is this sb- id currently
+-- punished? Keyed by the derived supervisor id so the supervisor
+-- (which holds bearers, not Supabase JWTs) can re-check connected
+-- users. Returns kind/expires only - no reason, no identity beyond
+-- what the caller already presented.
+create or replace function public.punishment_for_supervisor_user(p_supervisor_user_id text)
+returns table (kind text, expires_at timestamptz)
+language plpgsql
+security definer
+stable
+set search_path = public
+as $$
+begin
+  if p_supervisor_user_id is null or char_length(p_supervisor_user_id) < 4 then
+    return;
+  end if;
+  return query
+    select p.kind, p.expires_at
+      from public.punishments p
+      join public.profiles pr on pr.id = p.profile_id
+     where p.lifted_at is null
+       and (p.expires_at is null or p.expires_at > now())
+       and ('sb-' || substr(encode(sha256(convert_to(pr.id::text, 'UTF8')), 'hex'), 1, 16)) = p_supervisor_user_id
+     order by p.created_at desc
+     limit 1;
+end;
+$$;
+
+revoke all on function public.punishment_for_supervisor_user(text) from public;
+grant execute on function public.punishment_for_supervisor_user(text) to anon, authenticated;

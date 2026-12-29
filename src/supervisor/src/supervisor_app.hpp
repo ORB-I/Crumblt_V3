@@ -47,6 +47,13 @@ private:
     crumblt::auth::TokenStore tokens_;
     fs::path tokens_path_;
     std::mutex tokens_mutex_;
+    // Live room tunnels by token user_id (account sb- ids and device
+    // ids), for the mid-session punishment kick. Entries are added
+    // at WebSocket upgrade and removed when the forward thread ends.
+    struct LiveTunnel { crumblt::sup_tunnel::sup_socket_t client_socket; std::string room_id; };
+    std::mutex tunnels_mutex_;
+    std::shared_ptr<std::map<std::string, std::vector<LiveTunnel>>> live_tunnels_{
+        std::make_shared<std::map<std::string, std::vector<LiveTunnel>>>()};
 
 public:
 
@@ -92,6 +99,11 @@ private:
         void poll_status(crumblt::sup_main::RoomRecord& room) ;
         void poll_children() ;
         void enforce_idle() ;
+        // Periodic re-check: any connected account user who has been
+        // banned/suspended since login gets their room tunnels shut
+        // down (and their tokens revoked), so a punishment applied
+        // mid-session kicks them out of live rooms too.
+        void enforce_punishments() ;
         void shutdown() ;
 };
 } // namespace crumblt::supervisor_app

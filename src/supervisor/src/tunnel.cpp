@@ -99,6 +99,15 @@ void sys_shutdown_send(sys_socket_t sock) {
 #endif
 }
 
+void sys_shutdown_socket(sys_socket_t sock) {
+    if (sock == kSysInvalidSocket) return;
+#ifdef _WIN32
+    shutdown(sock, SD_BOTH);
+#else
+    shutdown(sock, SHUT_RDWR);
+#endif
+}
+
 void sys_set_send_timeout(sys_socket_t sock, int timeout_ms) {
 #ifdef _WIN32
     DWORD timeout = static_cast<DWORD>(std::max(1, timeout_ms));
@@ -191,6 +200,7 @@ TunnelResult forward_tunnel_impl(sys_socket_t client, sys_socket_t upstream,
 TunnelResult forward_tunnel(sup_socket_t client, sup_socket_t upstream, int64_t idle_timeout_seconds) { return forward_tunnel_impl(client, upstream, idle_timeout_seconds); }
 sup_socket_t connect_loopback(uint16_t port, int timeout_ms) { return connect_loopback_impl(port, timeout_ms); }
 void close_socket(sup_socket_t sock) { sys_close_socket(sock); }
+void shutdown_socket(sup_socket_t sock) { sys_shutdown_socket(sock); }
 bool TunnelIpTracker::try_acquire(const std::string& ip, size_t max_per_ip) { std::lock_guard<std::mutex> lock(mutex); size_t& count = counts[ip]; if (max_per_ip > 0 && count >= max_per_ip) return false; ++count; return true; }
 void TunnelIpTracker::release(const std::string& ip) { std::lock_guard<std::mutex> lock(mutex); auto it = counts.find(ip); if (it == counts.end()) return; if (it->second <= 1) counts.erase(it); else --it->second; }
 void AuditSink::write(const std::string& line) { std::lock_guard<std::mutex> lock(mutex); if (file.is_open()) { file << line << "\n"; file.flush(); } }
