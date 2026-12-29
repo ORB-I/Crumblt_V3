@@ -1,5 +1,6 @@
 #include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
+#include "crumblt/core/ecs/entity_class.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
 #include "imgui_internal.h"
@@ -956,6 +957,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         entt::entity created = create_named_entity(registry, next_entity_name(registry),
                                                    crumblt::math::Vec3{spawn_x, 0.5f, spawn_z});
         selected_entity = created;
+        project.selected_service.clear();
+        project.atmosphere_selected = false;
         project.dirty = true;
         begin_rename(created);
     }
@@ -965,6 +968,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         entt::entity copy = duplicate_entity(registry, selected_entity);
         if (copy != entt::null) {
             selected_entity = copy;
+            project.selected_service.clear();
+            project.atmosphere_selected = false;
             project.dirty = true;
         }
     }
@@ -1184,7 +1189,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
             project.selected_service = svc;
             selected_entity = entt::null;
-            if (std::string(svc) == "Lighting") project.atmosphere_selected = true;
+            project.atmosphere_selected = (std::string(svc) == "Lighting");
         }
         if (ImGui::BeginPopupContextItem("##service_ctx")) {
             {
@@ -1379,106 +1384,169 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
 
     // 4. Inspector Window
     ImGui::Begin("Inspector");
-    if (project.atmosphere_selected) {
-        ImGui::Text("Atmosphere (Lighting)");
-        ImGui::TextDisabled("Room settings singleton; Sun and Post FX are non-physical effects stored here.");
-        auto& rs_atm = project.room_settings;
-        float amb[3] = {rs_atm.lighting_ambient.x, rs_atm.lighting_ambient.y, rs_atm.lighting_ambient.z};
-        float key[3] = {rs_atm.lighting_key_ambient.x, rs_atm.lighting_key_ambient.y, rs_atm.lighting_key_ambient.z};
-        float sky[3] = {rs_atm.lighting_sky.x, rs_atm.lighting_sky.y, rs_atm.lighting_sky.z};
-        ImGui::BeginDisabled(session.is_playing);
-        if (ImGui::ColorEdit3("Ambient", amb)) { rs_atm.lighting_ambient = crumblt::math::Vec3(amb[0], amb[1], amb[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
-        if (ImGui::ColorEdit3("Key Ambient", key)) { rs_atm.lighting_key_ambient = crumblt::math::Vec3(key[0], key[1], key[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
-        if (ImGui::ColorEdit3("Sky / Clear", sky)) { rs_atm.lighting_sky = crumblt::math::Vec3(sky[0], sky[1], sky[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
-        ImGui::EndDisabled();
-        if (ImGui::SmallButton("Done")) { project.atmosphere_selected = false; }
-        ImGui::Separator();
-        { const auto cur_tier = crumblt::studio_render::quality_tier();
-          int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
-          if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0Ray Traced\0"))
-              crumblt::studio_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive));
-          ImGui::TextDisabled("Per-user preview setting; not saved in the room. Ray Traced is a software tracer (no RT cores needed)."); }
-        ImGui::Separator();
-    }
     if (selected_entity != entt::null && registry.valid(selected_entity)) {
-        uint32_t entity_id = static_cast<uint32_t>(selected_entity);
-        const std::string selected_name = entity_display_name(registry, selected_entity);
-        ImGui::Text("Selected: %s", selected_name.c_str());
-        {
-            const std::string svc_canon = entity_service(registry, selected_entity);
-            const std::string svc_disp = crumblt::ecs::service_display_name(svc_canon);
-            ImGui::TextDisabled("%s (%s)", svc_disp.c_str(), svc_canon.c_str());
-            if (const auto* pl = registry.try_get<crumblt::ecs::Placement>(selected_entity)) {
-                if (pl->has_parent) {
-                    ImGui::TextDisabled("Parent: %s", entity_display_name(registry, static_cast<entt::entity>(pl->parent_id)).c_str());
-                }
-            }
-            const bool is_atmosphere_effect =
-                registry.try_get<crumblt::ecs::SunField>(selected_entity) != nullptr ||
-                registry.try_get<crumblt::ecs::PostEffect>(selected_entity) != nullptr;
-            if (svc_canon == "Lighting" && is_atmosphere_effect) {
-                ImGui::TextDisabled("Atmosphere effect (non-physical; no Transform). Edit its fields below.");
-            } else if (svc_canon == "Lighting") {
-                ImGui::TextWrapped("Atmosphere holds the room lighting singleton plus non-physical Sun / Post FX effects (no Transform). Add them from the Atmosphere service menu; physical entities are not allowed here.");
-                {
-                    auto& rs = project.room_settings;
-                    float amb[3] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z};
-                    float key[3] = {rs.lighting_key_ambient.x, rs.lighting_key_ambient.y, rs.lighting_key_ambient.z};
-                    float sky[3] = {rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z};
-                    ImGui::BeginDisabled(session.is_playing);
-                    if (ImGui::ColorEdit3("Ambient", amb)) { rs.lighting_ambient = crumblt::math::Vec3(amb[0], amb[1], amb[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
-                    if (ImGui::ColorEdit3("Key Ambient", key)) { rs.lighting_key_ambient = crumblt::math::Vec3(key[0], key[1], key[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
-                    if (ImGui::ColorEdit3("Sky / Clear", sky)) { rs.lighting_sky = crumblt::math::Vec3(sky[0], sky[1], sky[2]); crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
-                    ImGui::EndDisabled();
-                    ImGui::TextDisabled("Lighting is a room singleton stored in room_settings (not an entity).");
-                }
-            } else if (svc_canon == "ServerScriptStorage" || svc_canon == "ServerStorage") {
-                ImGui::TextWrapped("Server-only service: not replicated to clients (ServerModules/ServerVault).");
-            }
-        }
+        project.atmosphere_selected = false;
+        const uint32_t entity_id = static_cast<uint32_t>(selected_entity);
+        const auto cls = crumblt::ecs::entity_class_of(registry, selected_entity);
+        const auto& cls_info = crumblt::ecs::entity_class_info(cls);
+        const std::string svc_canon = entity_service(registry, selected_entity);
+        ImGui::TextDisabled("%s (%s)  |  Entity ID %u", cls_info.name, svc_canon.c_str(), entity_id);
+        ImGui::SeparatorText("Entity Class");
         ImGui::BeginDisabled(session.is_playing);
-        if (ImGui::SmallButton("Rename")) {
-            begin_rename(selected_entity);
+        if (cls_info.convertible) {
+            if (ImGui::BeginCombo("Class", cls_info.name)) {
+                for (const auto& info : crumblt::ecs::entity_classes()) {
+                    if (!info.convertible) continue;
+                    const bool selected_cls = (info.cls == cls);
+                    if (ImGui::Selectable(info.name, selected_cls) && !selected_cls) {
+                        std::string err;
+                        if (crumblt::ecs::set_entity_class(registry, selected_entity, info.cls, &err)) {
+                            if (info.cls == crumblt::ecs::EntityClass::Script) {
+                                const std::string rt = registry.try_get<crumblt::ecs::Script>(selected_entity)
+                                    ? registry.get<crumblt::ecs::Script>(selected_entity).runtime : std::string{"wasm"};
+                                ensure_script_defaults(registry, selected_entity, rt.empty() ? "wasm" : rt);
+                            }
+                            project.dirty = true;
+                            project.status_message = std::string("Changed class to ") + info.name;
+                        } else {
+                            project.status_message = "Class change rejected: " + err;
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        } else {
+            ImGui::TextDisabled("Class: %s (runtime-only)", cls_info.name);
+        }
+        ImGui::TextWrapped("%s", cls_info.description);
+        {
+            static entt::entity name_edit_entity = entt::null;
+            static std::string name_edit_buffer;
+            if (name_edit_entity != selected_entity) {
+                name_edit_entity = selected_entity;
+                name_edit_buffer = entity_display_name(registry, selected_entity);
+            }
+            ImGui::PushItemWidth(-104.0f);
+            ImGui::InputText("Name", &name_edit_buffer);
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                rename_entity(registry, selected_entity, name_edit_buffer);
+                name_edit_buffer = entity_display_name(registry, selected_entity);
+                project.dirty = true;
+            }
+            ImGui::PopItemWidth();
         }
         ImGui::EndDisabled();
-        ImGui::TextDisabled("Entity ID %u", entity_id);
-        ImGui::Separator();
 
+        // Placement: service + parent, through the same validating helpers
+        // the Hierarchy drag/drop uses (set_entity_service / set_entity_parent).
+        ImGui::SeparatorText("Placement");
         ImGui::BeginDisabled(session.is_playing);
-        ImGui::PushItemWidth(-104.0f);
+        {
+            static const char* kSvcCanon[5] = {"Workspace", "Lighting", "ServerScriptStorage", "ServerStorage", "ReplicatedStorage"};
+            static const char* kSvcLabels[5] = {"World (Workspace)", "Atmosphere (Lighting)", "ServerModules (ServerScriptStorage)", "ServerVault (ServerStorage)", "Shared (ReplicatedStorage)"};
+            int svc_idx = 0;
+            for (int i = 0; i < 5; ++i) if (svc_canon == kSvcCanon[i]) { svc_idx = i; break; }
+            ImGui::PushItemWidth(-104.0f);
+            if (ImGui::BeginCombo("Service", kSvcLabels[svc_idx])) {
+                for (int i = 0; i < 5; ++i) {
+                    if (ImGui::Selectable(kSvcLabels[i], i == svc_idx) && i != svc_idx) {
+                        std::string err;
+                        if (set_entity_service(registry, selected_entity, kSvcCanon[i], err)) {
+                            project.dirty = true;
+                            project.status_message = std::string("Moved entity to ") + kSvcCanon[i];
+                        } else {
+                            project.status_message = "Move rejected: " + err;
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            const auto* pl = registry.try_get<crumblt::ecs::Placement>(selected_entity);
+            const bool has_parent = pl && pl->has_parent;
+            const uint32_t cur_parent = has_parent ? pl->parent_id : 0u;
+            std::vector<std::pair<uint32_t, std::string>> parents;
+            parents.push_back({0u, "None (root of service)"});
+            for (auto e : registry.view<const crumblt::ecs::Name>()) {
+                if (e == selected_entity) continue;
+                parents.push_back({static_cast<uint32_t>(e),
+                    entity_display_name(registry, e) + " #" + std::to_string(static_cast<uint32_t>(e))});
+            }
+            std::sort(parents.begin() + 1, parents.end(),
+                      [](const std::pair<uint32_t, std::string>& a, const std::pair<uint32_t, std::string>& b) {
+                          return a.first < b.first;
+                      });
+            int parent_idx = 0;
+            if (has_parent) {
+                for (size_t i = 1; i < parents.size(); ++i) {
+                    if (parents[i].first == cur_parent) { parent_idx = static_cast<int>(i); break; }
+                }
+            }
+            if (ImGui::BeginCombo("Parent", parents[parent_idx].second.c_str())) {
+                for (size_t i = 0; i < parents.size(); ++i) {
+                    if (ImGui::Selectable(parents[i].second.c_str(), static_cast<int>(i) == parent_idx) &&
+                        static_cast<int>(i) != parent_idx) {
+                        std::string err;
+                        if (set_entity_parent(registry, selected_entity, parents[i].first, err)) {
+                            project.dirty = true;
+                            project.status_message = parents[i].first == 0
+                                ? "Detached entity to service root"
+                                : "Parented entity under " + parents[i].second;
+                        } else {
+                            project.status_message = "Parent rejected: " + err;
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::PopItemWidth();
+        }
+        ImGui::EndDisabled();
 
-        { // item 4: generic schema-driven Inspector (component_schemas() table)
-        for (const auto& schema : crumblt::ecs::component_schemas()) {
-            const std::string cname = schema.component;
-            void* comp = nullptr;
-            if (cname == "Transform") comp = registry.try_get<crumblt::ecs::Transform>(selected_entity);
-            else if (cname == "Mesh") comp = registry.try_get<crumblt::ecs::Mesh>(selected_entity);
-            else if (cname == "Avatar") comp = registry.try_get<crumblt::ecs::Avatar>(selected_entity);
-            else if (cname == "Script") comp = registry.try_get<crumblt::ecs::Script>(selected_entity);
-            else if (cname == "Space") comp = registry.try_get<crumblt::ecs::Space>(selected_entity);
-            else if (cname == "Name") comp = registry.try_get<crumblt::ecs::Name>(selected_entity);
-            else if (cname == "BoxCollider") comp = registry.try_get<crumblt::ecs::BoxCollider>(selected_entity);
-            else if (cname == "UgcOwner") comp = registry.try_get<crumblt::ecs::UgcOwner>(selected_entity);
-            else if (cname == "Placement") comp = registry.try_get<crumblt::ecs::Placement>(selected_entity);
-            else if (cname == "SunField") comp = registry.try_get<crumblt::ecs::SunField>(selected_entity);
-            else if (cname == "PostEffect") comp = registry.try_get<crumblt::ecs::PostEffect>(selected_entity);
-            if (!comp) continue;
-            bool comp_dirty = false;
-            if (cname == "Transform") draw_component_fields<crumblt::ecs::Transform>(schema, static_cast<crumblt::ecs::Transform*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Mesh") draw_component_fields<crumblt::ecs::Mesh>(schema, static_cast<crumblt::ecs::Mesh*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Avatar") draw_component_fields<crumblt::ecs::Avatar>(schema, static_cast<crumblt::ecs::Avatar*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Script") draw_component_fields<crumblt::ecs::Script>(schema, static_cast<crumblt::ecs::Script*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Space") draw_component_fields<crumblt::ecs::Space>(schema, static_cast<crumblt::ecs::Space*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Name") draw_component_fields<crumblt::ecs::Name>(schema, static_cast<crumblt::ecs::Name*>(comp), selected_entity, comp_dirty);
-            else if (cname == "BoxCollider") draw_component_fields<crumblt::ecs::BoxCollider>(schema, static_cast<crumblt::ecs::BoxCollider*>(comp), selected_entity, comp_dirty);
-            else if (cname == "UgcOwner") draw_component_fields<crumblt::ecs::UgcOwner>(schema, static_cast<crumblt::ecs::UgcOwner*>(comp), selected_entity, comp_dirty);
-            else if (cname == "Placement") draw_component_fields<crumblt::ecs::Placement>(schema, static_cast<crumblt::ecs::Placement*>(comp), selected_entity, comp_dirty);
-            else if (cname == "SunField") draw_component_fields<crumblt::ecs::SunField>(schema, static_cast<crumblt::ecs::SunField*>(comp), selected_entity, comp_dirty);
-            else if (cname == "PostEffect") draw_component_fields<crumblt::ecs::PostEffect>(schema, static_cast<crumblt::ecs::PostEffect*>(comp), selected_entity, comp_dirty);
-            if (comp_dirty) project.dirty = true;
-        }
-        }
-        { // Script file actions lost in the generic sweep: re-add as a compact row
+        auto class_owns_component = [](crumblt::ecs::EntityClass c, const std::string& cname) {
+            const auto& info = crumblt::ecs::entity_class_info(c);
+            if (cname == "Transform") return info.has_transform;
+            if (cname == "Mesh") return info.has_mesh;
+            if (cname == "BoxCollider") return info.has_collider;
+            if (cname == "Script") return info.has_script;
+            if (cname == "SunField") return info.has_sun;
+            if (cname == "PostEffect") return info.has_post;
+            if (cname == "Avatar") return info.has_avatar;
+            return false;
+        };
+        ImGui::PushItemWidth(-104.0f);
+        ImGui::BeginDisabled(session.is_playing);
+        auto draw_component_section = [&](bool base_section) {
+            for (const auto& schema : crumblt::ecs::component_schemas()) {
+                const std::string cname = schema.component;
+                if (cname == "Name" || cname == "Placement" || cname == "Space") continue;
+                if (class_owns_component(cls, cname) != base_section) continue;
+                void* comp = nullptr;
+                if (cname == "Transform") comp = registry.try_get<crumblt::ecs::Transform>(selected_entity);
+                else if (cname == "Mesh") comp = registry.try_get<crumblt::ecs::Mesh>(selected_entity);
+                else if (cname == "Avatar") comp = registry.try_get<crumblt::ecs::Avatar>(selected_entity);
+                else if (cname == "Script") comp = registry.try_get<crumblt::ecs::Script>(selected_entity);
+                else if (cname == "BoxCollider") comp = registry.try_get<crumblt::ecs::BoxCollider>(selected_entity);
+                else if (cname == "UgcOwner") comp = registry.try_get<crumblt::ecs::UgcOwner>(selected_entity);
+                else if (cname == "SunField") comp = registry.try_get<crumblt::ecs::SunField>(selected_entity);
+                else if (cname == "PostEffect") comp = registry.try_get<crumblt::ecs::PostEffect>(selected_entity);
+                if (!comp) continue;
+                bool comp_dirty = false;
+                if (cname == "Transform") draw_component_fields<crumblt::ecs::Transform>(schema, static_cast<crumblt::ecs::Transform*>(comp), selected_entity, comp_dirty);
+                else if (cname == "Mesh") draw_component_fields<crumblt::ecs::Mesh>(schema, static_cast<crumblt::ecs::Mesh*>(comp), selected_entity, comp_dirty);
+                else if (cname == "Avatar") draw_component_fields<crumblt::ecs::Avatar>(schema, static_cast<crumblt::ecs::Avatar*>(comp), selected_entity, comp_dirty);
+                else if (cname == "Script") draw_component_fields<crumblt::ecs::Script>(schema, static_cast<crumblt::ecs::Script*>(comp), selected_entity, comp_dirty);
+                else if (cname == "BoxCollider") draw_component_fields<crumblt::ecs::BoxCollider>(schema, static_cast<crumblt::ecs::BoxCollider*>(comp), selected_entity, comp_dirty);
+                else if (cname == "UgcOwner") draw_component_fields<crumblt::ecs::UgcOwner>(schema, static_cast<crumblt::ecs::UgcOwner*>(comp), selected_entity, comp_dirty);
+                else if (cname == "SunField") draw_component_fields<crumblt::ecs::SunField>(schema, static_cast<crumblt::ecs::SunField*>(comp), selected_entity, comp_dirty);
+                else if (cname == "PostEffect") draw_component_fields<crumblt::ecs::PostEffect>(schema, static_cast<crumblt::ecs::PostEffect*>(comp), selected_entity, comp_dirty);
+                if (comp_dirty) project.dirty = true;
+            }
+        };
+        ImGui::SeparatorText("Base Components");
+        draw_component_section(true);
+        ImGui::SeparatorText("Attached Components");
+        draw_component_section(false);
+        { // Script file actions (kept below the component sections)
         if (auto* script = registry.try_get<crumblt::ecs::Script>(selected_entity)) {
             static std::string script_feedback;
             static entt::entity script_feedback_entity = entt::null;
@@ -1520,11 +1588,103 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
         }
         }
-        ImGui::PopItemWidth();
         ImGui::EndDisabled();
+        ImGui::PopItemWidth();
     } else {
-        ImGui::TextDisabled("No entity selected.");
-        ImGui::TextWrapped("Select an entity from the Hierarchy window to view and edit its components.");
+        const std::string svc = project.selected_service.empty()
+            ? (project.atmosphere_selected ? std::string("Lighting") : std::string{})
+            : project.selected_service;
+        if (!svc.empty()) project.atmosphere_selected = (svc == "Lighting");
+        if (svc == "Workspace") {
+            ImGui::Text("World (Workspace)");
+            ImGui::TextWrapped("Space rules for this room. They live on the Workspace service, not on the Baseplate entity.");
+            auto& rs = project.room_settings;
+            bool rs_changed = false;
+            ImGui::BeginDisabled(session.is_playing);
+            ImGui::PushItemWidth(-120.0f);
+            if (ImGui::InputText("Space ID", &rs.space_id)) rs_changed = true;
+            if (ImGui::InputText("Space Name", &rs.name)) rs_changed = true;
+            float g[3] = {rs.gravity.x, rs.gravity.y, rs.gravity.z};
+            if (ImGui::DragFloat3("Gravity", g, 0.05f)) { rs.gravity = crumblt::math::Vec3(g[0], g[1], g[2]); rs_changed = true; }
+            float bmin[3] = {rs.bounds_min.x, rs.bounds_min.y, rs.bounds_min.z};
+            if (ImGui::DragFloat3("Bounds Min", bmin, 0.25f)) { rs.bounds_min = crumblt::math::Vec3(bmin[0], bmin[1], bmin[2]); rs_changed = true; }
+            float bmax[3] = {rs.bounds_max.x, rs.bounds_max.y, rs.bounds_max.z};
+            if (ImGui::DragFloat3("Bounds Max", bmax, 0.25f)) { rs.bounds_max = crumblt::math::Vec3(bmax[0], bmax[1], bmax[2]); rs_changed = true; }
+            int max_occ = static_cast<int>(rs.max_occupants);
+            if (ImGui::InputInt("Max Occupants", &max_occ)) { rs.max_occupants = static_cast<uint32_t>(std::clamp(max_occ, 1, 100000)); rs_changed = true; }
+            if (ImGui::DragFloat("Interest Radius", &rs.interest_radius, 0.5f, 0.0f, 100000.0f)) rs_changed = true;
+            ImGui::PopItemWidth();
+            ImGui::EndDisabled();
+            if (rs_changed) { crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
+            ImGui::Separator();
+            size_t svc_count = 0, script_count = 0, avatar_count = 0;
+            for (auto e : registry.view<const crumblt::ecs::Placement>()) {
+                if (entity_service(registry, e) == "Workspace") {
+                    ++svc_count;
+                    if (registry.try_get<crumblt::ecs::Script>(e)) ++script_count;
+                }
+            }
+            for (auto e : registry.view<const crumblt::ecs::Transform>()) {
+                if (!registry.try_get<crumblt::ecs::Placement>(e)) {
+                    ++svc_count;
+                    if (registry.try_get<crumblt::ecs::Script>(e)) ++script_count;
+                }
+            }
+            for (auto e : registry.view<const crumblt::ecs::Avatar>()) { (void)e; ++avatar_count; }
+            ImGui::Text("Workspace entities: %zu", svc_count);
+            ImGui::Text("Server scripts: %zu", script_count);
+            ImGui::Text("Avatar entities: %zu", avatar_count);
+            ImGui::TextDisabled("0 interest radius = replicate everything. Space fields are saved in room_settings.");
+        } else if (svc == "Lighting") {
+            ImGui::Text("Atmosphere (Lighting)");
+            ImGui::TextDisabled("Room settings singleton; Sun and Post FX are non-physical effects stored here.");
+            auto& rs_atm = project.room_settings;
+            float amb[3] = {rs_atm.lighting_ambient.x, rs_atm.lighting_ambient.y, rs_atm.lighting_ambient.z};
+            float key[3] = {rs_atm.lighting_key_ambient.x, rs_atm.lighting_key_ambient.y, rs_atm.lighting_key_ambient.z};
+            float sky[3] = {rs_atm.lighting_sky.x, rs_atm.lighting_sky.y, rs_atm.lighting_sky.z};
+            ImGui::BeginDisabled(session.is_playing);
+            if (ImGui::ColorEdit3("Ambient", amb)) { rs_atm.lighting_ambient = crumblt::math::Vec3(amb[0], amb[1], amb[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+            if (ImGui::ColorEdit3("Key Ambient", key)) { rs_atm.lighting_key_ambient = crumblt::math::Vec3(key[0], key[1], key[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+            if (ImGui::ColorEdit3("Sky / Clear", sky)) { rs_atm.lighting_sky = crumblt::math::Vec3(sky[0], sky[1], sky[2]); crumblt::ecs::set_room_settings(registry, rs_atm); project.dirty = true; }
+            ImGui::EndDisabled();
+            ImGui::Separator();
+            { const auto cur_tier = crumblt::studio_render::quality_tier();
+              int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
+              if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0Ray Traced\0"))
+                  crumblt::studio_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive));
+              ImGui::TextDisabled("Per-user preview setting; not saved in the room. Ray Traced is a software tracer (no RT cores needed)."); }
+            ImGui::Separator();
+            const size_t sun_count = registry.view<const crumblt::ecs::SunField>().size();
+            const size_t post_count = registry.view<const crumblt::ecs::PostEffect>().size();
+            ImGui::Text("Sun effects: %zu", sun_count);
+            ImGui::Text("Post FX effects: %zu", post_count);
+            ImGui::TextDisabled("Lighting is a room singleton stored in room_settings (not an entity).");
+            if (ImGui::SmallButton("Done")) {
+                project.atmosphere_selected = false;
+                project.selected_service.clear();
+            }
+        } else if (svc == "ServerScriptStorage" || svc == "ServerStorage" || svc == "ReplicatedStorage") {
+            const std::string disp = crumblt::ecs::service_display_name(svc);
+            ImGui::Text("%s (%s)", disp.c_str(), svc.c_str());
+            if (svc == "ReplicatedStorage") {
+                ImGui::TextWrapped("Shared service: replicated to clients (Shared / ReplicatedStorage).");
+            } else {
+                ImGui::TextWrapped("Server-only service: not replicated to clients (ServerModules/ServerVault).");
+            }
+            size_t svc_count = 0, script_count = 0;
+            for (auto e : registry.view<const crumblt::ecs::Placement>()) {
+                if (entity_service(registry, e) == svc) {
+                    ++svc_count;
+                    if (registry.try_get<crumblt::ecs::Script>(e)) ++script_count;
+                }
+            }
+            ImGui::Separator();
+            ImGui::Text("Entities in service: %zu", svc_count);
+            ImGui::Text("Server scripts: %zu", script_count);
+        } else {
+            ImGui::TextDisabled("No entity or service selected.");
+            ImGui::TextWrapped("Select an entity or a service from the Hierarchy window to view and edit it.");
+        }
     }
     ImGui::End();
 

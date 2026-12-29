@@ -15,6 +15,8 @@ inline constexpr uint32_t kSupportedSchemaVersion = 3;
 inline constexpr uint32_t kSchemaVersionV1 = 1;
 
 struct RoomSettings {
+    // Workspace space identity (formerly the Baseplate Space component).
+    std::string space_id{"space_alpha"};
     std::string name{"Default Room"};
     math::Vec3 gravity{0.0f, -9.81f, 0.0f};
     math::Vec3 bounds_min{-100.0f, -10.0f, -100.0f};
@@ -136,6 +138,12 @@ RoomSettings room_settings_or_default(const entt::registry& registry);
 void set_room_settings(entt::registry& registry, const RoomSettings& rs);
 
 bool is_binary_snapshot_payload(const std::string& payload);
+
+struct WorldSnapshot;
+// One-time compatibility migration: moves the first legacy Space component
+// (formerly on the Baseplate entity) into room_settings and clears has_space
+// on every entity. Called on every snapshot/delta decode boundary.
+void migrate_legacy_space(WorldSnapshot& snapshot);
 
 struct WorldSnapshot {
     uint32_t schema_version{kSupportedSchemaVersion};

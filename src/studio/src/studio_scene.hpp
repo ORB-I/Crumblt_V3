@@ -34,6 +34,9 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
                                 const std::string& kind, const std::string& service = "Lighting");
 entt::entity create_server_script(crumblt::Registry& registry, const std::string& name, const std::string& service,
                                  const std::string& runtime = "wasm");
+// Seeds starter source/module file when an entity is converted to a Script
+// class with an empty module (runtime "wasm" or "luau").
+void ensure_script_defaults(crumblt::Registry& registry, entt::entity entity, const std::string& runtime = "wasm");
 bool entity_is_script_only(const crumblt::Registry& registry, entt::entity entity);
 std::string entity_service(const crumblt::Registry& registry, entt::entity entity);
 bool set_entity_service(crumblt::Registry& registry, entt::entity entity, const std::string& canonical_service, std::string& error);

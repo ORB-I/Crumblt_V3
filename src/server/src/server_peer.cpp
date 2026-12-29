@@ -15,6 +15,11 @@ bool is_valid_room_id_value(const std::string& id) {
 
 
 uint32_t world_max_occupants(const crumblt::Registry& registry) {
+    // Workspace space settings are authoritative; keep the legacy Space scan
+    // for registries without room_settings.
+    if (const auto* rs = crumblt::ecs::room_settings_ctx_or_null(registry)) {
+        if (rs->max_occupants > 0) return rs->max_occupants;
+    }
     auto view = registry.view<const crumblt::ecs::Space>();
     for (auto entity : view) {
         const auto& space = view.get<const crumblt::ecs::Space>(entity);

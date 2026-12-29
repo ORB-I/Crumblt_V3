@@ -67,7 +67,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
     ss << "  \"schema_version\": " << schema_version << ",\n";
-    ss << "  \"room_settings\": { \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "], \"fog_color\": [" << room_settings.fog_color.x << ", " << room_settings.fog_color.y << ", " << room_settings.fog_color.z << "], \"fog_density\": " << room_settings.fog_density << ", \"vignette_strength\": " << room_settings.vignette_strength << ", \"interest_radius\": " << room_settings.interest_radius << " },\n";
+    ss << "  \"room_settings\": { \"space_id\": \"" << json_escape(room_settings.space_id) << "\", \"name\": \"" << json_escape(room_settings.name) << "\", \"gravity\": [" << room_settings.gravity.x << ", " << room_settings.gravity.y << ", " << room_settings.gravity.z << "], \"bounds_min\": [" << room_settings.bounds_min.x << ", " << room_settings.bounds_min.y << ", " << room_settings.bounds_min.z << "], \"bounds_max\": [" << room_settings.bounds_max.x << ", " << room_settings.bounds_max.y << ", " << room_settings.bounds_max.z << "], \"max_occupants\": " << room_settings.max_occupants << ", \"lighting_ambient\": [" << room_settings.lighting_ambient.x << ", " << room_settings.lighting_ambient.y << ", " << room_settings.lighting_ambient.z << "], \"lighting_key_ambient\": [" << room_settings.lighting_key_ambient.x << ", " << room_settings.lighting_key_ambient.y << ", " << room_settings.lighting_key_ambient.z << "], \"lighting_sky\": [" << room_settings.lighting_sky.x << ", " << room_settings.lighting_sky.y << ", " << room_settings.lighting_sky.z << "], \"fog_color\": [" << room_settings.fog_color.x << ", " << room_settings.fog_color.y << ", " << room_settings.fog_color.z << "], \"fog_density\": " << room_settings.fog_density << ", \"vignette_strength\": " << room_settings.vignette_strength << ", \"interest_radius\": " << room_settings.interest_radius << " },\n";
     ss << "  \"tick\": " << tick << ",\n";
     ss << "  \"room_name\": \"" << json_escape(room_name) << "\",\n";
     ss << "  \"entities\": [\n";
@@ -565,11 +565,32 @@ WorldSnapshot WorldSnapshot::create_default() {
     base.mesh.tint_color = math::Vec3(80.0f / 255.0f, 80.0f / 255.0f, 80.0f / 255.0f);
     base.has_collider = true;
     base.collider = BoxCollider();
-    base.has_space = true;
-    base.space = Space("space_alpha", "Main Plaza World");
     snap.entities.push_back(base);
 
+    // Space rules live on the Workspace service (room_settings), not on the
+    // Baseplate entity; keep the legacy default values for starter rooms.
+    snap.room_settings.space_id = "space_alpha";
+    snap.room_settings.name = "Main Plaza World";
+
     return snap;
+}
+
+void migrate_legacy_space(WorldSnapshot& snapshot) {
+    bool migrated = false;
+    for (auto& e : snapshot.entities) {
+        if (!e.has_space) continue;
+        if (!migrated) {
+            snapshot.room_settings.space_id = e.space.space_id;
+            snapshot.room_settings.name = e.space.name;
+            snapshot.room_settings.gravity = e.space.gravity;
+            snapshot.room_settings.bounds_min = e.space.bounds_min;
+            snapshot.room_settings.bounds_max = e.space.bounds_max;
+            snapshot.room_settings.max_occupants = e.space.max_occupants;
+            migrated = true;
+        }
+        e.has_space = false;
+        e.space = Space{};
+    }
 }
 
 void WorldSnapshot::print_summary() const {

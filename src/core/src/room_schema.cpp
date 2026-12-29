@@ -310,9 +310,12 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
         if (!sv->is_number() || std::floor(sv->as_number()) != sv->as_number() || sv->as_number() > static_cast<double>(ecs::kSupportedSchemaVersion))
             return fail(error, "schema_version", "unsupported_schema_version");
     }
+    bool rs_has_max_occupants = false;
+    uint32_t rs_max_occupants = 64;
     if (const Value* rs = root.find("room_settings")) {
         if (!rs->is_object()) return fail(error, "room_settings", "expected object");
-        if (!expect_string(*rs, "name", "room_settings", error, 512) ||
+        if (!expect_string(*rs, "space_id", "room_settings", error, 512) ||
+            !expect_string(*rs, "name", "room_settings", error, 512) ||
             !expect_number_array(*rs, "gravity", 3, "room_settings", error) ||
             !expect_number_array(*rs, "bounds_min", 3, "room_settings", error) ||
             !expect_number_array(*rs, "bounds_max", 3, "room_settings", error) ||
@@ -321,6 +324,12 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
             !expect_number_array(*rs, "lighting_key_ambient", 3, "room_settings", error) ||
             !expect_number_array(*rs, "lighting_sky", 3, "room_settings", error) ||
             !expect_number(*rs, "interest_radius", "room_settings", error, false, true, 100000.0)) return false;
+        if (const Value* occ = rs->find("max_occupants")) {
+            if (occ->is_number() && occ->as_number() > 0.0) {
+                rs_has_max_occupants = true;
+                rs_max_occupants = static_cast<uint32_t>(occ->as_number());
+            }
+        }
     }
 
     const Value* entities = root.find("entities");
@@ -345,7 +354,7 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
 
     if (summary) {
         summary->entity_count = entities->size();
-        summary->max_occupants = max_occupants;
+        summary->max_occupants = rs_has_max_occupants ? rs_max_occupants : max_occupants;
         if (const Value* name = root.find("room_name")) {
             if (name->is_string() && !name->as_string().empty()) {
                 summary->room_name = name->as_string();

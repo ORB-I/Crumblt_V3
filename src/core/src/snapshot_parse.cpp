@@ -126,6 +126,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
     if (!read_uint(root, "tick", kMaxExactUint, result.tick, false)) return false;
     if (const json::Value* rs = root.find("room_settings")) {
         if (!rs->is_object()) return false;
+        if (!read_string(*rs, "space_id", result.room_settings.space_id, kMaxStringBytes, false)) return false;
         if (!read_string(*rs, "name", result.room_settings.name, kMaxStringBytes, false)) return false;
         if (!read_float_array(*rs, "gravity", 3, &result.room_settings.gravity.x)) return false;
         if (!read_float_array(*rs, "bounds_min", 3, &result.room_settings.bounds_min.x)) return false;
@@ -344,6 +345,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
 
         result.entities.push_back(std::move(e));
     }
+    migrate_legacy_space(result);
     return true;
 }
 } // namespace snapshot_parse

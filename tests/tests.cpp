@@ -11,6 +11,8 @@
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
+#include "crumblt/core/ecs/entity_class.hpp"
+#include "crumblt/core/physics.hpp"
 #include "crumblt/core/render_quality.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "crumblt/core/supabase_client.hpp"
@@ -949,6 +951,123 @@ int main() {
         // bov on world point must equal tg on its eye-space coords; check xy in [0,1].
         float o4[4]; apply_mat4(bov, {0.0f,0.0f,0.0f}, o4);
         CHECK(o4[0] > 0.0f && o4[0] < 1.0f && o4[1] > 0.0f && o4[1] < 1.0f);
+    }
+
+
+    // --- Entity classes, Workspace space migration, gravity/occupancy sources ---
+    {
+        using namespace crumblt; using namespace crumblt::ecs;
+        entt::registry reg;
+        entt::entity e = reg.create();
+        reg.emplace<Name>(e, "Thing");
+        CHECK(entity_class_of(reg, e) == EntityClass::Entity);
+        CHECK(set_entity_class(reg, e, EntityClass::Part));
+        CHECK(entity_class_of(reg, e) == EntityClass::Part);
+        CHECK(reg.try_get<Mesh>(e) && reg.try_get<BoxCollider>(e) && reg.try_get<Transform>(e));
+        CHECK(set_entity_class(reg, e, EntityClass::Script));
+        CHECK(entity_class_of(reg, e) == EntityClass::Script);
+        CHECK(!reg.try_get<Transform>(e) && !reg.try_get<Mesh>(e) && !reg.try_get<BoxCollider>(e));
+        CHECK(reg.try_get<Script>(e) != nullptr);
+        CHECK(reg.try_get<Name>(e) && reg.try_get<Name>(e)->value == "Thing");
+        reg.emplace<UgcOwner>(e, UgcOwner("scripts/x.wat", 5, 1));
+        CHECK(set_entity_class(reg, e, EntityClass::Sun));
+        CHECK(entity_class_of(reg, e) == EntityClass::Sun);
+        CHECK(!reg.try_get<Script>(e) && reg.try_get<SunField>(e) && reg.try_get<UgcOwner>(e));
+        // Leaving Lighting for a physical class moves to Workspace and clears parent.
+        reg.get<Placement>(e).service = "Lighting";
+        reg.get<Placement>(e).has_parent = true;
+        reg.get<Placement>(e).parent_id = 7;
+        CHECK(set_entity_class(reg, e, EntityClass::Entity));
+        CHECK(reg.get<Placement>(e).service == "Workspace");
+        CHECK(!reg.get<Placement>(e).has_parent && reg.get<Placement>(e).parent_id == 0);
+        // Effect targets may stay in Lighting; parent is still cleared.
+        reg.get<Placement>(e).service = "Lighting";
+        reg.get<Placement>(e).has_parent = true;
+        CHECK(set_entity_class(reg, e, EntityClass::PostEffect));
+        CHECK(entity_class_of(reg, e) == EntityClass::PostEffect);
+        CHECK(reg.get<Placement>(e).service == "Lighting" && !reg.get<Placement>(e).has_parent);
+        CHECK(reg.try_get<UgcOwner>(e) != nullptr);
+        // Avatar class is runtime-only and rejected as a conversion target.
+        entt::entity av = reg.create();
+        reg.emplace<Avatar>(av, Avatar("u-1", "U", 1));
+        CHECK(entity_class_of(reg, av) == EntityClass::Avatar);
+        std::string cls_err;
+        CHECK(!set_entity_class(reg, e, EntityClass::Avatar, &cls_err));
+        CHECK(!cls_err.empty());
+        // Default view: no Avatar, and 5 convertible classes.
+        size_t convertible = 0;
+        for (const auto& info : entity_classes()) if (info.convertible) ++convertible;
+        CHECK(convertible == 5);
+    }
+    {
+        using namespace crumblt; using namespace crumblt::ecs;
+        WorldSnapshot def = WorldSnapshot::create_default();
+        CHECK(def.room_settings.space_id == "space_alpha");
+        CHECK(def.room_settings.name == "Main Plaza World");
+        CHECK(def.entities.size() == 1 && !def.entities[0].has_space);
+        def.room_settings.space_id = "space_xyz";
+        def.room_settings.name = "Zone X";
+        def.room_settings.gravity = {0.0f, -5.0f, 0.0f};
+        def.room_settings.max_occupants = 17;
+        WorldSnapshot back;
+        CHECK(WorldSnapshot::from_json(def.to_json(), back));
+        CHECK(back.room_settings.space_id == "space_xyz" && back.room_settings.name == "Zone X");
+        CHECK(std::fabs(back.room_settings.gravity.y + 5.0f) < 1e-4f && back.room_settings.max_occupants == 17);
+        WorldSnapshot bin;
+        CHECK(WorldSnapshot::from_binary(def.to_binary(), bin));
+        CHECK(bin.room_settings.space_id == "space_xyz" && bin.room_settings.name == "Zone X" && bin.room_settings.max_occupants == 17);
+        // Legacy entity Space migrates into room_settings on JSON and binary decode.
+        WorldSnapshot legacy;
+        legacy.room_settings = RoomSettings{};
+        EntitySnapshot base;
+        base.id = 0;
+        base.has_space = true;
+        base.space = Space("space_legacy", "Legacy Zone");
+        base.space.gravity = {1.0f, -2.0f, 3.0f};
+        base.space.max_occupants = 12;
+        legacy.entities.push_back(base);
+        WorldSnapshot migrated;
+        CHECK(WorldSnapshot::from_json(legacy.to_json(), migrated));
+        CHECK(migrated.room_settings.space_id == "space_legacy" && migrated.room_settings.name == "Legacy Zone");
+        CHECK(std::fabs(migrated.room_settings.gravity.y + 2.0f) < 1e-4f && migrated.room_settings.max_occupants == 12);
+        CHECK(migrated.entities.size() == 1 && !migrated.entities[0].has_space);
+        WorldSnapshot migrated_bin;
+        CHECK(WorldSnapshot::from_binary(legacy.to_binary(), migrated_bin));
+        CHECK(migrated_bin.room_settings.space_id == "space_legacy" && !migrated_bin.entities[0].has_space);
+        WorldDelta legacy_delta;
+        legacy_delta.entities = legacy.entities;
+        WorldDelta migrated_delta;
+        CHECK(WorldDelta::from_json(legacy_delta.to_json(), migrated_delta));
+        CHECK(migrated_delta.room_settings.space_id == "space_legacy" && !migrated_delta.entities[0].has_space);
+        WorldDelta migrated_delta_bin;
+        CHECK(WorldDelta::from_binary(legacy_delta.to_binary(), migrated_delta_bin));
+        CHECK(migrated_delta_bin.room_settings.space_id == "space_legacy" && !migrated_delta_bin.entities[0].has_space);
+    }
+    {
+        std::string err;
+        crumblt::room::RoomSummary sum;
+        const std::string room = "{\"schema_version\":3,\"room_name\":\"R\",\"room_settings\":{\"space_id\":\"space_q\",\"max_occupants\":23},\"entities\":[{\"id\":1,\"space\":{\"space_id\":\"space_old\",\"name\":\"Old\",\"gravity\":[0,-9.81,0],\"bounds_min\":[-1,-1,-1],\"bounds_max\":[1,1,1],\"max_occupants\":9}}]}";
+        CHECK(crumblt::room::validate_room_json(room, err, &sum));
+        CHECK(sum.max_occupants == 23);
+        const std::string legacy_room = "{\"schema_version\":3,\"room_name\":\"R\",\"entities\":[{\"id\":1,\"space\":{\"space_id\":\"space_old\",\"name\":\"Old\",\"gravity\":[0,-9.81,0],\"bounds_min\":[-1,-1,-1],\"bounds_max\":[1,1,1],\"max_occupants\":9}}]}";
+        CHECK(crumblt::room::validate_room_json(legacy_room, err, &sum));
+        CHECK(sum.max_occupants == 9);
+        CHECK(!crumblt::room::validate_room_json("{\"schema_version\":3,\"room_name\":\"R\",\"room_settings\":{\"space_id\":5},\"entities\":[{\"id\":1}]}", err));
+    }
+    {
+        using namespace crumblt; using namespace crumblt::ecs;
+        entt::registry reg;
+        reg.ctx().emplace<RoomSettings>();
+        reg.ctx().get<RoomSettings>().gravity = {0.0f, -3.0f, 0.0f};
+        entt::entity sp = reg.create();
+        reg.emplace<Space>(sp, "s", "S");
+        reg.get<Space>(sp).gravity = {0.0f, -99.0f, 0.0f};
+        CHECK(std::fabs(crumblt::physics::world_gravity(reg).y + 3.0f) < 1e-4f);
+        entt::registry legacy;
+        entt::entity sp2 = legacy.create();
+        legacy.emplace<Space>(sp2, "s", "S");
+        legacy.get<Space>(sp2).gravity = {0.0f, -7.0f, 0.0f};
+        CHECK(std::fabs(crumblt::physics::world_gravity(legacy).y + 7.0f) < 1e-4f);
     }
 
 std::cout << "all tests passed\n";

@@ -58,12 +58,12 @@ struct Reader {
 };
 
 void put_settings(Writer& w, const RoomSettings& rs){
-    w.str(rs.name); w.vec3(rs.gravity); w.vec3(rs.bounds_min); w.vec3(rs.bounds_max);
+    w.str(rs.space_id); w.str(rs.name); w.vec3(rs.gravity); w.vec3(rs.bounds_min); w.vec3(rs.bounds_max);
     w.u32(rs.max_occupants); w.f32(rs.interest_radius);
     w.vec3(rs.lighting_ambient); w.vec3(rs.lighting_key_ambient); w.vec3(rs.lighting_sky);
 }
 bool get_settings(Reader& r, RoomSettings& rs){
-    if(!r.str(rs.name,kMaxStr)) return false;
+    if(!r.str(rs.space_id,kMaxStr)||!r.str(rs.name,kMaxStr)) return false;
     rs.gravity=r.vec3(); rs.bounds_min=r.vec3(); rs.bounds_max=r.vec3();
     rs.max_occupants=r.u32(); rs.interest_radius=r.f32();
     rs.lighting_ambient=r.vec3(); rs.lighting_key_ambient=r.vec3(); rs.lighting_sky=r.vec3();
@@ -150,6 +150,7 @@ bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     const bool sv3 = s.schema_version>=3;
     for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; s.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
+    migrate_legacy_space(s);
     out=std::move(s); return true;
 }
 
@@ -180,6 +181,7 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
     const bool sv3 = d.schema_version>=3;
     for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; d.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
+    { WorldSnapshot tmp; tmp.room_settings=d.room_settings; tmp.entities=d.entities; migrate_legacy_space(tmp); d.room_settings=tmp.room_settings; d.entities=std::move(tmp.entities); }
     out=std::move(d); return true;
 }
 

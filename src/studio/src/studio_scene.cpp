@@ -478,6 +478,29 @@ entt::entity create_server_script(crumblt::Registry& registry, const std::string
     return entity;
 }
 
+void ensure_script_defaults(crumblt::Registry& registry, entt::entity entity, const std::string& runtime) {
+    if (entity == entt::null || !registry.valid(entity)) return;
+    auto* script = registry.try_get<crumblt::ecs::Script>(entity);
+    if (!script) return;
+    const std::string rt = runtime.empty() ? (script->runtime.empty() ? std::string{"wasm"} : script->runtime) : runtime;
+    const bool luau = rt == "luau";
+    script->runtime = luau ? "luau" : "wasm";
+    if (script->script_context.empty()) script->script_context = "Server";
+    const bool seeded_source = script->script_source.empty();
+    if (seeded_source) script->script_source = luau ? kDefaultServerScriptLuau : kDefaultServerScriptWat;
+    if (script->module_path.empty()) {
+        const std::string stem = script_module_stem(entity_display_name(registry, entity));
+        script->module_path = "scripts/" + stem + (luau ? ".luau" : ".wat");
+    }
+    std::error_code ec;
+    const std::filesystem::path target(script->module_path);
+    if (seeded_source || !std::filesystem::exists(target, ec)) {
+        if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        if (out.is_open()) out << script->script_source;
+    }
+}
+
 bool entity_is_script_only(const crumblt::Registry& registry, entt::entity entity) {
     if (entity == entt::null || !registry.valid(entity)) return false;
     return registry.try_get<crumblt::ecs::Script>(entity) != nullptr &&

@@ -233,16 +233,31 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             const std::string name = root["room_name"].as_string();
             if (!name.empty()) room.name = crumblt::io::sanitize_display_name(name, "Untitled Room");
         }
-        if (const Value* entities = root.find("entities")) {
-            for (const auto& entity : entities->as_array()) {
-                const Value* space = entity.find("space");
-                if (space && space->is_object()) {
-                    const uint64_t max_occ = (*space)["max_occupants"].as_uint64(64);
+        bool got_occupants = false;
+        if (const Value* rs = root.find("room_settings")) {
+            if (rs->is_object()) {
+                if (const Value* occ = rs->find("max_occupants")) {
+                    const uint64_t max_occ = occ->as_uint64(0);
                     if (max_occ > 0) {
                         room.max_occupants = static_cast<uint32_t>(
                             std::clamp<uint64_t>(max_occ, 1, 100000));
+                        got_occupants = true;
                     }
-                    break;
+                }
+            }
+        }
+        if (!got_occupants) {
+            if (const Value* entities = root.find("entities")) {
+                for (const auto& entity : entities->as_array()) {
+                    const Value* space = entity.find("space");
+                    if (space && space->is_object()) {
+                        const uint64_t max_occ = (*space)["max_occupants"].as_uint64(64);
+                        if (max_occ > 0) {
+                            room.max_occupants = static_cast<uint32_t>(
+                                std::clamp<uint64_t>(max_occ, 1, 100000));
+                        }
+                        break;
+                    }
                 }
             }
         }

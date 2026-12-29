@@ -1127,11 +1127,12 @@ drop
                 e.script.script_source == "(module\n  (func \"hi\"))" &&
                 e.script.fuel_limit == 12345ULL && !e.script.is_active &&
                 e.script.tick_interval == 3 && e.script.script_context == "Server" &&
-                e.has_space && e.space.space_id == "space_custom" && e.space.name == "Custom Zone" &&
-                std::fabs(e.space.gravity.y + 3.5f) < 1e-4f &&
-                std::fabs(e.space.bounds_min.x + 5.0f) < 1e-4f &&
-                std::fabs(e.space.bounds_max.y - 9.0f) < 1e-4f &&
-                e.space.max_occupants == 12;
+                !e.has_space && parsed.room_settings.space_id == "space_custom" &&
+                parsed.room_settings.name == "Custom Zone" &&
+                std::fabs(parsed.room_settings.gravity.y + 3.5f) < 1e-4f &&
+                std::fabs(parsed.room_settings.bounds_min.x + 5.0f) < 1e-4f &&
+                std::fabs(parsed.room_settings.bounds_max.y - 9.0f) < 1e-4f &&
+                parsed.room_settings.max_occupants == 12;
         }
         std::cout << "[Studio] Five-component snapshot round-trip: "
                   << (components_ok ? "ok" : "FAIL") << ".\n";
@@ -1933,9 +1934,11 @@ call $set_transform))
             attach_script_ok && tick_ok && reload_ok && detach_script_ok && unload_ok &&
             luau_validate_ok && luau_attach_ok && luau_tick_ok;
         console_clear();
-        con.execute("save \"../crumblt_console_escape_test.json\"");
+        // Save accepts any folder (choosable save folder); the hard guard is
+        // the .json extension.
+        con.execute("save \"../crumblt_console_escape_test.txt\"");
         const bool save_traversal_blocked =
-            !fs::exists("../crumblt_console_escape_test.json", ec) && console_has("Save blocked");
+            !fs::exists("../crumblt_console_escape_test.txt", ec) && console_has("Save blocked");
         const bool path_guard_ok =
             !is_safe_subpath("rooms", "rooms/../evil.json", { ".json" }) &&
             !is_safe_subpath("scripts", "../evil.wat", { ".wat" }) &&

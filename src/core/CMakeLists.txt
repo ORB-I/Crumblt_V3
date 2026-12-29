@@ -6,6 +6,7 @@ add_library(crumblt-core STATIC
     src/snapshot_write.cpp
     src/snapshot_binary.cpp
     src/component_schema.cpp
+    src/entity_class.cpp
     src/native_plugin.cpp
     src/services.cpp
     src/assets.cpp
@@ -32,6 +33,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/ecs/components.hpp
     include/crumblt/core/ecs/snapshot.hpp
     include/crumblt/core/ecs/component_schema.hpp
+    include/crumblt/core/ecs/entity_class.hpp
     include/crumblt/core/native_plugin.hpp
     include/crumblt/core/render_quality.hpp
     include/crumblt/core/shadow_gl.hpp

@@ -234,27 +234,20 @@ void DeveloperConsole::execute(const std::string& raw_line) {
 
     // --- World / Space Inspection ------------------------------------------
     if (cmd == "space") {
-        auto space_view = registry->view<const crumblt::ecs::Space>();
-        if (space_view.size() == 0) {
-            warn("No Space component in the current room.");
-        } else {
-            size_t occupants = 0;
-            for (auto e : registry->view<const crumblt::ecs::Avatar>()) { (void)e; ++occupants; }
-            const std::string persistence = project->current_path.empty()
-                ? "unsaved project" : ("saved to " + project->current_path);
-            size_t index = 0;
-            for (auto [entity, space] : space_view.each()) {
-                (void)entity;
-                const std::string prefix = space_view.size() > 1
-                    ? ("[" + std::to_string(++index) + "] ") : "";
-                info(prefix + "Space: " + space.name + " (" + space.space_id + ")");
-                info("  Gravity: " + fmt_vec(space.gravity));
-                info("  Bounds: min " + fmt_vec(space.bounds_min) + " max " + fmt_vec(space.bounds_max));
-                info("  Max Occupants: " + std::to_string(space.max_occupants) + ", current occupant entities: " + std::to_string(occupants));
-                info("  Tick Rate: 20 Hz server simulation / 60 Hz editor");
-                info("  Persistence: " + persistence + " (room_name=" + project->room_name + ")");
-            }
-        }
+        // Space rules live on the Workspace service (room_settings); the
+        // legacy Baseplate Space component is migrated on load.
+        const auto rs = crumblt::ecs::room_settings_or_default(*registry);
+        size_t occupants = 0;
+        for (auto e : registry->view<const crumblt::ecs::Avatar>()) { (void)e; ++occupants; }
+        const std::string persistence = project->current_path.empty()
+            ? "unsaved project" : ("saved to " + project->current_path);
+        info("Space: " + rs.name + " (" + rs.space_id + ") in Workspace");
+        info("  Gravity: " + fmt_vec(rs.gravity));
+        info("  Bounds: min " + fmt_vec(rs.bounds_min) + " max " + fmt_vec(rs.bounds_max));
+        info("  Max Occupants: " + std::to_string(rs.max_occupants) + ", current occupant entities: " + std::to_string(occupants));
+        info("  Interest Radius: " + std::to_string(rs.interest_radius));
+        info("  Tick Rate: 20 Hz server simulation / 60 Hz editor");
+        info("  Persistence: " + persistence + " (room_name=" + project->room_name + ")");
         return;
     }
     if (cmd == "entities" || cmd == "list") {
@@ -858,18 +851,15 @@ void DeveloperConsole::execute(const std::string& raw_line) {
             error("Invalid gravity vector. Use x y z.");
             return;
         }
-        size_t updated = 0;
+        auto& rs = crumblt::ecs::room_settings_ctx(*registry);
+        rs.gravity = g;
+        if (project) project->room_settings.gravity = g;
         for (auto [entity, space] : registry->view<crumblt::ecs::Space>().each()) {
             (void)entity;
             space.gravity = g;
-            ++updated;
         }
-        if (updated == 0) {
-            warn("No Space components found to update.");
-        } else {
-            project->dirty = true;
-            info("Updated gravity to " + fmt_vec(g) + " on " + std::to_string(updated) + " Space component(s).");
-        }
+        if (project) project->dirty = true;
+        info("Updated gravity to " + fmt_vec(g) + " in Workspace space settings.");
         return;
     }
     if (cmd == "perf") {
@@ -1248,6 +1238,19 @@ void DeveloperConsole::cmd_validate() {
     auto push_issue = [&](const std::string& entity_name, const std::string& message) {
         issues.push_back(entity_name + ": " + message);
     };
+    {
+        const auto rs = crumblt::ecs::room_settings_or_default(*registry);
+        if (!is_finite_vec(rs.gravity)) push_issue("Workspace", "non-finite space gravity");
+        if (!is_finite_vec(rs.bounds_min) || !is_finite_vec(rs.bounds_max)) {
+            push_issue("Workspace", "non-finite space bounds");
+        } else if (rs.bounds_min.x > rs.bounds_max.x ||
+                   rs.bounds_min.y > rs.bounds_max.y ||
+                   rs.bounds_min.z > rs.bounds_max.z) {
+            push_issue("Workspace", "space bounds_min exceeds bounds_max");
+        }
+        if (rs.max_occupants == 0) push_issue("Workspace", "space max_occupants is 0");
+        if (rs.space_id.empty()) push_issue("Workspace", "space_id is empty");
+    }
     for (auto [entity, tf] : registry->view<const crumblt::ecs::Transform>().each()) {
         ++entities;
         const std::string name = entity_display_name(*registry, entity);

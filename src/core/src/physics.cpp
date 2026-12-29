@@ -1,4 +1,5 @@
 #include "crumblt/core/physics.hpp"
+#include "crumblt/core/ecs/snapshot.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -154,6 +155,14 @@ bool is_supported(const math::Vec3& position, float half_height, float radius,
 } // namespace
 
 math::Vec3 world_gravity(const entt::registry& registry) {
+    // Workspace space settings are authoritative; the legacy Space scan
+    // remains only for registries built without room_settings.
+    if (const auto* rs = ecs::room_settings_ctx_or_null(registry)) {
+        if (std::isfinite(rs->gravity.x) && std::isfinite(rs->gravity.y) &&
+            std::isfinite(rs->gravity.z)) {
+            return rs->gravity;
+        }
+    }
     auto view = registry.view<const ecs::Space>();
     for (auto entity : view) {
         const auto& space = view.get<const ecs::Space>(entity);
