@@ -34,4 +34,4 @@ If content was removed by mistake, the affected user may contact us with an expl
 
 This procedure does not create a promise that every report will result in removal or that Crumblt will resolve disputes between users.
 
-This document is a working draft and should be reviewed by a qualified Canadian lawyer before publication.
+This document is a working draft and may be updated as Crumblt\u2019s services, policies, and legal requirements change.

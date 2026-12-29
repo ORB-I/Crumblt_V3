@@ -125,4 +125,4 @@ This section is intentionally neutral for now. The Terms do not currently select
 
 You can use Crumblt if you meet the minimum age requirement. You keep ownership of games you create, but Crumblt needs permission to host and run them. Do not use scripts or games to attack people, steal information, break the sandbox, distribute harmful content, or abuse the service. Public games may stay online indefinitely. We can remove content or suspend accounts, and we will normally email registered users when we do.
 
-This document is a working draft and should be reviewed by a qualified Canadian lawyer before publication.
+This document is a working draft and may be updated as Crumblt\u2019s services, policies, and legal requirements change.

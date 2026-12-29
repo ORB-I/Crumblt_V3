@@ -18,4 +18,4 @@ You can clear website local storage through your browser settings. Clearing it m
 
 Clearing local storage does not delete server-side account information, hosted games, moderation records, or audit logs. Contact [nerd2testly79@gmail.com](mailto:nerd2testly79@gmail.com) for account or server-side deletion requests.
 
-This notice is a working draft and should be reviewed by a qualified Canadian privacy lawyer before publication.
+This notice is a working draft and may be updated as Crumblt\u2019s services, policies, and legal requirements change.

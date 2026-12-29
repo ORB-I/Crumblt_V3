@@ -59,4 +59,4 @@ Email [nerd2testly79@gmail.com](mailto:nerd2testly79@gmail.com) to appeal an act
 
 These guidelines describe current expectations. Crumblt may update them as hosted rooms, public discovery, voice features, monetization, and other future services are introduced.
 
-This document is a working draft and should be reviewed by a qualified Canadian lawyer before publication.
+This document is a working draft and may be updated as Crumblt\u2019s services, policies, and legal requirements change.

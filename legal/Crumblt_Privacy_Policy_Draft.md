@@ -148,4 +148,4 @@ This policy does not currently select a governing law or exclusive venue. Any le
 
 Crumblt collects the information needed to run accounts, multiplayer rooms, hosting, security, and moderation. It does not use analytics or targeted advertising, and it does not currently collect payment information. Public games may remain hosted indefinitely. In-room chat is live-relayed and is not stored by default. You can ask for account deletion or privacy help by emailing Brayden Doucet at nerd2testly79@gmail.com.
 
-This document is a working draft and should be reviewed by a qualified Canadian privacy lawyer before publication.
+This document is a working draft and may be updated as Crumblt\u2019s services, policies, and legal requirements change.
