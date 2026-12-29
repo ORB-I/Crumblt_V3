@@ -309,6 +309,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             { double iv = e.sun.intensity; if (!read_number(*sun, "intensity", iv)) return false; if (iv < 0.0 || !std::isfinite(iv) || iv > 100.0) return false; e.sun.intensity = static_cast<float>(iv); }
             if (!read_float_array(*sun, "color", 3, &e.sun.color.x)) return false;
             if (const json::Value* cs = sun->find("cast_shadows")) { if (!cs->is_bool()) return false; e.sun.cast_shadows = cs->as_bool(); }
+            if (!read_float_array(*sun, "direction", 3, &e.sun.direction.x)) return false;
         }
 
         if (const json::Value* pe = ent.find("post_effect")) {

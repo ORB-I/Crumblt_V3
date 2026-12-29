@@ -24,8 +24,14 @@ void rename_entity(crumblt::Registry& registry, entt::entity entity, const std::
 entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source);
 void delete_entity(crumblt::Registry& registry, entt::entity entity);
 entt::entity create_part(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position, const std::string& service);
-entt::entity create_sun(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position);
-entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name, const std::string& kind);
+// Atmosphere effects are non-physical: they carry no Transform and live in
+// the Lighting (Atmosphere) service by default. Sun direction points toward
+// the light.
+entt::entity create_sun(crumblt::Registry& registry, const std::string& name,
+                        const std::string& service = "Lighting",
+                        const crumblt::math::Vec3& direction = crumblt::math::Vec3{-0.45f, 0.65f, 1.0f});
+entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name,
+                                const std::string& kind, const std::string& service = "Lighting");
 entt::entity create_server_script(crumblt::Registry& registry, const std::string& name, const std::string& service,
                                  const std::string& runtime = "wasm");
 bool entity_is_script_only(const crumblt::Registry& registry, entt::entity entity);

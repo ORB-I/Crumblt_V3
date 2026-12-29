@@ -146,8 +146,11 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         const bool placement_has_mesh = entity.find("mesh") != nullptr;
         const bool placement_has_avatar = entity.find("avatar") != nullptr;
         const bool placement_has_script = entity.find("script") != nullptr;
+        const bool placement_has_sun = entity.find("sun") != nullptr;
+        const bool placement_has_post = entity.find("post_effect") != nullptr;
         const std::string placement_error = crumblt::ecs::validate_service_placement(
-            canon, placement_has_transform, placement_has_mesh, placement_has_avatar, placement_has_script, path);
+            canon, placement_has_transform, placement_has_mesh, placement_has_avatar, placement_has_script, path,
+            placement_has_sun, placement_has_post);
         // Amendment §13 (slice 3.5): no silent fallback -- reject with path.
         // Lighting/settings entities and storage Transforms fail here; the
         // internal ServerScriptStorage materialization (no Transform) passes.

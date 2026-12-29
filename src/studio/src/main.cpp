@@ -257,19 +257,21 @@ if (!capture_quality_path.empty()) {
     // direction (so the sky disc is in frame) and a strong vignette.
     { entt::entity sun_ent = registry.create();
       registry.emplace<crumblt::ecs::Name>(sun_ent, std::string("CaptureSun"));
-      registry.emplace<crumblt::ecs::Transform>(sun_ent, crumblt::math::Vec3{-4.0f, 3.0f, -6.0f}); // toward the capture camera view so the sky disc is in frame
       crumblt::ecs::SunField sf;
       sf.intensity = 1.0f;
       sf.color = crumblt::math::Vec3{1.0f, 0.93f, 0.75f};
       sf.cast_shadows = true;
-      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf); }
+      sf.direction = crumblt::math::Vec3{-4.0f, 3.0f, -6.0f}; // toward the capture camera view so the sky disc is in frame
+      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf);
+      registry.emplace<crumblt::ecs::Placement>(sun_ent, crumblt::ecs::Placement{0, false, "Lighting"}); }
     { entt::entity vig_ent = registry.create();
       registry.emplace<crumblt::ecs::Name>(vig_ent, std::string("CaptureVignette"));
       crumblt::ecs::PostEffect pe;
       pe.kind = "vignette";
       pe.enabled = true;
       pe.strength = 1.2f;
-      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe); }
+      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe);
+      registry.emplace<crumblt::ecs::Placement>(vig_ent, crumblt::ecs::Placement{0, false, "Lighting"}); }
     Camera cap_cam;
     cap_cam.pos = crumblt::math::Vec3{5.0f, 4.5f, 7.0f};
     cap_cam.target = crumblt::math::Vec3{0.3f, 0.5f, -0.6f}; // proven framing: cube + ground shadow in frame (sky disc visible when sun is in view)
@@ -370,17 +372,19 @@ if (!capture_rt_path.empty()) {
     entt::entity rt_capsule = add_mesh("RTCapsule", "avatar_capsule", {1.0f, 1.0f, 1.3f}, 0.0f, {0.2f, 0.85f, 0.4f}, true);
     { entt::entity sun_ent = registry.create();
       registry.emplace<crumblt::ecs::Name>(sun_ent, std::string("RTSun"));
-      registry.emplace<crumblt::ecs::Transform>(sun_ent, crumblt::math::Vec3{-4.0f, 3.0f, -6.0f});
       crumblt::ecs::SunField sf;
       sf.intensity = 1.0f;
       sf.color = crumblt::math::Vec3{1.0f, 0.93f, 0.75f};
       sf.cast_shadows = true;
-      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf); }
+      sf.direction = crumblt::math::Vec3{-4.0f, 3.0f, -6.0f};
+      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf);
+      registry.emplace<crumblt::ecs::Placement>(sun_ent, crumblt::ecs::Placement{0, false, "Lighting"}); }
     { entt::entity vig_ent = registry.create();
       registry.emplace<crumblt::ecs::Name>(vig_ent, std::string("RTVignette"));
       crumblt::ecs::PostEffect pe;
       pe.kind = "vignette"; pe.enabled = true; pe.strength = 0.9f;
-      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe); }
+      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe);
+      registry.emplace<crumblt::ecs::Placement>(vig_ent, crumblt::ecs::Placement{0, false, "Lighting"}); }
     Camera cap_cam;
     cap_cam.pos = crumblt::math::Vec3{5.6f, 4.2f, 7.4f};
     cap_cam.target = crumblt::math::Vec3{0.0f, 0.7f, 0.0f};

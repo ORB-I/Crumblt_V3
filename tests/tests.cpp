@@ -263,6 +263,63 @@ int main() {
             for (auto e : reg2.view<const crumblt::ecs::PostEffect>()) { (void)e; ++restored; }
             CHECK(restored == 2);
         }
+        // Atmosphere Sun is a non-physical Lighting entry: direction survives
+        // JSON + binary round-trips without any Transform.
+        {
+            crumblt::Registry reg;
+            entt::entity sun_ent = reg.create();
+            reg.emplace<crumblt::ecs::Name>(sun_ent, std::string("Sun"));
+            crumblt::ecs::SunField sf;
+            sf.intensity = 1.25f;
+            sf.color = crumblt::math::Vec3{1.0f, 0.9f, 0.7f};
+            sf.direction = crumblt::math::Vec3{-0.3f, 0.5f, 0.8f};
+            reg.emplace<crumblt::ecs::SunField>(sun_ent, sf);
+            reg.emplace<crumblt::ecs::Placement>(sun_ent, crumblt::ecs::Placement{0, false, "Lighting"});
+            WorldSnapshot ss = WorldSnapshot::capture(reg, 0, "SunRoom");
+            bool saw_sun = false;
+            for (const auto& e : ss.entities) {
+                if (!e.has_sun) continue;
+                saw_sun = true;
+                CHECK(!e.has_transform);
+                CHECK(e.service == "Lighting");
+                CHECK(std::fabs(e.sun.direction.y - 0.5f) < 1e-5f);
+            }
+            CHECK(saw_sun);
+            const std::string sun_json = ss.to_json();
+            CHECK(sun_json.find("\"direction\"") != std::string::npos);
+            CHECK(sun_json.find("\"service\": \"Lighting\"") != std::string::npos);
+            WorldSnapshot from_json_sun;
+            CHECK(WorldSnapshot::from_json(sun_json, from_json_sun));
+            bool saw_json_sun = false;
+            for (const auto& e : from_json_sun.entities) {
+                if (!e.has_sun) continue;
+                saw_json_sun = true;
+                CHECK(!e.has_transform);
+                CHECK(e.service == "Lighting");
+                CHECK(std::fabs(e.sun.direction.z - 0.8f) < 1e-5f);
+            }
+            CHECK(saw_json_sun);
+            WorldSnapshot from_bin_sun;
+            CHECK(WorldSnapshot::from_binary(ss.to_binary(), from_bin_sun));
+            bool saw_bin_sun = false;
+            for (const auto& e : from_bin_sun.entities) {
+                if (!e.has_sun) continue;
+                saw_bin_sun = true;
+                CHECK(!e.has_transform);
+                CHECK(std::fabs(e.sun.direction.x + 0.3f) < 1e-5f);
+            }
+            CHECK(saw_bin_sun);
+            // Legacy JSON without direction keeps the standard sun direction.
+            WorldSnapshot legacy_sun;
+            CHECK(WorldSnapshot::from_json("{\"type\":\"snapshot\",\"tick\":0,\"room_name\":\"Old\",\"entities\":[{\"id\":1,\"sun\":{\"intensity\":1.0,\"color\":[1,1,1]}}]}", legacy_sun));
+            bool saw_legacy_sun = false;
+            for (const auto& e : legacy_sun.entities) {
+                if (!e.has_sun) continue;
+                saw_legacy_sun = true;
+                CHECK(std::fabs(e.sun.direction.x + 0.45f) < 1e-5f);
+            }
+            CHECK(saw_legacy_sun);
+        }
         CHECK(back.room_settings.name == "Tree Room");
         // composition: rotate (1,0,0) by +90deg about Y -> (0,0,-1); + parent pos -> (5,0,4)
         auto world = crumblt::math::compose_transforms(parent.transform.to_math(), child.transform.to_math());
@@ -401,8 +458,24 @@ int main() {
         CHECK(crumblt::ecs::validate_service_placement("ServerScriptStorage", true, false, false, true, "entities/X").empty());
         CHECK(crumblt::ecs::validate_service_placement("ServerScriptStorage", false, false, false, true, "entities/X").empty());
         CHECK(!crumblt::ecs::validate_service_placement("Lighting", false, false, false, false, "entities/Y").empty());
+        // Lighting accepts non-physical atmosphere effects only (no Transform/
+        // Mesh/Avatar/Script); physical entities are still rejected.
+        CHECK(crumblt::ecs::validate_service_placement("Lighting", false, false, false, false, "entities/Y", true, false).empty());
+        CHECK(crumblt::ecs::validate_service_placement("Lighting", false, false, false, false, "entities/Y", false, true).empty());
+        CHECK(!crumblt::ecs::validate_service_placement("Lighting", true, false, false, false, "entities/Y", true, false).empty());
+        CHECK(!crumblt::ecs::validate_service_placement("Lighting", false, true, false, false, "entities/Y", false, true).empty());
+        CHECK(!crumblt::ecs::validate_service_placement("Lighting", false, false, false, true, "entities/Y", true, false).empty());
         CHECK(crumblt::ecs::validate_service_placement("Workspace", true, true, true, true, "entities/Z").empty());
         CHECK(crumblt::ecs::validate_service_placement("ReplicatedStorage", false, true, false, false, "entities/W").empty());
+        // Room schema: bare Sun/Post FX in Lighting pass, physical Lighting
+        // entities are rejected.
+        {
+            std::string lerr;
+            CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Lighting\",\"entity_name\":\"Sun\",\"sun\":{\"intensity\":1.0,\"color\":[1,1,1],\"cast_shadows\":true,\"direction\":[-0.45,0.65,1.0]}}]}", lerr));
+            CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Lighting\",\"entity_name\":\"Vignette\",\"post_effect\":{\"kind\":\"vignette\",\"enabled\":true,\"strength\":0.9,\"color\":[1,1,1],\"priority\":0}}]}", lerr));
+            CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Lighting\",\"entity_name\":\"BadSun\",\"transform\":{\"position\":[-4,3,-6]},\"sun\":{\"intensity\":1.0,\"color\":[1,1,1]}}]}", lerr));
+            CHECK(!crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"Lighting\",\"entity_name\":\"BadCube\",\"transform\":{\"position\":[0,0,0]}}]}", lerr));
+        }
         // Legacy display name in JSON reads back canonical; write emits canonical.
         crumblt::ecs::WorldSnapshot s;
         s.schema_version = 2;

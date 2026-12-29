@@ -287,11 +287,15 @@ entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source) 
 
     entt::entity copy = registry.create();
 
+    const bool atmosphere_effect = registry.try_get<crumblt::ecs::SunField>(source) != nullptr ||
+                                   registry.try_get<crumblt::ecs::PostEffect>(source) != nullptr;
     if (const auto* transform = registry.try_get<crumblt::ecs::Transform>(source)) {
         auto copy_transform = *transform;
         copy_transform.position.x += 0.75f;
         registry.emplace<crumblt::ecs::Transform>(copy, copy_transform);
-    } else {
+    } else if (!atmosphere_effect) {
+        // Non-effects keep a Transform so bare/script entities stay placeable
+        // in World; atmosphere effects are non-physical and stay Transform-less.
         registry.emplace<crumblt::ecs::Transform>(copy, crumblt::math::Vec3{});
     }
 
@@ -421,16 +425,20 @@ entt::entity create_part(crumblt::Registry& registry, const std::string& name, c
     return entity;
 }
 
-entt::entity create_sun(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position) {
+entt::entity create_sun(crumblt::Registry& registry, const std::string& name,
+                        const std::string& service, const crumblt::math::Vec3& direction) {
     entt::entity entity = registry.create();
     registry.emplace<crumblt::ecs::Name>(entity, name);
-    registry.emplace<crumblt::ecs::Transform>(entity, position);
-    registry.emplace<crumblt::ecs::SunField>(entity);
-    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
+    crumblt::ecs::SunField sf;
+    sf.direction = direction;
+    registry.emplace<crumblt::ecs::SunField>(entity, sf);
+    // Non-physical atmosphere effect: no Transform, no mesh, no marker.
+    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string{"Lighting"} : service);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, svc});
     return entity;
 }
 
-entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name, const std::string& kind) {
+entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name, const std::string& kind, const std::string& service) {
     entt::entity entity = registry.create();
     registry.emplace<crumblt::ecs::Name>(entity, name);
     crumblt::ecs::PostEffect pe;
@@ -439,10 +447,10 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
     else if (kind == "colorgrade") { pe.strength = 0.6f; pe.color = crumblt::math::Vec3{1.08f, 0.96f, 0.82f}; }
     else if (kind == "invert") { pe.strength = 1.0f; }
     else if (kind == "vignette") { pe.strength = 0.9f; }
-    // Transform keeps Post FX entities selectable/duplicable like any scene object.
-    registry.emplace<crumblt::ecs::Transform>(entity, crumblt::math::Vec3{0.0f, 0.0f, 0.0f});
+    // Non-physical atmosphere effect: no Transform, no mesh, no marker.
     registry.emplace<crumblt::ecs::PostEffect>(entity, pe);
-    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
+    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string{"Lighting"} : service);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, svc});
     return entity;
 }
 
@@ -494,14 +502,29 @@ bool set_entity_service(crumblt::Registry& registry, entt::entity entity,
                         const std::string& canonical_service, std::string& error) {
     if (entity == entt::null || !registry.valid(entity)) { error = "entity is no longer valid"; return false; }
     const std::string canon = crumblt::ecs::canonical_service_name(canonical_service);
-    const bool has_transform = registry.try_get<crumblt::ecs::Transform>(entity) != nullptr;
+    bool has_transform = registry.try_get<crumblt::ecs::Transform>(entity) != nullptr;
     const bool has_mesh = registry.try_get<crumblt::ecs::Mesh>(entity) != nullptr;
     const bool has_avatar = registry.try_get<crumblt::ecs::Avatar>(entity) != nullptr;
     const bool has_script = registry.try_get<crumblt::ecs::Script>(entity) != nullptr;
+    const bool has_sun = registry.try_get<crumblt::ecs::SunField>(entity) != nullptr;
+    const bool has_post = registry.try_get<crumblt::ecs::PostEffect>(entity) != nullptr;
+    // Moving a pure atmosphere effect into Lighting strips its physical
+    // Transform; a legacy Sun with a Transform keeps its look by baking the
+    // old position (direction toward light) into SunField::direction.
+    if (canon == "Lighting" && (has_sun || has_post) && has_transform &&
+        !has_mesh && !has_avatar && !has_script) {
+        if (auto* sun = registry.try_get<crumblt::ecs::SunField>(entity)) {
+            if (const auto* tf = registry.try_get<crumblt::ecs::Transform>(entity)) {
+                if (tf->position.length() > 1e-5f) sun->direction = tf->position;
+            }
+        }
+        registry.remove<crumblt::ecs::Transform>(entity);
+        has_transform = false;
+    }
     const std::string name = entity_display_name(registry, entity);
     const std::string path = "entities/" + name + ".service";
     const std::string err = crumblt::ecs::validate_service_placement(
-        canon, has_transform, has_mesh, has_avatar, has_script, path);
+        canon, has_transform, has_mesh, has_avatar, has_script, path, has_sun, has_post);
     if (!err.empty()) { error = err + " (rejected; no fallback applied)"; return false; }
     // Slice 5: Script.context matrix (Studio moves may carry Editor scripts,
     // so studio_only=true here; shipped room JSON still rejects Editor).
@@ -553,7 +576,7 @@ bool set_entity_parent(crumblt::Registry& registry, entt::entity entity, uint32_
     const std::string svc = entity_service(registry, entity);
     const std::string psvc = parent == entt::null ? std::string{} : entity_service(registry, parent);
     if (parent != entt::null && !crumblt::ecs::service_allows_children(psvc)) {
-        error = path + ".parent_id: " + psvc + " (Atmosphere) is a settings singleton and takes no children";
+        error = path + ".parent_id: " + psvc + " (Atmosphere) holds settings and non-physical effects and takes no children";
         return false;
     }
     crumblt::ecs::Placement pl;

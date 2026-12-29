@@ -932,18 +932,21 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     // Quick-add Sun / post-processing entities (Workspace).
     if (!session.is_playing) {
         if (ImGui::SmallButton("Sun")) {
-            // Direction above/offset from origin so the default sun matches the fixed rig roughly.
-            entt::entity sun_ent = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
+            entt::entity sun_ent = create_sun(registry, "Sun");
             selected_entity = sun_ent;
+            project.atmosphere_selected = false;
+            project.selected_service.clear();
             project.dirty = true;
-            project.status_message = "Added Sun (move/rotate it to change light direction)";
+            project.status_message = "Added Sun to Atmosphere (edit Direction in Inspector)";
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Post FX")) {
             entt::entity pe_ent = create_post_effect(registry, "Vignette", "vignette");
             selected_entity = pe_ent;
+            project.atmosphere_selected = false;
+            project.selected_service.clear();
             project.dirty = true;
-            project.status_message = "Added Vignette post effect (edit Kind in Inspector)";
+            project.status_message = "Added Vignette to Atmosphere (edit it in Inspector)";
         }
     }
     ImGui::BeginDisabled(session.is_playing);
@@ -1066,7 +1069,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 {
                     const bool playing = session.is_playing;
                     const std::string svc = entity_service(registry, entity);
-                    ImGui::BeginDisabled(playing || svc == "Lighting");
+                    ImGui::BeginDisabled(playing || !crumblt::ecs::service_allows_children(svc));
                     if (ImGui::MenuItem("Add Part")) {
                         const float spawn_x = std::round(camera.target.x);
                         const float spawn_z = std::round(camera.target.z);
@@ -1098,7 +1101,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                         }
                     };
                     if (ImGui::MenuItem("Add Sun")) {
-                        entt::entity created = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
+                        entt::entity created = create_sun(registry, "Sun", svc);
                         std::string err;
                         if (set_entity_parent(registry, created, eid, err)) {
                             selected_entity = created; project.dirty = true;
@@ -1108,7 +1111,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     if (ImGui::BeginMenu("Add Post FX##ent")) {
                         for (const char* kind : {"vignette", "colorgrade", "grayscale", "invert", "fog"}) {
                             if (ImGui::MenuItem(kind)) {
-                                entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind);
+                                entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind, svc);
                                 std::string err;
                                 if (set_entity_parent(registry, created, eid, err)) {
                                     selected_entity = created; project.dirty = true;
@@ -1186,7 +1189,18 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         if (ImGui::BeginPopupContextItem("##service_ctx")) {
             {
                 const bool playing = session.is_playing;
-                ImGui::BeginDisabled(playing || std::string(svc) == "Lighting");
+                const bool is_lighting_svc = std::string(svc) == "Lighting";
+                auto add_service_script = [&](const char* runtime) {
+                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.atmosphere_selected = false;
+                    project.dirty = true;
+                    project.status_message = std::string("Added ") + runtime + " Server Script to " + display + " (" + std::string(svc) + ")";
+                    edit_script_entity = created;
+                    script_editor_open = true;
+                };
+                ImGui::BeginDisabled(playing || is_lighting_svc);
                 if (ImGui::MenuItem("Add Part")) {
                     const float spawn_x = std::round(camera.target.x);
                     const float spawn_z = std::round(camera.target.z);
@@ -1194,34 +1208,38 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                                                        crumblt::math::Vec3{spawn_x, 0.5f, spawn_z}, svc);
                     selected_entity = created;
                     project.selected_service.clear();
+                    project.atmosphere_selected = false;
                     project.dirty = true;
                     project.status_message = "Added Part to " + display + " (" + std::string(svc) + ")";
                     begin_rename(created);
                 }
-                auto add_service_script = [&](const char* runtime) {
-                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
+                ImGui::EndDisabled();
+                // Atmosphere effects are allowed in Lighting (Atmosphere) as
+                // non-physical entries; other services accept them too.
+                ImGui::BeginDisabled(playing);
+                if (ImGui::MenuItem("Add Sun")) {
+                    entt::entity created = create_sun(registry, "Sun", svc);
                     selected_entity = created;
                     project.selected_service.clear();
+                    project.atmosphere_selected = false;
                     project.dirty = true;
-                    project.status_message = std::string("Added ") + runtime + " Server Script to " + display + " (" + std::string(svc) + ")";
-                    edit_script_entity = created;
-                    script_editor_open = true;
-                };
-                if (ImGui::MenuItem("Add Sun")) {
-                    entt::entity created = create_sun(registry, "Sun", crumblt::math::Vec3{-9.0f, 13.0f, 20.0f});
-                    selected_entity = created; project.selected_service.clear(); project.dirty = true;
                     project.status_message = "Added Sun to " + display + " (" + std::string(svc) + ")";
                 }
                 if (ImGui::BeginMenu("Add Post FX##svc")) {
                     for (const char* kind : {"vignette", "colorgrade", "grayscale", "invert", "fog"}) {
                         if (ImGui::MenuItem(kind)) {
-                            entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind);
-                            selected_entity = created; project.selected_service.clear(); project.dirty = true;
+                            entt::entity created = create_post_effect(registry, std::string(kind) == "colorgrade" ? "Color Grade" : (std::string(kind) == "vignette" ? "Vignette" : (std::string(kind) == "grayscale" ? "Grayscale" : (std::string(kind) == "invert" ? "Invert" : "Fog"))), kind, svc);
+                            selected_entity = created;
+                            project.selected_service.clear();
+                            project.atmosphere_selected = false;
+                            project.dirty = true;
                             project.status_message = std::string("Added ") + kind + " post effect to " + display + " (" + std::string(svc) + ")";
                         }
                     }
                     ImGui::EndMenu();
                 }
+                ImGui::EndDisabled();
+                ImGui::BeginDisabled(playing || is_lighting_svc);
                 if (ImGui::MenuItem("Add WASM Server Script")) add_service_script("wasm");
                 if (ImGui::MenuItem("Add Luau Server Script")) add_service_script("luau");
                 ImGui::EndDisabled();
@@ -1248,7 +1266,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         if (std::string(svc) == "Lighting" && !session.is_playing) {
             ImGui::SameLine();
             if (ImGui::SmallButton("Edit Atmosphere")) {
-                project.status_message = "Atmosphere: edit lighting in the Inspector (room singleton).";
+                project.status_message = "Atmosphere: edit room lighting in the Inspector, or add non-physical Sun / Post FX from its service menu.";
                 project.atmosphere_selected = true;
                 project.selected_service = svc;
                 selected_entity = entt::null;
@@ -1362,8 +1380,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     // 4. Inspector Window
     ImGui::Begin("Inspector");
     if (project.atmosphere_selected) {
-        ImGui::Text("Atmosphere (Lighting singleton)");
-        ImGui::TextDisabled("Room settings singleton - no children, no entity.");
+        ImGui::Text("Atmosphere (Lighting)");
+        ImGui::TextDisabled("Room settings singleton; Sun and Post FX are non-physical effects stored here.");
         auto& rs_atm = project.room_settings;
         float amb[3] = {rs_atm.lighting_ambient.x, rs_atm.lighting_ambient.y, rs_atm.lighting_ambient.z};
         float key[3] = {rs_atm.lighting_key_ambient.x, rs_atm.lighting_key_ambient.y, rs_atm.lighting_key_ambient.z};
@@ -1395,8 +1413,13 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     ImGui::TextDisabled("Parent: %s", entity_display_name(registry, static_cast<entt::entity>(pl->parent_id)).c_str());
                 }
             }
-            if (svc_canon == "Lighting") {
-                ImGui::TextWrapped("Atmosphere is a settings singleton: no children, no components. Edit the room lighting below.");
+            const bool is_atmosphere_effect =
+                registry.try_get<crumblt::ecs::SunField>(selected_entity) != nullptr ||
+                registry.try_get<crumblt::ecs::PostEffect>(selected_entity) != nullptr;
+            if (svc_canon == "Lighting" && is_atmosphere_effect) {
+                ImGui::TextDisabled("Atmosphere effect (non-physical; no Transform). Edit its fields below.");
+            } else if (svc_canon == "Lighting") {
+                ImGui::TextWrapped("Atmosphere holds the room lighting singleton plus non-physical Sun / Post FX effects (no Transform). Add them from the Atmosphere service menu; physical entities are not allowed here.");
                 {
                     auto& rs = project.room_settings;
                     float amb[3] = {rs.lighting_ambient.x, rs.lighting_ambient.y, rs.lighting_ambient.z};

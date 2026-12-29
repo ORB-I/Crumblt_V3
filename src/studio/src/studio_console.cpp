@@ -549,8 +549,10 @@ void DeveloperConsole::execute(const std::string& raw_line) {
                 const std::string path0 = "entities/" + entity_display_name(*registry, entity);
                 const bool want_mesh = comp == "mesh";
                 const bool want_avatar = comp == "avatar";
+                const bool has_sun0 = registry->try_get<crumblt::ecs::SunField>(entity) != nullptr;
+                const bool has_post0 = registry->try_get<crumblt::ecs::PostEffect>(entity) != nullptr;
                 const std::string perr = crumblt::ecs::validate_service_placement(
-                    svc0, comp == "transform", want_mesh, want_avatar, comp == "script", path0);
+                    svc0, comp == "transform", want_mesh, want_avatar, comp == "script", path0, has_sun0, has_post0);
                 if (!perr.empty()) { error(perr + " (attach rejected)"); return; }
                 if (comp == "script") {
                     const std::string cerr = crumblt::ecs::validate_script_context_placement(

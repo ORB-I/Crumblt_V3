@@ -63,6 +63,7 @@ const FieldSchema kSunFields[] = {
     {"Intensity", FieldKind::Float, offsetof(SunField, intensity), 0.05f, 0.0f, 4.0f, true},
     {"Color", FieldKind::Color3, offsetof(SunField, color)},
     {"Cast Shadows", FieldKind::Bool, offsetof(SunField, cast_shadows)},
+    {"Direction", FieldKind::Vec3, offsetof(SunField, direction)},
 };
 const FieldSchema kPostFields[] = {
     {"Kind", FieldKind::String, offsetof(PostEffect, kind)},

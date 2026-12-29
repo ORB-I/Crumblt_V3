@@ -266,28 +266,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         const bool is_avatar = avatar != nullptr ||
             static_cast<uint32_t>(entity) == local_avatar_id ||
             (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
-        const auto* sunf = registry.try_get<crumblt::ecs::SunField>(entity);
-        if (sunf) {
-            // Editor handle only: a small unlit marker so the Sun stays
-            // selectable/grabbable. The actual sun is the sky disc
-            // drawn far along its direction (draw_sun_disc).
-            crumblt::studio_render::lit_suspend(true);
-            glDisable(GL_LIGHTING);
-            { const float sc = sunf->intensity > 0.0f ? sunf->intensity : 1.0f;
-              const float cr = std::min(1.0f, sunf->color.x * sc);
-              const float cg = std::min(1.0f, sunf->color.y * sc);
-              const float cb = std::min(1.0f, sunf->color.z * sc);
-              draw_orb(0.35f, cr, cg, cb); }
-            glDisable(GL_DEPTH_TEST);
-            glColor3f(1.0f, 0.95f, 0.7f);
-            glBegin(GL_LINES);
-            for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
-                const float dx = std::cos(a), dy = std::sin(a);
-                glVertex3f(dx * 0.5f, dy * 0.5f, 0.0f); glVertex3f(dx * 0.7f, dy * 0.7f, 0.0f); }
-            glEnd();
-            glEnable(GL_DEPTH_TEST);
-            crumblt::studio_render::lit_suspend(false);
-        } else if (is_avatar) {
+        if (is_avatar) {
             if (static_cast<uint32_t>(entity) == local_avatar_id) {
                 draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
                              0.1f, 0.9f, 0.8f);
@@ -335,37 +314,6 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         glPopMatrix();
     }
     };
-    // Sun editor handles for the ray-traced frame: the tracer skips SunField
-    // entities (the sun lives in the sky), but the editor still shows the
-    // selectable/grabable marker on top.
-    auto draw_sun_editor_markers = [&]() {
-        auto sun_view = registry.view<crumblt::ecs::Transform, crumblt::ecs::SunField>();
-        for (auto entity : sun_view) {
-            const auto& tf = registry.get<crumblt::ecs::Transform>(entity);
-            const auto& sunf = registry.get<crumblt::ecs::SunField>(entity);
-            glPushMatrix();
-            glTranslatef(tf.position.x, tf.position.y, tf.position.z);
-            apply_rotation(tf.rotation);
-            glScalef(tf.scale.x, tf.scale.y, tf.scale.z);
-            crumblt::studio_render::lit_suspend(true);
-            glDisable(GL_LIGHTING);
-            { const float sc = sunf.intensity > 0.0f ? sunf.intensity : 1.0f;
-              const float cr = std::min(1.0f, sunf.color.x * sc);
-              const float cg = std::min(1.0f, sunf.color.y * sc);
-              const float cb = std::min(1.0f, sunf.color.z * sc);
-              draw_orb(0.35f, cr, cg, cb); }
-            glDisable(GL_DEPTH_TEST);
-            glColor3f(1.0f, 0.95f, 0.7f);
-            glBegin(GL_LINES);
-            for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
-                const float dx = std::cos(a), dy = std::sin(a);
-                glVertex3f(dx * 0.5f, dy * 0.5f, 0.0f); glVertex3f(dx * 0.7f, dy * 0.7f, 0.0f); }
-            glEnd();
-            glEnable(GL_DEPTH_TEST);
-            crumblt::studio_render::lit_suspend(false);
-            glPopMatrix();
-        }
-    };
     if (!rt_drawn) {
         if (shadow_pass) {
             draw_scene_entities(true);
@@ -379,8 +327,6 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         draw_scene_entities(false);
         if (lit_ok) crumblt::studio_render::lit_end_frame();
         if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
-    } else {
-        draw_sun_editor_markers();
     }
     glDisable(GL_TEXTURE_2D);
 

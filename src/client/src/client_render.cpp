@@ -58,8 +58,11 @@ void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap) {
     crumblt::render::reset_sun_state();
     if (!snap) return;
     for (const auto& e : snap->entities) {
-        if (!e.has_sun || !e.has_transform) continue;
-        const crumblt::math::Vec3 dir = e.transform.position; // target is room origin
+        if (!e.has_sun) continue;
+        // Atmosphere Sun effects are non-physical (no Transform) and carry
+        // their direction directly. Legacy rooms with a Transform keep using
+        // its position (target is room origin) so they render unchanged.
+        const crumblt::math::Vec3 dir = e.has_transform ? e.transform.position : e.sun.direction;
         crumblt::render::set_sun_state(dir, e.sun.intensity, e.sun.color.x, e.sun.color.y, e.sun.color.z, e.sun.cast_shadows);
         break;
     }

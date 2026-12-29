@@ -32,7 +32,8 @@ bool is_known_service_name(const std::string& service) {
 
 bool service_allows_transform(const std::string& canonical_service) {
     // Open parenting: any service may carry Transform; only Lighting stays
-    // a settings singleton. Creators may place clever hierarchies anywhere.
+    // a settings singleton (atmosphere effects there are non-physical and
+    // carry no Transform). Creators may place clever hierarchies anywhere.
     return canonical_service != "Lighting";
 }
 
@@ -43,20 +44,27 @@ bool service_allows_children(const std::string& canonical_service) {
 std::string validate_service_placement(const std::string& canonical_service,
                                        bool has_transform, bool has_mesh,
                                        bool has_avatar, bool has_script,
-                                       const std::string& path) {
+                                       const std::string& path,
+                                       bool has_sun, bool has_post) {
     const std::string where = path.empty() ? std::string("entity") : path;
     // Open placement (user decision): entities/components may be reparented
-    // to any service. The only hard placement rule left is Lighting, which
-    // is a settings singleton with no entities -- its values live on
-    // RoomSettings. Script.context enforcement is separate (below).
+    // to any service. Lighting (Atmosphere) holds the room settings plus
+    // non-physical atmosphere effects (Sun / Post FX): those may live there
+    // only without Transform, Mesh, Avatar or Script. Script.context
+    // enforcement is separate (below).
     if (canonical_service == "Lighting") {
-        return where + ".service: Lighting (Atmosphere) is a settings singleton; entities/components are not allowed here";
+        const bool atmosphere_effect = (has_sun || has_post) &&
+            !has_transform && !has_mesh && !has_avatar && !has_script;
+        if (!atmosphere_effect) {
+            return where + ".service: Lighting (Atmosphere) only accepts non-physical atmosphere effects (Sun, Post FX) with no Transform, Mesh, Avatar or Script";
+        }
+        return "";
     }
     (void)has_transform; (void)has_mesh; (void)has_avatar;
     // Script.context matrix is enforced separately via
     // validate_script_context_placement (slice 5); placement alone only proves
     // a Script exists here -- its context decides whether that is legal.
-    (void)has_script;
+    (void)has_script; (void)has_sun; (void)has_post;
     return "";
 }
 

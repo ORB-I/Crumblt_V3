@@ -58,10 +58,14 @@ bool service_allows_children(const std::string& canonical_service);
 // fallback. has_script is allowed in Workspace/ServerScriptStorage/
 // ServerStorage/ReplicatedStorage (Server/module contexts; slice 5 adds the
 // Script.context enum).
+// Lighting (Atmosphere) is a settings singleton and additionally accepts
+// non-physical atmosphere effects (SunField / PostEffect): has_sun or
+// has_post, with no Transform/Mesh/Avatar/Script.
 std::string validate_service_placement(const std::string& canonical_service,
                                        bool has_transform, bool has_mesh,
                                        bool has_avatar, bool has_script,
-                                       const std::string& path);
+                                       const std::string& path,
+                                       bool has_sun = false, bool has_post = false);
 bool is_replicated_entity(const std::string& service, const std::string& recipient_user_id,
                           const std::string& owner_user_id);
 // Script.context enum + placement matrix (amendment A-5). Wire form is the

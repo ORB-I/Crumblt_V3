@@ -91,7 +91,7 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
         }
     }
     if (a.has_sun) {
-        if (a.sun.intensity != b.sun.intensity || !vec3_equal(a.sun.color, b.sun.color) || a.sun.cast_shadows != b.sun.cast_shadows) return false;
+        if (a.sun.intensity != b.sun.intensity || !vec3_equal(a.sun.color, b.sun.color) || a.sun.cast_shadows != b.sun.cast_shadows || !vec3_equal(a.sun.direction, b.sun.direction)) return false;
     }
     if (a.has_post) {
         if (a.post.kind != b.post.kind || a.post.enabled != b.post.enabled || a.post.strength != b.post.strength || !vec3_equal(a.post.color, b.post.color) || a.post.priority != b.post.priority) return false;
@@ -184,7 +184,8 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         ss << ",\n      \"sun\": {\n";
         ss << "        \"intensity\": " << e.sun.intensity << ",\n";
         ss << "        \"color\": [" << e.sun.color.x << ", " << e.sun.color.y << ", " << e.sun.color.z << "],\n";
-        ss << "        \"cast_shadows\": " << (e.sun.cast_shadows ? "true" : "false") << "\n";
+        ss << "        \"cast_shadows\": " << (e.sun.cast_shadows ? "true" : "false") << ",\n";
+        ss << "        \"direction\": [" << e.sun.direction.x << ", " << e.sun.direction.y << ", " << e.sun.direction.z << "]\n";
         ss << "      }";
     }
     if (e.has_post) {

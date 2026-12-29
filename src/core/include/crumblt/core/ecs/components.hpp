@@ -150,6 +150,11 @@ struct SunField {
     float intensity{1.0f};
     math::Vec3 color{0.82f, 0.82f, 0.80f};
     bool cast_shadows{true};
+    // World-space direction TOWARD the light (normalized by the renderer).
+    // Sun effects are non-physical: they live in Lighting (Atmosphere)
+    // without a Transform; legacy rooms with a Transform still use its
+    // position as the direction so they keep rendering unchanged.
+    math::Vec3 direction{-0.45f, 0.65f, 1.0f};
     SunField() = default;
     SunField(float i, const math::Vec3& c, bool cs) : intensity(i), color(c), cast_shadows(cs) {}
 };
