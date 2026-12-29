@@ -510,6 +510,102 @@ void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap) {
 }
 namespace { PostState g_post_state; }
 void apply_post_state(const PostState& st) { g_post_state = st; }
+// Atmospheric sun in the sky: a bright disc (plus soft halo) placed far
+// along the sun direction from the camera, drawn with depth testing off
+// before the scene so geometry occludes it naturally. Billboarded to
+// face the camera. Direction/colour/intensity come from the resolved
+// sun state (SunField entity or default), so moving the Sun in Studio
+// moves the sky disc.
+bool draw_sun_disc(const crumblt::math::Vec3& cam_pos) {
+    const crumblt::math::Vec3 dir = crumblt::render::key_light_direction();
+    if (crumblt::render::g_sun_intensity <= 0.001f) return false;
+    const float inten = crumblt::render::g_sun_intensity;
+    const float cr = std::min(1.0f, crumblt::render::g_sun_color_r * inten);
+    const float cg = std::min(1.0f, crumblt::render::g_sun_color_g * inten);
+    const float cb = std::min(1.0f, crumblt::render::g_sun_color_b * inten);
+    const crumblt::math::Vec3 center = cam_pos + dir * 450.0f;
+    crumblt::math::Vec3 right = crumblt::render::vec_cross(dir, crumblt::math::Vec3{0.0f, 1.0f, 0.0f});
+    if (right.length() < 1e-4f) right = crumblt::math::Vec3{1.0f, 0.0f, 0.0f};
+    right = right * (1.0f / right.length());
+    const crumblt::math::Vec3 up2 = crumblt::render::vec_cross(right, dir);
+    auto circle = [&](float radius, float a) {
+        glColor4f(cr, cg, cb, a);
+        glBegin(GL_TRIANGLE_FAN);
+        glVertex3f(center.x, center.y, center.z);
+        const int kSegs = 28;
+        for (int i = 0; i <= kSegs; ++i) {
+            const float t = static_cast<float>(i) / static_cast<float>(kSegs) * 6.2831853f;
+            const float ct = std::cos(t), st = std::sin(t);
+            glVertex3f(center.x + (right.x * ct + up2.x * st) * radius,
+                       center.y + (right.y * ct + up2.y * st) * radius,
+                       center.z + (right.z * ct + up2.z * st) * radius);
+        }
+        glEnd();
+    };
+    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    circle(34.0f, 0.20f);
+    circle(16.0f, 0.95f);
+    glDepthMask(GL_TRUE);
+    glPopAttrib();
+    return true;
+}
+// Screen-space vignette: radial dark gradient over the current viewport
+// (all tiers, all geometry). Call after the scene, before UI.
+void draw_vignette_overlay(float strength) {
+    const float s = std::clamp(strength, 0.0f, 2.0f);
+    if (s <= 0.001f) return;
+    GLint vp[4] = {0, 0, 1, 1};
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, static_cast<double>(vp[2]), 0.0, static_cast<double>(vp[3]), -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    { const float cx = static_cast<float>(vp[2]) * 0.5f;
+      const float cy = static_cast<float>(vp[3]) * 0.5f;
+      const float hw = static_cast<float>(vp[2]) * 0.5f;
+      const float hh = static_cast<float>(vp[3]) * 0.5f;
+      auto rect_pt = [&](float scale, float t, float& ox, float& oy) {
+          const float x = hw * scale, y = hh * scale;
+          if (t < 0.25f) { const float u = t * 4.0f; ox = cx - x + 2.0f * x * u; oy = cy - y; }
+          else if (t < 0.5f) { const float u = (t - 0.25f) * 4.0f; ox = cx + x; oy = cy - y + 2.0f * y * u; }
+          else if (t < 0.75f) { const float u = (t - 0.5f) * 4.0f; ox = cx + x - 2.0f * x * u; oy = cy + y; }
+          else { const float u = (t - 0.75f) * 4.0f; ox = cx - x; oy = cy + y - 2.0f * y * u; }
+      };
+      const int rings = 12, segs = 48;
+      glBegin(GL_TRIANGLE_STRIP);
+      for (int i = 0; i <= rings; ++i) {
+          const float t = static_cast<float>(i) / static_cast<float>(rings);
+          const float scale = 1.0f + t * 0.45f;
+          const float a = std::pow(t, 1.5f) * s * 0.9f;
+          glColor4f(0.0f, 0.0f, 0.0f, a);
+          for (int j = 0; j <= segs; ++j) {
+              float px = 0.0f, py = 0.0f;
+              rect_pt(scale, static_cast<float>(j) / static_cast<float>(segs), px, py);
+              glVertex2f(px, py);
+          }
+      }
+      glEnd(); }
+    glPopAttrib();
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+}
+const PostState& current_post_state() { return g_post_state; }
 PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap) {
     PostState st;
     if (!snap) return st;

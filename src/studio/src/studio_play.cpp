@@ -97,6 +97,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
 
     g_last_draw_calls = 0;
+    crumblt::studio_render::draw_sun_disc(camera.pos);
     draw_grid(20.0f, 1.0f);
     g_last_draw_calls++;
 
@@ -242,19 +243,22 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
         const auto* sunf = registry.try_get<crumblt::ecs::SunField>(entity);
         if (sunf) {
+            // Editor handle only: a small unlit marker so the Sun stays
+            // selectable/grabbable. The actual sun is the sky disc
+            // drawn far along its direction (draw_sun_disc).
             crumblt::studio_render::lit_suspend(true);
             glDisable(GL_LIGHTING);
             { const float sc = sunf->intensity > 0.0f ? sunf->intensity : 1.0f;
-              const float cr = sunf->color.x * sc > 1.0f ? 1.0f : sunf->color.x * sc;
-              const float cg = sunf->color.y * sc > 1.0f ? 1.0f : sunf->color.y * sc;
-              const float cb = sunf->color.z * sc > 1.0f ? 1.0f : sunf->color.z * sc;
-              draw_orb(1.4f, cr, cg, cb); }
+              const float cr = std::min(1.0f, sunf->color.x * sc);
+              const float cg = std::min(1.0f, sunf->color.y * sc);
+              const float cb = std::min(1.0f, sunf->color.z * sc);
+              draw_orb(0.35f, cr, cg, cb); }
             glDisable(GL_DEPTH_TEST);
             glColor3f(1.0f, 0.95f, 0.7f);
             glBegin(GL_LINES);
             for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
                 const float dx = std::cos(a), dy = std::sin(a);
-                glVertex3f(dx * 1.8f, dy * 1.8f, 0.0f); glVertex3f(dx * 2.4f, dy * 2.4f, 0.0f); }
+                glVertex3f(dx * 0.5f, dy * 0.5f, 0.0f); glVertex3f(dx * 0.7f, dy * 0.7f, 0.0f); }
             glEnd();
             glEnable(GL_DEPTH_TEST);
             crumblt::studio_render::lit_suspend(false);
@@ -378,6 +382,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     draw_entity_outline(selected_entity, 1.0f, 0.82f, 0.2f, 1.05f);
     glLineWidth(1.0f);
     glEnable(GL_DEPTH_TEST);
+    { const auto& pst = crumblt::studio_render::current_post_state(); if (pst.has_vignette) crumblt::studio_render::draw_vignette_overlay(pst.vignette); }
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, framebuffer_width, framebuffer_height);

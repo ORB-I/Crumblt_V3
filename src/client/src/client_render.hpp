@@ -49,6 +49,12 @@ struct PostState {
 };
 PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap);
 void apply_post_state(const PostState& st);
+const PostState& current_post_state();
+// Atmospheric sun disc in the sky (far along the sun direction, depth-off,
+// drawn before the scene). Returns false when intensity is ~0.
+bool draw_sun_disc(const crumblt::math::Vec3& cam_pos);
+// Screen-space vignette overlay over the current viewport (all tiers).
+void draw_vignette_overlay(float strength);
 // Built-in primitives use the same Atmosphere ambient tint as Studio so the
 // Baseplate/grid respond to lighting settings (mirrors studio_render).
 void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);

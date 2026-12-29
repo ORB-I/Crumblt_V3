@@ -438,6 +438,7 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
     if (kind == "fog") { pe.strength = 0.35f; pe.color = crumblt::math::Vec3{0.55f, 0.62f, 0.75f}; }
     else if (kind == "colorgrade") { pe.strength = 0.6f; pe.color = crumblt::math::Vec3{1.08f, 0.96f, 0.82f}; }
     else if (kind == "invert") { pe.strength = 1.0f; }
+    else if (kind == "vignette") { pe.strength = 0.9f; }
     registry.emplace<crumblt::ecs::PostEffect>(entity, pe);
     registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
     return entity;

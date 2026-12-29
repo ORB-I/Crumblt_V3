@@ -250,9 +250,26 @@ if (!capture_quality_path.empty()) {
       cm.cast_shadows = true;
       cm.is_visible = true;
       registry.emplace<crumblt::ecs::Mesh>(cube, cm); }
+    // Sky-sun + vignette proof: a SunField toward the default camera
+    // direction (so the sky disc is in frame) and a strong vignette.
+    { entt::entity sun_ent = registry.create();
+      registry.emplace<crumblt::ecs::Name>(sun_ent, std::string("CaptureSun"));
+      registry.emplace<crumblt::ecs::Transform>(sun_ent, crumblt::math::Vec3{-4.0f, 3.0f, -6.0f}); // toward the capture camera view so the sky disc is in frame
+      crumblt::ecs::SunField sf;
+      sf.intensity = 1.0f;
+      sf.color = crumblt::math::Vec3{1.0f, 0.93f, 0.75f};
+      sf.cast_shadows = true;
+      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf); }
+    { entt::entity vig_ent = registry.create();
+      registry.emplace<crumblt::ecs::Name>(vig_ent, std::string("CaptureVignette"));
+      crumblt::ecs::PostEffect pe;
+      pe.kind = "vignette";
+      pe.enabled = true;
+      pe.strength = 1.2f;
+      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe); }
     Camera cap_cam;
     cap_cam.pos = crumblt::math::Vec3{5.0f, 4.5f, 7.0f};
-    cap_cam.target = crumblt::math::Vec3{0.3f, 0.5f, -0.6f};
+    cap_cam.target = crumblt::math::Vec3{0.3f, 0.5f, -0.6f}; // proven framing: cube + ground shadow in frame (sky disc visible when sun is in view)
     auto render_one = [&](crumblt::render::QualityTier tier) {
         crumblt::studio_render::set_quality_tier(tier);
         glGetError();
