@@ -749,6 +749,32 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             }
             const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(profile_id);
             const bool is_owner = sup_owner_allowlisted(cfg_, sup_uid, profile_id);
+            // Punishment enforcement (same table as the website):
+            // banned/suspended accounts get no supervisor token.
+            // Owner-tier identities are never punished server-side.
+            // A failed check (Supabase unreachable / RPC missing)
+            // fails OPEN with an audit note - a Supabase outage must
+            // not lock out every account login.
+            if (!is_owner) {
+                std::string p_kind, p_reason, p_expires, p_err;
+                const bool punished = crumblt::supabase::check_active_punishment(scfg, access_token, p_kind, p_reason, p_expires, p_err);
+                if (!p_err.empty()) {
+                    audit("punishment_check_failed", "", sup_uid, req.remote_ip, "error=" + p_err);
+                } else if (punished) {
+                    audit("account_login_punished", "", sup_uid, req.remote_ip, "kind=" + p_kind);
+                    // Kill any previously minted tokens for this
+                    // account so a 7-day bearer cannot outlive the ban.
+                    { std::lock_guard<std::mutex> lk(tokens_mutex_);
+                      const int rev = crumblt::auth::revoke_tokens_for_user(tokens_, sup_uid, crumblt::io::unix_now_seconds());
+                      if (rev > 0) { persist_tokens(); audit("account_tokens_revoked", "", sup_uid, req.remote_ip, "count=" + std::to_string(rev)); } }
+                    Value root = Value::make_object();
+                    root["error"] = Value::make_string(p_kind == "ban" ? "account_banned" : "account_suspended");
+                    root["kind"] = Value::make_string(p_kind);
+                    if (!p_reason.empty()) root["reason"] = Value::make_string(p_reason);
+                    if (!p_expires.empty()) root["expires_at"] = Value::make_string(p_expires);
+                    return HttpResponse::json(403, root.dump());
+                }
+            }
             const std::string tier = is_owner ? "owner" : "user";
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(tier);
             std::string plain;

@@ -99,6 +99,16 @@ bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std:
 bool verify_access_token(const Config& cfg, const std::string& access_token,
                          std::string& user_id_out, std::string& error);
 
+// Checks the caller's OWN active punishment (ban/suspend) via the
+// my_active_punishment() RPC, presented with their verified Supabase
+// access token. Returns true when a punishment is active; fills
+// kind/reason/expires_at for display. Returns false with an empty
+// kind when clean. A transport/RPC failure sets error and returns
+// false (caller decides whether to fail open) - distinguish via error.
+bool check_active_punishment(const Config& cfg, const std::string& access_token,
+                             std::string& kind_out, std::string& reason_out,
+                             std::string& expires_at_out, std::string& error);
+
 // Ensures the room_memberships bridge row for this account.
 //  - supervisor_user_id is derived deterministically (see above) and
 //    sent on upsert conflict on profile_id.

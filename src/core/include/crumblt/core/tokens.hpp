@@ -24,6 +24,10 @@ std::string issue_token(TokenStore& store, const std::string& user_id,
 bool authorize(const TokenStore& store, const std::string& presented_token,
                const std::string& required_scope, int64_t now, TokenRecord* matched = nullptr);
 bool revoke_token(TokenStore& store, const std::string& presented_token, int64_t now);
+// Revokes every live token for a user (used when an account login is
+// refused for ban/suspend, so previously minted 7-day tokens stop
+// working too). Returns the number revoked.
+int revoke_tokens_for_user(TokenStore& store, const std::string& user_id, int64_t now);
 bool has_scope(const TokenRecord& rec, const std::string& scope);
 std::string tokens_to_json(const TokenStore& store);
 bool tokens_from_json(const std::string& text, TokenStore& store);

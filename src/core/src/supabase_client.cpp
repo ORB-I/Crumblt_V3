@@ -406,6 +406,35 @@ bool verify_access_token(const Config& cfg, const std::string& access_token,
     return true;
 }
 
+bool check_active_punishment(const Config& cfg, const std::string& access_token,
+                             std::string& kind_out, std::string& reason_out,
+                             std::string& expires_at_out, std::string& error) {
+    kind_out.clear(); reason_out.clear(); expires_at_out.clear(); error.clear();
+    if (access_token.empty() || cfg.url.empty() || cfg.anon_key.empty()) {
+        error = "missing token or Supabase config"; return false;
+    }
+    http::Options opts; opts.timeout_ms = 10000;
+    auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/my_active_punishment"),
+                              "{}", auth_headers(cfg, access_token), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    Value root; std::string pe;
+    if (!Value::parse(resp.body, root, pe)) { error = "invalid punishment response"; return false; }
+    if (root.is_array() && !root.as_array().empty()) {
+        const Value& first = root.as_array().front();
+        kind_out = first["kind"].as_string();
+        reason_out = first["reason"].as_string();
+        expires_at_out = first["expires_at"].as_string();
+        return !kind_out.empty();
+    }
+    if (root.is_object() && !root["kind"].as_string().empty()) {
+        kind_out = root["kind"].as_string();
+        reason_out = root["reason"].as_string();
+        expires_at_out = root["expires_at"].as_string();
+        return true;
+    }
+    return false;
+}
+
 bool ensure_membership(const Config& cfg, const Session& session,
                        const std::string& supervisor_user_id,
                        const std::string& device_token,

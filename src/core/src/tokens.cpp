@@ -28,6 +28,17 @@ bool authorize(const TokenStore& store, const std::string& presented_token,
     }
     return false;
 }
+int revoke_tokens_for_user(TokenStore& store, const std::string& user_id, int64_t now) {
+    int n = 0;
+    for (auto& rec : store.records) {
+        if (rec.user_id != user_id) continue;
+        if (rec.revoked_at != 0 || (rec.expires_at != 0 && rec.expires_at <= now)) continue;
+        rec.revoked_at = now;
+        ++n;
+    }
+    return n;
+}
+
 bool revoke_token(TokenStore& store, const std::string& presented_token, int64_t now){
     if(presented_token.empty()) return false;
     const std::string hash = crypto::sha256_hex(presented_token);

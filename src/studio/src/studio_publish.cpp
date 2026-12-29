@@ -83,6 +83,21 @@ bool mint_account_token(const std::string& supervisor_base,
         "POST", crumblt::http::join_url(supervisor_base, "/api/v1/auth/account"),
         body.dump(), {{"Content-Type", "application/json"}}, opts);
     if (!resp.ok()) {
+        // Punished account: surface the supervisor's reason instead
+        // of a bare HTTP code (the publish flow must not then
+        // silently downgrade to a guest upload).
+        if (resp.status == 403 && !resp.body.empty()) {
+            crumblt::json::Value rb; std::string rpe;
+            if (crumblt::json::Value::parse(resp.body, rb, rpe) && rb.is_object()
+                && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
+                const std::string when = rb["expires_at"].as_string();
+                const std::string why  = rb["reason"].as_string();
+                error = std::string("PUNISHED|") + rb["kind"].as_string()
+                    + (when.empty() ? std::string{} : "|until " + when)
+                    + (why.empty() ? std::string{} : ": " + why);
+                return false;
+            }
+        }
         error = resp.error.empty() ? "account token mint failed (HTTP " + std::to_string(resp.status) + ")" : resp.error;
         return false;
     }
@@ -250,6 +265,12 @@ bool upload_room_json(const std::string& supervisor_url,
             token = t;
             have_account = true;
         }
+    }
+    if (token.empty() && use_account && account_error.rfind("PUNISHED|", 0) == 0) {
+        const std::string kind = account_error.substr(9, account_error.find('|', 9) - 9);
+        error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
+            + account_error.substr(9 + kind.size()) + " - it cannot publish rooms.";
+        return false;
     }
     if (token.empty() && use_account && !account_error.empty()) {
         // fall through to guest mint below; account_error kept for context

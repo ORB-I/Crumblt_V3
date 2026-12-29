@@ -384,6 +384,22 @@ bool mint_for_session(const std::string& supervisor_url,
             crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/account"), body.dump(), hdrs, opts);
         if (!resp.ok()) {
             bridge_error = "HTTP " + std::to_string(resp.status) + (resp.error.empty() ? std::string{} : " " + resp.error);
+        // Punished account (403 from the verified bridge): do NOT
+        // fall back to a device token - that would mint a fresh
+        // user-tier token for a banned/suspended account and punch
+        // straight through the supervisor enforcement.
+        if (resp.status == 403 && !resp.body.empty()) {
+            Value rb; std::string rpe;
+            if (Value::parse(resp.body, rb, rpe) && rb.is_object()
+                && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
+                const std::string when = rb["expires_at"].as_string();
+                const std::string why  = rb["reason"].as_string();
+                bridge_error = "PUNISHED|" + rb["kind"].as_string()
+                    + (when.empty() ? std::string{} : "|until " + when)
+                    + (why.empty() ? std::string{} : ": " + why);
+            }
+        }
+
         } else {
             Value root; std::string pe;
             if (Value::parse(resp.body, root, pe) && root.is_object() && !root["access_token"].as_string().empty()) {
@@ -402,7 +418,12 @@ bool mint_for_session(const std::string& supervisor_url,
     if (!verified) {
         crumblt::log::warn(0, -1, -1, "AccountLogin",
             "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
-
+        if (bridge_error.rfind("PUNISHED|", 0) == 0) {
+            const std::string kind = bridge_error.substr(9, bridge_error.find('|', 9) - 9);
+            out.error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
+                + bridge_error.substr(9 + kind.size()) + ".";
+            return false;
+        }
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
             out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
             return false;
@@ -483,6 +504,22 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
             crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/account"), body.dump(), hdrs, opts);
         if (!resp.ok()) {
             bridge_error = "HTTP " + std::to_string(resp.status) + (resp.error.empty() ? std::string{} : " " + resp.error);
+        // Punished account (403 from the verified bridge): do NOT
+        // fall back to a device token - that would mint a fresh
+        // user-tier token for a banned/suspended account and punch
+        // straight through the supervisor enforcement.
+        if (resp.status == 403 && !resp.body.empty()) {
+            Value rb; std::string rpe;
+            if (Value::parse(resp.body, rb, rpe) && rb.is_object()
+                && (rb["error"].as_string() == "account_banned" || rb["error"].as_string() == "account_suspended")) {
+                const std::string when = rb["expires_at"].as_string();
+                const std::string why  = rb["reason"].as_string();
+                bridge_error = "PUNISHED|" + rb["kind"].as_string()
+                    + (when.empty() ? std::string{} : "|until " + when)
+                    + (why.empty() ? std::string{} : ": " + why);
+            }
+        }
+
         } else {
             Value root; std::string pe;
             if (Value::parse(resp.body, root, pe) && root.is_object() && !root["access_token"].as_string().empty()) {
@@ -501,7 +538,12 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     if (!verified) {
         crumblt::log::warn(0, -1, -1, "AccountLogin",
             "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
-
+        if (bridge_error.rfind("PUNISHED|", 0) == 0) {
+            const std::string kind = bridge_error.substr(9, bridge_error.find('|', 9) - 9);
+            out.error = std::string("This account is ") + (kind == "ban" ? "banned" : "suspended")
+                + bridge_error.substr(9 + kind.size()) + ".";
+            return false;
+        }
         if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
             out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
             return false;
