@@ -935,7 +935,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             };
             const bool shadow_pass =
                 crumblt::client_render::quality_is_standard() &&
-                crumblt::client_render::shadow_begin_depth_pass(camera.target);
+                crumblt::client_render::shadow_begin_depth_pass(camera.target, camera.pos);
             auto draw_entities = [&](bool depth_only) {
             for (const auto& entity : current_snapshot.entities) {
                 if (depth_only && !is_shadow_caster(entity)) continue;

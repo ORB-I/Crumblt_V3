@@ -514,7 +514,7 @@ int main(int argc, char* argv[]) {
             // Standard: depth shadow-map caster pass, then receivers with
             // the compare stage bound. Primitive: plain pass (unchanged).
             glDisable(GL_SCISSOR_TEST);
-            const bool shadow_pass = std_t && crumblt::client_render::shadow_begin_depth_pass(cam_tgt);
+            const bool shadow_pass = std_t && crumblt::client_render::shadow_begin_depth_pass(cam_tgt, cam_eye);
             if (shadow_pass) {
                 draw_casters();
                 crumblt::client_render::shadow_end_depth_pass();

@@ -16,7 +16,7 @@ void set_quality_tier(crumblt::render::QualityTier tier);
 crumblt::render::QualityTier quality_tier();
 bool quality_is_standard();
 // Depth shadow map (Standard tier): caster pass + receiver texgen state.
-bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center);
+bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center, const crumblt::math::Vec3& cam_eye);
 void shadow_end_depth_pass();
 void shadow_apply_receiver(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, const crumblt::math::Vec3& target_center);
 void shadow_remove_receiver();

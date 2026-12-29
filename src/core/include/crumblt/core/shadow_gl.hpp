@@ -234,10 +234,17 @@ struct ShadowMap {
     }
     // Depth pass: identity projection -> ortho * lookAt(light) (world space).
     // Caller draws casters between begin_depth_pass and end_depth_pass.
-    bool begin_depth_pass(const crumblt::math::Vec3& target_center, const crumblt::math::Vec3& light_dir) {
+    // half_extent sizes the ortho frustum (and near/far with it); the texgen
+    // builder uses the same value, so pass shadow_half_extent_for_distance(...)
+    // through both or shadows will sample the wrong part of the map.
+    float half_extent{kShadowHalfExtent};
+    bool begin_depth_pass(const crumblt::math::Vec3& target_center, const crumblt::math::Vec3& light_dir,
+                          float half_extent_arg = kShadowHalfExtent) {
         if (!ensure()) return false;
+        half_extent = std::clamp(half_extent_arg, 1.0f, kShadowHalfExtent);
+        const float he = half_extent;
         const ShadowBasis b = shadow_light_basis(light_dir);
-        const float texel = (2.0f * kShadowHalfExtent) / static_cast<float>(size);
+        const float texel = (2.0f * he) / static_cast<float>(size);
         crumblt::math::Vec3 center = target_center;
         {
             const float lx = b.right.x * center.x + b.right.y * center.y + b.right.z * center.z;
@@ -246,7 +253,7 @@ struct ShadowMap {
             const float sly = std::round(ly / texel) * texel;
             center = center + b.right * (slx - lx) + b.up * (sly - ly);
         }
-        const crumblt::math::Vec3 eye = center + light_dir * 80.0f;
+        const crumblt::math::Vec3 eye = center + light_dir * shadow_eye_distance_for_half_extent(he);
         glPushAttrib(GL_VIEWPORT_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_TEXTURE_BIT |
                      GL_DEPTH_BUFFER_BIT | GL_FOG_BIT | GL_LIGHTING_BIT | GL_POLYGON_BIT | GL_SCISSOR_BIT);
         pBindFBO(GL_FRAMEBUFFER, fbo);
@@ -260,8 +267,8 @@ struct ShadowMap {
         glClearDepth(1.0);
         glClear(GL_DEPTH_BUFFER_BIT);
         glMatrixMode(GL_PROJECTION); glPushMatrix(); glLoadIdentity();
-        float ortho[16]; mat4_ortho(-kShadowHalfExtent, kShadowHalfExtent,
-                                     -kShadowHalfExtent, kShadowHalfExtent, 20.0f, 160.0f, ortho);
+        float ortho[16]; mat4_ortho(-he, he, -he, he,
+                                     shadow_near_for_half_extent(he), shadow_far_for_half_extent(he), ortho);
         glMultMatrixf(ortho);
         glMatrixMode(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
         float view[16]; mat4_look_at_view(b.right, b.up, b.back, eye, view);

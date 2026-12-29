@@ -49,15 +49,17 @@ void specular_from_material(float metallic, float roughness) {
 }
 crumblt::render::ShadowMap g_shadow_map;
 } // namespace
-bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center) {
+bool shadow_begin_depth_pass(const crumblt::math::Vec3& target_center, const crumblt::math::Vec3& cam_eye) {
     if (!quality_is_standard()) return false;
-    return g_shadow_map.begin_depth_pass(target_center, crumblt::render::key_light_direction());
+    const float dist = (cam_eye - target_center).length();
+    return g_shadow_map.begin_depth_pass(target_center, crumblt::render::key_light_direction(),
+                                         crumblt::render::shadow_half_extent_for_distance(dist));
 }
 void shadow_end_depth_pass() { g_shadow_map.end_depth_pass(); }
 void shadow_apply_receiver(const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, const crumblt::math::Vec3& target_center) {
     if (!quality_is_standard() || !g_shadow_map.ok) return;
     float tg[16];
-    crumblt::render::build_shadow_texgen_matrix(target_center, crumblt::render::key_light_direction(), cam_eye, cam_target, tg);
+    crumblt::render::build_shadow_texgen_matrix(target_center, crumblt::render::key_light_direction(), cam_eye, cam_target, tg, g_shadow_map.half_extent);
     g_shadow_map.apply_receiver(tg);
 }
 void shadow_remove_receiver() { if (g_shadow_map.ok) g_shadow_map.remove_receiver(); }

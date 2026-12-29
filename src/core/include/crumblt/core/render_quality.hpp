@@ -72,14 +72,42 @@ inline ShadowBasis shadow_light_basis(const crumblt::math::Vec3& light_dir) {
 }
 inline constexpr float kShadowMapSize = 2048.0f;
 // Constant depth bias applied to receiver texgen R (in [0,1] shadow depth
-// units, ~3 texels over the 140-unit depth range) to suppress shadow acne.
-inline constexpr float kShadowDepthBias = 0.0015f;
+// units) to suppress shadow acne. 0.004 over the (halfExtent-scaled)
+// depth range was enough to kill the striping on angled faces without
+// visibly detaching shadows from their casters.
+inline constexpr float kShadowDepthBias = 0.004f;
 inline constexpr float kShadowHalfExtent = 30.0f;
+// The shadow frustum adapts to the camera: looking from 10 units away
+// only needs ~10 units of coverage, so texels stay crisp; zoomed out,
+// coverage grows to the 30-unit cap. Extent and near/far scale together
+// (roughly) so shadow-depth precision is spent on what's on screen.
+inline constexpr float kShadowMinHalfExtent = 8.0f;
+inline constexpr float kShadowNearBase = 20.0f;
+inline constexpr float kShadowFarBase = 160.0f;
+inline float shadow_half_extent_for_distance(float cam_distance) {
+    const float h = std::clamp(cam_distance * 1.15f, kShadowMinHalfExtent, kShadowHalfExtent);
+    return h;
+}
+inline float shadow_near_for_half_extent(float half_extent) {
+    return kShadowNearBase * (half_extent / kShadowHalfExtent);
+}
+inline float shadow_far_for_half_extent(float half_extent) {
+    return kShadowFarBase * (half_extent / kShadowHalfExtent);
+}
+// The light eye sits this far from the frustum center along the light
+// direction. It MUST scale with the extent: near/far above are measured
+// from the eye, so a fixed 80-unit eye would put a zoomed-in scene
+// (far ~53) entirely behind the far plane and shadows would vanish.
+inline float shadow_eye_distance_for_half_extent(float half_extent) {
+    return 80.0f * (half_extent / kShadowHalfExtent);
+}
 inline crumblt::math::Vec3 build_shadow_light_matrix(const crumblt::math::Vec3& target_center,
                                                       const crumblt::math::Vec3& light_dir,
-                                                      float out_bias_ortho_view[16]) {
+                                                      float out_bias_ortho_view[16],
+                                                      float half_extent = kShadowHalfExtent) {
+    const float he = std::clamp(half_extent, 1.0f, kShadowHalfExtent);
     const ShadowBasis b = shadow_light_basis(light_dir);
-    const float texel = (2.0f * kShadowHalfExtent) / kShadowMapSize;
+    const float texel = (2.0f * he) / kShadowMapSize;
     crumblt::math::Vec3 center = target_center;
     {
         const float lx = b.right.x * center.x + b.right.y * center.y + b.right.z * center.z;
@@ -89,10 +117,10 @@ inline crumblt::math::Vec3 build_shadow_light_matrix(const crumblt::math::Vec3& 
         const float sly = std::round(ly / sz) * sz;
         center = center + b.right * (slx - lx) + b.up * (sly - ly);
     }
-    const crumblt::math::Vec3 eye = center + light_dir * 80.0f;
+    const crumblt::math::Vec3 eye = center + light_dir * shadow_eye_distance_for_half_extent(he);
     float view[16]; mat4_look_at_view(b.right, b.up, b.back, eye, view);
-    float ortho[16]; mat4_ortho(-kShadowHalfExtent, kShadowHalfExtent,
-                                 -kShadowHalfExtent, kShadowHalfExtent, 20.0f, 160.0f, ortho);
+    float ortho[16]; mat4_ortho(-he, he, -he, he,
+                                 shadow_near_for_half_extent(he), shadow_far_for_half_extent(he), ortho);
     float bias[16]; mat4_identity(bias);
     bias[0] = 0.5f; bias[5] = 0.5f; bias[10] = 0.5f;
     bias[12] = 0.5f; bias[13] = 0.5f; bias[14] = 0.5f;
@@ -104,8 +132,9 @@ inline void build_shadow_texgen_matrix(const crumblt::math::Vec3& target_center,
                                        const crumblt::math::Vec3& light_dir,
                                        const crumblt::math::Vec3& cam_eye,
                                        const crumblt::math::Vec3& cam_target,
-                                       float out_texgen[16]) {
-    float bov[16]; build_shadow_light_matrix(target_center, light_dir, bov);
+                                       float out_texgen[16],
+                                       float half_extent = kShadowHalfExtent) {
+    float bov[16]; build_shadow_light_matrix(target_center, light_dir, bov, half_extent);
     crumblt::math::Vec3 fwd = cam_target - cam_eye;
     const float fl = fwd.length();
     fwd = fl > 1e-6f ? fwd * (1.0f / fl) : crumblt::math::Vec3(0.0f, 0.0f, -1.0f);

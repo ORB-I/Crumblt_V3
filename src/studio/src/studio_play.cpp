@@ -165,7 +165,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
 
     const bool shadow_pass =
         crumblt::studio_render::quality_is_standard() &&
-        crumblt::studio_render::shadow_begin_depth_pass(camera.target);
+        crumblt::studio_render::shadow_begin_depth_pass(camera.target, camera.pos);
     auto draw_scene_entities = [&](bool depth_only) {
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
