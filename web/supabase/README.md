@@ -39,10 +39,14 @@ Supervisor rooms are owned by string compare:
 
 So: when a signed-in user publishes/uploads from Studio or Client,
 upload with `uploaded_by = <their room_memberships.supervisor_user_id>`.
-The website account then owns the room across both layers, with **no
-supervisor code change**. A later slice can let the supervisor verify
-Supabase JWTs directly (see the inert hooks in
-`src/core/include/crumblt/core/auth.hpp`).
+The website account then owns the room across both layers.
+
+The supervisor also verifies Supabase JWTs directly: the client presents
+its Supabase access token to `POST /api/v1/auth/account`, the supervisor
+re-verifies it with Supabase Auth (never trusting a body-claimed user/tier),
+derives the same `sb-…` id, and elevates to owner tier only for ids on the
+host-local `--owner-allowlist`. Configure with `--supabase-url` /
+`--supabase-anon-key` / `--owner-allowlist sb-…` on the supervisor.
 
 ## Local dev
 

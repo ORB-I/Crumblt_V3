@@ -59,9 +59,17 @@ Supervisor flags (`--help` for all): `--rooms-dir`, `--max-upload-mb`,
 Opaque CSPRNG bearer tokens; only SHA-256 hashes are stored (`rooms/tokens.json`,
 owner-only). Scopes: `room:read`, `room:join`, `room:upload`, `room:admin`.
 Public routes (`GET /api/v1/rooms`, redacted `/health`) need no token; mutations
-need the matching scope. `POST /api/v1/auth/device` issues a join-scoped token;
-`GET /api/v1/auth/me`, `POST /api/v1/auth/logout` (revokes). Register/login/
-refresh return 501 until the user database lands (Phase 3).
+need the matching scope. `POST /api/v1/auth/device` issues a guest join-scoped
+token; `GET /api/v1/auth/me`, `POST /api/v1/auth/logout` (revokes).
+
+Accounts (Phase 3): Supabase Auth owns credentials. The client/Studio sign in
+there, then exchange the verified Supabase token at
+`POST /api/v1/auth/account` — the supervisor re-verifies it against Supabase
+itself (never trusting a body-claimed user/tier), derives the stable
+`sb-…` supervisor id, and elevates to owner tier only for ids on the
+host-local `--owner-allowlist` (`--supabase-url` / `--supabase-anon-key`
+configure verification). The legacy `/auth/register|login|refresh` supervisor
+routes were removed; account login lives in Supabase, not the supervisor.
 
 ## Logging
 

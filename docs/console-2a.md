@@ -10,7 +10,9 @@ command emits one JSON object per line with `command`, `level`, and `message`.
 - Destructive commands (`delete`/`rm`, `load`, `room <name>`, `new`) require `confirm`, or an
   explicit `--force` (which is also how a confirmed command is re-run).
 - World mutation commands are disabled while Play Mode is active.
-- Room saves must resolve inside `rooms/` with a `.json` extension.
+- Console `save <path>.json` accepts any folder (relative or absolute);
+  the target must end with `.json`. (The Save modal's choosable folder is
+  separate; `load` still lists the `rooms/` folder.)
 - Script **Save Source to Module** must resolve inside `scripts/` with `.wat` or `.wasm`.
 - Script execution uses the shared `crumblt::wasm::WasmSandbox` with the manifest capability
   allowlist, fuel limit, and 16 MiB memory cap.

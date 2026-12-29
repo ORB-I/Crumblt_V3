@@ -772,9 +772,6 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             Value root = Value::make_object(); root["device_token"] = Value::make_string(plain); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid); root["tier"] = Value::make_string("user");
             return HttpResponse::json(201, root.dump());
         }
-        if ((path == "/api/v1/auth/register" || path == "/api/v1/auth/login" || path == "/api/v1/auth/refresh") && req.method == "POST") {
-            return HttpResponse::json(501, sup_json_error("accounts arrive in Phase 3; use /api/v1/auth/device or the admin token for now"));
-        }
         if (path == "/api/v1/rooms/upload" && req.method == "POST") {
             HttpResponse deny; if (!require_scope(req, crumblt::auth::kScopeUpload, deny)) return deny;
             return Supervisor::handle_upload(req);
