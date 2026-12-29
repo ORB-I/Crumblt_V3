@@ -1,0 +1,12 @@
+﻿{
+    "version":  "1.4.7",
+    "client":  {
+                   "sha256":  "aa5e9780c81a26137a431b796921dcbef2c40d015d6101c6dd970df0294416b1",
+                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v1.4.7/crumblt-client-v1.4.7-win64.zip"
+               },
+    "studio":  {
+                   "sha256":  "263a4c3e68a1fba5ea9288635978bf32caafcd25de4a16d7e78dc963e2bee07b",
+                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v1.4.7/crumblt-studio-v1.4.7-win64.zip"
+               },
+    "notes":  "Play history: Recently Played + profile Played/friend counts; launcher same-version repack fix. Supervisor rooms sync; display name everywhere."
+}
