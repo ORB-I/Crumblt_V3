@@ -226,6 +226,22 @@ void clear_session(const std::string& path) {
     std::filesystem::remove(path, ec);
 }
 
+
+bool record_play(const Config& cfg, const Session& session,
+                 const std::string& supervisor_room_id, std::string& error) {
+    error.clear();
+    if (session.user_id.empty() || session.access_token.empty()) { error = "missing account session"; return false; }
+    if (supervisor_room_id.empty() || supervisor_room_id.size() > 64) { error = "invalid supervisor room id"; return false; }
+    http::Options opts; opts.timeout_ms = 10000;
+    auto hdrs = auth_headers(cfg, session.access_token);
+    Value body = Value::make_object();
+    body["p_supervisor_room_id"] = Value::make_string(supervisor_room_id);
+    const std::string url = http::join_url(base_url(cfg), "/rest/v1/rpc/record_play");
+    auto resp = http::request("POST", url, body.dump(), hdrs, opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    return true;
+}
+
 bool session_fresh(const Session& session, int64_t now_seconds) {
     if (session.access_token.empty()) return false;
     if (session.expires_at == 0) return true;

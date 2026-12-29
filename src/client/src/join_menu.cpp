@@ -155,6 +155,31 @@ bool enrich_login_from_saved_session(crumblt::supervisor_client::BearerLogin& lo
     if (email_out) *email_out = session.email;
     return true;
 }
+
+// Play history (best-effort): after the supervisor accepts a spawn for
+// an account login, record the play against the saved account session
+// so the dashboard "Recently Played" fills in. Quiet no-op for guests /
+// handed tokens without a matching saved session / unapplied patch.
+void record_play_best_effort(const std::string& supervisor_room_id) {
+    if (supervisor_room_id.empty()) return;
+    SupabasePublicConfig pc = load_supabase_public_config();
+    crumblt::supabase::Config cfg;
+    if (!pc.url.empty() && !pc.anon_key.empty()) cfg = crumblt::supabase::Config{pc.url, pc.anon_key};
+    else { std::string cerr; if (!crumblt::supabase::load_config_anywhere(cfg, cerr)) return; }
+    if (cfg.url.empty() || cfg.anon_key.empty()) return;
+    const std::string session_path = supabase_session_path();
+    crumblt::supabase::Session session;
+    if (!crumblt::supabase::load_session(session, session_path)) return;
+    if (!crumblt::supabase::session_fresh(session, crumblt::io::unix_now_seconds())) {
+        crumblt::supabase::Session refreshed; std::string rerr;
+        if (!crumblt::supabase::refresh_session(cfg, session, refreshed, rerr)) return;
+        session = refreshed;
+        std::string serr;
+        (void)crumblt::supabase::save_session(session, session_path, serr);
+    }
+    std::string error;
+    (void)crumblt::supabase::record_play(cfg, session, supervisor_room_id, error);
+}
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -672,6 +697,10 @@ void JoinMenu::poll_work() {
             result.username = uploader_name();
             result.face_name = face_name();
             ready_result_ = result;
+            if (cfg_.account_login) {
+                const std::string played_room = pending_join_room_;
+                std::thread([played_room]() { record_play_best_effort(played_room); }).detach();
+            }
         } else {
             error_ = "Could not start room: " + error;
         }
