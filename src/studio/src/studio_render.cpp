@@ -2,6 +2,7 @@
 #include "crumblt/core/shadow_gl.hpp"
 #include "crumblt/core/shader_gl.hpp"
 #include "crumblt/core/post_gl.hpp"
+#include "crumblt/core/raytrace_gl.hpp"
 #include <GL/gl.h>
 #include <algorithm>
 #include <cmath>
@@ -570,6 +571,22 @@ bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect) {
     p.has_fog = g_post_state.has_fog; p.fog_density = g_post_state.fog_density;
     p.fog_r = g_post_state.fog_r; p.fog_g = g_post_state.fog_g; p.fog_b = g_post_state.fog_b;
     return renderer.draw(p, vp_x, vp_y, vp_w, vp_h, aspect);
+}
+
+bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
+                          const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target,
+                          int vp_x, int vp_y, int vp_w, int vp_h, float aspect,
+                          uint32_t local_avatar_id, bool hide_local_avatar) {
+    crumblt::render::RayTraceCamera cam;
+    cam.pos = cam_eye;
+    cam.target = cam_target;
+    cam.vp_x = vp_x; cam.vp_y = vp_y; cam.vp_w = vp_w; cam.vp_h = vp_h;
+    cam.aspect = aspect;
+    crumblt::render::RayTraceOptions opts;
+    opts.local_avatar_id = local_avatar_id;
+    opts.hide_local_avatar = hide_local_avatar;
+    opts.bare_as_cube = true;
+    return crumblt::render::render_raytraced_scene(snap, cam, opts);
 }
 const PostState& current_post_state() { return g_post_state; }
 PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap) {

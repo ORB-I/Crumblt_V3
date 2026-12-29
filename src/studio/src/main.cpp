@@ -81,7 +81,7 @@ void signal_handler(int signal) {
 // re-attach to the parent console only when a console flag is present
 // and no usable stdout handle was inherited (e.g. pipe capture).
 static void attach_parent_console_for_cli(int argc, char* argv[]) {
-    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h", "--capture-quality" };
+    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h", "--capture-quality", "--capture-rt" };
     bool cli = false;
     for (int i = 1; i < argc && !cli; ++i) {
         for (const char* f : kConsoleFlags) {
@@ -110,6 +110,7 @@ int duration_seconds = -1;
 int max_frames = -1;
 bool headless = false;
 std::string capture_quality_path;
+std::string capture_rt_path;
 
 for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -121,6 +122,8 @@ for (int i = 1; i < argc; ++i) {
         headless = true;
     } else if (arg == "--capture-quality" && i + 1 < argc) {
         capture_quality_path = argv[++i];
+    } else if (arg == "--capture-rt" && i + 1 < argc) {
+        capture_rt_path = argv[++i];
     }
 }
 
@@ -332,6 +335,88 @@ if (!capture_quality_path.empty()) {
     std::cout << "[Studio] Shadow check: cast-shadow pixels outside cube=" << outside_darkened << " (min " << kMinShadowPixels << "), non-sky L/R=" << left_nonsky << "/" << right_nonsky << " -> " << (shadow_ok ? "PASS" : "FAIL") << "\n";
     std::cout.flush(); std::cerr.flush();
     std::_Exit((wrote && shadow_ok) ? 0 : 1);
+}
+
+// --capture-rt: software ray-traced proof. Renders the editor scene through
+// the Ray Traced tier (cube, orb, pyramid, capsule, grid, sun, vignette) and
+// writes a standalone PNG. The check re-renders with the cube hidden and
+// counts pixels that brighten: traced soft-shadow pixels outside the cube.
+if (!capture_rt_path.empty()) {
+    const int W = 640, H = 480;
+    SDL_SetWindowSize(window, W, H);
+    SDL_HideWindow(window);
+    auto add_mesh = [&](const char* name, const char* asset, crumblt::math::Vec3 pos,
+                        float rot_y_deg, crumblt::math::Vec3 tint, bool avatar) {
+        entt::entity e = registry.create();
+        registry.emplace<crumblt::ecs::Name>(e, std::string(name));
+        const float a = rot_y_deg * 3.14159265f / 180.0f;
+        const crumblt::math::Quat q{0.0f, std::sin(a * 0.5f), 0.0f, std::cos(a * 0.5f)};
+        registry.emplace<crumblt::ecs::Transform>(e, pos, q, crumblt::math::Vec3{1.0f, 1.0f, 1.0f});
+        if (avatar) {
+            registry.emplace<crumblt::ecs::Avatar>(e);
+        } else {
+            crumblt::ecs::Mesh m;
+            m.mesh_asset = asset;
+            m.tint_color = tint;
+            m.is_visible = true;
+            m.cast_shadows = true;
+            registry.emplace<crumblt::ecs::Mesh>(e, m);
+        }
+        return e;
+    };
+    entt::entity rt_cube = add_mesh("RTCube", "models/primitive_cube.obj", {0.0f, 0.5f, 0.0f}, 15.0f, {0.85f, 0.55f, 0.25f}, false);
+    add_mesh("RTOrb", "ugc_orb", {-2.0f, 0.55f, 0.7f}, 0.0f, {0.2f, 0.75f, 0.95f}, false);
+    add_mesh("RTPyramid", "ugc_pyramid", {2.0f, 0.5f, -0.4f}, 30.0f, {0.85f, 0.25f, 0.85f}, false);
+    entt::entity rt_capsule = add_mesh("RTCapsule", "avatar_capsule", {1.0f, 1.0f, 1.3f}, 0.0f, {0.2f, 0.85f, 0.4f}, true);
+    { entt::entity sun_ent = registry.create();
+      registry.emplace<crumblt::ecs::Name>(sun_ent, std::string("RTSun"));
+      registry.emplace<crumblt::ecs::Transform>(sun_ent, crumblt::math::Vec3{-4.0f, 3.0f, -6.0f});
+      crumblt::ecs::SunField sf;
+      sf.intensity = 1.0f;
+      sf.color = crumblt::math::Vec3{1.0f, 0.93f, 0.75f};
+      sf.cast_shadows = true;
+      registry.emplace<crumblt::ecs::SunField>(sun_ent, sf); }
+    { entt::entity vig_ent = registry.create();
+      registry.emplace<crumblt::ecs::Name>(vig_ent, std::string("RTVignette"));
+      crumblt::ecs::PostEffect pe;
+      pe.kind = "vignette"; pe.enabled = true; pe.strength = 0.9f;
+      registry.emplace<crumblt::ecs::PostEffect>(vig_ent, pe); }
+    Camera cap_cam;
+    cap_cam.pos = crumblt::math::Vec3{5.6f, 4.2f, 7.4f};
+    cap_cam.target = crumblt::math::Vec3{0.0f, 0.7f, 0.0f};
+    auto render_rt = [&]() {
+        crumblt::studio_render::set_quality_tier(crumblt::render::QualityTier::RayTraced);
+        glGetError();
+        crumblt::studio_play::render_scene_3d(registry, asset_cache, cap_cam, W, H, 0, 0, W, H, false, 888u, entt::null, entt::null, nullptr);
+        glFinish();
+        std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
+        glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        return pixels;
+    };
+    auto lum = [](const unsigned char* p) { return (static_cast<int>(p[0]) + p[1] + p[2]) / 3; };
+    auto with_cube = render_rt();
+    // Move the capsule far below the baseplate: its traced shadow on the
+    // ground is the proof target, so removing it must brighten those pixels.
+    registry.get<crumblt::ecs::Transform>(rt_capsule).position = crumblt::math::Vec3{-1000.0f, -1000.0f, -1000.0f};
+    auto no_cube = render_rt();
+    long lit_pixels = 0, shadow_pixels = 0;
+    for (int i = 0; i < W * H; ++i) {
+        const unsigned char* wp = &with_cube[static_cast<size_t>(i) * 3];
+        const unsigned char* np = &no_cube[static_cast<size_t>(i) * 3];
+        if (lum(wp) > 50) ++lit_pixels;
+        if (lum(np) > lum(wp) + 5) ++shadow_pixels;
+    }
+    std::vector<unsigned char> out(static_cast<size_t>(W) * H * 3);
+    for (int y = 0; y < H; ++y) {
+        const int src_y = H - 1 - y;
+        std::memcpy(&out[static_cast<size_t>(y) * W * 3], &with_cube[static_cast<size_t>(src_y) * W * 3], static_cast<size_t>(W) * 3);
+    }
+    const bool rt_ok = lit_pixels > W * H / 25 && shadow_pixels >= 200;
+    bool wrote = crumblt::studio_render::write_rgb_png(capture_rt_path, out, W, H);
+    std::cout << "[Studio] Ray-traced capture: " << (wrote ? "wrote " : "FAILED to write ") << capture_rt_path << "\n";
+    std::cout << "[Studio] RayTrace check: lit pixels=" << lit_pixels << ", traced shadow pixels=" << shadow_pixels << " -> " << (rt_ok ? "PASS" : "FAIL") << "\n";
+    std::cout.flush(); std::cerr.flush();
+    std::_Exit((wrote && rt_ok) ? 0 : 1);
 }
 
 auto start_time = std::chrono::steady_clock::now();

@@ -56,6 +56,13 @@ bool draw_sun_disc(const crumblt::math::Vec3& cam_pos);
 // Screen-space post pass over the finished 3D viewport (all tiers, all geometry):
 // applies fog, colour grade, grayscale, vignette and invert in one pass.
 bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect);
+// Software ray-traced pass (Ray Traced tier): traces the whole snapshot in a
+// GLSL fragment shader into the viewport rect. Returns false if the shader
+// is unavailable so callers can fall back to the raster path.
+bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
+                          const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target,
+                          int vp_x, int vp_y, int vp_w, int vp_h, float aspect,
+                          uint32_t local_avatar_id = 0, bool hide_local_avatar = false);
 // Built-in primitives use the same Atmosphere ambient tint as Studio so the
 // Baseplate/grid respond to lighting settings (mirrors studio_render).
 void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);

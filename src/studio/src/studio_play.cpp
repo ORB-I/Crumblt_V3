@@ -93,13 +93,38 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         camera.target.x, camera.target.y, camera.target.z,
         0.0, 1.0, 0.0
     );
-    { auto snap_now = crumblt::ecs::WorldSnapshot::capture(registry, 0, ""); crumblt::studio_render::apply_sun_state(&snap_now); crumblt::studio_render::apply_post_state(crumblt::studio_render::resolve_post_state(&snap_now)); }
+    crumblt::ecs::WorldSnapshot snap_now = crumblt::ecs::WorldSnapshot::capture(registry, 0, "");
+    crumblt::studio_render::apply_sun_state(&snap_now);
+    crumblt::studio_render::apply_post_state(crumblt::studio_render::resolve_post_state(&snap_now));
     setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
 
+    // Ray Traced tier: trace the whole captured scene (interpolated in Play
+    // Mode, local avatar hidden in first person) in one fragment-shader pass.
+    // Falls back to the raster path below if the shader is unavailable.
+    bool rt_drawn = false;
+    if (crumblt::studio_render::quality_tier() == crumblt::render::QualityTier::RayTraced) {
+        if (play_session && play_session->is_playing.load()) {
+            const auto render_now = std::chrono::steady_clock::now();
+            for (auto& e : snap_now.entities) {
+                if (!e.has_transform) continue;
+                crumblt::ecs::Transform interp_tf;
+                if (play_interp_transform(*play_session, e.id, interp_tf, render_now)) {
+                    e.transform = interp_tf;
+                }
+            }
+        }
+        rt_drawn = crumblt::studio_render::draw_raytraced_scene(
+            snap_now, camera.pos, camera.target,
+            viewport_x, viewport_y, viewport_width, viewport_height, aspect,
+            local_avatar_id, hide_local_avatar);
+    }
+
     g_last_draw_calls = 0;
-    crumblt::studio_render::draw_sun_disc(camera.pos);
-    draw_grid(20.0f, 1.0f);
-    g_last_draw_calls++;
+    if (!rt_drawn) {
+        crumblt::studio_render::draw_sun_disc(camera.pos);
+        draw_grid(20.0f, 1.0f);
+        g_last_draw_calls++;
+    }
 
     glDisable(GL_TEXTURE_2D);
     auto draw_loaded_model = [&](AssetCache::ModelEntry& entry, const crumblt::ecs::Mesh& mesh) {
@@ -310,18 +335,53 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         glPopMatrix();
     }
     };
-    if (shadow_pass) {
-        draw_scene_entities(true);
-        crumblt::studio_render::shadow_end_depth_pass();
-        // Restore camera state clobbered by the depth pass FBO/viewport.
-        glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
-        crumblt::studio_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+    // Sun editor handles for the ray-traced frame: the tracer skips SunField
+    // entities (the sun lives in the sky), but the editor still shows the
+    // selectable/grabable marker on top.
+    auto draw_sun_editor_markers = [&]() {
+        auto sun_view = registry.view<crumblt::ecs::Transform, crumblt::ecs::SunField>();
+        for (auto entity : sun_view) {
+            const auto& tf = registry.get<crumblt::ecs::Transform>(entity);
+            const auto& sunf = registry.get<crumblt::ecs::SunField>(entity);
+            glPushMatrix();
+            glTranslatef(tf.position.x, tf.position.y, tf.position.z);
+            apply_rotation(tf.rotation);
+            glScalef(tf.scale.x, tf.scale.y, tf.scale.z);
+            crumblt::studio_render::lit_suspend(true);
+            glDisable(GL_LIGHTING);
+            { const float sc = sunf.intensity > 0.0f ? sunf.intensity : 1.0f;
+              const float cr = std::min(1.0f, sunf.color.x * sc);
+              const float cg = std::min(1.0f, sunf.color.y * sc);
+              const float cb = std::min(1.0f, sunf.color.z * sc);
+              draw_orb(0.35f, cr, cg, cb); }
+            glDisable(GL_DEPTH_TEST);
+            glColor3f(1.0f, 0.95f, 0.7f);
+            glBegin(GL_LINES);
+            for (int i = 0; i < 8; ++i) { const float a = static_cast<float>(i) * 0.7853981f;
+                const float dx = std::cos(a), dy = std::sin(a);
+                glVertex3f(dx * 0.5f, dy * 0.5f, 0.0f); glVertex3f(dx * 0.7f, dy * 0.7f, 0.0f); }
+            glEnd();
+            glEnable(GL_DEPTH_TEST);
+            crumblt::studio_render::lit_suspend(false);
+            glPopMatrix();
+        }
+    };
+    if (!rt_drawn) {
+        if (shadow_pass) {
+            draw_scene_entities(true);
+            crumblt::studio_render::shadow_end_depth_pass();
+            // Restore camera state clobbered by the depth pass FBO/viewport.
+            glViewport(viewport_x, viewport_y, viewport_width, viewport_height);
+            crumblt::studio_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+        }
+        const bool lit_ok = crumblt::studio_render::quality_is_standard() &&
+            crumblt::studio_render::lit_begin_frame_with(crumblt::studio_render::shadow_depth_texture(), camera.pos, camera.target, aspect, crumblt::ecs::room_settings_or_default(registry), shadow_pass);
+        draw_scene_entities(false);
+        if (lit_ok) crumblt::studio_render::lit_end_frame();
+        if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
+    } else {
+        draw_sun_editor_markers();
     }
-    const bool lit_ok = crumblt::studio_render::quality_is_standard() &&
-        crumblt::studio_render::lit_begin_frame_with(crumblt::studio_render::shadow_depth_texture(), camera.pos, camera.target, aspect, crumblt::ecs::room_settings_or_default(registry), shadow_pass);
-    draw_scene_entities(false);
-    if (lit_ok) crumblt::studio_render::lit_end_frame();
-    if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
     glDisable(GL_TEXTURE_2D);
 
     // Selection / hover outlines drawn on top of the scene geometry.

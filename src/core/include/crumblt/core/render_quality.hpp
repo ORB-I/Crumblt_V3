@@ -4,14 +4,19 @@
 #include <string>
 #include "crumblt/core/math.hpp"
 namespace crumblt::render {
-enum class QualityTier { Primitive = 0, Standard = 1 };
-inline const char* quality_tier_name(QualityTier t) { return t == QualityTier::Standard ? "Standard" : "Primitive"; }
+enum class QualityTier { Primitive = 0, Standard = 1, RayTraced = 2 };
+inline const char* quality_tier_name(QualityTier t) {
+    if (t == QualityTier::RayTraced) return "Ray Traced";
+    return t == QualityTier::Standard ? "Standard" : "Primitive";
+}
 inline bool parse_quality_tier(const std::string& text, QualityTier& out) {
     std::string s; s.reserve(text.size());
     for (char c : text) s += (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
     if (s == "primitive" || s == "0") { out = QualityTier::Primitive; return true; }
     if (s == "standard" || s == "1") { out = QualityTier::Standard; return true; }
+    if (s == "raytraced" || s == "ray-traced" || s == "ray traced" || s == "raytrace" || s == "ray" || s == "rt" || s == "2") { out = QualityTier::RayTraced; return true; }
     return false; }
+inline bool quality_is_raytraced(QualityTier t) { return t == QualityTier::RayTraced; }
 // World-space direction TOWARD the key light.
 inline crumblt::math::Vec3 g_sun_direction{-0.45f, 0.65f, 1.0f};
 inline float g_sun_intensity{1.0f};

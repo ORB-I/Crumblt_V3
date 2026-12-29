@@ -105,6 +105,7 @@ struct ClientOptions {
     bool latency_probe{false};
     std::string quality_arg;
     std::string capture_quality_path;
+    std::string capture_rt_path;
 };
 
 
@@ -115,7 +116,7 @@ struct ClientOptions {
 // and no usable stdout handle was inherited (e.g. pipe capture).
 static void attach_parent_console_for_cli(int argc, char* argv[]) {
     static const char* kConsoleFlags[] = {
-        "--headless", "--help", "-h", "--self-test-gravity", "--capture-quality",
+        "--headless", "--help", "-h", "--self-test-gravity", "--capture-quality", "--capture-rt",
         "--latency-probe", "--simulate-wasd", "--duration", "--max-packets",
         "--chat", "--upload", "--play-local", "--drop-rate",
     };
@@ -168,7 +169,7 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
-    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard>  --capture-quality <png-path> (side-by-side tier proof, no server)\n"; };
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard|raytraced>  --capture-quality <png-path> (side-by-side tier proof, no server)\n  --capture-rt <png-path> (software ray-traced proof, no server)\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
@@ -241,6 +242,8 @@ int main(int argc, char* argv[]) {
             opts.quality_arg = need_value(arg.c_str());
         } else if (arg == "--capture-quality") {
             opts.capture_quality_path = need_value(arg.c_str());
+        } else if (arg == "--capture-rt") {
+            opts.capture_rt_path = need_value(arg.c_str());
         } else {
             std::cerr << "[Client] Unknown argument: " << arg << "\n"; print_client_usage(); return 2;
         }
@@ -468,7 +471,7 @@ int main(int argc, char* argv[]) {
     if (!opts.quality_arg.empty()) {
         crumblt::render::QualityTier qt;
         if (!crumblt::render::parse_quality_tier(opts.quality_arg, qt)) {
-            std::cerr << "[Client] Invalid --quality value (want primitive|standard)\n";
+            std::cerr << "[Client] Invalid --quality value (want primitive|standard|raytraced)\n";
             // Exit directly: SDL_Quit teardown after full init trips a heap
             // check in SDL_QuitEnvironment (c0000374) on this path.
             std::cout.flush(); std::cerr.flush();
@@ -582,6 +585,88 @@ int main(int argc, char* argv[]) {
         // after the hidden-window capture readback.
         std::cout.flush(); std::cerr.flush();
         std::_Exit((wrote && shadow_ok) ? 0 : 1);
+    }
+
+    if (!opts.capture_rt_path.empty()) {
+        if (!gl_context) {
+            std::cerr << "[Client] --capture-rt needs a GL context (window creation failed)\n";
+            if (imgui_ready) { ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplSDL3_Shutdown(); ImGui::DestroyContext(); }
+            if (sdl_initialized) SDL_Quit();
+            return 1;
+        }
+        const int W = 640, H = 480;
+        SDL_SetWindowSize(window, W, H);
+        SDL_HideWindow(window);
+        auto mk_prim = [](uint32_t id, crumblt::math::Vec3 pos, float rot_y_deg, const char* asset,
+                          crumblt::math::Vec3 tint, bool avatar, bool baseplate) {
+            crumblt::ecs::EntitySnapshot e;
+            e.id = id;
+            e.has_transform = true;
+            const float a = rot_y_deg * 3.14159265f / 180.0f;
+            const crumblt::math::Quat q{0.0f, std::sin(a * 0.5f), 0.0f, std::cos(a * 0.5f)};
+            e.transform = crumblt::ecs::Transform(pos, q,
+                baseplate ? crumblt::math::Vec3{100.0f, 1.0f, 100.0f} : crumblt::math::Vec3{1.0f, 1.0f, 1.0f});
+            if (baseplate) { e.has_name = true; e.name = crumblt::ecs::Name("Baseplate"); }
+            if (avatar) {
+                e.has_avatar = true;
+            } else {
+                e.has_mesh = true;
+                e.mesh.mesh_asset = asset;
+                e.mesh.tint_color = tint;
+                e.mesh.is_visible = true;
+                e.mesh.cast_shadows = true;
+            }
+            return e;
+        };
+        crumblt::ecs::WorldSnapshot snap;
+        snap.entities.push_back(mk_prim(0, {0.0f, -0.5f, 0.0f}, 0.0f, "models/primitive_cube.obj", {80.0f / 255.0f, 80.0f / 255.0f, 80.0f / 255.0f}, false, true));
+        snap.entities.push_back(mk_prim(1, {-2.4f, 0.51f, -0.6f}, 20.0f, "models/primitive_cube.obj", {0.85f, 0.55f, 0.25f}, false, false));
+        snap.entities.push_back(mk_prim(2, {0.0f, 0.55f, 0.9f}, 0.0f, "ugc_orb", {0.2f, 0.75f, 0.95f}, false, false));
+        snap.entities.push_back(mk_prim(3, {2.2f, 0.5f, -0.8f}, 35.0f, "ugc_pyramid", {0.85f, 0.25f, 0.85f}, false, false));
+        snap.entities.push_back(mk_prim(4, {1.2f, 1.0f, 1.6f}, 0.0f, "avatar_capsule", {0.2f, 0.85f, 0.4f}, true, false));
+        const crumblt::math::Vec3 cam_eye{6.0f, 5.0f, 8.0f};
+        const crumblt::math::Vec3 cam_tgt{0.0f, 0.8f, 0.0f};
+        const float aspect = static_cast<float>(W) / H;
+        auto render_rt = [&](const crumblt::ecs::WorldSnapshot& s) {
+            glViewport(0, 0, W, H);
+            glDisable(GL_SCISSOR_TEST);
+            glClearColor(0.12f, 0.15f, 0.22f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LEQUAL);
+            crumblt::client_render::set_quality_tier(crumblt::render::QualityTier::RayTraced);
+            crumblt::client_render::apply_sun_state(&s);
+            crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&s));
+            const bool ok = crumblt::client_render::draw_raytraced_scene(s, cam_eye, cam_tgt, 0, 0, W, H, aspect, 0, false);
+            if (ok) crumblt::client_render::draw_post_process(0, 0, W, H, aspect);
+            glFinish();
+            std::vector<unsigned char> pixels(static_cast<size_t>(W) * H * 3);
+            glReadPixels(0, 0, W, H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+            return pixels;
+        };
+        auto lum = [](const unsigned char* p) { return (static_cast<int>(p[0]) + p[1] + p[2]) / 3; };
+        (void)render_rt(snap); // warmup: first-frame GL state can swallow draws
+        auto with_cube = render_rt(snap);
+        crumblt::ecs::WorldSnapshot no_cube = snap;
+        if (no_cube.entities.size() > 1) no_cube.entities[1].mesh.is_visible = false;
+        auto shadowed = render_rt(no_cube);
+        long lit_pixels = 0, shadow_pixels = 0;
+        for (int i = 0; i < W * H; ++i) {
+            const unsigned char* wp = &with_cube[static_cast<size_t>(i) * 3];
+            const unsigned char* np = &shadowed[static_cast<size_t>(i) * 3];
+            if (lum(wp) > 50) ++lit_pixels;
+            if (lum(np) > lum(wp) + 5) ++shadow_pixels;
+        }
+        std::vector<unsigned char> out(static_cast<size_t>(W) * H * 3);
+        for (int y = 0; y < H; ++y) {
+            const int src_y = H - 1 - y;
+            std::memcpy(&out[static_cast<size_t>(y) * W * 3], &with_cube[static_cast<size_t>(src_y) * W * 3], static_cast<size_t>(W) * 3);
+        }
+        const bool rt_ok = lit_pixels > W * H / 25 && shadow_pixels >= 200;
+        bool wrote = crumblt::client_render::write_rgb_png(opts.capture_rt_path, out, W, H);
+        std::cout << "[Client] Ray-traced capture: " << (wrote ? "wrote " : "FAILED to write ") << opts.capture_rt_path << "\n";
+        std::cout << "[Client] RayTrace check: lit pixels=" << lit_pixels << ", traced shadow pixels=" << shadow_pixels << " -> " << (rt_ok ? "PASS" : "FAIL") << "\n";
+        std::cout.flush(); std::cerr.flush();
+        std::_Exit((wrote && rt_ok) ? 0 : 1);
     }
 
     if (!enet_ready) {

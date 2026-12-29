@@ -922,11 +922,47 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&current_snapshot));
             crumblt::client_render::setup_client_lighting(current_snapshot.room_settings, &camera.pos, &camera.target);
 
-            crumblt::client_render::draw_sun_disc(camera.pos);
-            crumblt::client_render::draw_grid(20.0f, 1.0f);
-
             const auto render_sample_time =
                 std::chrono::steady_clock::now() - kInterpDelay;
+            // Ray Traced tier: trace the snapshot (local render position +
+            // interpolated remote entities) in one fragment-shader pass.
+            // Falls back to the raster path below if the shader is missing.
+            bool rt_drawn = false;
+            if (crumblt::client_render::quality_tier() == crumblt::render::QualityTier::RayTraced) {
+                crumblt::ecs::WorldSnapshot rt_snap = current_snapshot;
+                for (auto& entity : rt_snap.entities) {
+                    if (!entity.has_transform) continue;
+                    if (entity.id == my_entity_id) {
+                        entity.transform.position = player_render_pos;
+                    } else {
+                        const auto interp_it = entity_interp.find(entity.id);
+                        if (interp_it != entity_interp.end() && interp_it->second.has_prev) {
+                            const auto& state = interp_it->second;
+                            float alpha = 0.0f;
+                            const auto span = state.curr.time - state.prev.time;
+                            if (span > std::chrono::steady_clock::duration::zero()) {
+                                const double elapsed = std::chrono::duration<double, std::milli>(
+                                    render_sample_time - state.prev.time).count();
+                                const double total = std::chrono::duration<double, std::milli>(span).count();
+                                alpha = static_cast<float>(std::max(0.0, std::min(1.0, elapsed / total)));
+                            }
+                            entity.transform.position =
+                                state.prev.position + (state.curr.position - state.prev.position) * alpha;
+                            entity.transform.rotation =
+                                crumblt::physics::nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
+                            entity.transform.scale =
+                                state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
+                        }
+                    }
+                }
+                rt_drawn = crumblt::client_render::draw_raytraced_scene(
+                    rt_snap, camera.pos, camera.target, 0, 0, params.win_width, params.win_height, aspect,
+                    my_entity_id, false);
+            }
+            if (!rt_drawn) {
+                crumblt::client_render::draw_sun_disc(camera.pos);
+                crumblt::client_render::draw_grid(20.0f, 1.0f);
+            }
             // Standard tier: depth shadow-map caster pass first (casters
             // replayed into the light FBO), then the normal scene with the
             // receiver compare stage bound. Primitive: single plain pass.
@@ -1011,16 +1047,18 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 }
             }
             };
-            if (shadow_pass) {
-                draw_entities(true);
-                crumblt::client_render::shadow_end_depth_pass();
-                crumblt::client_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+            if (!rt_drawn) {
+                if (shadow_pass) {
+                    draw_entities(true);
+                    crumblt::client_render::shadow_end_depth_pass();
+                    crumblt::client_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
+                }
+                const bool lit_ok = crumblt::client_render::quality_is_standard() &&
+                    crumblt::client_render::lit_begin_frame_with(crumblt::client_render::shadow_depth_texture(), camera.pos, camera.target, aspect, current_snapshot.room_settings, shadow_pass);
+                draw_entities(false);
+                if (lit_ok) crumblt::client_render::lit_end_frame();
+                if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
             }
-            const bool lit_ok = crumblt::client_render::quality_is_standard() &&
-                crumblt::client_render::lit_begin_frame_with(crumblt::client_render::shadow_depth_texture(), camera.pos, camera.target, aspect, current_snapshot.room_settings, shadow_pass);
-            draw_entities(false);
-            if (lit_ok) crumblt::client_render::lit_end_frame();
-            if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
             crumblt::client_render::draw_post_process(0, 0, params.win_width, params.win_height, aspect);
 
             int avatar_count = 0;
@@ -1036,8 +1074,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 ImGui::Text("Entity: %u", my_entity_id);
                 ImGui::Text("Joined space: %zu entities (%d avatars)",
                             current_snapshot.entities.size(), avatar_count);
-                { int qt = crumblt::client_render::quality_is_standard() ? 1 : 0;
-                  if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0")) crumblt::client_render::set_quality_tier(qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive); }
+                { const auto cur_tier = crumblt::client_render::quality_tier();
+                  int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
+                  if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0Ray Traced\0"))
+                      crumblt::client_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive)); }
                 ImGui::Separator();
                 if (ImGui::Button("Resume")) {
                     show_session_menu = false;

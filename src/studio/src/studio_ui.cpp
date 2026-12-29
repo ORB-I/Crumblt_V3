@@ -1375,9 +1375,11 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         ImGui::EndDisabled();
         if (ImGui::SmallButton("Done")) { project.atmosphere_selected = false; }
         ImGui::Separator();
-        { int qt = crumblt::studio_render::quality_is_standard() ? 1 : 0;
-          if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0")) crumblt::studio_render::set_quality_tier(qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive);
-          ImGui::TextDisabled("Per-user preview setting; not saved in the room."); }
+        { const auto cur_tier = crumblt::studio_render::quality_tier();
+          int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
+          if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0Ray Traced\0"))
+              crumblt::studio_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive));
+          ImGui::TextDisabled("Per-user preview setting; not saved in the room. Ray Traced is a software tracer (no RT cores needed)."); }
         ImGui::Separator();
     }
     if (selected_entity != entt::null && registry.valid(selected_entity)) {
