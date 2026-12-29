@@ -382,7 +382,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     draw_entity_outline(selected_entity, 1.0f, 0.82f, 0.2f, 1.05f);
     glLineWidth(1.0f);
     glEnable(GL_DEPTH_TEST);
-    { const auto& pst = crumblt::studio_render::current_post_state(); if (pst.has_vignette) crumblt::studio_render::draw_vignette_overlay(pst.vignette); }
+    crumblt::studio_render::draw_post_process(viewport_x, viewport_y, viewport_width, viewport_height, aspect);
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, framebuffer_width, framebuffer_height);

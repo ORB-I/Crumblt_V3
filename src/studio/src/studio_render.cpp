@@ -1,6 +1,7 @@
 #include "studio_all.hpp"
 #include "crumblt/core/shadow_gl.hpp"
 #include "crumblt/core/shader_gl.hpp"
+#include "crumblt/core/post_gl.hpp"
 #include <GL/gl.h>
 #include <algorithm>
 #include <cmath>
@@ -554,56 +555,21 @@ bool draw_sun_disc(const crumblt::math::Vec3& cam_pos) {
     glPopAttrib();
     return true;
 }
-// Screen-space vignette: radial dark gradient over the current viewport
-// (all tiers, all geometry). Call after the scene, before UI.
-void draw_vignette_overlay(float strength) {
-    const float s = std::clamp(strength, 0.0f, 2.0f);
-    if (s <= 0.001f) return;
-    GLint vp[4] = {0, 0, 1, 1};
-    glGetIntegerv(GL_VIEWPORT, vp);
-    glMatrixMode(GL_PROJECTION);
-    glPushMatrix();
-    glLoadIdentity();
-    glOrtho(0.0, static_cast<double>(vp[2]), 0.0, static_cast<double>(vp[3]), -1.0, 1.0);
-    glMatrixMode(GL_MODELVIEW);
-    glPushMatrix();
-    glLoadIdentity();
-    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT);
-    glDisable(GL_LIGHTING);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_TEXTURE_2D);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    { const float cx = static_cast<float>(vp[2]) * 0.5f;
-      const float cy = static_cast<float>(vp[3]) * 0.5f;
-      const float hw = static_cast<float>(vp[2]) * 0.5f;
-      const float hh = static_cast<float>(vp[3]) * 0.5f;
-      auto rect_pt = [&](float scale, float t, float& ox, float& oy) {
-          const float x = hw * scale, y = hh * scale;
-          if (t < 0.25f) { const float u = t * 4.0f; ox = cx - x + 2.0f * x * u; oy = cy - y; }
-          else if (t < 0.5f) { const float u = (t - 0.25f) * 4.0f; ox = cx + x; oy = cy - y + 2.0f * y * u; }
-          else if (t < 0.75f) { const float u = (t - 0.5f) * 4.0f; ox = cx + x - 2.0f * x * u; oy = cy + y; }
-          else { const float u = (t - 0.75f) * 4.0f; ox = cx - x; oy = cy + y - 2.0f * y * u; }
-      };
-      const int rings = 12, segs = 48;
-      glBegin(GL_TRIANGLE_STRIP);
-      for (int i = 0; i <= rings; ++i) {
-          const float t = static_cast<float>(i) / static_cast<float>(rings);
-          const float scale = 1.0f + t * 0.45f;
-          const float a = std::pow(t, 1.5f) * s * 0.9f;
-          glColor4f(0.0f, 0.0f, 0.0f, a);
-          for (int j = 0; j <= segs; ++j) {
-              float px = 0.0f, py = 0.0f;
-              rect_pt(scale, static_cast<float>(j) / static_cast<float>(segs), px, py);
-              glVertex2f(px, py);
-          }
-      }
-      glEnd(); }
-    glPopAttrib();
-    glPopMatrix();
-    glMatrixMode(GL_PROJECTION);
-    glPopMatrix();
-    glMatrixMode(GL_MODELVIEW);
+// Screen-space post pass: applies every active PostEffect (fog via
+// linearized depth, colour grade, grayscale, vignette, invert) over the
+// finished viewport through one fullscreen shader - all tiers, all
+// geometry. Call after the scene (and outlines), before UI.
+bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect) {
+    static crumblt::render::ScreenPostRenderer renderer;
+    crumblt::render::ScreenPostParams p;
+    p.has_vignette = g_post_state.has_vignette; p.vignette = g_post_state.vignette;
+    p.has_grade = g_post_state.has_grade; p.grade = g_post_state.grade;
+    p.grade_r = g_post_state.grade_r; p.grade_g = g_post_state.grade_g; p.grade_b = g_post_state.grade_b;
+    p.has_gray = g_post_state.has_gray; p.gray = g_post_state.gray;
+    p.has_invert = g_post_state.has_invert; p.invert = g_post_state.invert;
+    p.has_fog = g_post_state.has_fog; p.fog_density = g_post_state.fog_density;
+    p.fog_r = g_post_state.fog_r; p.fog_g = g_post_state.fog_g; p.fog_b = g_post_state.fog_b;
+    return renderer.draw(p, vp_x, vp_y, vp_w, vp_h, aspect);
 }
 const PostState& current_post_state() { return g_post_state; }
 PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap) {
@@ -708,13 +674,9 @@ crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, con
                                      crumblt::math::Vec3{0.75f, -0.10f, 0.45f},
                                      ambient, fill_rgb, use_shadow, map_size, frame);
     frame.cam_pos[0] = cam_eye.x; frame.cam_pos[1] = cam_eye.y; frame.cam_pos[2] = cam_eye.z;
-    frame.fog_density = g_post_state.has_fog ? g_post_state.fog_density * 0.02f : 0.0f;
-    frame.fog_color[0] = g_post_state.fog_r; frame.fog_color[1] = g_post_state.fog_g; frame.fog_color[2] = g_post_state.fog_b;
-    frame.gray = g_post_state.has_gray ? g_post_state.gray : 0.0f;
-    frame.invert = g_post_state.has_invert ? g_post_state.invert : 0.0f;
-    frame.grade = g_post_state.has_grade ? g_post_state.grade : 0.0f;
-    frame.grade_tint[0] = g_post_state.grade_r; frame.grade_tint[1] = g_post_state.grade_g; frame.grade_tint[2] = g_post_state.grade_b;
-    frame.vignette = g_post_state.has_vignette ? g_post_state.vignette : 0.0f;
+    // Post effects are applied as a screen-space pass after the scene
+    // (draw_post_process); keep the lit shader post inputs at zero so they
+    // are not applied twice to lit primitives.
     return frame;
 }
 bool lit_begin_frame_with(unsigned int shadow_depth_tex, const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target, float aspect, const crumblt::ecs::RoomSettings& rs, bool use_shadow) {
@@ -792,7 +754,7 @@ bool write_rgb_png(const std::string& path, const std::vector<unsigned char>& rg
     }
     png_put_u32(zlib, adler);
     std::vector<unsigned char> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-    unsigned char ihdr[13] = {0,0,0,0, 8, 2, 0, 0, 0};
+    unsigned char ihdr[13] = {0,0,0,0, 0,0,0,0, 8, 2, 0, 0, 0};
     ihdr[0] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 24) & 0xFF);
     ihdr[1] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 16) & 0xFF);
     ihdr[2] = static_cast<unsigned char>((static_cast<unsigned int>(width) >> 8) & 0xFF);

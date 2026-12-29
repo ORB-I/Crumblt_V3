@@ -439,6 +439,8 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
     else if (kind == "colorgrade") { pe.strength = 0.6f; pe.color = crumblt::math::Vec3{1.08f, 0.96f, 0.82f}; }
     else if (kind == "invert") { pe.strength = 1.0f; }
     else if (kind == "vignette") { pe.strength = 0.9f; }
+    // Transform keeps Post FX entities selectable/duplicable like any scene object.
+    registry.emplace<crumblt::ecs::Transform>(entity, crumblt::math::Vec3{0.0f, 0.0f, 0.0f});
     registry.emplace<crumblt::ecs::PostEffect>(entity, pe);
     registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "Workspace"});
     return entity;

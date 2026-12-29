@@ -239,6 +239,30 @@ int main() {
             std::string aerr;
             CHECK(crumblt::room::validate_room_json("{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar\":{\"user_id\":\"a\",\"username\":\"A\",\"acked_input_seq\":9,\"acked_tick\":3}}]}", aerr));
         }
+        // Post FX entities (PostEffect) must reach snapshots even without a
+        // Transform: they are renderer inputs for the screen-space post pass.
+        {
+            crumblt::Registry reg;
+            entt::entity bare = reg.create();
+            reg.emplace<crumblt::ecs::PostEffect>(bare, crumblt::ecs::PostEffect("grayscale", true, 1.0f, crumblt::math::Vec3{1, 1, 1}, 0));
+            entt::entity with_tf = reg.create();
+            reg.emplace<crumblt::ecs::Transform>(with_tf, crumblt::math::Vec3{0, 0, 0}, crumblt::math::Quat::identity(), crumblt::math::Vec3{1, 1, 1});
+            reg.emplace<crumblt::ecs::PostEffect>(with_tf, crumblt::ecs::PostEffect("fog", true, 0.5f, crumblt::math::Vec3{0.5f, 0.6f, 0.8f}, 2));
+            WorldSnapshot cs = WorldSnapshot::capture(reg, 0, "PostRoom");
+            int posts = 0, with_tf_posts = 0;
+            for (const auto& e : cs.entities) {
+                if (!e.has_post) continue;
+                ++posts;
+                if (e.has_transform) ++with_tf_posts;
+                if (e.id == static_cast<uint32_t>(with_tf)) CHECK(e.post.kind == "fog" && std::fabs(e.post.strength - 0.5f) < 1e-5f);
+            }
+            CHECK(posts == 2 && with_tf_posts == 1);
+            crumblt::Registry reg2;
+            cs.apply_to(reg2);
+            int restored = 0;
+            for (auto e : reg2.view<const crumblt::ecs::PostEffect>()) { (void)e; ++restored; }
+            CHECK(restored == 2);
+        }
         CHECK(back.room_settings.name == "Tree Room");
         // composition: rotate (1,0,0) by +90deg about Y -> (0,0,-1); + parent pos -> (5,0,4)
         auto world = crumblt::math::compose_transforms(parent.transform.to_math(), child.transform.to_math());

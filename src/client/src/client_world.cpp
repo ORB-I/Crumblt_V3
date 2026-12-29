@@ -1021,7 +1021,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             draw_entities(false);
             if (lit_ok) crumblt::client_render::lit_end_frame();
             if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
-            { const auto& pst = crumblt::client_render::current_post_state(); if (pst.has_vignette) crumblt::client_render::draw_vignette_overlay(pst.vignette); }
+            crumblt::client_render::draw_post_process(0, 0, params.win_width, params.win_height, aspect);
 
             int avatar_count = 0;
             for (const auto& entity : current_snapshot.entities) {

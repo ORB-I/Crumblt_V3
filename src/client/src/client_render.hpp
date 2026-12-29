@@ -53,8 +53,9 @@ const PostState& current_post_state();
 // Atmospheric sun disc in the sky (far along the sun direction, depth-off,
 // drawn before the scene). Returns false when intensity is ~0.
 bool draw_sun_disc(const crumblt::math::Vec3& cam_pos);
-// Screen-space vignette overlay over the current viewport (all tiers).
-void draw_vignette_overlay(float strength);
+// Screen-space post pass over the finished 3D viewport (all tiers, all geometry):
+// applies fog, colour grade, grayscale, vignette and invert in one pass.
+bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect);
 // Built-in primitives use the same Atmosphere ambient tint as Studio so the
 // Baseplate/grid respond to lighting settings (mirrors studio_render).
 void set_ambient_tint(const crumblt::ecs::RoomSettings& rs);

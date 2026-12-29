@@ -196,10 +196,37 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             if (auto* collider = registry.try_get<BoxCollider>(entity)) { e_snap.has_collider = true; e_snap.collider = *collider; }
             if (auto* avatar = registry.try_get<Avatar>(entity)) { e_snap.has_avatar = true; e_snap.avatar = *avatar; }
             if (auto* space = registry.try_get<Space>(entity)) { e_snap.has_space = true; e_snap.space = *space; }
+            if (auto* sun = registry.try_get<SunField>(entity)) { e_snap.has_sun = true; e_snap.sun = *sun; }
+            if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; }
             if (auto* owner = registry.try_get<UgcOwner>(entity)) { e_snap.has_ugc_owner = true; e_snap.ugc_owner = *owner; }
             snap.entities.push_back(std::move(e_snap));
             have.insert(id);
         }
+    }
+
+
+    // Renderer-input components on bare entities (no Transform, no
+    // Placement, e.g. a PostEffect created by hand): capture them too so
+    // screen-space post effects and sun state are never silently dropped.
+    {
+        std::unordered_set<uint32_t> have;
+        have.reserve(snap.entities.size() * 2);
+        for (const auto& e : snap.entities) have.insert(e.id);
+        auto add = [&](entt::entity entity) {
+            const uint32_t id = static_cast<uint32_t>(entity);
+            if (have.count(id)) return;
+            EntitySnapshot e_snap;
+            e_snap.id = id;
+            bool any = false;
+            if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; any = true; }
+            if (auto* sun = registry.try_get<SunField>(entity)) { e_snap.has_sun = true; e_snap.sun = *sun; any = true; }
+            if (!any) return;
+            if (auto* name = registry.try_get<Name>(entity)) { e_snap.has_name = true; e_snap.name = *name; }
+            snap.entities.push_back(std::move(e_snap));
+            have.insert(id);
+        };
+        for (auto entity : registry.view<const PostEffect>()) add(entity);
+        for (auto entity : registry.view<const SunField>()) add(entity);
     }
 
     // Topological order (parents before children) so saved rooms and wire
