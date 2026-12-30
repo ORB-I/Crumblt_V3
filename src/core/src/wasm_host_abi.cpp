@@ -343,5 +343,83 @@ wasm_trap_t* host_get_entity_z(void* env, wasmtime_caller_t*, const wasmtime_val
     return host_get_entity_axis(env, args, nargs, results, nresults, 2, "read_transform");
 }
 
+// Scripting API v2 WASM parity (section 7): read a guest memory slice bounded
+// by a small cap so a hostile module cannot blow up host memory.
+static bool read_guest_bytes(wasmtime_caller_t* caller, uint32_t ptr, uint32_t len, std::string& out) {
+    out.clear();
+    if (len == 0) return true;
+    if (len > 65536 || !caller) return false;
+    wasmtime_extern_t item;
+    if (!wasmtime_caller_export_get(caller, "memory", 6, &item) || item.kind != WASMTIME_EXTERN_MEMORY) {
+        return false;
+    }
+    wasmtime_context_t* context = wasmtime_caller_context(caller);
+    uint8_t* data = wasmtime_memory_data(context, &item.of.memory);
+    const size_t size = wasmtime_memory_data_size(context, &item.of.memory);
+    if (!data || static_cast<uint64_t>(ptr) + static_cast<uint64_t>(len) > size) return false;
+    out.assign(reinterpret_cast<const char*>(data + ptr), len);
+    return true;
+}
+
+// env.call_script(target_id: i32, fn_ptr: i32, fn_len: i32, args_ptr: i32, args_len: i32) -> i32
+// fn name + JSON-encoded argument live in guest memory; 1 = invoked, 0 = denied/failed.
+wasm_trap_t* host_call_script(
+    void* env,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* args,
+    size_t nargs,
+    wasmtime_val_t* results,
+    size_t nresults
+) {
+    if (nresults < 1) return nullptr;
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = 0;
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("call_scripts")) {
+        std::cerr << "[WASM Host ABI] Capability denied: call_script (call_scripts)\n";
+        return capability_denied_trap("call_scripts");
+    }
+    if (!ctx->call_script_host || nargs < 5) return nullptr;
+    const uint32_t target_id = static_cast<uint32_t>(args[0].of.i32);
+    const uint32_t fn_ptr = static_cast<uint32_t>(args[1].of.i32);
+    const uint32_t fn_len = static_cast<uint32_t>(args[2].of.i32);
+    const uint32_t args_ptr = static_cast<uint32_t>(args[3].of.i32);
+    const uint32_t args_len = static_cast<uint32_t>(args[4].of.i32);
+    std::string fn_name;
+    std::string args_json;
+    if (!read_guest_bytes(caller, fn_ptr, fn_len, fn_name)) return nullptr;
+    if (!read_guest_bytes(caller, args_ptr, args_len, args_json)) return nullptr;
+    if (fn_name.empty() || fn_name.size() > 128) return nullptr;
+    if (args_json.empty()) args_json = "null";
+    results[0].of.i32 = ctx->call_script_host(target_id, fn_name, args_json) ? 1 : 0;
+    return nullptr;
+}
+
+// env.require(target_id: i32) -> i32 (1 = permitted and loaded/registered)
+wasm_trap_t* host_require(
+    void* env,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* args,
+    size_t nargs,
+    wasmtime_val_t* results,
+    size_t nresults
+) {
+    (void)caller;
+    if (nresults < 1) return nullptr;
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = 0;
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("call_scripts")) {
+        std::cerr << "[WASM Host ABI] Capability denied: require (call_scripts)\n";
+        return capability_denied_trap("call_scripts");
+    }
+    if (!ctx->require_script_host || nargs < 1) return nullptr;
+    const uint32_t target_id = static_cast<uint32_t>(args[0].of.i32);
+    results[0].of.i32 = ctx->require_script_host(target_id) ? 1 : 0;
+    return nullptr;
+}
+
 
 } // namespace crumblt::wasm::host_abi

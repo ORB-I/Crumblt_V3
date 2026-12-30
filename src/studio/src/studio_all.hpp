@@ -1,4 +1,5 @@
 #pragma once
+#include "crumblt/core/json.hpp"
 #include "studio_render.hpp"
 #include "studio_scene.hpp"
 #include "studio_project.hpp"

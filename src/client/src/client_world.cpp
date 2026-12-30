@@ -719,6 +719,16 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         std::cout << "=======================================================\n\n";
                         crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
                             "ClientChat", "Received chat from " + sender + ": " + text);
+                    } else if (ptype == "script_event") {
+                        // Scripting API v2 events bridge: services.Shared.Events
+                        // fired by server scripts and relayed over reliable channel 0.
+                        const std::string event_name = root["name"].as_string();
+                        const crumblt::json::Value* event_payload = root.find("payload");
+                        const std::string event_payload_json = event_payload
+                            ? event_payload->dump() : std::string("{}");
+                        if (!event_name.empty()) {
+                            client_scripts.dispatch_event(event_name, event_payload_json);
+                        }
                     } else if (ptype == "join_accepted" || ptype == "join_rejected") {
                         // Handshake control message; already handled before the world loop.
                     } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && payload[4] == 2)) {

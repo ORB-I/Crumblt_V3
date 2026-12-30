@@ -62,6 +62,13 @@ public:
     // script output. Failed scripts despawn their owned local entities.
     void tick(double dt_seconds);
 
+    // Deliver a networked replicated event (services.Shared.Events) to every
+    // client-side sandbox on this machine, including required modules.
+    void dispatch_event(const std::string& name, const std::string& payload_json);
+
+    // Local bridge for direct calls between scripts on this client.
+    crumblt::luau::ScriptBridge& bridge() { return bridge_; }
+
     // Stop every sandbox and despawn all locally spawned client entities.
     void stop();
 
@@ -95,12 +102,14 @@ private:
         uint32_t tick_interval{1};
         bool binary_wasm{false};
         std::string context{"Client"};
+        std::string service;
     };
     struct Entry {
         uint32_t entity_id{0};
         std::string script_id;
         std::string runtime;
         std::string name;
+        std::string service;
         uint64_t fuel_limit{10000};
         uint32_t tick_interval{1};
         uint64_t tick_counter{0};
@@ -127,6 +136,7 @@ private:
     std::vector<ModuleData> modules_;
     std::string player_service_;
     std::vector<Entry> entries_;
+    crumblt::luau::ScriptBridge bridge_;
     std::string snapshot_signature_;
     uint64_t generation_counter_{0};
 };

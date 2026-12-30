@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <optional>
+#include <functional>
 
 #include <wasmtime.h>
 
@@ -39,6 +40,12 @@ struct HostContext {
     bool persist_across_reload{false};
     uint32_t spawn_limit{256};
     std::vector<uint32_t>* owned_entity_ids{nullptr};
+
+    // Scripting API v2 WASM parity (section 7): env.call_script /
+    // env.require callbacks wired by the host (server-only). Return true on
+    // success; false maps to i32 0 in the guest.
+    std::function<bool(uint32_t, const std::string&, const std::string&)> call_script_host;
+    std::function<bool(uint32_t)> require_script_host;
 
     bool has_capability(const char* cap) const {
         if (!capabilities) return true; // Used by internal Spike A self-tests.

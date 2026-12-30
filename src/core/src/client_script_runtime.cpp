@@ -148,6 +148,14 @@ void ClientScriptRuntime::stop_sandboxes() {
         }
     }
     entries_.clear();
+    bridge_.peers.clear();
+}
+
+void ClientScriptRuntime::dispatch_event(const std::string& name, const std::string& payload_json) {
+    const crumblt::luau::ScriptValue payload = crumblt::luau::script_value_from_json(payload_json);
+    for (auto& entry : entries_) {
+        if (entry.loaded && entry.luau) entry.luau->dispatch_event(name, payload);
+    }
 }
 
 bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
@@ -221,6 +229,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         cand.tick_interval = std::max<uint32_t>(1u, sc.tick_interval);
         cand.binary_wasm = from_file && has_suffix(sc.module_path, ".wasm");
         cand.context = crumblt::ecs::script_context_name(ctx);
+        cand.service = crumblt::ecs::canonical_service_name(e.service);
         scripts.push_back(std::move(cand));
     }
 
@@ -285,6 +294,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         entry.script_id = std::string(kClientScriptIdPrefix) + std::to_string(cand.entity_id);
         entry.name = cand.name.empty() ? entry.script_id : cand.name;
         entry.runtime = cand.runtime;
+        entry.service = cand.service;
         entry.fuel_limit = cand.fuel_limit;
         entry.tick_interval = cand.tick_interval;
         entry.generation = ++generation_counter_;
@@ -305,6 +315,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
                 continue;
             }
             sb->host_ctx.local_user_entity_id = my_entity_id_;
+            sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
             for (const auto& m : modules_) {
                 crumblt::luau::ModuleSource ms;
                 ms.name = m.name;

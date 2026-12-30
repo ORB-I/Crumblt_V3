@@ -339,6 +339,46 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
             }
         }
 
+        // Bind scripting API v2 WASM parity ABI:
+        // env.call_script(i32 target_id, i32 fn_ptr, i32 fn_len, i32 args_ptr, i32 args_len) -> i32
+        {
+            wasm_valtype_t* p_types[5] = {
+                wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                wasm_valtype_new_i32(), wasm_valtype_new_i32()
+            };
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new(&p_vec, 5, p_types);
+            wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new(&r_vec, 1, r_types);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            error = wasmtime_linker_define_func(linker, "env", 3, "call_script", 11, ft, host_abi::host_call_script, &host_ctx, nullptr);
+            wasm_functype_delete(ft);
+            if (error) {
+                last_error = format_error(error, "wasmtime_linker_define_func call_script");
+                std::cout << last_error << "\n";
+                return false;
+            }
+        }
+
+        // Bind scripting API v2 WASM parity ABI: env.require(i32 target_id) -> i32
+        {
+            wasm_valtype_t* p_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new(&p_vec, 1, p_types);
+            wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new(&r_vec, 1, r_types);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            error = wasmtime_linker_define_func(linker, "env", 3, "require", 7, ft, host_abi::host_require, &host_ctx, nullptr);
+            wasm_functype_delete(ft);
+            if (error) {
+                last_error = format_error(error, "wasmtime_linker_define_func require");
+                std::cout << last_error << "\n";
+                return false;
+            }
+        }
+
         return true;
     }
 

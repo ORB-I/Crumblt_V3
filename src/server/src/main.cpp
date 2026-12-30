@@ -495,12 +495,37 @@ int main(int argc, char* argv[]) {
         std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::string runtime{"wasm"}; // wasm | luau (per Script.runtime / .luau extension)
         std::string context{"Server"};
+        std::string service{"ServerScriptStorage"}; // canonical home service (bridge visibility)
         bool inline_script{false};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
     };
     std::vector<ServerScriptRuntime> ugc_runtimes;
     std::unordered_set<std::string> seen_script_files;
+
+    // Scripting API v2 (slices 2/3): one bridge for every runnable Luau
+    // Script instance in this server process. Server -> client relay for
+    // services.Shared.Events rides the reliable control channel as a
+    // script_event packet ahead of snapshots.
+    crumblt::luau::ScriptBridge script_bridge;
+    script_bridge.network_fire = [&](const std::string& event_name, const crumblt::luau::ScriptValue& payload) {
+        crumblt::json::Value packet_json = crumblt::json::Value::make_object();
+        packet_json["type"] = crumblt::json::Value::make_string("script_event");
+        packet_json["name"] = crumblt::json::Value::make_string(event_name);
+        const std::string payload_text = crumblt::luau::script_value_to_json(payload);
+        crumblt::json::Value payload_value;
+        std::string payload_error;
+        if (crumblt::json::Value::parse(payload_text, payload_value, payload_error)) {
+            packet_json["payload"] = payload_value;
+        } else {
+            packet_json["payload"] = crumblt::json::Value::make_object();
+        }
+        const std::string out = packet_json.dump();
+        if (out.size() > 65536) return;
+        ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+        enet_host_broadcast(server, 0, packet);
+        enet_host_flush(server);
+    };
 
     auto attach_identity = [&](ServerScriptRuntime& rt) {
         if (rt.inline_script) {
@@ -682,6 +707,9 @@ int main(int argc, char* argv[]) {
                 pl.has_parent = false;
                 world_registry.emplace<crumblt::ecs::Placement>(se, pl);
             }
+            if (const auto* pl = world_registry.try_get<crumblt::ecs::Placement>(se)) {
+                rt.service = crumblt::ecs::canonical_service_name(pl->service);
+            }
         }
         if (!ugc_runtimes.empty()) {
             crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
@@ -745,6 +773,7 @@ int main(int argc, char* argv[]) {
                 return false;
             }
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require(). Modules
             // never auto-run; Luau modules load lazily in the requirer's sandbox.
             for (auto [ment, msc] : world_registry.view<const crumblt::ecs::Script>().each()) {
@@ -773,6 +802,7 @@ int main(int argc, char* argv[]) {
             if (!loaded) {
                 if (!rt.persist_across_reload) crumblt::luau::LuauSandbox::despawn_owned(world_registry, id_to_entity, rt.script_id);
                 candidate->cleanup();
+                if (rt.luau_sandbox) rt.luau_sandbox->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
                 crumblt::log::error(room.tick, -1, -1, "ScriptSandbox",
                     "Failed to load Luau script: " + (rt.inline_script ? std::string("inline script_source") : rt.path) + " (" + candidate->last_error + ")");
                 return false;
@@ -799,6 +829,42 @@ int main(int argc, char* argv[]) {
             return false;
         }
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+        // Scripting API v2 WASM parity (section 7): WASM stays server-only
+        // and reaches Luau server scripts through the same bridge/context
+        // rules as env.call_script / env.require.
+        candidate->host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn_name,
+                                                   const std::string& args_json) -> bool {
+            const crumblt::luau::ScriptValue arg = crumblt::luau::script_value_from_json(args_json);
+            const bool has_arg = arg.type != crumblt::luau::ScriptValue::Type::Nil;
+            std::string err;
+            if (!crumblt::luau::bridge_call_export(script_bridge, rt.entity_id, "Server", true,
+                                                   target_id, fn_name, arg, has_arg, nullptr, err)) {
+                crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
+                    "WASM env.call_script failed (" + rt.script_id + "): " + err);
+                return false;
+            }
+            return true;
+        };
+        candidate->host_ctx.require_script_host = [&](uint32_t target_id) -> bool {
+            if (crumblt::luau::bridge_require_allowed(script_bridge, rt.entity_id, "Server", true, target_id)) {
+                return true;
+            }
+            entt::entity target = entt::null;
+            const auto found = id_to_entity.find(target_id);
+            if (found != id_to_entity.end() && world_registry.valid(found->second)) {
+                target = found->second;
+            } else if (world_registry.valid(static_cast<entt::entity>(target_id))) {
+                target = static_cast<entt::entity>(target_id);
+            }
+            if (target == entt::null) return false;
+            const auto* sc = world_registry.try_get<crumblt::ecs::Script>(target);
+            if (!sc || !sc->is_active || !sc->is_module) return false;
+            std::string svc = "Workspace";
+            if (const auto* pl = world_registry.try_get<crumblt::ecs::Placement>(target)) {
+                svc = crumblt::ecs::canonical_service_name(pl->service);
+            }
+            return crumblt::luau::context_allows_require_script("Server", "Module", svc, true);
+        };
         bool loaded = rt.inline_script
             ? candidate->load_wat(rt.inline_source, rt.module_name)
             : candidate->load_file(rt.path, rt.module_name);
@@ -1268,7 +1334,14 @@ int main(int argc, char* argv[]) {
                 rt.sandbox.reset();
             }
         }
+        for (auto& rt : ugc_runtimes) {
+            if (rt.luau_sandbox) {
+                rt.luau_sandbox->cleanup();
+                rt.luau_sandbox.reset();
+            }
+        }
         ugc_runtimes.clear();
+        script_bridge.peers.clear();
         seen_script_files.clear();
 
         world_registry.clear();

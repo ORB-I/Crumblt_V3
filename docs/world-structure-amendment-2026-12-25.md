@@ -193,3 +193,28 @@ Amends the placement/context rows of sections 5 and 13 (slice 5 matrix). Script.
 - Host wiring: server runtime, Studio Play server + client and the real client set `caller_context`, service visibility and `player_service` before sandbox init (the `services` table is built during init). Real client resolves its `PlayerStorage[<uid>]` from the local avatar entity in the snapshot.
 - Studio headless Play e2e now also exercises the node model on the Play client (`services.World:FindFirstChild('PlayBox')`, Light intensity write, `SetAttribute`, require-by-node-handle).
 - Deferred: direct script-to-script calls + `call_scripts` enforcement (Slice 2), script events bridge, attribute persistence/network and WASM `env.require`/`env.call_script` parity (Slice 3).
+
+## 20. Scripting API v2 - Slice 2/3: direct calls, events bridge, WASM parity (2026-12-29)
+
+Direct calls and context enforcement:
+- Each Luau sandbox is bound to a shared `ScriptBridge` (`ScriptPeer` per entity: sandbox pointer, context, service, server-instance flag). `bind_bridge` / `unbind_bridge` run on load/unload; a failed reload restores the old sandbox's binding so peers are never left pointing at a dead sandbox.
+- Node indexing of another script entity (`services.Shared.PlayShared.Marker`, `door.Open()`) resolves exported globals through the peer's export proxy. Exported writes (`HUD.RoundTime = Config.ROUND_TIME`) forward to the target sandbox; function calls reset the target instruction counter and run under `safe_pcall` so errors are catchable.
+- Context rules follow section 5: server -> module/replicated (require or direct) and server -> server direct; client -> module (require from Shared), replicated (require from Shared) and client -> client direct; replicated -> module require, server direct on the server instance only, client direct on the client instance only; module -> module require and replicated require, never direct server/client.
+- Forbidden calls raise `context_denied: <caller> cannot call <target>` (or `context_denied: <caller> cannot call module`); forbidden requires raise `require_denied: <caller> cannot require <target-context>`. Missing peers report `script peer is not loaded` and missing functions report `export '<fn>' not found on <ctx> script`. All are catchable with `pcall` and logged.
+- `require` accepts a node handle, `"Shared.Config"`, `"Shared/Config"` or `services.Shared.LampController`; it returns the exported table/value and caches per (path, runtime instance). Non-module require is allowed only when the target is Replicated (client requiring from Shared) or Module; Server and Client scripts stay direct-only. Replicated server/client instances keep separate caches and globals.
+- Export precedence fix: removed the legacy `Name.Value` component forwarding so a script export named `Value` resolves as an export instead of the Name component.
+
+Events bridge:
+- `services.Shared.Events` is a special hub node (`ev:hub`). `services.Shared.Events.<Name>` yields an event object (`__crumblt_event`) with `:Connect(function(payload) ... end)`; `:Fire(name, payload)` is a node method (e.g. `services.ServerModules.RoundManager:Fire("RoundStarted", { round = 3 })`). Both require the `call_scripts` capability.
+- `Fire` delivers locally to the firing sandbox and every bridge peer, then, when the firing sandbox is the server instance and `bridge.network_fire` is set, the host broadcasts a reliable JSON packet `{"type":"script_event","name":...,"payload":...}` on channel 0 (`enet_host_broadcast`).
+- Standalone server and Studio Play embedded server install `network_fire`. Real client (`client_world.cpp`), Studio Play client (`studio_play.cpp` / `main.cpp`) and the headless Play pump parse `script_event` before `WorldSnapshot::from_json` and call `ClientScriptRuntime::dispatch_event`, which dispatches to each loaded Luau client sandbox.
+- Known limit this revision: client `:Fire` is local-only (not relayed to the server); only server -> client events are networked. Payloads are JSON-compatible `ScriptValue` data (tables, numbers, strings, booleans).
+
+WASM parity:
+- New host ABI imports: `env.call_script(target_id: i32, fn_ptr: i32, fn_len: i32, args_ptr: i32, args_len: i32) -> i32` and `env.require(target_id: i32) -> i32`, returning 1 on success and 0 on failure. Host callbacks are `HostContext::call_script_host` / `require_script_host`; guest memory is read through the caller's exported memory (64 KB cap), JSON-encoded args (empty -> `null`).
+- Both imports enforce the `call_scripts` capability (capability trap on denial). Server and Studio Play embedded server wire the callbacks through the same `script_bridge` and context rules as Luau. Targets are numeric entity IDs only; full path/object handles are deferred.
+- Reload still clears module caches and dependents; destroying a script stops ticks and runs cleanup.
+
+Tests: `tests/tests.cpp` covers the context matrix (including Module -> Replicated require), the client machine (direct client calls, Shared require proxy, denied server/Replicated requires), the events bridge with local + relayed delivery verifying payload and a spawned prop, and a WAT module exercising `env.call_script` / `env.require` argument marshalling and guest-memory return values. Studio headless Play e2e adds `PlayShared` (ReplicatedStorage), `PlayHud` (Client event listener) and `PlayServerOnly` (server direct call + Fire): `Play Mode ModuleScript/Client scripts: ok` with `events=1`, `local=4`, `errors=0`.
+
+Deferred: attribute persistence/network (attributes remain runtime-only), client -> server event relay, and WASM path/object handles.

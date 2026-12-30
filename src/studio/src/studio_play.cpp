@@ -636,11 +636,20 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     std::unordered_map<uint32_t, EmbeddedPlayerSim> player_sim;
     uint32_t next_ugc_id = 500;
     std::vector<uint32_t> online_user_ids;
-    for (auto entity : srv_reg.view<crumblt::ecs::Transform>()) {
-        const uint32_t id = static_cast<uint32_t>(entity);
-        id_to_entity[id] = entity;
-        if (id >= next_ugc_id) next_ugc_id = id + 1;
-    }
+    // Map every room entity id (including script entities that carry no
+    // Transform, e.g. ReplicatedStorage/ServerScriptStorage scripts) so
+    // materialization reuses them instead of creating duplicate entities.
+    auto index_entities = [&](auto&& view) {
+        for (auto entity : view) {
+            const uint32_t id = static_cast<uint32_t>(entity);
+            id_to_entity[id] = entity;
+            if (id >= next_ugc_id) next_ugc_id = id + 1;
+        }
+    };
+    index_entities(srv_reg.view<const crumblt::ecs::Transform>());
+    index_entities(srv_reg.view<const crumblt::ecs::Name>());
+    index_entities(srv_reg.view<const crumblt::ecs::Placement>());
+    index_entities(srv_reg.view<const crumblt::ecs::Script>());
 
     struct PlayScriptRuntime {
         std::string source_path;
@@ -656,6 +665,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         uint32_t tick_interval{1};
         std::string runtime{"wasm"};
         std::string context{"Server"};
+        std::string service{"ServerScriptStorage"};
         std::unique_ptr<crumblt::wasm::WasmSandbox> sandbox;
         std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::filesystem::file_time_type mtime{};
@@ -664,6 +674,27 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     };
     std::vector<PlayScriptRuntime> scripts;
     scripts.reserve(session.script_specs.size());
+    // Scripting API v2 (slices 2/3): embedded Play server bridge. Server-side
+    // events relay to the Studio Play client over the reliable channel 0.
+    crumblt::luau::ScriptBridge script_bridge;
+    script_bridge.network_fire = [&](const std::string& event_name, const crumblt::luau::ScriptValue& payload) {
+        crumblt::json::Value packet_json = crumblt::json::Value::make_object();
+        packet_json["type"] = crumblt::json::Value::make_string("script_event");
+        packet_json["name"] = crumblt::json::Value::make_string(event_name);
+        const std::string payload_text = crumblt::luau::script_value_to_json(payload);
+        crumblt::json::Value payload_value;
+        std::string payload_error;
+        if (crumblt::json::Value::parse(payload_text, payload_value, payload_error)) {
+            packet_json["payload"] = payload_value;
+        } else {
+            packet_json["payload"] = crumblt::json::Value::make_object();
+        }
+        const std::string out = packet_json.dump();
+        if (out.size() > 65536) return;
+        ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+        enet_host_broadcast(srv, 0, packet);
+        enet_host_flush(srv);
+    };
     for (const auto& spec : session.script_specs) {
         PlayScriptRuntime rt;
         rt.source_path = spec.source_path;
@@ -695,8 +726,16 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             const std::string sname = "ServerScript_" + std::to_string(si);
             entt::entity se = entt::null;
             auto existing = id_to_entity.find(sid);
+            entt::entity candidate = entt::null;
             if (existing != id_to_entity.end() && srv_reg.valid(existing->second)) {
-                se = existing->second;
+                candidate = existing->second;
+            } else if (srv_reg.valid(static_cast<entt::entity>(sid))) {
+                // Valid room entity not yet indexed: reuse it as well.
+                candidate = static_cast<entt::entity>(sid);
+            }
+            if (candidate != entt::null) {
+                se = candidate;
+                id_to_entity[sid] = se;
                 // Room-loaded script entity: keep its existing Script
                 // (source/context/module) and Placement so replicated
                 // Workspace/ReplicatedStorage scripts keep replicating.
@@ -721,6 +760,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 pl.service = "ServerScriptStorage";
                 pl.has_parent = false;
                 srv_reg.emplace_or_replace<crumblt::ecs::Placement>(se, pl);
+            }
+            if (const auto* pl = srv_reg.try_get<crumblt::ecs::Placement>(se)) {
+                rt.service = crumblt::ecs::canonical_service_name(pl->service);
             }
         }
         if (!scripts.empty()) {
@@ -808,6 +850,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 return false;
             }
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require().
             for (auto [ment, msc] : srv_reg.view<const crumblt::ecs::Script>().each()) {
                 if (!msc.is_module || !msc.is_active) continue;
@@ -852,6 +895,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                           << (candidate->last_error.empty() ? "compile error" : candidate->last_error)
                           << "\n";
                 candidate->cleanup();
+                if (rt.luau_sandbox) rt.luau_sandbox->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
                 return false;
             }
             relay_luau_output(rt, *candidate);
@@ -886,6 +930,40 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             return false;
         }
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+        candidate->host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn_name,
+                                                   const std::string& args_json) -> bool {
+            const crumblt::luau::ScriptValue arg = crumblt::luau::script_value_from_json(args_json);
+            const bool has_arg = arg.type != crumblt::luau::ScriptValue::Type::Nil;
+            std::string err;
+            if (!crumblt::luau::bridge_call_export(script_bridge, rt.entity_id, "Server", true,
+                                                   target_id, fn_name, arg, has_arg, nullptr, err)) {
+                std::lock_guard<std::mutex> lock(session.luau_output_mutex);
+                session.luau_output_queue.emplace_back(rt.module_name,
+                    crumblt::luau::LuauSandbox::OutputLine{1, "env.call_script failed: " + err});
+                return false;
+            }
+            return true;
+        };
+        candidate->host_ctx.require_script_host = [&](uint32_t target_id) -> bool {
+            if (crumblt::luau::bridge_require_allowed(script_bridge, rt.entity_id, "Server", true, target_id)) {
+                return true;
+            }
+            entt::entity target = entt::null;
+            const auto found = id_to_entity.find(target_id);
+            if (found != id_to_entity.end() && srv_reg.valid(found->second)) {
+                target = found->second;
+            } else if (srv_reg.valid(static_cast<entt::entity>(target_id))) {
+                target = static_cast<entt::entity>(target_id);
+            }
+            if (target == entt::null) return false;
+            const auto* sc = srv_reg.try_get<crumblt::ecs::Script>(target);
+            if (!sc || !sc->is_active || !sc->is_module) return false;
+            std::string svc = "Workspace";
+            if (const auto* pl = srv_reg.try_get<crumblt::ecs::Placement>(target)) {
+                svc = crumblt::ecs::canonical_service_name(pl->service);
+            }
+            return crumblt::luau::context_allows_require_script("Server", "Module", svc, true);
+        };
         bool loaded = false;
         if (rt.inline_script) {
             loaded = candidate->load_wat(rt.inline_source, rt.module_name);

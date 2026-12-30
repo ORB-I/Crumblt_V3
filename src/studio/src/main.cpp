@@ -472,8 +472,24 @@ while (g_running) {
                 std::string payload(reinterpret_cast<char*>(net_ev.packet->data), net_ev.packet->dataLength);
                 while (!payload.empty() && payload.back() == '\0') payload.pop_back();
                 enet_packet_destroy(net_ev.packet);
+                bool handled_script_event = false;
+                if (payload.find("\"script_event\"") != std::string::npos) {
+                    crumblt::json::Value event_msg;
+                    std::string event_parse_error;
+                    if (crumblt::json::Value::parse(payload, event_msg, event_parse_error) && event_msg.is_object() &&
+                        event_msg["type"].as_string() == "script_event") {
+                        const std::string event_name = event_msg["name"].as_string();
+                        const crumblt::json::Value* event_payload = event_msg.find("payload");
+                        const std::string event_payload_json = event_payload
+                            ? event_payload->dump() : std::string("{}");
+                        if (session.client_scripts && !event_name.empty()) {
+                            session.client_scripts->dispatch_event(event_name, event_payload_json);
+                        }
+                        handled_script_event = true;
+                    }
+                }
                 crumblt::WorldSnapshot incoming_snap;
-                if (crumblt::WorldSnapshot::from_json(payload, incoming_snap)) {
+                if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming_snap)) {
                     // Capture authoritative + grounded BEFORE apply writes
                     // server Y into the avatar transform (that write is the
                     // old snap; reconcile rewinds from the snapshot values).

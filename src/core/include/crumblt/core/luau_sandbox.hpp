@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <optional>
+#include <map>
+#include <functional>
 #include "crumblt/core/wasm_sandbox.hpp"
 
 struct lua_State;
@@ -30,6 +32,62 @@ struct ModuleSource {
     std::string service;    // canonical service (e.g. ServerScriptStorage) for "sm.Name" lookup
 };
 
+// Scripting API v2: runtime value + cross-sandbox bridge. Values are
+// deep-copied between Luau states (no shared Lua references across scripts);
+// tables are string-keyed maps (event payloads, exported config tables).
+struct ScriptValue {
+    enum class Type { Nil, Bool, Number, String, Table };
+    Type type{Type::Nil};
+    bool boolean{false};
+    double number{0.0};
+    std::string str;
+    std::map<std::string, ScriptValue> fields;
+    static ScriptValue make_nil() { return {}; }
+    static ScriptValue make_bool(bool b) { ScriptValue v; v.type = Type::Bool; v.boolean = b; return v; }
+    static ScriptValue make_number(double n) { ScriptValue v; v.type = Type::Number; v.number = n; return v; }
+    static ScriptValue make_string(std::string s) { ScriptValue v; v.type = Type::String; v.str = std::move(s); return v; }
+    static ScriptValue make_table() { ScriptValue v; v.type = Type::Table; return v; }
+};
+
+std::string script_value_to_json(const ScriptValue& value);
+ScriptValue script_value_from_json(const std::string& json_text);
+
+// Context matrix (v2 draft section 5). Direct calls are allowed only along
+// these rows; require() on a non-module script is narrower (replicated only).
+bool context_allows_direct(const std::string& caller, bool caller_server_instance,
+                           const std::string& target, bool target_server_instance,
+                           bool same_instance = false);
+bool context_allows_require_script(const std::string& caller, const std::string& target,
+                                   const std::string& target_service, bool caller_server_instance);
+
+struct ScriptBridge;
+
+// WASM parity bridge entry points: invoke a Luau script export / validate a
+// non-module require from a WASM host callback.
+bool bridge_call_export(ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
+                        bool caller_server_instance, uint32_t target_id, const std::string& fn,
+                        const ScriptValue& arg, bool has_arg, ScriptValue* out, std::string& error);
+bool bridge_require_allowed(const ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
+                            bool caller_server_instance, uint32_t target_id);
+
+struct LuauSandbox;
+
+struct ScriptPeer {
+    LuauSandbox* sandbox{nullptr};
+    std::string context{"Server"}; // canonical Server/Client/Replicated/Editor/Module
+    std::string service;           // canonical service hosting the script entity
+    bool server_instance{true};    // which machine instance (replicated scripts)
+};
+
+// One bridge per host machine (server process, each client runtime, Studio
+// Play's embedded server). Peers are the runnable script sandboxes on that
+// machine; ModuleScripts are loaded per requirer sandbox and are not peers.
+struct ScriptBridge {
+    std::unordered_map<uint32_t, ScriptPeer> peers;
+    // Server -> clients relay for services.Shared.Events: event name + payload.
+    std::function<void(const std::string&, const ScriptValue&)> network_fire;
+};
+
 struct LuauSandbox {
     lua_State* L{nullptr};
     crumblt::wasm::HostContext host_ctx;
@@ -48,8 +106,18 @@ struct LuauSandbox {
     std::string caller_context{"Server"}; // canonical Server/Client/Replicated/Editor/Module
     bool allow_server_services{true};     // false on real clients (server-only services hidden)
     std::string player_service;           // e.g. "PlayerStorage[<uid>]" for services.PlayerSpace
+    // Scripting API v2 bridge (direct calls, events, non-module require).
+    ScriptBridge* bridge{nullptr};
+    std::string bridge_service;
+    bool bridge_server_instance{true};
+    uint32_t bridge_entity_id{0};
+    std::unordered_map<std::string, std::vector<int>> event_refs;
+    std::unordered_map<uint32_t, int> script_require_refs;
 
     bool has_object_capability(const char* cap) const;
+    void bind_bridge(ScriptBridge* b, uint32_t entity_id, std::string service, bool server_instance);
+    void unbind_bridge();
+    void dispatch_event(const std::string& name, const ScriptValue& payload);
     bool service_visible(const std::string& canonical_service) const;
     void clear_node_refs();
 

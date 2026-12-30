@@ -753,8 +753,24 @@ call $set_transform
                             std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
                             while (!payload.empty() && payload.back() == '\0') payload.pop_back();
                             enet_packet_destroy(ev.packet);
+                            bool handled_script_event = false;
+                            if (payload.find("\"script_event\"") != std::string::npos) {
+                                crumblt::json::Value event_msg;
+                                std::string event_parse_error;
+                                if (crumblt::json::Value::parse(payload, event_msg, event_parse_error) && event_msg.is_object() &&
+                                    event_msg["type"].as_string() == "script_event") {
+                                    const std::string event_name = event_msg["name"].as_string();
+                                    const crumblt::json::Value* event_payload = event_msg.find("payload");
+                                    const std::string event_payload_json = event_payload
+                                        ? event_payload->dump() : std::string("{}");
+                                    if (ps.client_scripts && !event_name.empty()) {
+                                        ps.client_scripts->dispatch_event(event_name, event_payload_json);
+                                    }
+                                    handled_script_event = true;
+                                }
+                            }
                             crumblt::WorldSnapshot incoming;
-                            if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                            if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming)) {
                                 std::unordered_set<uint32_t> preserved = ps.preserved_play_entity_ids;
                                 if (ps.client_scripts) {
                                     auto local_ids = ps.client_scripts->local_entity_ids();
@@ -1712,15 +1728,43 @@ drop
             ps_reg, "PlayEditorOnly", "Workspace", "luau", "Editor", false);
         ps_reg.get<crumblt::ecs::Script>(editor_ent).script_source =
             "function init() env.spawn_prop(1, 9.0, 9.0, 9.0) end\n";
+        // Replicated script in Shared: runs on both the embedded server and the
+        // Play client; the server script calls its exported Marker() directly.
+        const auto shared_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayShared", "ReplicatedStorage", "luau", "Replicated", false);
+        ps_reg.get<crumblt::ecs::Script>(shared_ent).script_source =
+            "function Marker() return 11 end\n";
+        // Client HUD: listens to the replicated PlayPing event and spawns a
+        // client-owned prop once it receives the server-relayed payload.
+        const auto hud_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayHud", "Workspace", "luau", "Client", false);
+        ps_reg.get<crumblt::ecs::Script>(hud_ent).script_source =
+            "local received = 0\n"
+            "services.Shared.Events.PlayPing:Connect(function(payload)\n"
+            "  received = payload.n\n"
+            "  if received == 11 then env.spawn_prop(1, 12.0, 0.0, 0.0) end\n"
+            "end)\n"
+            "function on_tick(dt) end\n";
         // Server script: runs on the embedded server only, never the Play client.
+        // It calls the Replicated script directly and fires PlayPing on tick 4,
+        // after the Play client has synced its Client scripts.
         const auto server_ent = crumblt::studio_scene::create_script_entity(
             ps_reg, "PlayServerOnly", "Workspace", "luau", "Server", false);
         ps_reg.get<crumblt::ecs::Script>(server_ent).script_source =
-            "function init() env.spawn_prop(1, 4.0, 4.0, 4.0) end\n";
+            "local ticks = 0\n"
+            "function init() env.spawn_prop(1, 4.0, 4.0, 4.0) end\n"
+            "function on_tick(dt)\n"
+            "  ticks = ticks + 1\n"
+            "  if ticks == 4 then\n"
+            "    local n = services.Shared.PlayShared.Marker()\n"
+            "    services.Shared.PlayShared:Fire('PlayPing', { n = n })\n"
+            "  end\n"
+            "end\n";
         const uint32_t client_id = static_cast<uint32_t>(client_ent);
         const uint32_t editor_id = static_cast<uint32_t>(editor_ent);
         const uint32_t server_id = static_cast<uint32_t>(server_ent);
         const uint32_t mod_id = static_cast<uint32_t>(mod_ent);
+        const uint32_t hud_id = static_cast<uint32_t>(hud_ent);
 
         PlaySession ps_session;
         start_play_mode(ps_session, ps_reg);
@@ -1732,8 +1776,24 @@ drop
                         std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
                         while (!payload.empty() && payload.back() == '\0') payload.pop_back();
                         enet_packet_destroy(ev.packet);
+                        bool handled_script_event = false;
+                        if (payload.find("\"script_event\"") != std::string::npos) {
+                            crumblt::json::Value event_msg;
+                            std::string event_parse_error;
+                            if (crumblt::json::Value::parse(payload, event_msg, event_parse_error) && event_msg.is_object() &&
+                                event_msg["type"].as_string() == "script_event") {
+                                const std::string event_name = event_msg["name"].as_string();
+                                const crumblt::json::Value* event_payload = event_msg.find("payload");
+                                const std::string event_payload_json = event_payload
+                                    ? event_payload->dump() : std::string("{}");
+                                if (ps_session.client_scripts && !event_name.empty()) {
+                                    ps_session.client_scripts->dispatch_event(event_name, event_payload_json);
+                                }
+                                handled_script_event = true;
+                            }
+                        }
                         crumblt::WorldSnapshot incoming;
-                        if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                        if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming)) {
                             std::unordered_set<uint32_t> preserved = ps_session.preserved_play_entity_ids;
                             if (ps_session.client_scripts) {
                                 auto local_ids = ps_session.client_scripts->local_entity_ids();
@@ -1804,6 +1864,19 @@ drop
             }
             node_model_ok = attr_ok && lamp_ok;
         }
+        // Server -> client event bridge: PlayServerOnly called PlayShared.Marker()
+        // (=11) directly and fired PlayPing; the relayed payload made PlayHud
+        // spawn its owned prop at x=12.
+        bool event_ok = false;
+        {
+            const std::string hud_key = "client:" + std::to_string(hud_id);
+            for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
+                if (owner.script_id != hud_key) continue;
+                const auto* tf = ps_reg.try_get<crumblt::ecs::Transform>(ent);
+                if (tf && std::fabs(tf->position.x - 12.0f) < 1e-3f &&
+                    std::fabs(tf->position.y) < 1e-3f) event_ok = true;
+            }
+        }
         const bool had_runtime = ps_session.client_scripts != nullptr;
         const bool no_errors = ps_session.script_errors.load() == 0;
         // The module's print("Hello world") must reach the Studio console
@@ -1830,8 +1903,8 @@ drop
         }
         const bool stopped_ok = ps_session.client_scripts == nullptr && local_cleared;
         const bool play_client_ok = had_runtime && no_errors && client_ok && editor_ok &&
-                                    hello_ok && !server_on_client && !module_ran && local_count == 3 &&
-                                    server_script_ran && stopped_ok && node_model_ok;
+                                    hello_ok && !server_on_client && !module_ran && local_count == 4 &&
+                                    server_script_ran && stopped_ok && node_model_ok && event_ok;
         std::cout << "[Studio] Play Mode ModuleScript/Client scripts: " << (play_client_ok ? "ok" : "FAIL")
                   << " (runtime=" << (had_runtime ? 1 : 0) << ", errors=" << ps_session.script_errors.load()
                   << ", module_require_tick=" << (client_ok ? 1 : 0)
@@ -1841,6 +1914,7 @@ drop
                   << ", server_ran=" << (server_script_ran ? 1 : 0)
                   << ", module_not_autorun=" << (!module_ran ? 1 : 0)
                   << ", node_model=" << (node_model_ok ? 1 : 0)
+                  << ", events=" << (event_ok ? 1 : 0)
                   << ", local=" << local_count
                   << ", stopped_clean=" << (stopped_ok ? 1 : 0) << ").\n";
     }

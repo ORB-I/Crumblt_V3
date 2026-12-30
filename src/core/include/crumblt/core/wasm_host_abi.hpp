@@ -14,4 +14,7 @@ wasm_trap_t* host_get_owned_entity(void* env, wasmtime_caller_t* caller, const w
 wasm_trap_t* host_get_entity_x(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_get_entity_y(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_get_entity_z(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+// Scripting API v2 WASM parity (section 7).
+wasm_trap_t* host_call_script(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_require(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 } // namespace crumblt::wasm::host_abi

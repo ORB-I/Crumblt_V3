@@ -10,12 +10,91 @@
 #include <algorithm>
 
 #include "crumblt/core/logger.hpp"
+#include "crumblt/core/json.hpp"
 
 #include <Luau/Compiler.h>
 #include <lua.h>
 #include <lualib.h>
 
 namespace crumblt::luau {
+
+namespace {
+std::string ascii_lower(std::string s) {
+    for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+}
+
+std::string script_value_to_json(const ScriptValue& value) {
+    auto to_json = [](const ScriptValue& v, auto&& self, int depth) -> crumblt::json::Value {
+        using JV = crumblt::json::Value;
+        if (depth > 12) return JV();
+        switch (v.type) {
+            case ScriptValue::Type::Nil: return JV();
+            case ScriptValue::Type::Bool: return JV::make_bool(v.boolean);
+            case ScriptValue::Type::Number: return JV::make_number(v.number);
+            case ScriptValue::Type::String: return JV::make_string(v.str);
+            case ScriptValue::Type::Table: {
+                JV obj = JV::make_object();
+                for (const auto& kv : v.fields) obj[kv.first] = self(kv.second, self, depth + 1);
+                return obj;
+            }
+        }
+        return JV();
+    };
+    return to_json(value, to_json, 0).dump();
+}
+
+ScriptValue script_value_from_json(const std::string& json_text) {
+    auto from_json = [](const crumblt::json::Value& v, auto&& self, int depth) -> ScriptValue {
+        if (depth > 12) return ScriptValue::make_nil();
+        if (v.is_bool()) return ScriptValue::make_bool(v.as_bool());
+        if (v.is_number()) return ScriptValue::make_number(v.as_number());
+        if (v.is_string()) return ScriptValue::make_string(v.as_string());
+        if (v.is_object()) {
+            ScriptValue t = ScriptValue::make_table();
+            for (const auto& kv : v.as_object()) t.fields[kv.first] = self(kv.second, self, depth + 1);
+            return t;
+        }
+        if (v.is_array()) {
+            ScriptValue t = ScriptValue::make_table();
+            int i = 1;
+            for (const auto& item : v.as_array()) t.fields[std::to_string(i++)] = self(item, self, depth + 1);
+            return t;
+        }
+        return ScriptValue::make_nil();
+    };
+    crumblt::json::Value root;
+    std::string err;
+    if (!crumblt::json::Value::parse(json_text, root, err)) return ScriptValue::make_nil();
+    return from_json(root, from_json, 0);
+}
+
+bool context_allows_direct(const std::string& caller, bool caller_server_instance,
+                           const std::string& target, bool /*target_server_instance*/,
+                           bool same_instance) {
+    if (same_instance) return true;
+    const std::string c = ascii_lower(caller);
+    const std::string t = ascii_lower(target);
+    if (c == "server") return t == "server" || t == "replicated" || t == "module";
+    if (c == "client" || c == "editor") return t == "client" || (c == "editor" && t == "editor");
+    if (c == "replicated") return caller_server_instance ? (t == "server") : (t == "client");
+    return false; // module scripts do not call out directly
+}
+
+bool context_allows_require_script(const std::string& caller, const std::string& target,
+                                   const std::string& target_service, bool /*caller_server_instance*/) {
+    const std::string c = ascii_lower(caller);
+    const std::string t = ascii_lower(target);
+    if (t == "module") return true;
+    if (t != "replicated") return false; // server/client scripts are direct-only
+    if (c == "client") {
+        // Client scripts may only require replicated scripts from Shared.
+        return crumblt::ecs::canonical_service_name(target_service) == "ReplicatedStorage";
+    }
+    return c == "server" || c == "replicated" || c == "module" || c == "editor";
+}
+
 namespace {
 
 // Per-state allocator accounting; every pointer here is owned by one
@@ -325,6 +404,7 @@ int fn_module_handle_tostring(lua_State* L) {
 
 struct NodeInfo {
     bool is_service{false};
+    bool is_events{false};
     std::string service;
     uint32_t id{0};
 };
@@ -341,8 +421,9 @@ bool read_node(lua_State* L, int idx, NodeInfo& out) {
     lua_getfield(L, idx, "__crumblt_node");
     const std::string kind = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
     lua_pop(L, 1);
-    if (kind != "service" && kind != "entity") return false;
+    if (kind != "service" && kind != "entity" && kind != "events") return false;
     out.is_service = (kind == "service");
+    out.is_events = (kind == "events");
     lua_getfield(L, idx, "__crumblt_service");
     const std::string svc = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
     lua_pop(L, 1);
@@ -720,11 +801,395 @@ void push_node(lua_State* L, LuauSandbox* sb, bool is_service, const std::string
     lua_getref(L, ref);
 }
 
+// ============================================================================
+// Scripting API v2: cross-sandbox values, direct calls, script require proxies.
+// ============================================================================
+
+void value_from_lua(lua_State* L, int idx, ScriptValue& out, int depth = 0) {
+    const int t = lua_type(L, idx);
+    if (t == LUA_TBOOLEAN) { out = ScriptValue::make_bool(lua_toboolean(L, idx) != 0); return; }
+    if (t == LUA_TNUMBER) {
+        const double n = static_cast<double>(lua_tonumber(L, idx));
+        out = ScriptValue::make_number(std::isfinite(n) ? n : 0.0);
+        return;
+    }
+    if (t == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, idx, &len);
+        out = ScriptValue::make_string(std::string(s ? s : "", len));
+        return;
+    }
+    if (t == LUA_TTABLE && depth < 8) {
+        out = ScriptValue::make_table();
+        const int abs = idx < 0 ? lua_gettop(L) + idx + 1 : idx;
+        lua_pushnil(L);
+        int count = 0;
+        while (lua_next(L, abs) != 0 && count < 256) {
+            if (lua_type(L, -2) == LUA_TSTRING || lua_type(L, -2) == LUA_TNUMBER) {
+                const char* ks = lua_tostring(L, -2);
+                const std::string key = ks ? ks : "";
+                if (!key.empty() && key.rfind("__", 0) != 0) {
+                    ScriptValue child;
+                    value_from_lua(L, -1, child, depth + 1);
+                    out.fields[key] = std::move(child);
+                    ++count;
+                }
+            }
+            lua_pop(L, 1);
+        }
+        return;
+    }
+    out = ScriptValue::make_nil();
+}
+
+void push_value(lua_State* L, const ScriptValue& v) {
+    switch (v.type) {
+        case ScriptValue::Type::Nil: lua_pushnil(L); break;
+        case ScriptValue::Type::Bool: lua_pushboolean(L, v.boolean ? 1 : 0); break;
+        case ScriptValue::Type::Number: lua_pushnumber(L, v.number); break;
+        case ScriptValue::Type::String: lua_pushlstring(L, v.str.data(), v.str.size()); break;
+        case ScriptValue::Type::Table:
+            lua_newtable(L);
+            for (const auto& kv : v.fields) {
+                lua_pushlstring(L, kv.first.data(), kv.first.size());
+                push_value(L, kv.second);
+                lua_settable(L, -3);
+            }
+            break;
+    }
+}
+
+std::string export_not_found_message(const ScriptPeer& peer, const std::string& fn) {
+    return "export '" + fn + "' not found on " + ascii_lower(peer.context) + " script";
+}
+
+bool bridge_find_peer(LuauSandbox* sb, uint32_t target_id, ScriptPeer& out) {
+    if (!sb || !sb->bridge || target_id == 0) return false;
+    if (sb->bridge_entity_id != 0 && target_id == sb->bridge_entity_id) {
+        out.sandbox = sb;
+        out.context = sb->caller_context;
+        out.service = sb->bridge_service;
+        out.server_instance = sb->bridge_server_instance;
+        return true;
+    }
+    const auto it = sb->bridge->peers.find(target_id);
+    if (it == sb->bridge->peers.end() || !it->second.sandbox) return false;
+    out = it->second;
+    return true;
+}
+
+bool bridge_direct_allowed(const LuauSandbox* sb, uint32_t target_id, const ScriptPeer& peer) {
+    if (!sb) return false;
+    const bool same = sb->bridge_entity_id != 0 && target_id == sb->bridge_entity_id;
+    return context_allows_direct(sb->caller_context, sb->bridge_server_instance,
+                                 peer.context, peer.server_instance, same);
+}
+
+std::string context_denied_message(const LuauSandbox* sb, const ScriptPeer& peer, const char* verb) {
+    return std::string("context_denied: ") + ascii_lower(sb ? sb->caller_context : "unknown") +
+           " cannot " + verb + " " + ascii_lower(peer.context);
+}
+
+bool read_export(LuauSandbox* target, const std::string& key, ScriptValue& value, bool& found, bool& is_function) {
+    found = false;
+    is_function = false;
+    if (!target || !target->L) return false;
+    lua_State* TL = target->L;
+    lua_getglobal(TL, key.c_str());
+    const int t = lua_type(TL, -1);
+    if (t == LUA_TNIL) { lua_pop(TL, 1); return true; }
+    found = true;
+    if (t == LUA_TFUNCTION) {
+        is_function = true;
+        lua_pop(TL, 1);
+        return true;
+    }
+    value_from_lua(TL, -1, value);
+    lua_pop(TL, 1);
+    return true;
+}
+
+bool invoke_export(LuauSandbox* target, const ScriptPeer& peer, const std::string& fn,
+                   const std::vector<ScriptValue>& args, ScriptValue* out, std::string& error) {
+    if (!target || !target->L) { error = "script is not loaded"; return false; }
+    lua_State* TL = target->L;
+    lua_getglobal(TL, fn.c_str());
+    if (!lua_isfunction(TL, -1)) {
+        lua_pop(TL, 1);
+        error = export_not_found_message(peer, fn);
+        return false;
+    }
+    for (const auto& arg : args) push_value(TL, arg);
+    target->instructions_used = 0;
+    if (!safe_pcall(TL, static_cast<int>(args.size()), 1, 0, error)) return false;
+    if (out) value_from_lua(TL, -1, *out);
+    lua_pop(TL, 1);
+    return true;
+}
+
+bool write_export(LuauSandbox* target, const std::string& key, const ScriptValue& value) {
+    if (!target || !target->L) return false;
+    lua_State* TL = target->L;
+    push_value(TL, value);
+    lua_setglobal(TL, key.c_str());
+    target->instructions_used = 0;
+    return true;
+}
+
+int fn_export_call(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const uint32_t target_id = static_cast<uint32_t>(lua_tointeger(L, lua_upvalueindex(2)));
+    const char* key_ptr = lua_tostring(L, lua_upvalueindex(3));
+    const std::string key = key_ptr ? key_ptr : "";
+    ScriptPeer peer;
+    if (!bridge_find_peer(sb, target_id, peer)) {
+        luaL_error(L, "context_denied: script peer is not loaded");
+        return 0;
+    }
+    if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    // Direct calls follow the section 5 matrix; a function handle obtained
+    // through require() on a Replicated script (client from Shared, server,
+    // replicated, module) is also callable.
+    const bool require_proxy_allowed = context_allows_require_script(
+        sb->caller_context, peer.context, peer.service, sb->bridge_server_instance);
+    if (!bridge_direct_allowed(sb, target_id, peer) && !require_proxy_allowed) {
+        luaL_error(L, "%s", context_denied_message(sb, peer, "call").c_str());
+        return 0;
+    }
+    const int nargs = lua_gettop(L);
+    std::vector<ScriptValue> args;
+    args.reserve(static_cast<size_t>(nargs));
+    for (int i = 1; i <= nargs; ++i) {
+        ScriptValue v;
+        value_from_lua(L, i, v);
+        args.push_back(std::move(v));
+    }
+    ScriptValue out;
+    std::string err;
+    if (!invoke_export(peer.sandbox, peer, key, args, &out, err)) {
+        luaL_error(L, "call_script: %s", err.c_str());
+        return 0;
+    }
+    push_value(L, out);
+    return 1;
+}
+
+void push_export_call(lua_State* L, LuauSandbox* sb, uint32_t target_id, const std::string& key) {
+    lua_pushlightuserdata(L, sb);
+    lua_pushinteger(L, static_cast<lua_Integer>(target_id));
+    lua_pushlstring(L, key.data(), key.size());
+    lua_pushcclosure(L, fn_export_call, key.c_str(), 3);
+}
+
+// Exported-function proxy table returned by require() on a non-module
+// replicated script: reads/writes forward to the target instance's globals.
+int fn_script_proxy_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const uint32_t target_id = static_cast<uint32_t>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string key = lua_tostring(L, 2);
+    ScriptPeer peer;
+    if (!sb || !bridge_find_peer(sb, target_id, peer)) { lua_pushnil(L); return 1; }
+    if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    if (ascii_lower(peer.context) != "replicated") {
+        luaL_error(L, "%s", context_denied_message(sb, peer, "require").c_str());
+        return 0;
+    }
+    ScriptValue value;
+    bool found = false, is_function = false;
+    if (!read_export(peer.sandbox, key, value, found, is_function) || !found) { lua_pushnil(L); return 1; }
+    if (is_function) push_export_call(L, sb, target_id, key);
+    else push_value(L, value);
+    return 1;
+}
+
+int fn_script_proxy_newindex(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const uint32_t target_id = static_cast<uint32_t>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "script export key must be a string"); return 0; }
+    const std::string key = lua_tostring(L, 2);
+    ScriptPeer peer;
+    if (!sb || !bridge_find_peer(sb, target_id, peer)) {
+        luaL_error(L, "context_denied: script peer is not loaded");
+        return 0;
+    }
+    if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    if (ascii_lower(peer.context) != "replicated") {
+        luaL_error(L, "%s", context_denied_message(sb, peer, "require").c_str());
+        return 0;
+    }
+    ScriptValue value;
+    value_from_lua(L, 3, value);
+    if (!write_export(peer.sandbox, key, value)) {
+        luaL_error(L, "script export write failed: %s", key.c_str());
+    }
+    return 0;
+}
+
+void push_script_proxy(lua_State* L, LuauSandbox* sb, uint32_t target_id) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushinteger(L, static_cast<lua_Integer>(target_id));
+    lua_pushcclosure(L, fn_script_proxy_index, "__index", 2);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushinteger(L, static_cast<lua_Integer>(target_id));
+    lua_pushcclosure(L, fn_script_proxy_newindex, "__newindex", 2);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushliteral(L, "CrumbltScriptExports");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+}
+
+// Top-level component field forwarding: node.Intensity = 20 for Light etc.
+const char* top_level_component_for(int comp, const std::string& key) {
+    switch (comp) {
+        case 1: // Transform
+            if (key == "Position" || key == "position" || key == "Scale" || key == "scale" ||
+                key == "Rotation" || key == "rotation") return "Transform";
+            break;
+        case 2: // Light
+            if (key == "Enabled" || key == "Intensity" || key == "Color" || key == "Range" || key == "ConeAngle" ||
+                key == "enabled" || key == "intensity" || key == "color" || key == "range" || key == "cone_angle")
+                return "Light";
+            break;
+        case 3: // Mesh
+            if (key == "Asset" || key == "Mesh" || key == "Material" || key == "Color" || key == "Tint" ||
+                key == "Visible" || key == "CastShadows") return "Mesh";
+            break;
+        case 4: // Sun
+            if (key == "Intensity" || key == "Color" || key == "CastShadows" || key == "Direction") return "Sun";
+            break;
+        case 5: // PostEffect
+            if (key == "Kind" || key == "Enabled" || key == "Strength" || key == "Color" || key == "Priority")
+                return "PostEffect";
+            break;
+        case 6: // Space
+            if (key == "Gravity" || key == "Name" || key == "MaxOccupants") return "Space";
+            break;
+        case 7: // BoxCollider
+            if (key == "Center" || key == "HalfExtents" || key == "Size" || key == "Static") return "BoxCollider";
+            break;
+        default: break;
+    }
+    return nullptr;
+}
+
+bool component_field_on_entity(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp, const std::string& key) {
+    (void)L;
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    const auto e = node_entity(sb, owner_id);
+    if (!reg || e == entt::null) return false;
+    bool has = false;
+    if (std::strcmp(comp, "Transform") == 0) has = reg->try_get<crumblt::ecs::Transform>(e) != nullptr;
+    else if (std::strcmp(comp, "Light") == 0) has = reg->try_get<crumblt::ecs::Light>(e) != nullptr;
+    else if (std::strcmp(comp, "Mesh") == 0) has = reg->try_get<crumblt::ecs::Mesh>(e) != nullptr;
+    else if (std::strcmp(comp, "Sun") == 0) has = reg->try_get<crumblt::ecs::SunField>(e) != nullptr;
+    else if (std::strcmp(comp, "PostEffect") == 0) has = reg->try_get<crumblt::ecs::PostEffect>(e) != nullptr;
+    else if (std::strcmp(comp, "Space") == 0) has = reg->try_get<crumblt::ecs::Space>(e) != nullptr;
+    else if (std::strcmp(comp, "BoxCollider") == 0) has = reg->try_get<crumblt::ecs::BoxCollider>(e) != nullptr;
+    else if (std::strcmp(comp, "Name") == 0) has = reg->try_get<crumblt::ecs::Name>(e) != nullptr;
+    (void)key;
+    return has;
+}
+
+// Events hub + replicated event objects.
+void push_events_hub(lua_State* L, LuauSandbox* sb);
+int fn_events_index(lua_State* L);
+int fn_events_tostring(lua_State* L);
+
+void push_events_hub(lua_State* L, LuauSandbox* sb) {
+    const std::string cache_key = "ev:hub";
+    auto cached = sb->node_refs.find(cache_key);
+    if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return; }
+    lua_newtable(L);
+    lua_pushliteral(L, "events");
+    lua_setfield(L, -2, "__crumblt_node");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_events_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_events_tostring, "__tostring", 1);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltEvents");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->node_refs[cache_key] = ref;
+    lua_getref(L, ref);
+}
+
+int fn_events_tostring(lua_State* L) {
+    (void)L;
+    lua_pushliteral(L, "Events");
+    return 1;
+}
+
+int fn_event_connect(lua_State* L);
+int fn_event_object_index(lua_State* L);
+
+void push_event_object(lua_State* L, LuauSandbox* sb, const std::string& name) {
+    lua_newtable(L);
+    lua_pushlstring(L, name.data(), name.size());
+    lua_setfield(L, -2, "__crumblt_event");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushlstring(L, name.data(), name.size());
+    lua_pushcclosure(L, fn_event_object_index, "__index", 2);
+    lua_setfield(L, -2, "__index");
+    lua_pushliteral(L, "CrumbltEvent");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+}
+
+int fn_events_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string name = lua_tostring(L, 2);
+    push_event_object(L, sb, name);
+    return 1;
+}
+
+int fn_event_object_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const char* name_ptr = lua_tostring(L, lua_upvalueindex(2));
+    if (!sb || !name_ptr || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string key = lua_tostring(L, 2);
+    if (key == "Connect") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, name_ptr, std::strlen(name_ptr));
+        lua_pushcclosure(L, fn_event_connect, "Connect", 2);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_event_connect(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const char* name_ptr = lua_tostring(L, lua_upvalueindex(2));
+    if (!sb || !name_ptr) { lua_pushnil(L); return 1; }
+    if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    if (!lua_isfunction(L, 2)) {
+        luaL_error(L, "Connect: expected a function");
+        return 0;
+    }
+    lua_pushvalue(L, 2);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->event_refs[name_ptr].push_back(ref);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 bool is_node_method(const char* key) {
     static const char* const methods[] = {
         "FindFirstChild", "GetChildren", "GetDescendants", "IsA",
         "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
-        "CreateChild", "Destroy"
+        "CreateChild", "Destroy", "Fire"
     };
     for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
     return false;
@@ -848,7 +1313,20 @@ int fn_node_index(lua_State* L) {
         return deny_object(L, sb, "hierarchy_read");
     }
 
+    if (node.is_events) {
+        if (key == "Name" || key == "ClassName") {
+            lua_pushliteral(L, "Events");
+            return 1;
+        }
+        push_event_object(L, sb, key);
+        return 1;
+    }
+
     if (node.is_service) {
+        if (node.service == "ReplicatedStorage" && key == "Events") {
+            push_events_hub(L, sb);
+            return 1;
+        }
         if (key == "Name" || key == "ClassName") {
             const std::string display = node_display_service(sb, node.service);
             lua_pushlstring(L, display.data(), display.size());
@@ -897,9 +1375,51 @@ int fn_node_index(lua_State* L) {
             return 1;
         }
     }
+    // Top-level component field forwarding (node.Intensity = 20 on a Light).
+    for (int ci = 1; ci <= 8; ++ci) {
+        const char* comp = top_level_component_for(ci, key);
+        if (!comp || !component_field_on_entity(L, sb, node.id, comp, key)) continue;
+        push_component_proxy(L, sb, node.id, comp);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_gettable(L, -2);
+        lua_remove(L, -2);
+        return 1;
+    }
     NodeInfo found;
     if (find_child_by_name(sb, node, key, false, found)) {
         push_node(L, sb, false, "", found.id);
+        return 1;
+    }
+    // Script-to-script direct access: exported globals of a Script node.
+    if (const auto* sc = reg->try_get<crumblt::ecs::Script>(e)) {
+        const bool is_module = sc->is_module || ascii_lower(sc->script_context) == "module";
+        if (is_module) {
+            if (!sb->has_object_capability("call_scripts")) return deny_object(L, sb, "call_scripts");
+            if (!context_allows_direct(sb->caller_context, sb->bridge_server_instance, "Module", true)) {
+                luaL_error(L, "context_denied: %s cannot call module", ascii_lower(sb->caller_context).c_str());
+                return 0;
+            }
+            lua_pushcfunction(L, fn_require, "require");
+            lua_pushvalue(L, 1);
+            lua_call(L, 1, 1);
+            lua_pushlstring(L, key.data(), key.size());
+            lua_gettable(L, -2);
+            lua_remove(L, -2);
+            return 1;
+        }
+        if (!sb->has_object_capability("call_scripts")) return deny_object(L, sb, "call_scripts");
+        ScriptPeer peer;
+        if (!bridge_find_peer(sb, node.id, peer)) { lua_pushnil(L); return 1; }
+        if (!bridge_direct_allowed(sb, node.id, peer)) {
+            luaL_error(L, "%s", context_denied_message(sb, peer, "call").c_str());
+            return 0;
+        }
+        ScriptValue value;
+        bool found_export = false, is_function = false;
+        read_export(peer.sandbox, key, value, found_export, is_function);
+        if (!found_export) { lua_pushnil(L); return 1; }
+        if (is_function) push_export_call(L, sb, node.id, key);
+        else push_value(L, value);
         return 1;
     }
     lua_pushnil(L);
@@ -907,6 +1427,57 @@ int fn_node_index(lua_State* L) {
 }
 
 int fn_node_newindex(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    NodeInfo node;
+    if (!sb || !read_node(L, 1, node)) {
+        luaL_error(L, "node properties are read-only");
+        return 0;
+    }
+    if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "node property name must be a string"); return 0; }
+    const std::string key = lua_tostring(L, 2);
+    if (!sb->has_object_capability("hierarchy_read")) return deny_object(L, sb, "hierarchy_read");
+    // Top-level component field forwarding.
+    if (!node.is_service && !node.is_events) {
+        for (int ci = 1; ci <= 8; ++ci) {
+            const char* comp = top_level_component_for(ci, key);
+            if (!comp || !component_field_on_entity(L, sb, node.id, comp, key)) continue;
+            push_component_proxy(L, sb, node.id, comp);
+            lua_pushlstring(L, key.data(), key.size());
+            lua_pushvalue(L, 3);
+            lua_settable(L, -3);
+            lua_pop(L, 1);
+            return 0;
+        }
+    }
+    const auto* reg = sb->host_ctx.registry;
+    const auto e = node.is_service || node.is_events ? entt::null : node_entity(sb, node.id);
+    const auto* sc = (reg && e != entt::null) ? reg->try_get<crumblt::ecs::Script>(e) : nullptr;
+    if (sc) {
+        if (!sb->has_object_capability("call_scripts")) return deny_object(L, sb, "call_scripts");
+        const bool is_module = sc->is_module || ascii_lower(sc->script_context) == "module";
+        ScriptValue value;
+        value_from_lua(L, 3, value);
+        if (is_module) {
+            lua_pushcfunction(L, fn_require, "require");
+            lua_pushvalue(L, 1);
+            lua_call(L, 1, 1);
+            push_value(L, value);
+            lua_setfield(L, -2, key.c_str());
+            lua_pop(L, 1);
+            return 0;
+        }
+        ScriptPeer peer;
+        if (!bridge_find_peer(sb, node.id, peer)) {
+            luaL_error(L, "context_denied: script peer is not loaded");
+            return 0;
+        }
+        if (!bridge_direct_allowed(sb, node.id, peer)) {
+            luaL_error(L, "%s", context_denied_message(sb, peer, "call").c_str());
+            return 0;
+        }
+        write_export(peer.sandbox, key, value);
+        return 0;
+    }
     luaL_error(L, "node properties are read-only; use attributes or component tables (e.g. node.Transform.Position = {x=1,y=2,z=3})");
     return 0;
 }
@@ -1207,6 +1778,30 @@ int fn_node_method(lua_State* L) {
                 } catch (...) {}
             }
             ++it;
+        }
+        return 0;
+    }
+    if (method == "Fire") {
+        if (!check_object_cap(L, sb, "call_scripts")) return 0;
+        if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "Fire: event name must be a string"); return 0; }
+        const std::string event_name = lua_tostring(L, 2);
+        ScriptValue payload;
+        if (lua_gettop(L) >= 3) value_from_lua(L, 3, payload);
+        if (sb->bridge) {
+            std::vector<ScriptPeer> peers;
+            peers.reserve(sb->bridge->peers.size() + 1);
+            ScriptPeer self_peer{sb, sb->caller_context, sb->bridge_service, sb->bridge_server_instance};
+            peers.push_back(self_peer);
+            for (const auto& kv : sb->bridge->peers) {
+                if (kv.first == sb->bridge_entity_id) continue;
+                if (kv.second.sandbox) peers.push_back(kv.second);
+            }
+            for (const auto& p : peers) if (p.sandbox) p.sandbox->dispatch_event(event_name, payload);
+            if (sb->bridge_server_instance && sb->bridge->network_fire) {
+                sb->bridge->network_fire(event_name, payload);
+            }
+        } else {
+            sb->dispatch_event(event_name, payload);
         }
         return 0;
     }
@@ -1720,9 +2315,94 @@ int require_fail(lua_State* L, LuauSandbox* sb, const std::string& msg) {
     return 0;
 }
 
+struct ScriptTargetInfo {
+    uint32_t id{0};
+    std::string context;
+    std::string service;
+};
+
+bool script_context_canonical(const crumblt::ecs::Script& sc, std::string& out) {
+    if (sc.is_module) { out = "Module"; return true; }
+    crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+    if (sc.script_context.empty()) { out = "Server"; return true; }
+    if (!crumblt::ecs::script_context_from_name(sc.script_context, ctx)) return false;
+    out = crumblt::ecs::script_context_name(ctx);
+    return true;
+}
+
+bool find_script_target(const LuauSandbox* sb, bool numeric, lua_Integer id, const std::string& key,
+                        ScriptTargetInfo& out) {
+    if (!sb || !sb->host_ctx.registry) return false;
+    const auto& reg = *sb->host_ctx.registry;
+    auto visible_entity = [&](entt::entity e) {
+        const std::string svc = canonical_entity_service(reg, e);
+        return sb->service_visible(svc);
+    };
+    auto consider = [&](entt::entity e, bool& found, uint32_t& best) {
+        if (!visible_entity(e)) return;
+        const uint32_t eid = static_cast<uint32_t>(e);
+        if (!found || eid < best) {
+            best = eid;
+            found = true;
+        }
+    };
+    bool found = false;
+    uint32_t best = 0;
+    if (numeric) {
+        const auto e = node_entity(sb, static_cast<uint32_t>(id));
+        if (e == entt::null) return false;
+        const auto* sc = reg.try_get<crumblt::ecs::Script>(e);
+        if (!sc) return false;
+        std::string ctx;
+        if (!script_context_canonical(*sc, ctx) || ascii_lower(ctx) == "module") return false;
+        out.id = static_cast<uint32_t>(e);
+        out.context = ctx;
+        out.service = canonical_entity_service(reg, e);
+        return true;
+    }
+    auto matches_key = [&](entt::entity e, const crumblt::ecs::Script& sc, const std::string& k) {
+        const std::string svc = canonical_entity_service(reg, e);
+        const std::string name = entity_name_str(reg, e);
+        if (!name.empty() && name == k) return true;
+        if (!sc.module_path.empty() && sc.module_path == k) return true;
+        if (!sc.module_path.empty() && std::filesystem::path(sc.module_path).stem().string() == k) return true;
+        size_t sep = k.find('.');
+        const size_t slash = k.find('/');
+        if (slash != std::string::npos && (sep == std::string::npos || slash < sep)) sep = slash;
+        if (sep != std::string::npos && sep > 0 && sep + 1 < k.size()) {
+            std::string token;
+            if (crumblt::ecs::resolve_service_token(k.substr(0, sep), token) &&
+                crumblt::ecs::canonical_service_name(token) == svc) {
+                const std::string rest = k.substr(sep + 1);
+                if (name == rest) return true;
+                if (!sc.module_path.empty() && (sc.module_path == rest ||
+                    std::filesystem::path(sc.module_path).stem().string() == rest)) return true;
+            }
+        }
+        return false;
+    };
+    for (auto [e, sc] : reg.view<const crumblt::ecs::Script>().each()) {
+        if (!sc.is_active) continue;
+        std::string ctx;
+        if (!script_context_canonical(sc, ctx) || ascii_lower(ctx) == "module") continue;
+        if (matches_key(e, sc, key)) consider(e, found, best);
+    }
+    if (!found) return false;
+    const auto be = static_cast<entt::entity>(best);
+    const auto* sc = reg.try_get<crumblt::ecs::Script>(be);
+    if (!sc) return false;
+    std::string ctx;
+    if (!script_context_canonical(*sc, ctx)) return false;
+    out.id = best;
+    out.context = ctx;
+    out.service = canonical_entity_service(reg, be);
+    return true;
+}
+
 int fn_require(lua_State* L) {
     auto* sb = sandbox_of(L);
     if (!sb) { luaL_error(L, "require: no sandbox"); return 0; }
+    if (!sb->has_object_capability("call_scripts")) return require_fail(L, sb, "capability denied: call_scripts");
     bool numeric = false;
     lua_Integer numeric_id = 0;
     std::string key;
@@ -1785,7 +2465,31 @@ int fn_require(lua_State* L) {
         }
     }
     if (!mod) {
+        ScriptTargetInfo target;
+        if (find_script_target(sb, numeric, numeric_id, key, target)) {
+            const std::string caller = ascii_lower(sb->caller_context);
+            const std::string tgt = ascii_lower(target.context);
+            if (!context_allows_require_script(sb->caller_context, target.context, target.service,
+                                               sb->bridge_server_instance)) {
+                return require_fail(L, sb, "require_denied: " + caller + " cannot require " + tgt);
+            }
+            const auto cached_script = sb->script_require_refs.find(target.id);
+            if (cached_script != sb->script_require_refs.end()) {
+                lua_getref(L, cached_script->second);
+                return 1;
+            }
+            push_script_proxy(L, sb, target.id);
+            const int ref = lua_ref(L, -1);
+            lua_pop(L, 1);
+            sb->script_require_refs[target.id] = ref;
+            lua_getref(L, ref);
+            return 1;
+        }
         return require_fail(L, sb, "module '" + key + "' not found");
+    }
+    if (!context_allows_require_script(sb->caller_context, "Module", mod->service, sb->bridge_server_instance)) {
+        const std::string caller = ascii_lower(sb->caller_context);
+        return require_fail(L, sb, "require_denied: " + caller + " cannot require module");
     }
     const std::string display = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
     if (mod->runtime != "luau") {
@@ -1863,6 +2567,34 @@ int fn_require(lua_State* L) {
 
 } // namespace
 
+bool bridge_call_export(ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
+                        bool caller_server_instance, uint32_t target_id, const std::string& fn,
+                        const ScriptValue& arg, bool has_arg, ScriptValue* out, std::string& error) {
+    const auto it = bridge.peers.find(target_id);
+    if (it == bridge.peers.end() || !it->second.sandbox) {
+        error = "script peer is not loaded";
+        return false;
+    }
+    ScriptPeer peer = it->second;
+    if (!context_allows_direct(caller_context, caller_server_instance, peer.context, peer.server_instance,
+                               caller_id != 0 && caller_id == target_id)) {
+        error = std::string("context_denied: ") + ascii_lower(caller_context) + " cannot call " + ascii_lower(peer.context);
+        return false;
+    }
+    std::vector<ScriptValue> args;
+    if (has_arg) args.push_back(arg);
+    return invoke_export(peer.sandbox, peer, fn, args, out, error);
+}
+
+bool bridge_require_allowed(const ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
+                            bool caller_server_instance, uint32_t target_id) {
+    (void)caller_id;
+    const auto it = bridge.peers.find(target_id);
+    if (it == bridge.peers.end() || !it->second.sandbox) return false;
+    const ScriptPeer& peer = it->second;
+    return context_allows_require_script(caller_context, peer.context, peer.service, caller_server_instance);
+}
+
 LuauSandbox::~LuauSandbox() { cleanup(); }
 
 bool LuauSandbox::has_object_capability(const char* cap) const {
@@ -1894,6 +2626,48 @@ void LuauSandbox::clear_node_refs() {
         for (auto& kv : node_refs) lua_unref(L, kv.second);
     }
     node_refs.clear();
+}
+
+void LuauSandbox::bind_bridge(ScriptBridge* b, uint32_t entity_id, std::string service, bool server_instance) {
+    unbind_bridge();
+    bridge = b;
+    bridge_service = std::move(service);
+    bridge_server_instance = server_instance;
+    bridge_entity_id = entity_id;
+    if (bridge && entity_id != 0) {
+        ScriptPeer peer;
+        peer.sandbox = this;
+        peer.context = caller_context;
+        peer.service = bridge_service;
+        peer.server_instance = bridge_server_instance;
+        bridge->peers[entity_id] = std::move(peer);
+    }
+}
+
+void LuauSandbox::unbind_bridge() {
+    if (bridge && bridge_entity_id != 0) {
+        auto it = bridge->peers.find(bridge_entity_id);
+        if (it != bridge->peers.end() && it->second.sandbox == this) it->second.sandbox = nullptr;
+    }
+    bridge = nullptr;
+    bridge_entity_id = 0;
+}
+
+void LuauSandbox::dispatch_event(const std::string& name, const ScriptValue& payload) {
+    if (!L) return;
+    auto it = event_refs.find(name);
+    if (it == event_refs.end()) return;
+    const std::vector<int> refs = it->second;
+    for (const int ref : refs) {
+        lua_getref(L, ref);
+        if (!lua_isfunction(L, -1)) { lua_pop(L, 1); continue; }
+        push_value(L, payload);
+        instructions_used = 0;
+        std::string perr;
+        if (!safe_pcall(L, 1, 0, 0, perr)) {
+            emit_output(this, 1, "event " + name + " listener error: " + perr);
+        }
+    }
 }
 
 
@@ -1957,6 +2731,8 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();
+    event_refs.clear();
+    script_require_refs.clear();
     last_error.clear(); loaded_path.clear(); module_name.clear(); module_byte_size = 0;
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 
@@ -2131,6 +2907,7 @@ bool LuauSandbox::restore_state_blob(const std::vector<uint8_t>& blob) {
 }
 
 void LuauSandbox::cleanup() {
+    unbind_bridge();
     if (!L) return;
     if (has_on_serialize) { /* server captures before cleanup; nothing to do here */ }
     lua_State* st = L;
@@ -2142,6 +2919,8 @@ void LuauSandbox::cleanup() {
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();
+    event_refs.clear();
+    script_require_refs.clear();
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }
 

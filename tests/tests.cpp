@@ -1858,6 +1858,464 @@ assert(services.World.Lamp:GetComponent('Light') ~= nil)
         }
     }
 
+    // --- Scripting API v2 (slices 2/3): direct calls, require proxies, events ---
+    {
+        using crumblt::luau::LuauSandbox;
+        using crumblt::luau::ModuleSource;
+        using crumblt::luau::ScriptBridge;
+        using crumblt::luau::ScriptValue;
+        // 1. Context matrix helpers (spec section 5).
+        {
+            CHECK(crumblt::luau::context_allows_direct("Server", true, "Server", true));
+            CHECK(crumblt::luau::context_allows_direct("Server", true, "Replicated", true));
+            CHECK(crumblt::luau::context_allows_direct("Server", true, "Module", true));
+            CHECK(!crumblt::luau::context_allows_direct("Server", true, "Client", false));
+            CHECK(crumblt::luau::context_allows_direct("Client", false, "Client", false));
+            CHECK(!crumblt::luau::context_allows_direct("Client", false, "Server", true));
+            CHECK(!crumblt::luau::context_allows_direct("Client", false, "Replicated", true));
+            CHECK(crumblt::luau::context_allows_direct("Replicated", true, "Server", true));
+            CHECK(!crumblt::luau::context_allows_direct("Replicated", false, "Server", true));
+            CHECK(crumblt::luau::context_allows_direct("Replicated", false, "Client", false));
+            CHECK(!crumblt::luau::context_allows_direct("Replicated", true, "Client", false));
+            CHECK(!crumblt::luau::context_allows_direct("Module", false, "Server", true));
+            CHECK(!crumblt::luau::context_allows_direct("Module", false, "Client", false));
+            CHECK(crumblt::luau::context_allows_direct("Client", false, "Server", true, true)); // same instance
+            CHECK(crumblt::luau::context_allows_require_script("Client", "Module", "Workspace", false));
+            CHECK(crumblt::luau::context_allows_require_script("Client", "Replicated", "ReplicatedStorage", false));
+            CHECK(!crumblt::luau::context_allows_require_script("Client", "Replicated", "Workspace", false));
+            CHECK(!crumblt::luau::context_allows_require_script("Client", "Server", "ServerScriptStorage", false));
+            CHECK(!crumblt::luau::context_allows_require_script("Server", "Client", "Workspace", true));
+            CHECK(!crumblt::luau::context_allows_require_script("Server", "Server", "Workspace", true));
+            CHECK(crumblt::luau::context_allows_require_script("Server", "Replicated", "ReplicatedStorage", true));
+            CHECK(crumblt::luau::context_allows_require_script("Server", "Module", "ServerScriptStorage", true));
+            CHECK(crumblt::luau::context_allows_require_script("Replicated", "Module", "Workspace", true));
+            CHECK(crumblt::luau::context_allows_require_script("Module", "Module", "Workspace", false));
+            CHECK(crumblt::luau::context_allows_require_script("Module", "Replicated", "ReplicatedStorage", false));
+            CHECK(!crumblt::luau::context_allows_require_script("Replicated", "Server", "ServerScriptStorage", true));
+        }
+
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 700;
+        std::unordered_set<std::string> full_caps{
+            "spawn_prop", "set_transform", "identity", "read_transform",
+            "hierarchy_read", "hierarchy_write", "call_scripts"};
+        std::vector<uint32_t> users;
+        auto add_script_ent = [&](uint32_t id, const char* name, const char* service,
+                                  const char* ctx, const char* source, bool is_module = false) {
+            auto e = reg.create(static_cast<entt::entity>(id));
+            idmap[id] = e;
+            reg.emplace<crumblt::ecs::Name>(e, name);
+            reg.emplace<crumblt::ecs::Placement>(e, crumblt::ecs::Placement{0, false, service});
+            crumblt::ecs::Script sc;
+            sc.module_path = std::string("scripts/") + name + ".luau";
+            sc.script_context = ctx;
+            sc.runtime = "luau";
+            sc.is_module = is_module;
+            sc.script_source = source;
+            reg.emplace<crumblt::ecs::Script>(e, sc);
+            return e;
+        };
+
+        add_script_ent(40, "SrvA", "Workspace", "Server", R"LUAU(Value = 5
+function Add(a, b) return a + b end
+function Bump(n) Value = Value + n; return Value end
+)LUAU");
+        add_script_ent(60, "RepS", "ReplicatedStorage", "Replicated", R"LUAU(function RepFn() return 'server-side' end
+RepVal = 1
+assert(services.World.SrvA.Add(3, 4) == 7)
+)LUAU");
+        add_script_ent(61, "SharedApi", "ReplicatedStorage", "Replicated", R"LUAU(SharedCounter = 0
+function Increment(n) SharedCounter = SharedCounter + n; return SharedCounter end
+function Greet(who) return 'hi ' .. tostring(who) end
+)LUAU");
+        add_script_ent(43, "SrvC", "ServerScriptStorage", "Server", R"LUAU(local r = services.Shared.RepS
+assert(r ~= nil)
+assert(r.RepFn() == 'server-side')
+assert(r.RepVal == 1)
+r.RepVal =2
+assert(r.RepVal == 2)
+)LUAU");
+        add_script_ent(50, "CliA", "Workspace", "Client", R"LUAU(Tag = "c"
+function Double(x) return x * 2 end
+)LUAU");
+        add_script_ent(62, "WorldRep", "Workspace", "Replicated", R"LUAU(function Nope() return 1 end
+)LUAU");
+        add_script_ent(41, "SrvB", "ServerScriptStorage", "Server", R"LUAU(local a = services.World.SrvA
+assert(a ~= nil)
+assert(a.Value == 5)
+assert(a.Add(2, 3) == 5)
+a.Value = 9
+assert(a.Value == 9)
+assert(a.Bump(1) == 10)
+local api = require('Shared.SharedApi')
+assert(api.Greet('s') == 'hi s')
+assert(api.Increment(4) == 4)
+-- Client scripts are not directly callable from Server.
+local ok, err = pcall(function() return services.World.CliA.Double(1) end)
+assert(not ok)
+assert(string.find(tostring(err), 'context_denied', 1, true) ~= nil)
+)LUAU");
+        add_script_ent(51, "CliB", "Workspace", "Client", R"LUAU(local c = services.World.CliA
+assert(c ~= nil and c.Double(4) == 8)
+assert(c.Tag == "c")
+c.Tag = "d"
+assert(c.Tag == "d")
+-- Server is never directly callable from Client.
+local ok, err = pcall(function() return services.World.SrvA.Add(1, 2) end)
+assert(not ok)
+assert(string.find(tostring(err), 'context_denied', 1, true) ~= nil)
+-- Client cannot require a Server script.
+local ok2, err2 = pcall(function() return require('SrvA') end)
+assert(not ok2)
+assert(string.find(tostring(err2), 'require_denied: client cannot require server', 1, true) ~= nil)
+-- require proxy on a Replicated script hosted in Shared.
+local api = require('Shared.SharedApi')
+assert(api.SharedCounter == 0)
+assert(api.Increment(5) == 5)
+assert(api.Increment(2) == 7)
+api.SharedCounter = 20
+assert(api.SharedCounter == 20)
+assert(api.Increment(1) == 21)
+assert(api.Greet('x') == 'hi x')
+-- Direct node access to a Replicated script is denied for Client.
+local ok3, err3 = pcall(function() return services.Shared.SharedApi.Increment(1) end)
+assert(not ok3)
+assert(string.find(tostring(err3), 'context_denied', 1, true) ~= nil)
+-- Replicated script outside Shared is require_denied for Client.
+local ok4, err4 = pcall(function() return require('WorldRep') end)
+assert(not ok4)
+assert(string.find(tostring(err4), 'require_denied: client cannot require replicated', 1, true) ~= nil)
+)LUAU");
+
+        auto init_sb = [&](LuauSandbox& sb, const char* ctx, bool allow_server) {
+            sb.caller_context = ctx;
+            sb.allow_server_services = allow_server;
+            return sb.init(nullptr, 800000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                           &full_caps, &users, std::string("scripts/") + ctx + ".luau", 1, false, 0, 32);
+        };
+
+        // 2. Server machine: Server -> Server / Replicated direct, require proxy,
+        //    Replicated(server instance) -> Server.
+        {
+            ScriptBridge bridge_srv;
+            LuauSandbox srv_a;
+            CHECK(init_sb(srv_a, "Server", true));
+            srv_a.bind_bridge(&bridge_srv, 40, "Workspace", true);
+            bool ok = srv_a.load_source(R"LUAU(Value = 5
+function Add(a, b) return a + b end
+function Bump(n) Value = Value + n; return Value end
+)LUAU", "SrvA");
+            if (!ok) std::cerr << "[test] SrvA load failed: " << srv_a.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox rep_s;
+            CHECK(init_sb(rep_s, "Replicated", true));
+            rep_s.bind_bridge(&bridge_srv, 60, "ReplicatedStorage", true);
+            ok = rep_s.load_source(R"LUAU(function RepFn() return 'server-side' end
+RepVal = 1
+assert(services.World.SrvA.Add(3, 4) == 7)
+)LUAU", "RepS");
+            if (!ok) std::cerr << "[test] RepS load failed: " << rep_s.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox api_s;
+            CHECK(init_sb(api_s, "Replicated", true));
+            api_s.bind_bridge(&bridge_srv, 61, "ReplicatedStorage", true);
+            ok = api_s.load_source(R"LUAU(SharedCounter = 0
+function Increment(n) SharedCounter = SharedCounter + n; return SharedCounter end
+function Greet(who) return 'hi ' .. tostring(who) end
+)LUAU", "SharedApi");
+            if (!ok) std::cerr << "[test] SharedApi(server) load failed: " << api_s.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox srv_c;
+            CHECK(init_sb(srv_c, "Server", true));
+            srv_c.bind_bridge(&bridge_srv, 43, "ServerScriptStorage", true);
+            ok = srv_c.load_source(R"LUAU(local r = services.Shared.RepS
+assert(r ~= nil)
+assert(r.RepFn() == 'server-side')
+assert(r.RepVal == 1)
+r.RepVal = 2
+assert(r.RepVal == 2)
+)LUAU", "SrvC");
+            if (!ok) std::cerr << "[test] SrvC load failed: " << srv_c.last_error << "\n";
+            CHECK(ok);
+
+            // Dummy Client peer so Server -> Client denial is observable as context_denied.
+            LuauSandbox dummy_cli;
+            CHECK(init_sb(dummy_cli, "Client", false));
+            dummy_cli.bind_bridge(&bridge_srv, 50, "Workspace", false);
+            CHECK(dummy_cli.load_source("function Double(x) return x * 2 end", "CliA"));
+
+            LuauSandbox srv_b;
+            CHECK(init_sb(srv_b, "Server", true));
+            srv_b.bind_bridge(&bridge_srv, 41, "ServerScriptStorage", true);
+            ok = srv_b.load_source(R"LUAU(local a = services.World.SrvA
+assert(a ~= nil)
+assert(a.Value == 5)
+assert(a.Add(2, 3) == 5)
+a.Value = 9
+assert(a.Value == 9)
+assert(a.Bump(1) == 10)
+local api = require('Shared.SharedApi')
+assert(api.Greet('s') == 'hi s')
+assert(api.Increment(4) == 4)
+local ok, err = pcall(function() return services.World.CliA.Double(1) end)
+assert(not ok)
+assert(string.find(tostring(err), 'context_denied', 1, true) ~= nil)
+)LUAU", "SrvB");
+            if (!ok) std::cerr << "[test] SrvB load failed: " << srv_b.last_error << "\n";
+            CHECK(ok);
+
+            // Server -> Replicated WASM-parity helper follows the same matrix.
+            ScriptValue out;
+            std::string herr;
+            CHECK(crumblt::luau::bridge_call_export(bridge_srv, 41, "Server", true,
+                                                    60, "RepFn", ScriptValue::make_nil(), false, &out, herr));
+            CHECK(out.type == ScriptValue::Type::String && out.str == "server-side");
+            CHECK(!crumblt::luau::bridge_call_export(bridge_srv, 50, "Client", false,
+                                                     40, "Add", ScriptValue::make_number(1.0), true, &out, herr));
+            CHECK(herr.find("context_denied") != std::string::npos);
+            CHECK(!crumblt::luau::bridge_call_export(bridge_srv, 41, "Server", true,
+                                                     999, "Nope", ScriptValue::make_nil(), false, &out, herr));
+            CHECK(herr.find("script peer is not loaded") != std::string::npos);
+            CHECK(crumblt::luau::bridge_require_allowed(bridge_srv, 41, "Server", true, 61));
+            CHECK(crumblt::luau::bridge_require_allowed(bridge_srv, 50, "Client", false, 60)); // Shared Replicated
+            CHECK(!crumblt::luau::bridge_require_allowed(bridge_srv, 41, "Server", true, 40)); // Server script direct-only
+            CHECK(!crumblt::luau::bridge_require_allowed(bridge_srv, 41, "Server", true, 50)); // Client script direct-only
+        }
+
+        // 3. Client machine: Client -> Client direct, Replicated(client instance) ->
+        //    Client, require proxy on Shared Replicated, Replicated(client) -> Server denied.
+        {
+            ScriptBridge bridge_cli;
+            // Dummy Server peer so Replicated(client instance) -> Server denial is
+            // observable as context_denied (server peers do not normally run here).
+            LuauSandbox dummy_srv;
+            CHECK(init_sb(dummy_srv, "Server", true));
+            dummy_srv.bind_bridge(&bridge_cli, 40, "Workspace", true);
+            CHECK(dummy_srv.load_source("function Add(a, b) return a + b end", "SrvA"));
+
+            LuauSandbox cli_a;
+            CHECK(init_sb(cli_a, "Client", false));
+            cli_a.bind_bridge(&bridge_cli, 50, "Workspace", false);
+            bool ok = cli_a.load_source(R"LUAU(Tag = "c"
+function Double(x) return x * 2 end
+)LUAU", "CliA");
+            if (!ok) std::cerr << "[test] CliA load failed: " << cli_a.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox api_c;
+            CHECK(init_sb(api_c, "Replicated", false));
+            api_c.bind_bridge(&bridge_cli, 61, "ReplicatedStorage", false);
+            ok = api_c.load_source(R"LUAU(SharedCounter = 0
+function Increment(n) SharedCounter = SharedCounter + n; return SharedCounter end
+function Greet(who) return 'hi ' .. tostring(who) end
+)LUAU", "SharedApi");
+            if (!ok) std::cerr << "[test] SharedApi(client) load failed: " << api_c.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox rep_c;
+            CHECK(init_sb(rep_c, "Replicated", false));
+            rep_c.bind_bridge(&bridge_cli, 60, "Workspace", false);
+            ok = rep_c.load_source(R"LUAU(assert(services.World.CliA.Double(5) == 10)
+local ok, err = pcall(function() return services.World.SrvA.Add(1, 1) end)
+assert(not ok)
+assert(string.find(tostring(err), 'context_denied', 1, true) ~= nil)
+)LUAU", "RepC");
+            if (!ok) std::cerr << "[test] RepC load failed: " << rep_c.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox cli_b;
+            CHECK(init_sb(cli_b, "Client", false));
+            cli_b.bind_bridge(&bridge_cli, 51, "Workspace", false);
+            ok = cli_b.load_source(R"LUAU(local c = services.World.CliA
+assert(c ~= nil and c.Double(4) == 8)
+assert(c.Tag == "c")
+c.Tag = "d"
+assert(c.Tag == "d")
+local ok, err = pcall(function() return services.World.SrvA.Add(1, 2) end)
+assert(not ok)
+assert(string.find(tostring(err), 'context_denied', 1, true) ~= nil)
+local ok2, err2 = pcall(function() return require('SrvA') end)
+assert(not ok2)
+assert(string.find(tostring(err2), 'require_denied: client cannot require server', 1, true) ~= nil)
+local api = require('Shared.SharedApi')
+assert(api.SharedCounter == 0)
+assert(api.Increment(5) == 5)
+assert(api.Increment(2) == 7)
+api.SharedCounter = 20
+assert(api.SharedCounter == 20)
+assert(api.Increment(1) == 21)
+assert(api.Greet('x') == 'hi x')
+local ok3, err3 = pcall(function() return services.Shared.SharedApi.Increment(1) end)
+assert(not ok3)
+assert(string.find(tostring(err3), 'context_denied', 1, true) ~= nil)
+local ok4, err4 = pcall(function() return require('WorldRep') end)
+assert(not ok4)
+assert(string.find(tostring(err4), 'require_denied: client cannot require replicated', 1, true) ~= nil)
+)LUAU", "CliB");
+            if (!ok) std::cerr << "[test] CliB load failed: " << cli_b.last_error << "\n";
+            CHECK(ok);
+
+            // Shared Replicated script is require-allowed for Client; Server script is not.
+            CHECK(crumblt::luau::bridge_require_allowed(bridge_cli, 51, "Client", false, 61));
+            CHECK(!crumblt::luau::bridge_require_allowed(bridge_cli, 51, "Client", false, 40));
+        }
+
+        // 4. Events bridge: services.Shared.Events Connect/Fire + network relay.
+        {
+            crumblt::Registry ereg;
+            std::unordered_map<uint32_t, entt::entity> eidmap;
+            uint32_t enext = 900;
+            std::vector<uint32_t> eusers;
+            auto add_e = [&](uint32_t id, const char* name, const char* service, const char* ctx, const char* source) {
+                auto e = ereg.create(static_cast<entt::entity>(id));
+                eidmap[id] = e;
+                ereg.emplace<crumblt::ecs::Name>(e, name);
+                ereg.emplace<crumblt::ecs::Placement>(e, crumblt::ecs::Placement{0, false, service});
+                crumblt::ecs::Script sc;
+                sc.module_path = std::string("scripts/") + name + ".luau";
+                sc.script_context = ctx;
+                sc.runtime = "luau";
+                sc.script_source = source;
+                ereg.emplace<crumblt::ecs::Script>(e, sc);
+            };
+            add_e(70, "RoundManager", "ServerScriptStorage", "Server", "services.ServerModules.RoundManager:Fire('RoundStarted', { round = 3 })\n");
+            add_e(72, "ServerListener", "ServerScriptStorage", "Server", "");
+            add_e(71, "Hud", "Workspace", "Client", "");
+            auto init_e = [&](LuauSandbox& sb, const char* ctx, bool allow_server) {
+                sb.caller_context = ctx;
+                sb.allow_server_services = allow_server;
+                return sb.init(nullptr, 800000, 16u*1024u*1024u, &ereg, &eidmap, &enext,
+                               &full_caps, &eusers, std::string("scripts/") + ctx + ".luau", 1, false, 0, 32);
+            };
+
+            ScriptBridge bridge_srv;
+            ScriptBridge bridge_cli;
+            LuauSandbox hud;
+            CHECK(init_e(hud, "Client", false));
+            hud.bind_bridge(&bridge_cli, 71, "Workspace", false);
+            bool ok = hud.load_source(R"LUAU(local got = 0
+services.Shared.Events.RoundStarted:Connect(function(payload)
+  got = payload.round
+  if got == 3 then env.spawn_prop(1, 77.0, 0.0, 0.0) end
+end)
+function Got() return got end
+)LUAU", "Hud");
+            if (!ok) std::cerr << "[test] Hud load failed: " << hud.last_error << "\n";
+            CHECK(ok);
+
+            LuauSandbox listener;
+            CHECK(init_e(listener, "Server", true));
+            listener.bind_bridge(&bridge_srv, 72, "ServerScriptStorage", true);
+            ok = listener.load_source(R"LUAU(local heard = 0
+services.Shared.Events.RoundStarted:Connect(function(payload) heard = payload.round end)
+function Heard() return heard end
+)LUAU", "ServerListener");
+            if (!ok) std::cerr << "[test] ServerListener load failed: " << listener.last_error << "\n";
+            CHECK(ok);
+
+            int fired = 0;
+            std::string fired_name;
+            ScriptValue fired_payload;
+            bridge_srv.network_fire = [&](const std::string& name, const ScriptValue& payload) {
+                ++fired;
+                fired_name = name;
+                fired_payload = payload;
+                // Simulate the server -> client reliable relay over the wire.
+                hud.dispatch_event(name, payload);
+            };
+
+            LuauSandbox manager;
+            CHECK(init_e(manager, "Server", true));
+            manager.bind_bridge(&bridge_srv, 70, "ServerScriptStorage", true);
+            ok = manager.load_source("services.ServerModules.RoundManager:Fire('RoundStarted', { round = 3 })\n", "RoundManager");
+            if (!ok) std::cerr << "[test] RoundManager load failed: " << manager.last_error << "\n";
+            CHECK(ok);
+
+            CHECK(fired == 1);
+            CHECK(fired_name == "RoundStarted");
+            CHECK(fired_payload.type == ScriptValue::Type::Table);
+            const auto round_it = fired_payload.fields.find("round");
+            CHECK(round_it != fired_payload.fields.end() &&
+                  round_it->second.type == ScriptValue::Type::Number &&
+                  std::fabs(round_it->second.number - 3.0) < 1e-9);
+
+            // Local server listener received the payload.
+            ScriptValue out;
+            std::string herr;
+            CHECK(crumblt::luau::bridge_call_export(bridge_srv, 0, "Server", true,
+                                                    72, "Heard", ScriptValue::make_nil(), false, &out, herr));
+            CHECK(out.type == ScriptValue::Type::Number && std::fabs(out.number - 3.0) < 1e-9);
+            // Relayed client listener received it and spawned its owned prop at x=77.
+            ScriptValue cout;
+            CHECK(crumblt::luau::bridge_call_export(bridge_cli, 0, "Client", false,
+                                                    71, "Got", ScriptValue::make_nil(), false, &cout, herr));
+            CHECK(cout.type == ScriptValue::Type::Number && std::fabs(cout.number - 3.0) < 1e-9);
+            auto spawned_it = eidmap.find(900);
+            CHECK(spawned_it != eidmap.end());
+            if (spawned_it != eidmap.end()) {
+                const auto* tf = ereg.try_get<crumblt::ecs::Transform>(spawned_it->second);
+                CHECK(tf && std::fabs(tf->position.x - 77.0f) < 1e-4f);
+            }
+        }
+
+        // 5. WASM parity ABI: env.call_script / env.require reach host callbacks.
+        {
+            crumblt::Registry wreg;
+            std::unordered_map<uint32_t, entt::entity> widmap;
+            uint32_t wnext = 1000;
+            std::unordered_set<std::string> wcaps{"call_scripts"};
+            std::vector<uint32_t> wusers;
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 200000, 8u*1024u*1024u, &wreg, &widmap, &wnext,
+                          &wcaps, &wusers, "scripts/wasm_parity_test.wat", 1, false, 0, 8));
+            uint32_t cap_target = 0, req_target = 0;
+            int cap_calls = 0, req_calls = 0;
+            std::string cap_fn, cap_args;
+            ws.host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn,
+                                               const std::string& args_json) -> bool {
+                cap_target = target_id; cap_fn = fn; cap_args = args_json; ++cap_calls;
+                return true;
+            };
+            ws.host_ctx.require_script_host = [&](uint32_t target_id) -> bool {
+                req_target = target_id; ++req_calls;
+                return true;
+            };
+            const char* wat = R"WAT((module
+  (import "env" "call_script" (func $call_script (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "require" (func $require (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "Echo")
+  (data (i32.const 32) "{\22x\22:7}")
+  (func (export "init")
+    (i32.store (i32.const 64)
+      (call $call_script (i32.const 81) (i32.const 16) (i32.const 4) (i32.const 32) (i32.const 7)))
+    (i32.store (i32.const 68)
+      (call $require (i32.const 82))))
+)
+)WAT";
+            const bool wok = ws.load_wat(wat, "WasmParity");
+            if (!wok) std::cerr << "[test] WASM parity load failed: " << ws.last_error << "\n";
+            CHECK(wok);
+            CHECK(cap_calls == 1 && cap_target == 81 && cap_fn == "Echo" && cap_args == "{\"x\":7}");
+            CHECK(req_calls == 1 && req_target == 82);
+            if (ws.has_memory) {
+                const uint8_t* wdata = wasmtime_memory_data(ws.context, &ws.memory);
+                CHECK(wdata != nullptr);
+                if (wdata) {
+                    int32_t call_res = 0, req_res = 0;
+                    std::memcpy(&call_res, wdata + 64, 4);
+                    std::memcpy(&req_res, wdata + 68, 4);
+                    CHECK(call_res == 1 && req_res == 1);
+                }
+            }
+            ws.cleanup();
+        }
+    }
+
     // --- Client script runtime: contexts, local entities, require, stop ---
     {
         using crumblt::client_script::ClientScriptRuntime;
