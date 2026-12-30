@@ -41,6 +41,17 @@ struct LuauSandbox {
     std::vector<ModuleSource> modules;
     std::unordered_map<std::string, int> module_refs;
     std::unordered_set<std::string> module_loading;
+    // Scripting API v2 scene object model: cached node handles (registry refs)
+    // keyed "s:<canonical service>" / "e:<entity id>", plus the caller's
+    // context for visibility and capability rules.
+    std::unordered_map<std::string, int> node_refs;
+    std::string caller_context{"Server"}; // canonical Server/Client/Replicated/Editor/Module
+    bool allow_server_services{true};     // false on real clients (server-only services hidden)
+    std::string player_service;           // e.g. "PlayerStorage[<uid>]" for services.PlayerSpace
+
+    bool has_object_capability(const char* cap) const;
+    bool service_visible(const std::string& canonical_service) const;
+    void clear_node_refs();
 
     void register_module(const ModuleSource& module);
     void clear_modules();

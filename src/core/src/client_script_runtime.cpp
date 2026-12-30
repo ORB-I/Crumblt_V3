@@ -165,6 +165,12 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
     std::vector<ModuleData> modules;
     std::vector<ScriptCandidate> scripts;
     std::unordered_set<uint32_t> avatars;
+    std::string local_user_id;
+    for (const auto& e : snapshot.entities) {
+        if (e.id == my_entity_id_ && e.has_avatar) local_user_id = e.avatar.user_id;
+    }
+    player_service_.clear();
+    if (!local_user_id.empty()) player_service_ = "PlayerStorage[" + local_user_id + "]";
 
     for (const auto& e : snapshot.entities) {
         if (e.has_avatar) avatars.insert(e.id);
@@ -214,6 +220,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         cand.fuel_limit = std::max<uint64_t>(10000ULL, sc.fuel_limit);
         cand.tick_interval = std::max<uint32_t>(1u, sc.tick_interval);
         cand.binary_wasm = from_file && has_suffix(sc.module_path, ".wasm");
+        cand.context = crumblt::ecs::script_context_name(ctx);
         scripts.push_back(std::move(cand));
     }
 
@@ -284,6 +291,9 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
 
         if (cand.runtime == "luau") {
             auto sb = std::make_unique<crumblt::luau::LuauSandbox>();
+            sb->caller_context = cand.context;
+            sb->allow_server_services = options_.allow_editor;
+            sb->player_service = player_service_;
             if (!sb->init(&room_, crumblt::luau::kDefaultInstructionBudget,
                           crumblt::luau::kDefaultMemoryLimitBytes,
                           &registry_, &id_to_entity_, &next_ugc_id_,

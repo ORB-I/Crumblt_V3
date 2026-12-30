@@ -65,7 +65,8 @@ bool path_is_within(const std::filesystem::path& candidate,
 
 bool capability_is_allowed(const std::string& cap) {
     static const std::unordered_set<std::string> allowed = {
-        "spawn_prop", "set_transform", "identity", "read_transform"
+        "spawn_prop", "set_transform", "identity", "read_transform",
+        "hierarchy_read", "hierarchy_write", "call_scripts"
     };
     return allowed.find(cap) != allowed.end();
 }

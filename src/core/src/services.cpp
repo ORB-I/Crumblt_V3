@@ -98,6 +98,7 @@ std::string script_context_name(ScriptContext context) {
         case ScriptContext::Client: return "Client";
         case ScriptContext::Replicated: return "Replicated";
         case ScriptContext::Editor: return "Editor";
+        case ScriptContext::Module: return "Module";
     }
     return "Server";
 }
@@ -130,16 +131,23 @@ bool script_context_runs_on_client(ScriptContext context, bool studio_play) {
         case ScriptContext::Client: return true;
         case ScriptContext::Replicated: return true;
         case ScriptContext::Editor: return studio_play;
+        case ScriptContext::Module: return false; // never auto-runs; loaded via require()
         case ScriptContext::Server: return false;
     }
     return false;
 }
 
 bool script_context_from_name(const std::string& name, ScriptContext& out) {
-    if (name == "Server") { out = ScriptContext::Server; return true; }
-    if (name == "Client") { out = ScriptContext::Client; return true; }
-    if (name == "Replicated") { out = ScriptContext::Replicated; return true; }
-    if (name == "Editor") { out = ScriptContext::Editor; return true; }
+    // Scripting API v2: contexts are lowercase "server"|"client"|"replicated"|
+    // "module" (plus legacy "editor"). Capitals from earlier rooms keep parsing.
+    std::string lower;
+    lower.reserve(name.size());
+    for (char ch : name) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (lower == "server") { out = ScriptContext::Server; return true; }
+    if (lower == "client") { out = ScriptContext::Client; return true; }
+    if (lower == "replicated") { out = ScriptContext::Replicated; return true; }
+    if (lower == "module") { out = ScriptContext::Module; return true; }
+    if (lower == "editor") { out = ScriptContext::Editor; return true; }
     return false;
 }
 
@@ -162,6 +170,7 @@ std::string validate_script_context_placement(ScriptContext context,
         case ScriptContext::Server:
         case ScriptContext::Client:
         case ScriptContext::Replicated:
+        case ScriptContext::Module:
             if (canon == "Lighting") return fail("Lighting is a settings singleton");
             return "";
         case ScriptContext::Editor:

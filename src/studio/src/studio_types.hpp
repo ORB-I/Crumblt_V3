@@ -226,6 +226,7 @@ struct PlaySession {
         uint32_t tick_interval{1};
         bool persist_across_reload{false};
         std::string runtime{"wasm"}; // wasm | luau (Script.runtime / .luau extension)
+        std::string context{"Server"}; // canonical script context name
 
         std::string script_id() const {
             return inline_script ? ("inline:" + std::to_string(entity_id))
@@ -657,7 +658,8 @@ struct DeveloperConsole {
         manifest_path = studio_project_fwd::resolve_relative_file("scripts/script_manifest.json");
         if (!studio_project_fwd::load_capability_manifest(manifest_path, script_capabilities)) {
             // Built-in Phase 2a allowlist fallback if a standalone binary has no scripts folder.
-            script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform"};
+            script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform",
+                                   "hierarchy_read", "hierarchy_write", "call_scripts"};
         }
     }
 

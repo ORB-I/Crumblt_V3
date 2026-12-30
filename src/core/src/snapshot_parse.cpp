@@ -293,6 +293,16 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
                     if (!warned) { warned = true; std::cerr << "[Crumblt] Script.context absent (legacy); defaulting to Server (deprecation)\n"; }
                 }
             }
+            // Context "Module" and the legacy is_module flag describe the same
+            // thing; normalize so both spellings behave identically.
+            {
+                ScriptContext parsed_ctx = ScriptContext::Server;
+                if (script_context_from_name(e.script.script_context, parsed_ctx) &&
+                    parsed_ctx == ScriptContext::Module) {
+                    e.script.is_module = true;
+                }
+                if (e.script.is_module) e.script.script_context = "Module";
+            }
         }
 
         if (const json::Value* space = ent.find("space")) {

@@ -1,6 +1,7 @@
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "crumblt/core/ecs/entity_class.hpp"
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -92,6 +93,8 @@ bool finite3(double a, double b, double c) {
 LuauSandbox* sandbox_of(lua_State* L) {
     return static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
 }
+
+int fn_require(lua_State* L);
 
 // One script output line: sanitized (no control chars except tab; embedded
 // newlines collapse to spaces), truncated, queued for the host to drain,
@@ -299,155 +302,6 @@ int fn_get_entity_z(lua_State* L) { return fn_get_entity_axis(L, 2); }
 
 bool safe_pcall(lua_State* L, int nargs, int nresults, int errfunc, std::string& out_error);
 
-// ModuleScript lookup for require(arg): numeric arg = entity id;
-// string arg = exact module_path, then name, then path stem, then "id:<n>".
-const ModuleSource* find_module(const LuauSandbox* sb, bool numeric, lua_Integer id, const std::string& key) {
-    if (!sb) return nullptr;
-    auto by_id = [&](uint32_t want) -> const ModuleSource* {
-        for (const auto& m : sb->modules) if (m.entity_id == want && want != 0) return &m;
-        return nullptr;
-    };
-    if (numeric) return id > 0 ? by_id(static_cast<uint32_t>(id)) : nullptr;
-    for (const auto& m : sb->modules) if (!m.path.empty() && m.path == key) return &m;
-    for (const auto& m : sb->modules) if (!m.name.empty() && m.name == key) return &m;
-    // Service-qualified Roblox-style reference: "sm.MyModule",
-    // "ServerModules.MyModule", "shared.Foo", "World.Bar".
-    const size_t dot = key.find('.');
-    if (dot != std::string::npos && dot > 0 && dot + 1 < key.size()) {
-        std::string svc;
-        if (crumblt::ecs::resolve_service_token(key.substr(0, dot), svc)) {
-            const std::string rest = key.substr(dot + 1);
-            for (const auto& m : sb->modules) {
-                if (m.name == rest && !m.service.empty() && m.service == svc) return &m;
-            }
-        }
-    }
-    for (const auto& m : sb->modules) {
-        if (m.path.empty()) continue;
-        const std::string stem = std::filesystem::path(m.path).stem().string();
-        if (!stem.empty() && stem == key) return &m;
-    }
-    if (key.rfind("id:", 0) == 0) {
-        try { return by_id(static_cast<uint32_t>(std::stoul(key.substr(3)))); } catch (...) { return nullptr; }
-    }
-    return nullptr;
-}
-
-int fn_require(lua_State* L) {
-    auto* sb = sandbox_of(L);
-    if (!sb) { luaL_error(L, "require: no sandbox"); return 0; }
-    bool numeric = false;
-    lua_Integer numeric_id = 0;
-    std::string key;
-    const int t = lua_type(L, 1);
-    if (t == LUA_TNUMBER) {
-        numeric = true;
-        numeric_id = lua_tointeger(L, 1);
-        key = "id:" + std::to_string(static_cast<long long>(numeric_id));
-    } else if (t == LUA_TSTRING) {
-        key = lua_tostring(L, 1);
-    } else if (t == LUA_TTABLE) {
-        // Module handle from services.<Service>.<Name> (e.g. require(sm.MyModule)).
-        lua_getfield(L, 1, "__crumblt_module_id");
-        if (lua_isnumber(L, -1)) {
-            numeric = true;
-            numeric_id = lua_tointeger(L, -1);
-            key = "id:" + std::to_string(static_cast<long long>(numeric_id));
-        }
-        lua_pop(L, 1);
-        if (!numeric) {
-            luaL_error(L, "require expects an entity id (number), a module name/path (string), or services.<Service>.<Name>");
-            return 0;
-        }
-    } else {
-        luaL_error(L, "require expects an entity id (number), a module name/path (string), or services.<Service>.<Name>");
-        return 0;
-    }
-    const ModuleSource* mod = find_module(sb, numeric, numeric_id, key);
-    if (!mod) {
-        luaL_error(L, "require: module '%s' not found", key.c_str());
-        return 0;
-    }
-    const std::string display = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
-    if (mod->runtime != "luau") {
-        luaL_error(L, "require: module '%s' uses runtime '%s'; only Luau modules can be required",
-                   display.c_str(), mod->runtime.c_str());
-        return 0;
-    }
-    // Cache key prefers module_path, then name, then id.
-    std::string cache_key = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
-    auto cached = sb->module_refs.find(cache_key);
-    if (cached != sb->module_refs.end()) {
-        lua_getref(L, cached->second);
-        return 1;
-    }
-    if (sb->module_loading.count(cache_key) != 0) {
-        luaL_error(L, "require: cyclic module dependency on '%s'", display.c_str());
-        return 0;
-    }
-    struct LoadGuard {
-        std::unordered_set<std::string>& loading;
-        std::string key;
-        ~LoadGuard() { loading.erase(key); }
-    } guard{sb->module_loading, cache_key};
-    sb->module_loading.insert(cache_key);
-
-    Luau::CompileOptions opts;
-    opts.optimizationLevel = 1;
-    opts.debugLevel = 1;
-    std::string bytecode;
-    try {
-        bytecode = Luau::compile(mod->source, opts);
-    } catch (const Luau::CompileError& e) {
-        luaL_error(L, "require '%s': compile error: %s", display.c_str(), e.what());
-        return 0;
-    }
-    if (bytecode.empty()) {
-        luaL_error(L, "require '%s': empty bytecode", display.c_str());
-        return 0;
-    }
-    // Fresh module environment: reads fall through to globals via __index,
-    // writes stay local to the module (does not pollute _G).
-    lua_newtable(L);
-    lua_newtable(L);
-    lua_pushvalue(L, LUA_GLOBALSINDEX);
-    lua_setfield(L, -2, "__index");
-    lua_setmetatable(L, -2);
-    const int env_index = lua_gettop(L);
-    const std::string chunk_name = "@" + display;
-    int status = LUA_OK;
-    try {
-        status = luau_load(L, chunk_name.c_str(), bytecode.data(), bytecode.size(), env_index);
-    } catch (const std::exception& e) {
-        luaL_error(L, "require '%s': load error: %s", display.c_str(), e.what());
-        return 0;
-    }
-    if (status != LUA_OK) {
-        const char* msg = lua_tostring(L, -1);
-        std::string err = msg ? msg : "unknown load error";
-        luaL_error(L, "require '%s': load error: %s", display.c_str(), err.c_str());
-        return 0;
-    }
-    // Keep the module env on the stack under the chunk (stack: arg, env, chunk):
-    // it doubles as the implied exports table when the module has no return.
-    std::string perr;
-    if (!safe_pcall(L, 0, 1, 0, perr)) {
-        luaL_error(L, "require '%s': %s", display.c_str(), perr.c_str());
-        return 0;
-    }
-    if (lua_isnil(L, -1)) {
-        // Roblox-style ModuleScript: no explicit return -> the module's own
-        // globals (e.g. "function init() ... end") become the exports table.
-        lua_pop(L, 1);
-        lua_pushvalue(L, env_index);
-    }
-    const int ref = lua_ref(L, -1);
-    lua_pop(L, 1);
-    sb->module_refs[cache_key] = ref;
-    lua_getref(L, ref);
-    return 1;
-}
-
 int fn_module_handle_tostring(lua_State* L) {
     if (!lua_istable(L, 1)) { lua_pushliteral(L, "ModuleScript"); return 1; }
     lua_getfield(L, 1, "__crumblt_module_service");
@@ -464,32 +318,1216 @@ int fn_module_handle_tostring(lua_State* L) {
     return 1;
 }
 
-// services.<Service>.<Name> lookup: returns a module handle table that
-// require() accepts. Upvalue 1 = sandbox, upvalue 2 = canonical service.
-int fn_services_index(lua_State* L) {
-    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
-    const char* svc = lua_tostring(L, lua_upvalueindex(2));
-    // __index metamethod args: (table, key).
-    const char* key = lua_tostring(L, 2);
-    if (!sb || !svc || !key) { lua_pushnil(L); return 1; }
+// ============================================================================
+// Scripting API v2 scene object model (Luau): service nodes, entity nodes,
+// path lookup, methods, component tables, attributes, create/destroy.
+// ============================================================================
+
+struct NodeInfo {
+    bool is_service{false};
+    std::string service;
+    uint32_t id{0};
+};
+
+struct CompRef {
+    uint32_t owner_id{0};
+    std::string comp;
+};
+
+std::string node_display_service(const LuauSandbox* sb, const std::string& canonical);
+
+bool read_node(lua_State* L, int idx, NodeInfo& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, "__crumblt_node");
+    const std::string kind = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    if (kind != "service" && kind != "entity") return false;
+    out.is_service = (kind == "service");
+    lua_getfield(L, idx, "__crumblt_service");
+    const std::string svc = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    out.service = svc;
+    lua_getfield(L, idx, "__crumblt_id");
+    out.id = lua_isnumber(L, -1) ? static_cast<uint32_t>(lua_tointeger(L, -1)) : 0u;
+    lua_pop(L, 1);
+    return true;
+}
+
+bool read_comp_ref(lua_State* L, int idx, CompRef& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, "__crumblt_component");
+    const std::string comp = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    if (comp.empty()) return false;
+    lua_getfield(L, idx, "__crumblt_owner_id");
+    out.owner_id = lua_isnumber(L, -1) ? static_cast<uint32_t>(lua_tointeger(L, -1)) : 0u;
+    lua_pop(L, 1);
+    out.comp = comp;
+    return true;
+}
+
+bool read_vec3_table(lua_State* L, int idx, crumblt::math::Vec3& out) {
+    if (!lua_istable(L, idx)) return false;
+    const char* names[3] = {"x", "y", "z"};
+    double v[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; ++i) {
+        lua_getfield(L, idx, names[i]);
+        if (!lua_isnumber(L, -1)) { lua_pop(L, 1); return false; }
+        v[i] = static_cast<double>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+    }
+    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
+    out = crumblt::math::Vec3(static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]));
+    return true;
+}
+
+bool read_color_table(lua_State* L, int idx, crumblt::math::Vec3& out) {
+    if (!lua_istable(L, idx)) return false;
+    auto get = [&](const char* a, const char* b, bool& ok) -> double {
+        lua_getfield(L, idx, a);
+        if (lua_isnumber(L, -1)) { const double v = static_cast<double>(lua_tonumber(L, -1)); lua_pop(L, 1); ok = true; return v; }
+        lua_pop(L, 1);
+        lua_getfield(L, idx, b);
+        if (lua_isnumber(L, -1)) { const double v = static_cast<double>(lua_tonumber(L, -1)); lua_pop(L, 1); ok = true; return v; }
+        lua_pop(L, 1);
+        ok = false; return 0.0;
+    };
+    bool ok1 = false, ok2 = false, ok3 = false;
+    const double r = get("r", "x", ok1), g = get("g", "y", ok2), b = get("b", "z", ok3);
+    if (!ok1 || !ok2 || !ok3) return false;
+    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return false;
+    out = crumblt::math::Vec3(static_cast<float>(r), static_cast<float>(g), static_cast<float>(b));
+    return true;
+}
+
+void push_vec3_fields(lua_State* L, float a, float b, float c, const char* f1, const char* f2, const char* f3) {
+    lua_newtable(L);
+    lua_pushnumber(L, a); lua_setfield(L, -2, f1);
+    lua_pushnumber(L, b); lua_setfield(L, -2, f2);
+    lua_pushnumber(L, c); lua_setfield(L, -2, f3);
+}
+
+void push_vec3(lua_State* L, const crumblt::math::Vec3& v) {
+    push_vec3_fields(L, v.x, v.y, v.z, "x", "y", "z");
+}
+void push_color(lua_State* L, const crumblt::math::Vec3& v) {
+    push_vec3_fields(L, v.x, v.y, v.z, "r", "g", "b");
+}
+
+std::vector<uint32_t> all_entity_ids(const crumblt::Registry& reg) {
+    std::vector<uint32_t> ids;
+    auto add_name = [&](auto view) { for (auto e : view) ids.push_back(static_cast<uint32_t>(e)); };
+    add_name(reg.view<const crumblt::ecs::Name>());
+    add_name(reg.view<const crumblt::ecs::Placement>());
+    add_name(reg.view<const crumblt::ecs::Script>());
+    add_name(reg.view<const crumblt::ecs::Transform>());
+    add_name(reg.view<const crumblt::ecs::Light>());
+    add_name(reg.view<const crumblt::ecs::Mesh>());
+    add_name(reg.view<const crumblt::ecs::Avatar>());
+    add_name(reg.view<const crumblt::ecs::SunField>());
+    add_name(reg.view<const crumblt::ecs::PostEffect>());
+    add_name(reg.view<const crumblt::ecs::Space>());
+    add_name(reg.view<const crumblt::ecs::UgcOwner>());
+    add_name(reg.view<const crumblt::ecs::ClassTag>());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+entt::entity node_entity(const LuauSandbox* sb, uint32_t id) {
+    if (!sb || !sb->host_ctx.registry || id == 0) return entt::null;
+    if (sb->host_ctx.id_to_entity) {
+        auto it = sb->host_ctx.id_to_entity->find(id);
+        if (it != sb->host_ctx.id_to_entity->end() && sb->host_ctx.registry->valid(it->second)) return it->second;
+    }
+    auto e = static_cast<entt::entity>(id);
+    return sb->host_ctx.registry->valid(e) ? e : entt::null;
+}
+
+std::string entity_name_str(const crumblt::Registry& reg, entt::entity e) {
+    if (const auto* n = reg.try_get<crumblt::ecs::Name>(e)) return n->value;
+    return "";
+}
+
+std::string canonical_entity_service(const crumblt::Registry& reg, entt::entity e) {
+    if (const auto* pl = reg.try_get<crumblt::ecs::Placement>(e)) {
+        return crumblt::ecs::canonical_service_name(pl->service);
+    }
+    return "Workspace";
+}
+
+std::vector<uint32_t> node_child_ids(const LuauSandbox* sb, const NodeInfo& node) {
+    std::vector<uint32_t> out;
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return out;
+    const std::string canon_self = node.is_service ? crumblt::ecs::canonical_service_name(node.service) : std::string();
+    if (node.is_service && canon_self == "Lighting") return out;
+    for (uint32_t id : all_entity_ids(*reg)) {
+        const auto e = node_entity(sb, id);
+        if (e == entt::null) continue;
+        const auto* pl = reg->try_get<crumblt::ecs::Placement>(e);
+        const std::string svc = pl ? crumblt::ecs::canonical_service_name(pl->service) : std::string("Workspace");
+        if (!sb->service_visible(svc)) continue;
+        const bool has_parent = pl && pl->has_parent;
+        if (node.is_service) {
+            if (!has_parent && svc == canon_self) out.push_back(id);
+        } else {
+            if (has_parent && pl->parent_id == node.id && id != node.id) out.push_back(id);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+void collect_descendant_ids(const LuauSandbox* sb, const NodeInfo& node, std::vector<uint32_t>& out, int depth) {
+    if (depth > 64) return;
+    for (uint32_t cid : node_child_ids(sb, node)) {
+        out.push_back(cid);
+        NodeInfo child;
+        child.is_service = false;
+        child.id = cid;
+        collect_descendant_ids(sb, child, out, depth + 1);
+    }
+}
+
+std::string node_class_name(const LuauSandbox* sb, uint32_t id) {
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return "Entity";
+    const auto e = node_entity(sb, id);
+    if (e == entt::null) return "Entity";
+    if (const auto* tag = reg->try_get<crumblt::ecs::ClassTag>(e)) {
+        if (!tag->name.empty()) return tag->name;
+    }
+    return crumblt::ecs::entity_class_info(crumblt::ecs::entity_class_of(*reg, e)).name;
+}
+
+bool node_is_a(const LuauSandbox* sb, const NodeInfo& node, const std::string& want) {
+    if (node.is_service) {
+        const std::string display = node_display_service(sb, node.service);
+        const std::string canon = crumblt::ecs::canonical_service_name(node.service);
+        return want == "Service" || want == "Instance" || want == "DataModel" ||
+               want == display || want == canon;
+    }
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return want == "Entity" || want == "Instance";
+    const auto e = node_entity(sb, node.id);
+    if (e == entt::null) return false;
+    const crumblt::ecs::EntityClass cls = crumblt::ecs::entity_class_of(*reg, e);
+    const std::string cname = node_class_name(sb, node.id);
+    if (want == cname) return true;
+    if (want == "Instance") return true;
+    if (want == "Entity") return true;
+    if (want == "Script") return cls == crumblt::ecs::EntityClass::Script || cls == crumblt::ecs::EntityClass::ModuleScript;
+    if (want == "ModuleScript") return cls == crumblt::ecs::EntityClass::ModuleScript;
+    if (want == "Part") return cls == crumblt::ecs::EntityClass::Part;
+    if (want == "Light") return cls == crumblt::ecs::EntityClass::Light;
+    if (want == "Avatar") return cls == crumblt::ecs::EntityClass::Avatar;
+    if (want == "Sun") return cls == crumblt::ecs::EntityClass::Sun;
+    if (want == "PostEffect") return cls == crumblt::ecs::EntityClass::PostEffect;
+    if (want == "Model" || want == "Folder") return cname == want;
+    return false;
+}
+
+std::string node_display_service(const LuauSandbox* sb, const std::string& canonical) {
+    const std::string c = crumblt::ecs::canonical_service_name(canonical);
+    if (c.rfind("PlayerStorage", 0) == 0) {
+        if (sb && !sb->player_service.empty() && c == sb->player_service) return "PlayerSpace";
+        return c;
+    }
+    return crumblt::ecs::service_display_name(c);
+}
+
+std::string node_full_name(const LuauSandbox* sb, const NodeInfo& node) {
+    if (node.is_service) return node_display_service(sb, node.service);
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return "";
+    const auto e0 = node_entity(sb, node.id);
+    if (e0 == entt::null) return "";
+    std::vector<std::string> parts;
+    uint32_t cur = node.id;
+    std::string root_service = "Workspace";
+    for (int guard = 0; guard < 256; ++guard) {
+        const auto e = node_entity(sb, cur);
+        if (e == entt::null) break;
+        std::string nm = entity_name_str(*reg, e);
+        if (nm.empty()) nm = node_class_name(sb, cur) + std::to_string(cur);
+        parts.push_back(nm);
+        const auto* pl = reg->try_get<crumblt::ecs::Placement>(e);
+        root_service = pl ? crumblt::ecs::canonical_service_name(pl->service) : std::string("Workspace");
+        if (pl && pl->has_parent && pl->parent_id != cur && pl->parent_id != 0) { cur = pl->parent_id; continue; }
+        break;
+    }
+    std::string out = node_display_service(sb, root_service);
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) out += "." + *it;
+    return out;
+}
+
+bool find_child_by_name(const LuauSandbox* sb, const NodeInfo& parent, const std::string& name,
+                        bool recursive, NodeInfo& found) {
+    if (!sb || !sb->host_ctx.registry) return false;
+    for (uint32_t cid : node_child_ids(sb, parent)) {
+        const auto e = node_entity(sb, cid);
+        if (e != entt::null && entity_name_str(*sb->host_ctx.registry, e) == name) {
+            found.is_service = false;
+            found.id = cid;
+            found.service.clear();
+            return true;
+        }
+        if (recursive) {
+            NodeInfo child;
+            child.is_service = false;
+            child.id = cid;
+            if (find_child_by_name(sb, child, name, true, found)) return true;
+        }
+    }
+    return false;
+}
+
+void set_module_handle_fields(lua_State* L, uint32_t id, const std::string& name, const std::string& service) {
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_setfield(L, -2, "__crumblt_module_id");
+    lua_pushlstring(L, name.data(), name.size());
+    lua_setfield(L, -2, "__crumblt_module_name");
+    lua_pushlstring(L, service.data(), service.size());
+    lua_setfield(L, -2, "__crumblt_module_service");
+}
+
+// Synthetic module handle (module registered without a registry entity, e.g.
+// standalone LuauSandbox tests). require() accepts it just like a node.
+bool push_synthetic_module_handle(lua_State* L, LuauSandbox* sb, const std::string& service,
+                                  const std::string& name) {
+    if (!sb) return false;
     for (const auto& m : sb->modules) {
-        if (!m.service.empty() && m.service == svc && m.name == key) {
+        if (!m.service.empty() && m.service == service && m.name == name) {
             lua_newtable(L);
-            lua_pushinteger(L, static_cast<lua_Integer>(m.entity_id));
-            lua_setfield(L, -2, "__crumblt_module_id");
-            lua_pushstring(L, key);
-            lua_setfield(L, -2, "__crumblt_module_name");
-            lua_pushstring(L, svc);
-            lua_setfield(L, -2, "__crumblt_module_service");
+            set_module_handle_fields(L, m.entity_id, m.name, m.service);
             lua_newtable(L);
             lua_pushcclosure(L, fn_module_handle_tostring, "__tostring", 0);
             lua_setfield(L, -2, "__tostring");
             lua_setmetatable(L, -2);
+            return true;
+        }
+    }
+    return false;
+}
+
+void push_node(lua_State* L, LuauSandbox* sb, bool is_service, const std::string& service, uint32_t id);
+int fn_node_index(lua_State* L);
+int fn_node_newindex(lua_State* L);
+int fn_node_tostring(lua_State* L);
+int fn_node_method(lua_State* L);
+int fn_component_index(lua_State* L);
+int fn_component_newindex(lua_State* L);
+int fn_component_tostring(lua_State* L);
+
+const char* normalize_component_name(const std::string& key) {
+    if (key == "Transform") return "Transform";
+    if (key == "Light") return "Light";
+    if (key == "Mesh") return "Mesh";
+    if (key == "Script") return "Script";
+    if (key == "Name") return "Name";
+    if (key == "Sun" || key == "SunField") return "Sun";
+    if (key == "PostEffect" || key == "Post") return "PostEffect";
+    if (key == "Space") return "Space";
+    if (key == "Avatar") return "Avatar";
+    if (key == "UgcOwner") return "UgcOwner";
+    if (key == "BoxCollider" || key == "Collider") return "BoxCollider";
+    return nullptr;
+}
+
+bool entity_has_component(const crumblt::Registry& reg, entt::entity e, const std::string& comp) {
+    if (comp == "Transform") return reg.try_get<crumblt::ecs::Transform>(e) != nullptr;
+    if (comp == "Light") return reg.try_get<crumblt::ecs::Light>(e) != nullptr;
+    if (comp == "Mesh") return reg.try_get<crumblt::ecs::Mesh>(e) != nullptr;
+    if (comp == "Script") return reg.try_get<crumblt::ecs::Script>(e) != nullptr;
+    if (comp == "Name") return reg.try_get<crumblt::ecs::Name>(e) != nullptr;
+    if (comp == "Sun") return reg.try_get<crumblt::ecs::SunField>(e) != nullptr;
+    if (comp == "PostEffect") return reg.try_get<crumblt::ecs::PostEffect>(e) != nullptr;
+    if (comp == "Space") return reg.try_get<crumblt::ecs::Space>(e) != nullptr;
+    if (comp == "Avatar") return reg.try_get<crumblt::ecs::Avatar>(e) != nullptr;
+    if (comp == "UgcOwner") return reg.try_get<crumblt::ecs::UgcOwner>(e) != nullptr;
+    if (comp == "BoxCollider") return reg.try_get<crumblt::ecs::BoxCollider>(e) != nullptr;
+    return false;
+}
+
+void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp);
+
+int deny_object(lua_State* L, LuauSandbox* sb, const char* cap) {
+    std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
+              << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
+    luaL_error(L, "capability denied: %s", cap);
+    return 0;
+}
+
+bool entity_owned_for_write(const LuauSandbox* sb, entt::entity e) {
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return true;
+    const auto* owner = reg->try_get<crumblt::ecs::UgcOwner>(e);
+    if (!owner) return true;
+    if (owner->script_id != sb->host_ctx.script_id) return false;
+    if (owner->instance_generation != sb->host_ctx.instance_generation &&
+        !sb->host_ctx.persist_across_reload) return false;
+    return true;
+}
+
+void push_node(lua_State* L, LuauSandbox* sb, bool is_service, const std::string& service, uint32_t id) {
+    if (!sb) { lua_pushnil(L); return; }
+    std::string key;
+    std::string canon_service;
+    if (is_service) {
+        canon_service = crumblt::ecs::canonical_service_name(service);
+        key = "s:" + canon_service;
+    } else {
+        key = "e:" + std::to_string(id);
+        const auto e = node_entity(sb, id);
+        if (sb->host_ctx.registry && e != entt::null) canon_service = canonical_entity_service(*sb->host_ctx.registry, e);
+        else canon_service = crumblt::ecs::canonical_service_name(service);
+    }
+    auto cached = sb->node_refs.find(key);
+    if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return; }
+
+    lua_newtable(L);
+    const char* node_kind = is_service ? "service" : "entity";
+    lua_pushlstring(L, node_kind, std::strlen(node_kind));
+    lua_setfield(L, -2, "__crumblt_node");
+    lua_pushlstring(L, canon_service.data(), canon_service.size());
+    lua_setfield(L, -2, "__crumblt_service");
+    lua_pushinteger(L, static_cast<lua_Integer>(is_service ? 0u : id));
+    lua_setfield(L, -2, "__crumblt_id");
+    if (!is_service) {
+        const auto e = node_entity(sb, id);
+        if (e != entt::null && sb->host_ctx.registry &&
+            sb->host_ctx.registry->try_get<crumblt::ecs::Script>(e) != nullptr) {
+            set_module_handle_fields(L, id, entity_name_str(*sb->host_ctx.registry, e), canon_service);
+        }
+    }
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_node_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_node_newindex, "__newindex", 1);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_node_tostring, "__tostring", 1);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltNode");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->node_refs[key] = ref;
+    lua_getref(L, ref);
+}
+
+bool is_node_method(const char* key) {
+    static const char* const methods[] = {
+        "FindFirstChild", "GetChildren", "GetDescendants", "IsA",
+        "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
+        "CreateChild", "Destroy"
+    };
+    for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
+    return false;
+}
+
+void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp) {
+    lua_newtable(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(owner_id));
+    lua_setfield(L, -2, "__crumblt_owner_id");
+    lua_pushstring(L, comp);
+    lua_setfield(L, -2, "__crumblt_component");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_component_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_component_newindex, "__newindex", 1);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_component_tostring, "__tostring", 1);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltComponent");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+}
+
+bool table_get_number(lua_State* L, int idx, const char* key, double& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, key);
+    bool ok = false;
+    if (lua_isnumber(L, -1)) { out = static_cast<double>(lua_tonumber(L, -1)); ok = std::isfinite(out); }
+    lua_pop(L, 1);
+    return ok;
+}
+bool table_get_bool(lua_State* L, int idx, const char* key, bool& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, key);
+    bool ok = lua_isboolean(L, -1);
+    if (ok) out = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return ok;
+}
+bool table_get_string(lua_State* L, int idx, const char* key, std::string& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, key);
+    bool ok = false;
+    if (lua_type(L, -1) == LUA_TSTRING) { out = lua_tostring(L, -1); ok = true; }
+    lua_pop(L, 1);
+    return ok;
+}
+bool table_get_vec3(lua_State* L, int idx, const char* key, crumblt::math::Vec3& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, key);
+    const bool ok = read_vec3_table(L, -1, out);
+    lua_pop(L, 1);
+    return ok;
+}
+bool table_get_color(lua_State* L, int idx, const char* key, crumblt::math::Vec3& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, key);
+    const bool ok = read_color_table(L, -1, out);
+    lua_pop(L, 1);
+    return ok;
+}
+
+bool check_object_cap(lua_State* L, LuauSandbox* sb, const char* cap) {
+    if (sb && sb->has_object_capability(cap)) return true;
+    deny_object(L, sb, cap);
+    return false;
+}
+
+bool entity_owned_strict(const LuauSandbox* sb, entt::entity e) {
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg || e == entt::null || !reg->valid(e)) return false;
+    const auto* owner = reg->try_get<crumblt::ecs::UgcOwner>(e);
+    if (!owner) return false;
+    if (owner->script_id != sb->host_ctx.script_id) return false;
+    if (owner->instance_generation != sb->host_ctx.instance_generation &&
+        !sb->host_ctx.persist_across_reload) return false;
+    return true;
+}
+
+void push_attribute_value(lua_State* L, const crumblt::ecs::AttributeValue& v) {
+    switch (v.type) {
+        case crumblt::ecs::AttributeValue::Type::Number: lua_pushnumber(L, v.number); break;
+        case crumblt::ecs::AttributeValue::Type::String: lua_pushlstring(L, v.text.data(), v.text.size()); break;
+        case crumblt::ecs::AttributeValue::Type::Bool: lua_pushboolean(L, v.boolean ? 1 : 0); break;
+        case crumblt::ecs::AttributeValue::Type::Vector3: push_vec3(L, v.vec); break;
+    }
+}
+
+int fn_node_tostring(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    NodeInfo node;
+    if (!read_node(L, 1, node)) { lua_pushliteral(L, "CrumbltNode"); return 1; }
+    std::string s;
+    if (node.is_service) {
+        s = node_display_service(sb, node.service);
+    } else {
+        s = node_full_name(sb, node);
+        if (s.empty()) s = "Entity(" + std::to_string(node.id) + ")";
+    }
+    lua_pushlstring(L, s.data(), s.size());
+    return 1;
+}
+
+int fn_node_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    NodeInfo node;
+    if (!sb || !read_node(L, 1, node)) { lua_pushnil(L); return 1; }
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string key = lua_tostring(L, 2);
+
+    if (is_node_method(key.c_str())) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushcclosure(L, fn_node_method, key.c_str(), 2);
+        return 1;
+    }
+    if (!sb->has_object_capability("hierarchy_read")) {
+        return deny_object(L, sb, "hierarchy_read");
+    }
+
+    if (node.is_service) {
+        if (key == "Name" || key == "ClassName") {
+            const std::string display = node_display_service(sb, node.service);
+            lua_pushlstring(L, display.data(), display.size());
+            return 1;
+        }
+        NodeInfo found;
+        if (find_child_by_name(sb, node, key, false, found)) {
+            push_node(L, sb, false, "", found.id);
+            return 1;
+        }
+        if (node.service == "ServerScriptStorage" &&
+            push_synthetic_module_handle(L, sb, node.service, key)) {
+            return 1;
+        }
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, node.id);
+    if (!reg || e == entt::null) { lua_pushnil(L); return 1; }
+
+    if (key == "Name") {
+        const std::string nm = entity_name_str(*reg, e);
+        lua_pushlstring(L, nm.data(), nm.size());
+        return 1;
+    }
+    if (key == "ClassName") {
+        const std::string cn = node_class_name(sb, node.id);
+        lua_pushlstring(L, cn.data(), cn.size());
+        return 1;
+    }
+    if (const auto* sc = reg->try_get<crumblt::ecs::Script>(e)) {
+        if (key == "Context") {
+            lua_pushlstring(L, sc->script_context.data(), sc->script_context.size());
+            return 1;
+        }
+        if (key == "Runtime") {
+            lua_pushlstring(L, sc->runtime.data(), sc->runtime.size());
             return 1;
         }
     }
+    if (const char* comp = normalize_component_name(key)) {
+        if (entity_has_component(*reg, e, comp)) {
+            push_component_proxy(L, sb, node.id, comp);
+            return 1;
+        }
+    }
+    NodeInfo found;
+    if (find_child_by_name(sb, node, key, false, found)) {
+        push_node(L, sb, false, "", found.id);
+        return 1;
+    }
     lua_pushnil(L);
     return 1;
+}
+
+int fn_node_newindex(lua_State* L) {
+    luaL_error(L, "node properties are read-only; use attributes or component tables (e.g. node.Transform.Position = {x=1,y=2,z=3})");
+    return 0;
+}
+
+int fn_node_method(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    const char* mname_ptr = lua_tostring(L, lua_upvalueindex(2));
+    if (!sb || !mname_ptr) { lua_pushnil(L); return 1; }
+    const std::string method = mname_ptr;
+    NodeInfo node;
+    if (!read_node(L, 1, node)) { lua_pushnil(L); return 1; }
+
+    if (method == "FindFirstChild") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        const std::string name = lua_tostring(L, 2);
+        const bool recursive = lua_toboolean(L, 3) != 0;
+        NodeInfo found;
+        if (find_child_by_name(sb, node, name, recursive, found)) {
+            push_node(L, sb, false, "", found.id);
+        } else {
+            lua_pushnil(L);
+        }
+        return 1;
+    }
+    if (method == "GetChildren") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        const auto ids = node_child_ids(sb, node);
+        lua_newtable(L);
+        const int out = lua_gettop(L);
+        lua_Integer i = 1;
+        for (uint32_t cid : ids) {
+            push_node(L, sb, false, "", cid);
+            lua_rawseti(L, out, i++);
+        }
+        return 1;
+    }
+    if (method == "GetDescendants") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        std::vector<uint32_t> ids;
+        collect_descendant_ids(sb, node, ids, 0);
+        lua_newtable(L);
+        const int out = lua_gettop(L);
+        lua_Integer i = 1;
+        for (uint32_t cid : ids) {
+            push_node(L, sb, false, "", cid);
+            lua_rawseti(L, out, i++);
+        }
+        return 1;
+    }
+    if (method == "IsA") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushboolean(L, 0); return 1; }
+        lua_pushboolean(L, node_is_a(sb, node, lua_tostring(L, 2)) ? 1 : 0);
+        return 1;
+    }
+    if (method == "ClassName") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        const std::string cn = node.is_service ? node_display_service(sb, node.service)
+                                               : node_class_name(sb, node.id);
+        lua_pushlstring(L, cn.data(), cn.size());
+        return 1;
+    }
+    if (method == "GetFullName") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        const std::string fn = node_full_name(sb, node);
+        lua_pushlstring(L, fn.data(), fn.size());
+        return 1;
+    }
+    if (method == "GetAttribute") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        if (node.is_service || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        const auto* reg = sb->host_ctx.registry;
+        const auto e = node_entity(sb, node.id);
+        if (!reg || e == entt::null) { lua_pushnil(L); return 1; }
+        const auto* attrs = reg->try_get<crumblt::ecs::ScriptAttributes>(e);
+        if (!attrs) { lua_pushnil(L); return 1; }
+        const auto it = attrs->values.find(lua_tostring(L, 2));
+        if (it == attrs->values.end()) { lua_pushnil(L); return 1; }
+        push_attribute_value(L, it->second);
+        return 1;
+    }
+    if (method == "SetAttribute") {
+        if (!check_object_cap(L, sb, "hierarchy_write")) return 0;
+        if (node.is_service) { luaL_error(L, "SetAttribute: service nodes have no attributes"); return 0; }
+        auto* reg = sb->host_ctx.registry;
+        const auto e = node_entity(sb, node.id);
+        if (!reg || e == entt::null) { luaL_error(L, "SetAttribute: node no longer exists"); return 0; }
+        if (!entity_owned_for_write(sb, e)) {
+            luaL_error(L, "SetAttribute: ownership denied for entity %u", node.id);
+            return 0;
+        }
+        const char* name = luaL_checkstring(L, 2);
+        auto* attrs = reg->try_get<crumblt::ecs::ScriptAttributes>(e);
+        if (!attrs) attrs = &reg->emplace<crumblt::ecs::ScriptAttributes>(e);
+        const int vt = lua_type(L, 3);
+        if (vt == LUA_TNIL) {
+            attrs->values.erase(name);
+        } else if (vt == LUA_TNUMBER) {
+            const double d = static_cast<double>(lua_tonumber(L, 3));
+            if (!std::isfinite(d)) { luaL_error(L, "SetAttribute: non-finite number"); return 0; }
+            crumblt::ecs::AttributeValue v;
+            v.type = crumblt::ecs::AttributeValue::Type::Number;
+            v.number = d;
+            attrs->values[name] = v;
+        } else if (vt == LUA_TBOOLEAN) {
+            crumblt::ecs::AttributeValue v;
+            v.type = crumblt::ecs::AttributeValue::Type::Bool;
+            v.boolean = lua_toboolean(L, 3) != 0;
+            attrs->values[name] = v;
+        } else if (vt == LUA_TSTRING) {
+            crumblt::ecs::AttributeValue v;
+            v.type = crumblt::ecs::AttributeValue::Type::String;
+            size_t len = 0;
+            const char* s = lua_tolstring(L, 3, &len);
+            v.text.assign(s ? s : "", len);
+            attrs->values[name] = v;
+        } else if (vt == LUA_TTABLE) {
+            crumblt::math::Vec3 vec;
+            if (!read_vec3_table(L, 3, vec)) {
+                luaL_error(L, "SetAttribute: table values must be Vector3 {x,y,z}");
+                return 0;
+            }
+            crumblt::ecs::AttributeValue v;
+            v.type = crumblt::ecs::AttributeValue::Type::Vector3;
+            v.vec = vec;
+            attrs->values[name] = v;
+        } else {
+            luaL_error(L, "SetAttribute: unsupported attribute type");
+            return 0;
+        }
+        return 0;
+    }
+    if (method == "GetComponent") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        if (node.is_service || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        const auto* reg = sb->host_ctx.registry;
+        const auto e = node_entity(sb, node.id);
+        if (!reg || e == entt::null) { lua_pushnil(L); return 1; }
+        const char* comp = normalize_component_name(lua_tostring(L, 2));
+        if (!comp || !entity_has_component(*reg, e, comp)) { lua_pushnil(L); return 1; }
+        push_component_proxy(L, sb, node.id, comp);
+        return 1;
+    }
+    if (method == "CreateChild") {
+        if (!check_object_cap(L, sb, "hierarchy_write")) return 0;
+        if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "CreateChild: className must be a string"); return 0; }
+        const std::string cls = lua_tostring(L, 2);
+        if (cls != "Part" && cls != "Entity" && cls != "Folder" && cls != "Model" && cls != "Light") {
+            luaL_error(L, "CreateChild: unsupported class '%s'", cls.c_str());
+            return 0;
+        }
+        auto* reg = sb->host_ctx.registry;
+        auto& ctx = sb->host_ctx;
+        if (!reg || !ctx.id_to_entity) { luaL_error(L, "CreateChild: no host context"); return 0; }
+        std::string entity_service;
+        bool has_parent = false;
+        uint32_t parent_id = 0;
+        if (node.is_service) {
+            entity_service = crumblt::ecs::canonical_service_name(node.service);
+            if (entity_service == "Lighting") {
+                luaL_error(L, "CreateChild: Atmosphere (Lighting) is a settings singleton");
+                return 0;
+            }
+            if (!sb->service_visible(entity_service)) {
+                luaL_error(L, "CreateChild: service is not visible in this context");
+                return 0;
+            }
+        } else {
+            const auto pe = node_entity(sb, node.id);
+            if (pe == entt::null) { luaL_error(L, "CreateChild: parent no longer exists"); return 0; }
+            if (!entity_owned_for_write(sb, pe)) {
+                luaL_error(L, "CreateChild: ownership denied for parent entity %u", node.id);
+                return 0;
+            }
+            entity_service = canonical_entity_service(*reg, pe);
+            if (!sb->service_visible(entity_service)) {
+                luaL_error(L, "CreateChild: service is not visible in this context");
+                return 0;
+            }
+            has_parent = true;
+            parent_id = node.id;
+        }
+        const uint32_t owned_count = ctx.owned_entity_ids ? static_cast<uint32_t>(ctx.owned_entity_ids->size()) : 0u;
+        if (ctx.spawn_limit > 0 && owned_count >= ctx.spawn_limit) {
+            luaL_error(L, "CreateChild: spawn limit reached (%u)", ctx.spawn_limit);
+            return 0;
+        }
+        uint32_t new_id = ctx.next_ugc_id ? *ctx.next_ugc_id : 500;
+        if (new_id < 500) new_id = 500;
+        while (ctx.id_to_entity->count(new_id) != 0 || reg->valid(static_cast<entt::entity>(new_id))) ++new_id;
+        if (ctx.next_ugc_id) *ctx.next_ugc_id = new_id + 1;
+
+        const int props = (lua_istable(L, 3)) ? 3 : 0;
+        std::string name = cls;
+        std::string mesh_asset = "models/primitive_cube.obj";
+        std::string material = "materials/default.mat";
+        crumblt::math::Vec3 position(0.0f, 0.0f, 0.0f);
+        crumblt::math::Vec3 scale(1.0f, 1.0f, 1.0f);
+        crumblt::math::Vec3 color(1.0f, 1.0f, 1.0f);
+        bool visible = true, cast_shadows = true;
+        double number_tmp = 0.0;
+        std::string str_tmp;
+        bool bool_tmp = false;
+        crumblt::math::Vec3 vec_tmp;
+        if (props) {
+            if (table_get_string(L, props, "Name", str_tmp)) name = str_tmp;
+        }
+
+        const auto entity = reg->create(static_cast<entt::entity>(new_id));
+        (*ctx.id_to_entity)[new_id] = entity;
+        reg->emplace<crumblt::ecs::Name>(entity, name);
+        reg->emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{parent_id, has_parent, entity_service});
+        reg->emplace<crumblt::ecs::UgcOwner>(entity, ctx.script_id, ctx.instance_generation, ctx.owner_entity_id);
+
+        if (cls == "Folder" || cls == "Model") {
+            reg->emplace<crumblt::ecs::ClassTag>(entity, cls);
+        } else {
+            if (props && table_get_vec3(L, props, "Position", vec_tmp)) position = vec_tmp;
+            reg->emplace<crumblt::ecs::Transform>(entity, position, crumblt::math::Quat::identity(), scale);
+            if (cls == "Part") {
+                if (props) {
+                    if (table_get_vec3(L, props, "Scale", vec_tmp)) scale = vec_tmp;
+                    if (table_get_string(L, props, "Mesh", str_tmp)) mesh_asset = str_tmp;
+                    if (table_get_string(L, props, "Material", str_tmp)) material = str_tmp;
+                    if (table_get_color(L, props, "Color", vec_tmp)) color = vec_tmp;
+                    if (table_get_bool(L, props, "Visible", bool_tmp)) visible = bool_tmp;
+                    if (table_get_bool(L, props, "CastShadows", bool_tmp)) cast_shadows = bool_tmp;
+                }
+                auto& mesh = reg->emplace<crumblt::ecs::Mesh>(entity, mesh_asset, material);
+                mesh.tint_color = color;
+                mesh.is_visible = visible;
+                mesh.cast_shadows = cast_shadows;
+                reg->emplace<crumblt::ecs::BoxCollider>(entity);
+                if (auto* tf = reg->try_get<crumblt::ecs::Transform>(entity)) tf->scale = scale;
+            } else if (cls == "Light") {
+                auto& light = reg->emplace<crumblt::ecs::Light>(entity);
+                if (props) {
+                    if (table_get_number(L, props, "Intensity", number_tmp)) light.intensity = static_cast<float>(number_tmp);
+                    if (table_get_color(L, props, "Color", vec_tmp)) light.color = vec_tmp;
+                    if (table_get_number(L, props, "Range", number_tmp)) light.range = static_cast<float>(number_tmp);
+                    if (table_get_number(L, props, "ConeAngle", number_tmp)) light.cone_angle = static_cast<float>(number_tmp);
+                    if (table_get_bool(L, props, "Enabled", bool_tmp)) light.enabled = bool_tmp;
+                }
+            }
+        }
+        if (ctx.owned_entity_ids) ctx.owned_entity_ids->push_back(new_id);
+        push_node(L, sb, false, entity_service, new_id);
+        return 1;
+    }
+    if (method == "Destroy") {
+        if (!check_object_cap(L, sb, "hierarchy_write")) return 0;
+        if (node.is_service) { luaL_error(L, "Destroy: service nodes cannot be destroyed"); return 0; }
+        auto* reg = sb->host_ctx.registry;
+        auto& ctx = sb->host_ctx;
+        const auto e = node_entity(sb, node.id);
+        if (!reg || e == entt::null) { luaL_error(L, "Destroy: node no longer exists"); return 0; }
+        if (!entity_owned_strict(sb, e)) {
+            luaL_error(L, "Destroy: entity %u is not owned by this script", node.id);
+            return 0;
+        }
+        std::vector<uint32_t> descendants;
+        collect_descendant_ids(sb, node, descendants, 0);
+        std::unordered_set<uint32_t> destroy_ids;
+        destroy_ids.insert(node.id);
+        for (uint32_t cid : descendants) {
+            const auto ce = node_entity(sb, cid);
+            if (ce == entt::null) continue;
+            if (!entity_owned_strict(sb, ce)) {
+                luaL_error(L, "Destroy: child entity %u is not owned by this script", cid);
+                return 0;
+            }
+            destroy_ids.insert(cid);
+        }
+        for (uint32_t did : destroy_ids) {
+            const auto de = node_entity(sb, did);
+            if (de != entt::null && reg->valid(de)) reg->destroy(de);
+            if (ctx.id_to_entity) {
+                for (auto it = ctx.id_to_entity->begin(); it != ctx.id_to_entity->end(); ) {
+                    if (it->second == de || it->first == did) it = ctx.id_to_entity->erase(it); else ++it;
+                }
+            }
+            if (ctx.owned_entity_ids) {
+                ctx.owned_entity_ids->erase(
+                    std::remove(ctx.owned_entity_ids->begin(), ctx.owned_entity_ids->end(), did),
+                    ctx.owned_entity_ids->end());
+            }
+        }
+        for (auto it = sb->node_refs.begin(); it != sb->node_refs.end(); ) {
+            if (it->first.rfind("e:", 0) == 0) {
+                try {
+                    const uint32_t rid = static_cast<uint32_t>(std::stoul(it->first.substr(2)));
+                    if (destroy_ids.count(rid)) {
+                        lua_unref(L, it->second);
+                        it = sb->node_refs.erase(it);
+                        continue;
+                    }
+                } catch (...) {}
+            }
+            ++it;
+        }
+        return 0;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_component_tostring(lua_State* L) {
+    CompRef ref;
+    if (!read_comp_ref(L, 1, ref)) { lua_pushliteral(L, "CrumbltComponent"); return 1; }
+    const std::string s = "Component(" + ref.comp + "@" + std::to_string(ref.owner_id) + ")";
+    lua_pushlstring(L, s.data(), s.size());
+    return 1;
+}
+
+int fn_component_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    CompRef ref;
+    if (!sb || !read_comp_ref(L, 1, ref)) { lua_pushnil(L); return 1; }
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string key = lua_tostring(L, 2);
+    if (key.rfind("__crumblt_", 0) == 0) { lua_pushnil(L); return 1; }
+    if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+    const auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, ref.owner_id);
+    if (!reg || e == entt::null) { lua_pushnil(L); return 1; }
+
+    if (ref.comp == "Transform") {
+        const auto* tf = reg->try_get<crumblt::ecs::Transform>(e);
+        if (!tf) { lua_pushnil(L); return 1; }
+        if (key == "Position" || key == "position") { push_vec3(L, tf->position); return 1; }
+        if (key == "Scale" || key == "scale") { push_vec3(L, tf->scale); return 1; }
+        if (key == "Rotation" || key == "rotation") {
+            lua_newtable(L);
+            lua_pushnumber(L, tf->rotation.x); lua_setfield(L, -2, "x");
+            lua_pushnumber(L, tf->rotation.y); lua_setfield(L, -2, "y");
+            lua_pushnumber(L, tf->rotation.z); lua_setfield(L, -2, "z");
+            lua_pushnumber(L, tf->rotation.w); lua_setfield(L, -2, "w");
+            return 1;
+        }
+    } else if (ref.comp == "Light") {
+        const auto* l = reg->try_get<crumblt::ecs::Light>(e);
+        if (!l) { lua_pushnil(L); return 1; }
+        if (key == "Enabled" || key == "enabled") { lua_pushboolean(L, l->enabled ? 1 : 0); return 1; }
+        if (key == "Intensity" || key == "intensity") { lua_pushnumber(L, l->intensity); return 1; }
+        if (key == "Color" || key == "color") { push_color(L, l->color); return 1; }
+        if (key == "Range" || key == "range") { lua_pushnumber(L, l->range); return 1; }
+        if (key == "ConeAngle" || key == "cone_angle") { lua_pushnumber(L, l->cone_angle); return 1; }
+    } else if (ref.comp == "Mesh") {
+        const auto* m = reg->try_get<crumblt::ecs::Mesh>(e);
+        if (!m) { lua_pushnil(L); return 1; }
+        if (key == "Asset" || key == "Mesh" || key == "mesh_asset") { lua_pushlstring(L, m->mesh_asset.data(), m->mesh_asset.size()); return 1; }
+        if (key == "Material" || key == "material_id") { lua_pushlstring(L, m->material_id.data(), m->material_id.size()); return 1; }
+        if (key == "Color" || key == "Tint" || key == "tint_color") { push_color(L, m->tint_color); return 1; }
+        if (key == "Visible" || key == "is_visible") { lua_pushboolean(L, m->is_visible ? 1 : 0); return 1; }
+        if (key == "CastShadows" || key == "cast_shadows") { lua_pushboolean(L, m->cast_shadows ? 1 : 0); return 1; }
+    } else if (ref.comp == "Script") {
+        const auto* sc = reg->try_get<crumblt::ecs::Script>(e);
+        if (!sc) { lua_pushnil(L); return 1; }
+        if (key == "ModulePath" || key == "module_path") { lua_pushlstring(L, sc->module_path.data(), sc->module_path.size()); return 1; }
+        if (key == "Context" || key == "script_context") { lua_pushlstring(L, sc->script_context.data(), sc->script_context.size()); return 1; }
+        if (key == "Runtime" || key == "runtime") { lua_pushlstring(L, sc->runtime.data(), sc->runtime.size()); return 1; }
+        if (key == "FuelLimit" || key == "fuel_limit") { lua_pushnumber(L, static_cast<double>(sc->fuel_limit)); return 1; }
+        if (key == "Active" || key == "is_active") { lua_pushboolean(L, sc->is_active ? 1 : 0); return 1; }
+        if (key == "IsModule" || key == "is_module") { lua_pushboolean(L, sc->is_module ? 1 : 0); return 1; }
+        if (key == "TickInterval" || key == "tick_interval") { lua_pushnumber(L, sc->tick_interval); return 1; }
+    } else if (ref.comp == "Name") {
+        const auto* n = reg->try_get<crumblt::ecs::Name>(e);
+        if (!n) { lua_pushnil(L); return 1; }
+        if (key == "Value" || key == "value") { lua_pushlstring(L, n->value.data(), n->value.size()); return 1; }
+    } else if (ref.comp == "Sun") {
+        const auto* s = reg->try_get<crumblt::ecs::SunField>(e);
+        if (!s) { lua_pushnil(L); return 1; }
+        if (key == "Intensity" || key == "intensity") { lua_pushnumber(L, s->intensity); return 1; }
+        if (key == "Color" || key == "color") { push_color(L, s->color); return 1; }
+        if (key == "CastShadows" || key == "cast_shadows") { lua_pushboolean(L, s->cast_shadows ? 1 : 0); return 1; }
+        if (key == "Direction" || key == "direction") { push_vec3(L, s->direction); return 1; }
+    } else if (ref.comp == "PostEffect") {
+        const auto* p = reg->try_get<crumblt::ecs::PostEffect>(e);
+        if (!p) { lua_pushnil(L); return 1; }
+        if (key == "Kind" || key == "kind") { lua_pushlstring(L, p->kind.data(), p->kind.size()); return 1; }
+        if (key == "Enabled" || key == "enabled") { lua_pushboolean(L, p->enabled ? 1 : 0); return 1; }
+        if (key == "Strength" || key == "strength") { lua_pushnumber(L, p->strength); return 1; }
+        if (key == "Color" || key == "color") { push_color(L, p->color); return 1; }
+        if (key == "Priority" || key == "priority") { lua_pushnumber(L, p->priority); return 1; }
+    } else if (ref.comp == "Space") {
+        const auto* sp = reg->try_get<crumblt::ecs::Space>(e);
+        if (!sp) { lua_pushnil(L); return 1; }
+        if (key == "Id" || key == "space_id") { lua_pushlstring(L, sp->space_id.data(), sp->space_id.size()); return 1; }
+        if (key == "Name" || key == "name") { lua_pushlstring(L, sp->name.data(), sp->name.size()); return 1; }
+        if (key == "Gravity" || key == "gravity") { push_vec3(L, sp->gravity); return 1; }
+        if (key == "BoundsMin" || key == "bounds_min") { push_vec3(L, sp->bounds_min); return 1; }
+        if (key == "BoundsMax" || key == "bounds_max") { push_vec3(L, sp->bounds_max); return 1; }
+        if (key == "MaxOccupants" || key == "max_occupants") { lua_pushnumber(L, sp->max_occupants); return 1; }
+    } else if (ref.comp == "Avatar") {
+        const auto* a = reg->try_get<crumblt::ecs::Avatar>(e);
+        if (!a) { lua_pushnil(L); return 1; }
+        if (key == "UserId" || key == "user_id") { lua_pushlstring(L, a->user_id.data(), a->user_id.size()); return 1; }
+        if (key == "Username" || key == "username") { lua_pushlstring(L, a->username.data(), a->username.size()); return 1; }
+        if (key == "PeerId" || key == "peer_id") { lua_pushnumber(L, a->peer_id); return 1; }
+        if (key == "EyeHeight" || key == "eye_height") { lua_pushnumber(L, a->eye_height); return 1; }
+        if (key == "Grounded" || key == "is_grounded") { lua_pushboolean(L, a->is_grounded ? 1 : 0); return 1; }
+    } else if (ref.comp == "UgcOwner") {
+        const auto* o = reg->try_get<crumblt::ecs::UgcOwner>(e);
+        if (!o) { lua_pushnil(L); return 1; }
+        if (key == "ScriptId" || key == "script_id") { lua_pushlstring(L, o->script_id.data(), o->script_id.size()); return 1; }
+        if (key == "Generation" || key == "instance_generation") { lua_pushnumber(L, static_cast<double>(o->instance_generation)); return 1; }
+        if (key == "OwnerEntityId" || key == "owner_entity_id") { lua_pushnumber(L, o->owner_entity_id); return 1; }
+    } else if (ref.comp == "BoxCollider") {
+        const auto* b = reg->try_get<crumblt::ecs::BoxCollider>(e);
+        if (!b) { lua_pushnil(L); return 1; }
+        if (key == "Center" || key == "center") { push_vec3(L, b->center); return 1; }
+        if (key == "HalfExtents" || key == "Size" || key == "half_extents") { push_vec3(L, b->half_extents); return 1; }
+        if (key == "Static" || key == "is_static") { lua_pushboolean(L, b->is_static ? 1 : 0); return 1; }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_component_newindex(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    CompRef ref;
+    if (!sb || !read_comp_ref(L, 1, ref)) { luaL_error(L, "invalid component"); return 0; }
+    if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "component field must be a string"); return 0; }
+    const std::string key = lua_tostring(L, 2);
+    auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, ref.owner_id);
+    if (!reg || e == entt::null) { luaL_error(L, "component owner no longer exists"); return 0; }
+
+    if (ref.comp == "Script" || ref.comp == "Avatar" || ref.comp == "UgcOwner") {
+        luaL_error(L, "component %s is read-only", ref.comp.c_str());
+        return 0;
+    }
+    auto require_write = [&](const char* cap, const char* what) {
+        if (!check_object_cap(L, sb, cap)) return false;
+        if (cap[0] == 'h' && !entity_owned_for_write(sb, e)) {
+            luaL_error(L, "%s: ownership denied for entity %u", what, ref.owner_id);
+            return false;
+        }
+        return true;
+    };
+
+    if (ref.comp == "Transform") {
+        if (!sb->has_object_capability("set_transform")) { deny_object(L, sb, "set_transform"); return 0; }
+        auto* tf = reg->try_get<crumblt::ecs::Transform>(e);
+        if (!tf) { luaL_error(L, "entity has no Transform"); return 0; }
+        if (key == "Position" || key == "position") {
+            crumblt::math::Vec3 pos;
+            if (!read_vec3_table(L, 3, pos)) { luaL_error(L, "Transform.Position must be Vector3 {x,y,z}"); return 0; }
+            if (!sb->host_ctx.set_entity_transform(ref.owner_id, pos)) {
+                luaL_error(L, "ownership denied: Transform.Position entity %u", ref.owner_id);
+                return 0;
+            }
+            return 0;
+        }
+        if (!entity_owned_for_write(sb, e)) {
+            luaL_error(L, "ownership denied: %s entity %u", key.c_str(), ref.owner_id);
+            return 0;
+        }
+        if (key == "Scale" || key == "scale") {
+            crumblt::math::Vec3 scl;
+            if (!read_vec3_table(L, 3, scl)) { luaL_error(L, "Transform.Scale must be Vector3 {x,y,z}"); return 0; }
+            tf->scale = scl;
+            return 0;
+        }
+        if (key == "Rotation" || key == "rotation") {
+            if (!lua_istable(L, 3)) { luaL_error(L, "Transform.Rotation must be a table"); return 0; }
+            double w = 1.0;
+            if (table_get_number(L, 3, "w", w)) {
+                double x = 0, y = 0, z = 0;
+                table_get_number(L, 3, "x", x); table_get_number(L, 3, "y", y); table_get_number(L, 3, "z", z);
+                const double len = std::sqrt(x*x + y*y + z*z + w*w);
+                if (len <= 1e-12 || !std::isfinite(len)) { luaL_error(L, "Transform.Rotation quaternion invalid"); return 0; }
+                tf->rotation = crumblt::math::Quat(static_cast<float>(x/len), static_cast<float>(y/len),
+                                                   static_cast<float>(z/len), static_cast<float>(w/len));
+                return 0;
+            }
+            crumblt::math::Vec3 euler;
+            if (!read_vec3_table(L, 3, euler)) { luaL_error(L, "Transform.Rotation must be {x,y,z} (Euler degrees) or quaternion"); return 0; }
+            tf->rotation = quat_from_euler_degrees(euler.x, euler.y, euler.z);
+            return 0;
+        }
+        luaL_error(L, "unknown Transform field '%s'", key.c_str());
+        return 0;
+    }
+
+    if (ref.comp == "Name") {
+        if (!require_write("hierarchy_write", "Name")) return 0;
+        auto* n = reg->try_get<crumblt::ecs::Name>(e);
+        if (!n) { luaL_error(L, "entity has no Name"); return 0; }
+        if (key != "Value" && key != "value") { luaL_error(L, "unknown Name field '%s'", key.c_str()); return 0; }
+        if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "Name.Value must be a string"); return 0; }
+        n->value = lua_tostring(L, 3);
+        return 0;
+    }
+    if (!require_write("hierarchy_write", ref.comp.c_str())) return 0;
+    double num = 0.0;
+    crumblt::math::Vec3 vec;
+    if (ref.comp == "Light") {
+        auto* l = reg->try_get<crumblt::ecs::Light>(e);
+        if (!l) { luaL_error(L, "entity has no Light"); return 0; }
+        if (key == "Enabled" || key == "enabled") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "Light.Enabled must be a boolean"); return 0; }
+            l->enabled = lua_toboolean(L, 3) != 0;
+        } else if (key == "Intensity" || key == "intensity") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "Light.Intensity must be a number"); return 0; }
+            num = lua_tonumber(L, 3);
+            if (!std::isfinite(num) || num < 0) { luaL_error(L, "Light.Intensity invalid"); return 0; }
+            l->intensity = static_cast<float>(num);
+        } else if (key == "Color" || key == "color") {
+            if (!read_color_table(L, 3, vec)) { luaL_error(L, "Light.Color must be {r,g,b}"); return 0; }
+            l->color = vec;
+        } else if (key == "Range" || key == "range") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "Light.Range must be a number"); return 0; }
+            num = lua_tonumber(L, 3);
+            if (!std::isfinite(num) || num <= 0) { luaL_error(L, "Light.Range invalid"); return 0; }
+            l->range = static_cast<float>(num);
+        } else if (key == "ConeAngle" || key == "cone_angle") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "Light.ConeAngle must be a number"); return 0; }
+            num = lua_tonumber(L, 3);
+            if (!std::isfinite(num) || num < 0 || num > 180) { luaL_error(L, "Light.ConeAngle must be 0..180"); return 0; }
+            l->cone_angle = static_cast<float>(num);
+        } else { luaL_error(L, "unknown Light field '%s'", key.c_str()); }
+        return 0;
+    }
+    if (ref.comp == "Mesh") {
+        auto* m = reg->try_get<crumblt::ecs::Mesh>(e);
+        if (!m) { luaL_error(L, "entity has no Mesh"); return 0; }
+        if (key == "Asset" || key == "Mesh" || key == "mesh_asset") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "Mesh.Asset must be a string"); return 0; }
+            m->mesh_asset = lua_tostring(L, 3);
+        } else if (key == "Material" || key == "material_id") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "Mesh.Material must be a string"); return 0; }
+            m->material_id = lua_tostring(L, 3);
+        } else if (key == "Color" || key == "Tint" || key == "tint_color") {
+            if (!read_color_table(L, 3, vec)) { luaL_error(L, "Mesh.Color must be {r,g,b}"); return 0; }
+            m->tint_color = vec;
+        } else if (key == "Visible" || key == "is_visible") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "Mesh.Visible must be a boolean"); return 0; }
+            m->is_visible = lua_toboolean(L, 3) != 0;
+        } else if (key == "CastShadows" || key == "cast_shadows") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "Mesh.CastShadows must be a boolean"); return 0; }
+            m->cast_shadows = lua_toboolean(L, 3) != 0;
+        } else { luaL_error(L, "unknown Mesh field '%s'", key.c_str()); }
+        return 0;
+    }
+    if (ref.comp == "Sun") {
+        auto* s = reg->try_get<crumblt::ecs::SunField>(e);
+        if (!s) { luaL_error(L, "entity has no Sun"); return 0; }
+        if (key == "Intensity" || key == "intensity") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "Sun.Intensity must be a number"); return 0; }
+            num = lua_tonumber(L, 3);
+            if (!std::isfinite(num) || num < 0) { luaL_error(L, "Sun.Intensity invalid"); return 0; }
+            s->intensity = static_cast<float>(num);
+        } else if (key == "Color" || key == "color") {
+            if (!read_color_table(L, 3, vec)) { luaL_error(L, "Sun.Color must be {r,g,b}"); return 0; }
+            s->color = vec;
+        } else if (key == "CastShadows" || key == "cast_shadows") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "Sun.CastShadows must be a boolean"); return 0; }
+            s->cast_shadows = lua_toboolean(L, 3) != 0;
+        } else if (key == "Direction" || key == "direction") {
+            if (!read_vec3_table(L, 3, vec)) { luaL_error(L, "Sun.Direction must be Vector3 {x,y,z}"); return 0; }
+            s->direction = vec;
+        } else { luaL_error(L, "unknown Sun field '%s'", key.c_str()); }
+        return 0;
+    }
+    if (ref.comp == "PostEffect") {
+        auto* p = reg->try_get<crumblt::ecs::PostEffect>(e);
+        if (!p) { luaL_error(L, "entity has no PostEffect"); return 0; }
+        if (key == "Kind" || key == "kind") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "PostEffect.Kind must be a string"); return 0; }
+            p->kind = lua_tostring(L, 3);
+        } else if (key == "Enabled" || key == "enabled") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "PostEffect.Enabled must be a boolean"); return 0; }
+            p->enabled = lua_toboolean(L, 3) != 0;
+        } else if (key == "Strength" || key == "strength") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "PostEffect.Strength must be a number"); return 0; }
+            num = lua_tonumber(L, 3);
+            if (!std::isfinite(num)) { luaL_error(L, "PostEffect.Strength invalid"); return 0; }
+            p->strength = static_cast<float>(num);
+        } else if (key == "Color" || key == "color") {
+            if (!read_color_table(L, 3, vec)) { luaL_error(L, "PostEffect.Color must be {r,g,b}"); return 0; }
+            p->color = vec;
+        } else if (key == "Priority" || key == "priority") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "PostEffect.Priority must be a number"); return 0; }
+            p->priority = static_cast<int>(lua_tointeger(L, 3));
+        } else { luaL_error(L, "unknown PostEffect field '%s'", key.c_str()); }
+        return 0;
+    }
+    if (ref.comp == "Space") {
+        auto* sp = reg->try_get<crumblt::ecs::Space>(e);
+        if (!sp) { luaL_error(L, "entity has no Space"); return 0; }
+        if (key == "Gravity" || key == "gravity") {
+            if (!read_vec3_table(L, 3, vec)) { luaL_error(L, "Space.Gravity must be Vector3 {x,y,z}"); return 0; }
+            sp->gravity = vec;
+        } else if (key == "Name" || key == "name") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "Space.Name must be a string"); return 0; }
+            sp->name = lua_tostring(L, 3);
+        } else if (key == "MaxOccupants" || key == "max_occupants") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "Space.MaxOccupants must be a number"); return 0; }
+            sp->max_occupants = static_cast<uint32_t>(std::max(0, static_cast<int>(lua_tointeger(L, 3))));
+        } else { luaL_error(L, "unknown Space field '%s'", key.c_str()); }
+        return 0;
+    }
+    if (ref.comp == "BoxCollider") {
+        auto* b = reg->try_get<crumblt::ecs::BoxCollider>(e);
+        if (!b) { luaL_error(L, "entity has no BoxCollider"); return 0; }
+        if (key == "Center" || key == "center") {
+            if (!read_vec3_table(L, 3, vec)) { luaL_error(L, "BoxCollider.Center must be Vector3 {x,y,z}"); return 0; }
+            b->center = vec;
+        } else if (key == "HalfExtents" || key == "Size" || key == "half_extents") {
+            if (!read_vec3_table(L, 3, vec)) { luaL_error(L, "BoxCollider.Size must be Vector3 {x,y,z}"); return 0; }
+            b->half_extents = vec;
+        } else if (key == "Static" || key == "is_static") {
+            if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "BoxCollider.Static must be a boolean"); return 0; }
+            b->is_static = lua_toboolean(L, 3) != 0;
+        } else { luaL_error(L, "unknown BoxCollider field '%s'", key.c_str()); }
+        return 0;
+    }
+    luaL_error(L, "unknown component field '%s'", key.c_str());
+    return 0;
 }
 
 void bind_host(lua_State* L, LuauSandbox* sb) {
@@ -521,9 +1559,10 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
     bind_global("print", fn_print);
     bind_global("warn", fn_warn);
     bind_global("require", fn_require);
-    // Roblox-style services table: services.ServerModules.MyModule yields a
-    // module handle accepted by require(). Lookup is live against the
-    // sandbox's module registry.
+    // Scripting API v2 services table: service nodes (World/Atmosphere/
+    // Shared/...). Hidden services (ServerModules/ServerVault on a real
+    // client) are simply absent (nil), and PlayerSpace maps to the local
+    // player's PlayerStorage[<uid>].
     lua_newtable(L);
     static const struct { const char* field; const char* canonical; } svc_fields[] = {
         {"ServerModules", "ServerScriptStorage"},
@@ -538,16 +1577,13 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
         {"Lighting", "Lighting"},
     };
     for (const auto& f : svc_fields) {
-        lua_newtable(L); // service proxy
-        lua_newtable(L); // proxy metatable
-        lua_pushlightuserdata(L, sb);
-        lua_pushstring(L, f.canonical);
-        lua_pushcclosure(L, fn_services_index, f.field, 2);
-        lua_setfield(L, -2, "__index");
-        lua_pushliteral(L, "CrumbltService");
-        lua_setfield(L, -2, "__metatable");
-        lua_setmetatable(L, -2);
+        if (!sb->service_visible(f.canonical)) continue;
+        push_node(L, sb, true, f.canonical, 0);
         lua_setfield(L, -2, f.field);
+    }
+    if (!sb->player_service.empty() && sb->service_visible(sb->player_service)) {
+        push_node(L, sb, true, sb->player_service, 0);
+        lua_setfield(L, -2, "PlayerSpace");
     }
     lua_setglobal(L, "services");
 }
@@ -631,9 +1667,236 @@ bool pcall_global(LuauSandbox* sb, const char* name, double arg, bool has_arg, c
     }
 }
 
+// ModuleScript lookup for require(arg): numeric arg = entity id; string arg =
+// exact module_path, then name, then path stem, then "id:<n>", then
+// service-qualified "Service.Name" / "Service/Name". Modules living in a
+// service that is hidden in this context (e.g. ServerModules on a client) are
+// never resolvable.
+const ModuleSource* find_module(const LuauSandbox* sb, bool numeric, lua_Integer id, const std::string& key) {
+    if (!sb) return nullptr;
+    auto visible = [&](const ModuleSource& m) {
+        return m.service.empty() || sb->service_visible(m.service);
+    };
+    auto by_id = [&](uint32_t want) -> const ModuleSource* {
+        for (const auto& m : sb->modules) {
+            if (m.entity_id == want && want != 0 && visible(m)) return &m;
+        }
+        return nullptr;
+    };
+    if (numeric) return id > 0 ? by_id(static_cast<uint32_t>(id)) : nullptr;
+    for (const auto& m : sb->modules) if (!m.path.empty() && m.path == key && visible(m)) return &m;
+    for (const auto& m : sb->modules) if (!m.name.empty() && m.name == key && visible(m)) return &m;
+    // Service-qualified Roblox-style reference: "sm.MyModule",
+    // "ServerModules.MyModule", "shared.Foo", "World.Bar", "Shared/Config".
+    size_t sep = key.find('.');
+    const size_t slash = key.find('/');
+    if (slash != std::string::npos && (sep == std::string::npos || slash < sep)) sep = slash;
+    if (sep != std::string::npos && sep > 0 && sep + 1 < key.size()) {
+        std::string svc;
+        if (crumblt::ecs::resolve_service_token(key.substr(0, sep), svc) && sb->service_visible(svc)) {
+            const std::string rest = key.substr(sep + 1);
+            for (const auto& m : sb->modules) {
+                if (m.name == rest && !m.service.empty() && m.service == svc) return &m;
+            }
+            for (const auto& m : sb->modules) {
+                if (!m.path.empty() && m.path == rest && !m.service.empty() && m.service == svc) return &m;
+            }
+        }
+    }
+    for (const auto& m : sb->modules) {
+        if (m.path.empty() || !visible(m)) continue;
+        const std::string stem = std::filesystem::path(m.path).stem().string();
+        if (!stem.empty() && stem == key) return &m;
+    }
+    if (key.rfind("id:", 0) == 0) {
+        try { return by_id(static_cast<uint32_t>(std::stoul(key.substr(3)))); } catch (...) { return nullptr; }
+    }
+    return nullptr;
+}
+
+int require_fail(lua_State* L, LuauSandbox* sb, const std::string& msg) {
+    if (sb) emit_output(sb, 2, "require: " + msg);
+    luaL_error(L, "require: %s", msg.c_str());
+    return 0;
+}
+
+int fn_require(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { luaL_error(L, "require: no sandbox"); return 0; }
+    bool numeric = false;
+    lua_Integer numeric_id = 0;
+    std::string key;
+    const int t = lua_type(L, 1);
+    if (t == LUA_TNUMBER) {
+        numeric = true;
+        numeric_id = lua_tointeger(L, 1);
+        key = "id:" + std::to_string(static_cast<long long>(numeric_id));
+    } else if (t == LUA_TSTRING) {
+        key = lua_tostring(L, 1);
+    } else if (t == LUA_TTABLE) {
+        NodeInfo node;
+        bool is_node = read_node(L, 1, node);
+        if (is_node) {
+            if (node.is_service) {
+                return require_fail(L, sb, "expected a ModuleScript node, got a service");
+            }
+            numeric = true;
+            numeric_id = static_cast<lua_Integer>(node.id);
+            key = "id:" + std::to_string(static_cast<long long>(numeric_id));
+        } else {
+            // Legacy shallow module handle from services.<Service>.<Name>.
+            lua_getfield(L, 1, "__crumblt_module_id");
+            if (lua_isnumber(L, -1)) {
+                numeric = true;
+                numeric_id = lua_tointeger(L, -1);
+                key = "id:" + std::to_string(static_cast<long long>(numeric_id));
+            }
+            lua_pop(L, 1);
+            if (!numeric) {
+                return require_fail(L, sb, "expected an entity id (number), a module name/path (string), or a node handle");
+            }
+        }
+    } else {
+        return require_fail(L, sb, "expected an entity id (number), a module name/path (string), or a node handle");
+    }
+
+    ModuleSource temp_mod;
+    const ModuleSource* mod = find_module(sb, numeric, numeric_id, key);
+    if (!mod && numeric && numeric_id > 0) {
+        // Registry-backed ModuleScript node that was not registered explicitly
+        // (e.g. a module created/resolved through the scene object model).
+        const auto* reg = sb->host_ctx.registry;
+        const auto e = node_entity(sb, static_cast<uint32_t>(numeric_id));
+        if (reg && e != entt::null) {
+            const auto* sc = reg->try_get<crumblt::ecs::Script>(e);
+            if (sc) {
+                const bool is_mod = sc->is_module || sc->script_context == "Module";
+                const std::string svc = canonical_entity_service(*reg, e);
+                if (is_mod && sc->runtime == "luau" && sb->service_visible(svc)) {
+                    temp_mod.name = entity_name_str(*reg, e);
+                    temp_mod.path = sc->module_path;
+                    temp_mod.runtime = sc->runtime;
+                    temp_mod.source = sc->script_source;
+                    temp_mod.entity_id = static_cast<uint32_t>(numeric_id);
+                    temp_mod.service = svc;
+                    mod = &temp_mod;
+                }
+            }
+        }
+    }
+    if (!mod) {
+        return require_fail(L, sb, "module '" + key + "' not found");
+    }
+    const std::string display = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
+    if (mod->runtime != "luau") {
+        return require_fail(L, sb, "module '" + display + "' uses runtime '" + mod->runtime +
+                                   "'; only Luau modules can be required");
+    }
+    // Cache key prefers module_path, then name, then id.
+    std::string cache_key = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
+    auto cached = sb->module_refs.find(cache_key);
+    if (cached != sb->module_refs.end()) {
+        lua_getref(L, cached->second);
+        return 1;
+    }
+    if (sb->module_loading.count(cache_key) != 0) {
+        return require_fail(L, sb, "cyclic module dependency on '" + display + "'");
+    }
+    struct LoadGuard {
+        std::unordered_set<std::string>& loading;
+        std::string key;
+        ~LoadGuard() { loading.erase(key); }
+    } guard{sb->module_loading, cache_key};
+    sb->module_loading.insert(cache_key);
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 1;
+    opts.debugLevel = 1;
+    std::string bytecode;
+    try {
+        bytecode = Luau::compile(mod->source, opts);
+    } catch (const Luau::CompileError& e) {
+        return require_fail(L, sb, "module '" + display + "': compile error: " + e.what());
+    }
+    if (bytecode.empty()) {
+        return require_fail(L, sb, "module '" + display + "': empty bytecode");
+    }
+    // Fresh module environment: reads fall through to globals via __index,
+    // writes stay local to the module (does not pollute _G).
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+    const int env_index = lua_gettop(L);
+    const std::string chunk_name = "@" + display;
+    int status = LUA_OK;
+    try {
+        status = luau_load(L, chunk_name.c_str(), bytecode.data(), bytecode.size(), env_index);
+    } catch (const std::exception& e) {
+        return require_fail(L, sb, "module '" + display + "': load error: " + e.what());
+    }
+    if (status != LUA_OK) {
+        const char* msg = lua_tostring(L, -1);
+        std::string err = msg ? msg : "unknown load error";
+        return require_fail(L, sb, "module '" + display + "': load error: " + err);
+    }
+    // Keep the module env on the stack under the chunk (stack: arg, env, chunk):
+    // it doubles as the implied exports table when the module has no return.
+    std::string perr;
+    if (!safe_pcall(L, 0, 1, 0, perr)) {
+        return require_fail(L, sb, "module '" + display + "': " + perr);
+    }
+    if (lua_isnil(L, -1)) {
+        // Roblox-style ModuleScript: no explicit return -> the module's own
+        // globals (e.g. "function init() ... end") become the exports table.
+        lua_pop(L, 1);
+        lua_pushvalue(L, env_index);
+    }
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->module_refs[cache_key] = ref;
+    lua_getref(L, ref);
+    return 1;
+}
+
+
 } // namespace
 
 LuauSandbox::~LuauSandbox() { cleanup(); }
+
+bool LuauSandbox::has_object_capability(const char* cap) const {
+    const auto* caps = host_ctx.capabilities;
+    if (!caps) return true;
+    if (caps->find(cap) != caps->end()) return true;
+    // Legacy manifests (written before the scene object model) declared none
+    // of the object capabilities; they keep full trust. A manifest that opts
+    // into any object capability is enforced exactly.
+    const bool any_object_cap = caps->find("hierarchy_read") != caps->end() ||
+                                caps->find("hierarchy_write") != caps->end() ||
+                                caps->find("call_scripts") != caps->end();
+    return !any_object_cap;
+}
+
+bool LuauSandbox::service_visible(const std::string& canonical_service) const {
+    const std::string canon = crumblt::ecs::canonical_service_name(canonical_service);
+    if (canon == "Workspace" || canon == "Lighting" || canon == "ReplicatedStorage") return true;
+    if (canon.rfind("PlayerStorage", 0) == 0) {
+        if (allow_server_services) return true;
+        return !player_service.empty() &&
+               crumblt::ecs::canonical_service_name(player_service) == canon;
+    }
+    return allow_server_services;
+}
+
+void LuauSandbox::clear_node_refs() {
+    if (L) {
+        for (auto& kv : node_refs) lua_unref(L, kv.second);
+    }
+    node_refs.clear();
+}
+
+
 
 void LuauSandbox::register_module(const ModuleSource& module) {
     // Re-registering the same module (by path, name, or id) replaces it so
@@ -693,6 +1956,7 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     modules.clear();
     module_refs.clear();
     module_loading.clear();
+    node_refs.clear();
     last_error.clear(); loaded_path.clear(); module_name.clear(); module_byte_size = 0;
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 
@@ -877,6 +2141,7 @@ void LuauSandbox::cleanup() {
     L = nullptr;
     module_refs.clear();
     module_loading.clear();
+    node_refs.clear();
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }
 

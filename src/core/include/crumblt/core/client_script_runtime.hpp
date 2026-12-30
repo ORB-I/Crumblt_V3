@@ -29,7 +29,8 @@ struct Options {
     // Client/Replicated scripts. Real clients keep this false.
     bool allow_editor{false};
     std::unordered_set<std::string> capabilities{
-        "spawn_prop", "set_transform", "identity", "read_transform"};
+        "spawn_prop", "set_transform", "identity", "read_transform",
+        "hierarchy_read", "hierarchy_write", "call_scripts"};
     // Optional host relay for script output (print=0, warn=1, error=2).
     // Studio Play forwards these into the Developer Console queue; the real
     // client leaves it empty and prints to stdout.
@@ -93,6 +94,7 @@ private:
         uint64_t fuel_limit{10000};
         uint32_t tick_interval{1};
         bool binary_wasm{false};
+        std::string context{"Client"};
     };
     struct Entry {
         uint32_t entity_id{0};
@@ -123,6 +125,7 @@ private:
     std::vector<uint32_t> online_user_ids_;
     std::unordered_set<uint32_t> seen_avatars_;
     std::vector<ModuleData> modules_;
+    std::string player_service_;
     std::vector<Entry> entries_;
     std::string snapshot_signature_;
     uint64_t generation_counter_{0};

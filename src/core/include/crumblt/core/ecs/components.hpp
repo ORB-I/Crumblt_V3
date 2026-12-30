@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cstdint>
+#include <unordered_map>
 #include "crumblt/core/math.hpp"
 
 namespace crumblt::ecs {
@@ -73,7 +74,7 @@ struct Avatar {
 // 4. Script Component: WebAssembly / sandboxed logic attached to entities
 // Execution context (amendment A-5, slice 5). Execution is stubbed this slice:
 // forbidden placements are schema-rejected and must never silently run server-side.
-enum class ScriptContext : uint8_t { Server = 0, Client = 1, Replicated = 2, Editor = 3 };
+enum class ScriptContext : uint8_t { Server = 0, Client = 1, Replicated = 2, Editor = 3, Module = 4 };
 
 struct Script {
     std::string module_path;
@@ -194,5 +195,28 @@ struct Light {
     Light() = default;
     Light(bool e, float i, const math::Vec3& c, float r, float a)
         : enabled(e), intensity(i), color(c), range(r), cone_angle(a) {}
+};
+
+// 12. Script attributes (scripting API v2): per-node typed values set via
+// node:SetAttribute / read via node:GetAttribute. Runtime-only (not part of
+// the room snapshot yet); schema-typed: number, string, bool, Vector3.
+struct AttributeValue {
+    enum class Type : uint8_t { Number = 0, String = 1, Bool = 2, Vector3 = 3 };
+    Type type{Type::Number};
+    double number{0.0};
+    bool boolean{false};
+    std::string text;
+    math::Vec3 vec{0.0f, 0.0f, 0.0f};
+};
+struct ScriptAttributes {
+    std::unordered_map<std::string, AttributeValue> values;
+};
+
+// 13. Class tag for hierarchy classes that have no component archetype of
+// their own (Folder, Model) created through node:CreateChild at runtime.
+struct ClassTag {
+    std::string name;
+    ClassTag() = default;
+    explicit ClassTag(std::string n) : name(std::move(n)) {}
 };
 } // namespace crumblt::ecs

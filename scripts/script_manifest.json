@@ -1,6 +1,6 @@
 {
   "script": "scripts/demo_ugc.wat",
-  "capabilities": ["spawn_prop", "set_transform", "identity", "read_transform"],
+  "capabilities": ["spawn_prop", "set_transform", "identity", "read_transform", "hierarchy_read", "hierarchy_write", "call_scripts"],
   "persist_across_reload": false,
   "persist_overrides": { "scripts/crumblt_owner_lifecycle_test.wat": true }
 }

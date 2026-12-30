@@ -693,7 +693,7 @@ call $set_transform
         }
         auto write_manifest_override = [&](const std::string& persist_path) {
             std::string content = "{\n  \"script\": \"scripts/demo_ugc.wat\",\n"
-               "  \"capabilities\": [\"spawn_prop\", \"set_transform\", \"identity\", \"read_transform\"],\n"
+               "  \"capabilities\": [\"spawn_prop\", \"set_transform\", \"identity\", \"read_transform\", \"hierarchy_read\", \"hierarchy_write\", \"call_scripts\"],\n"
                "  \"persist_across_reload\": false";
             if (!persist_path.empty()) {
                 content += ",\n  \"persist_overrides\": { \"" + persist_path + "\": true }";
@@ -1668,20 +1668,43 @@ drop
             ms.script_source = "function init()\n  print('Hello world')\nend\n"
                                "function offset() return 5.0 end\n";
         }
+        // Workspace part the client script reaches through the v2 node model.
+        const auto play_box = crumblt::studio_scene::create_named_entity(
+            ps_reg, "PlayBox", crumblt::math::Vec3{7.0f, 0.5f, 7.0f});
+        ps_reg.emplace<crumblt::ecs::Light>(play_box).intensity = 0.5f;
         // Client script placed in ServerModules too (the case that used to do
-        // nothing): Play Mode merges it locally, resolves sm.PlayMath, and
-        // spawns/moves a client-owned prop.
+        // nothing): Play Mode merges it locally, resolves sm.PlayMath, walks
+        // the scene node model (FindFirstChild/component/attribute/require
+        // node handle), and spawns/moves a client-owned prop.
         const auto client_ent = crumblt::studio_scene::create_script_entity(
             ps_reg, "PlayClientMove", "ServerScriptStorage", "luau", "Client", false);
         ps_reg.get<crumblt::ecs::Script>(client_ent).script_source =
+            "local world = services.World\n"
             "local sm = services.ServerModules\n"
             "local M = require('sm.PlayMath')\n"
             "local prop = 0\n"
+            "local touched = false\n"
+            "local lamp = nil\n"
             "function init()\n"
             "  M.init()\n"
+            "  local byNode = require(sm.PlayMath)\n"
+            "  if byNode.offset() ~= M.offset() then error('node require mismatch') end\n"
             "  prop = env.spawn_prop(1, 1.0, 2.0, 3.0)\n"
             "end\n"
             "function on_tick(dt)\n"
+            "  if not touched then\n"
+            "    local box = world:FindFirstChild('PlayBox')\n"
+            "    if box ~= nil and box.Light ~= nil then\n"
+            "      box:SetAttribute('PlayTouched', 1)\n"
+            "      if box:GetAttribute('PlayTouched') ~= 1 then error('attribute mismatch') end\n"
+            "      lamp = world:CreateChild('Light', {Name = 'PlayClientLamp', Position = {x = 2, y = 2, z = 2}, Intensity = 3, Range = 9})\n"
+            "      if lamp == nil then error('CreateChild failed') end\n"
+            "      lamp.Light.Intensity = 4.0\n"
+            "      if math.abs(lamp.Light.Intensity - 4.0) > 1e-4 then error('light write mismatch') end\n"
+            "      touched = true\n"
+            "    end\n"
+            "  end\n"
+            "  if lamp ~= nil and lamp:GetFullName() ~= 'World.PlayClientLamp' then error('bad full name') end\n"
             "  if prop ~= 0 then env.set_transform(prop, 1.0 + M.offset(), 2.0, 3.0) end\n"
             "end\n";
         // Editor script: runs only in Studio Play Mode client runtime.
@@ -1755,6 +1778,32 @@ drop
                 module_ran = true;
             }
         }
+        // v2 node model on the Play client: attribute stored on the found
+        // PlayBox entity and a client-created Light whose intensity was written
+        // through the component proxy and survives snapshot applies.
+        bool node_model_ok = false;
+        {
+            bool attr_ok = false;
+            for (auto [ent, n] : ps_reg.view<const crumblt::ecs::Name>().each()) {
+                (void)ent;
+                if (n.value != "PlayBox") continue;
+                const auto* box_attrs = ps_reg.try_get<crumblt::ecs::ScriptAttributes>(ent);
+                if (!box_attrs) continue;
+                auto it = box_attrs->values.find("PlayTouched");
+                attr_ok = it != box_attrs->values.end() &&
+                          it->second.type == crumblt::ecs::AttributeValue::Type::Number &&
+                          std::fabs(it->second.number - 1.0) < 1e-6;
+            }
+            bool lamp_ok = false;
+            for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
+                if (owner.script_id != client_key) continue;
+                if (const auto* n = ps_reg.try_get<crumblt::ecs::Name>(ent);
+                    !n || n->value != "PlayClientLamp") continue;
+                const auto* lg = ps_reg.try_get<crumblt::ecs::Light>(ent);
+                lamp_ok = lg && std::fabs(lg->intensity - 4.0f) < 1e-4f;
+            }
+            node_model_ok = attr_ok && lamp_ok;
+        }
         const bool had_runtime = ps_session.client_scripts != nullptr;
         const bool no_errors = ps_session.script_errors.load() == 0;
         // The module's print("Hello world") must reach the Studio console
@@ -1781,8 +1830,8 @@ drop
         }
         const bool stopped_ok = ps_session.client_scripts == nullptr && local_cleared;
         const bool play_client_ok = had_runtime && no_errors && client_ok && editor_ok &&
-                                    hello_ok && !server_on_client && !module_ran && local_count == 2 &&
-                                    server_script_ran && stopped_ok;
+                                    hello_ok && !server_on_client && !module_ran && local_count == 3 &&
+                                    server_script_ran && stopped_ok && node_model_ok;
         std::cout << "[Studio] Play Mode ModuleScript/Client scripts: " << (play_client_ok ? "ok" : "FAIL")
                   << " (runtime=" << (had_runtime ? 1 : 0) << ", errors=" << ps_session.script_errors.load()
                   << ", module_require_tick=" << (client_ok ? 1 : 0)
@@ -1791,6 +1840,7 @@ drop
                   << ", server_not_on_client=" << (!server_on_client ? 1 : 0)
                   << ", server_ran=" << (server_script_ran ? 1 : 0)
                   << ", module_not_autorun=" << (!module_ran ? 1 : 0)
+                  << ", node_model=" << (node_model_ok ? 1 : 0)
                   << ", local=" << local_count
                   << ", stopped_clean=" << (stopped_ok ? 1 : 0) << ").\n";
     }

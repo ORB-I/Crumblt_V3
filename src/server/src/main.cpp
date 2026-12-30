@@ -494,6 +494,7 @@ int main(int argc, char* argv[]) {
         std::unique_ptr<WasmSandbox> sandbox;
         std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::string runtime{"wasm"}; // wasm | luau (per Script.runtime / .luau extension)
+        std::string context{"Server"};
         bool inline_script{false};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
@@ -557,6 +558,7 @@ int main(int argc, char* argv[]) {
             if (e.script.is_module) continue;
             // Context decides which machine runs a script: only Server and
             // Replicated contexts execute on the server process.
+            std::string spec_context = "Server";
             {
                 crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
                 if (!crumblt::ecs::script_context_from_name(e.script.script_context, ctx)) {
@@ -569,6 +571,7 @@ int main(int argc, char* argv[]) {
                     ctx = crumblt::ecs::ScriptContext::Server; // legacy absent = Server
                 }
                 if (!crumblt::ecs::script_context_runs_on_server(ctx)) continue;
+                spec_context = crumblt::ecs::script_context_name(ctx);
             }
             if (runtime_limit_reached()) break;
             bool added = false;
@@ -582,6 +585,7 @@ int main(int argc, char* argv[]) {
                         rt.runtime = e.script.runtime;
                         rt.path = resolved;
                         rt.entity_id = e.id;
+                        rt.context = spec_context;
                         rt.module_name = "UGC_LiveScript";
                         attach_identity(rt);
                         ugc_runtimes.push_back(std::move(rt));
@@ -600,6 +604,7 @@ int main(int argc, char* argv[]) {
                 rt.inline_script = true;
                 rt.inline_source = e.script.script_source;
                 rt.entity_id = e.id;
+                rt.context = spec_context;
                 rt.module_name = "UGC_RoomScript";
                 attach_identity(rt);
                 ugc_runtimes.push_back(std::move(rt));
@@ -729,6 +734,8 @@ int main(int argc, char* argv[]) {
         rt.generation++;
         if (rt.runtime == "luau") {
             auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
+            candidate->caller_context = rt.context;
+            candidate->allow_server_services = true;
             if (!candidate->init(&room, crumblt::luau::kDefaultInstructionBudget, crumblt::luau::kDefaultMemoryLimitBytes,
                                  &world_registry, &id_to_entity, &next_ugc_id,
                                  &script_capabilities, &online_user_ids,

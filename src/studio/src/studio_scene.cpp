@@ -519,8 +519,17 @@ entt::entity create_script_entity(crumblt::Registry& registry, const std::string
     crumblt::ecs::Script script;
     script.module_path = module_path;
     script.script_context = context.empty() ? std::string("Server") : context;
+    if (is_module) {
+        script.script_context = "Module";
+    } else {
+        crumblt::ecs::ScriptContext parsed = crumblt::ecs::ScriptContext::Server;
+        if (crumblt::ecs::script_context_from_name(script.script_context, parsed)) {
+            if (parsed == crumblt::ecs::ScriptContext::Module) script.is_module = true;
+            script.script_context = crumblt::ecs::script_context_name(parsed);
+        }
+    }
     script.runtime = luau ? "luau" : "wasm";
-    script.is_module = is_module;
+    script.is_module = is_module || script.is_module;
     script.script_source = source;
     registry.emplace<crumblt::ecs::Script>(entity, std::move(script));
     return entity;
@@ -538,7 +547,16 @@ void ensure_script_defaults(crumblt::Registry& registry, entt::entity entity, co
     const std::string rt = runtime.empty() ? (script->runtime.empty() ? std::string{"wasm"} : script->runtime) : runtime;
     const bool luau = rt == "luau";
     script->runtime = luau ? "luau" : "wasm";
-    if (script->script_context.empty()) script->script_context = "Server";
+    {
+        crumblt::ecs::ScriptContext parsed = crumblt::ecs::ScriptContext::Server;
+        if (script->script_context.empty()) {
+            script->script_context = script->is_module ? "Module" : "Server";
+        } else if (crumblt::ecs::script_context_from_name(script->script_context, parsed)) {
+            if (parsed == crumblt::ecs::ScriptContext::Module) script->is_module = true;
+            script->script_context = script->is_module ? "Module"
+                                                       : crumblt::ecs::script_context_name(parsed);
+        }
+    }
     const bool seeded_source = script->script_source.empty();
     if (seeded_source) script->script_source = default_script_template(luau, script->is_module);
     if (script->module_path.empty()) {

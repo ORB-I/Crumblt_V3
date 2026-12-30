@@ -655,6 +655,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         uint64_t generation{0};
         uint32_t tick_interval{1};
         std::string runtime{"wasm"};
+        std::string context{"Server"};
         std::unique_ptr<crumblt::wasm::WasmSandbox> sandbox;
         std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::filesystem::file_time_type mtime{};
@@ -675,6 +676,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.entity_id = spec.entity_id;
         rt.fuel_limit = spec.fuel_limit;
         rt.runtime = spec.runtime.empty() ? "wasm" : spec.runtime;
+        rt.context = spec.context;
         rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
         scripts.push_back(std::move(rt));
     }
@@ -792,6 +794,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.generation++;
         if (rt.runtime == "luau") {
             auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
+            candidate->caller_context = rt.context;
+            candidate->allow_server_services = true;
             if (!candidate->init(nullptr, crumblt::luau::kDefaultInstructionBudget,
                                  crumblt::luau::kDefaultMemoryLimitBytes,
                                  &srv_reg, &id_to_entity, &next_ugc_id,
@@ -1379,6 +1383,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         if (script->is_module) continue;
         // Only Server/Replicated contexts execute in the embedded server;
         // Client/Replicated/Editor scripts run in the Play client runtime.
+        std::string spec_context = "Server";
         {
             crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
             if (!crumblt::ecs::script_context_from_name(script->script_context, ctx)) {
@@ -1386,9 +1391,11 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
                 ctx = crumblt::ecs::ScriptContext::Server;
             }
             if (!crumblt::ecs::script_context_runs_on_server(ctx)) continue;
+            spec_context = crumblt::ecs::script_context_name(ctx);
         }
         PlaySession::PlayScriptSpec spec;
         spec.entity_id = static_cast<uint32_t>(entity);
+        spec.context = spec_context;
         spec.runtime = script->runtime.empty() ? "wasm" : script->runtime;
         spec.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
         spec.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
@@ -1430,7 +1437,8 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.script_capabilities = capabilities;
     if (session.script_capabilities.empty()) {
         if (!have_manifest || manifest_info.capabilities.empty()) {
-            session.script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform"};
+            session.script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform",
+                                           "hierarchy_read", "hierarchy_write", "call_scripts"};
         } else {
             session.script_capabilities = manifest_info.capabilities;
         }

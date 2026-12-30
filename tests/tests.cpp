@@ -1614,6 +1614,250 @@ end
         }
     }
 
+    // --- Scripting API v2 (slice 1): context model + Luau scene object model ---
+    {
+        using crumblt::luau::LuauSandbox;
+        using crumblt::luau::ModuleSource;
+        // Context helpers: module context is case-insensitive and never runs.
+        {
+            crumblt::ecs::ScriptContext mctx = crumblt::ecs::ScriptContext::Server;
+            CHECK(crumblt::ecs::script_context_from_name("module", mctx));
+            CHECK(mctx == crumblt::ecs::ScriptContext::Module);
+            CHECK(crumblt::ecs::script_context_name(mctx) == "Module");
+            CHECK(crumblt::ecs::script_context_from_name("SERVER", mctx));
+            CHECK(mctx == crumblt::ecs::ScriptContext::Server);
+            CHECK(!crumblt::ecs::script_context_runs_on_server(crumblt::ecs::ScriptContext::Module));
+            CHECK(!crumblt::ecs::script_context_runs_on_client(crumblt::ecs::ScriptContext::Module, true));
+            CHECK(crumblt::ecs::validate_script_context_placement(
+                crumblt::ecs::ScriptContext::Module, "Workspace", "entities/M", true).empty());
+            CHECK(!crumblt::ecs::validate_script_context_placement(
+                crumblt::ecs::ScriptContext::Module, "Lighting", "entities/M", true).empty());
+        }
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 600;
+        auto add_ent = [&](uint32_t id, const char* name, const char* service) {
+            auto e = reg.create(static_cast<entt::entity>(id));
+            idmap[id] = e;
+            reg.emplace<crumblt::ecs::Name>(e, name);
+            reg.emplace<crumblt::ecs::Placement>(e, crumblt::ecs::Placement{0, false, service});
+            return e;
+        };
+        auto lamp = add_ent(10, "Lamp", "Workspace");
+        reg.emplace<crumblt::ecs::Transform>(lamp, crumblt::math::Vec3(0.0f, 1.0f, 0.0f));
+        reg.emplace<crumblt::ecs::Light>(lamp).intensity = 1.5f;
+        auto bulb = add_ent(11, "Bulb", "Workspace");
+        reg.emplace<crumblt::ecs::Transform>(bulb, crumblt::math::Vec3(0.0f, 2.0f, 0.0f));
+        reg.emplace<crumblt::ecs::Light>(bulb);
+        reg.get<crumblt::ecs::Placement>(bulb).has_parent = true;
+        reg.get<crumblt::ecs::Placement>(bulb).parent_id = 10;
+        auto crate = add_ent(12, "Crate", "Workspace");
+        reg.emplace<crumblt::ecs::Transform>(crate, crumblt::math::Vec3(3.0f, 0.0f, 0.0f));
+        reg.emplace<crumblt::ecs::Mesh>(crate, "models/primitive_cube.obj", "materials/default.mat");
+        auto mine = add_ent(20, "Mine", "PlayerStorage[u1]");
+        reg.emplace<crumblt::ecs::Transform>(mine, crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+        add_ent(21, "VaultThing", "ServerStorage");
+        auto cfg_e = add_ent(31, "Config", "ReplicatedStorage");
+        {
+            crumblt::ecs::Script sc;
+            sc.module_path = "scripts/config.luau";
+            sc.script_context = "Module";
+            sc.runtime = "luau";
+            sc.is_module = true;
+            sc.script_source = "return { v = 42 }\n";
+            reg.emplace<crumblt::ecs::Script>(cfg_e, sc);
+        }
+        auto hidden_e = add_ent(32, "Hidden", "ServerScriptStorage");
+        {
+            crumblt::ecs::Script sc;
+            sc.module_path = "scripts/hidden.luau";
+            sc.script_context = "Module";
+            sc.runtime = "luau";
+            sc.is_module = true;
+            sc.script_source = "return { v = 7 }\n";
+            reg.emplace<crumblt::ecs::Script>(hidden_e, sc);
+        }
+        auto pmod_e = add_ent(33, "PlayerMod", "PlayerStorage[u1]");
+        {
+            crumblt::ecs::Script sc;
+            sc.module_path = "scripts/playermod.luau";
+            sc.script_context = "Module";
+            sc.runtime = "luau";
+            sc.is_module = true;
+            sc.script_source = "return { v = 3 }\n";
+            reg.emplace<crumblt::ecs::Script>(pmod_e, sc);
+        }
+        std::unordered_set<std::string> full_caps{
+            "spawn_prop", "set_transform", "identity", "read_transform",
+            "hierarchy_read", "hierarchy_write", "call_scripts"};
+        std::vector<uint32_t> users;
+        auto register_mods = [&](LuauSandbox& sb) {
+            ModuleSource config;
+            config.name = "Config"; config.path = "scripts/config.luau";
+            config.service = "ReplicatedStorage"; config.entity_id = 31;
+            config.source = "return { v = 42 }\n";
+            sb.register_module(config);
+            ModuleSource hidden;
+            hidden.name = "Hidden"; hidden.path = "scripts/hidden.luau";
+            hidden.service = "ServerScriptStorage"; hidden.entity_id = 32;
+            hidden.source = "return { v = 7 }\n";
+            sb.register_module(hidden);
+            ModuleSource pmod;
+            pmod.name = "PlayerMod"; pmod.path = "scripts/playermod.luau";
+            pmod.service = "PlayerStorage[u1]"; pmod.entity_id = 33;
+            pmod.source = "return { v = 3 }\n";
+            sb.register_module(pmod);
+        };
+
+        // 1. Server sandbox: paths, methods, components, attributes, create/destroy, require.
+        {
+            LuauSandbox sb;
+            CHECK(sb.init(nullptr, 600000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                          &full_caps, &users, "scripts/v2_server.luau", 1, false, 0, 32));
+            register_mods(sb);
+            const bool loaded = sb.load_source(R"LUAU(local world = services.World
+assert(world and world.Name == 'World' and world:IsA('Service'))
+local lamp = world.Lamp
+assert(lamp ~= nil and lamp == world:FindFirstChild('Lamp'))
+assert(lamp.ClassName == 'Light' and lamp:IsA('Light') and lamp:IsA('Instance'))
+assert(lamp.Name == 'Lamp')
+local light = lamp:GetComponent('Light')
+assert(light ~= nil and lamp.Light ~= nil)
+assert(math.abs(light.Intensity - 1.5) < 1e-4)
+light.Intensity = 2.5
+assert(math.abs(lamp.Light.Intensity - 2.5) < 1e-4)
+local pos = lamp.Transform.Position
+assert(pos.x == 0 and pos.y == 1 and pos.z == 0)
+lamp.Transform.Position = {x = 1, y = 2, z = 3}
+assert(lamp.Transform.Position.y == 2)
+local crate = world:FindFirstChild('Crate')
+assert(crate.ClassName == 'Part' and crate:IsA('Part'))
+local lightBox = crate.Light
+assert(lightBox == nil)
+local bulb = lamp:FindFirstChild('Bulb')
+assert(bulb ~= nil and bulb:IsA('Light'))
+assert(bulb:GetFullName() == 'World.Lamp.Bulb')
+local kids = lamp:GetChildren()
+assert(#kids == 1 and kids[1] == bulb)
+assert(#world:GetChildren() >= 2)
+assert(#world:GetDescendants() >= 3)
+-- attributes (number/string/bool/vector3, remove with nil)
+lamp:SetAttribute('Tag', 'hello')
+lamp:SetAttribute('Count', 3)
+lamp:SetAttribute('On', true)
+lamp:SetAttribute('Pos', {x = 4, y = 5, z = 6})
+assert(lamp:GetAttribute('Tag') == 'hello')
+assert(lamp:GetAttribute('Count') == 3)
+assert(lamp:GetAttribute('On') == true)
+local ap = lamp:GetAttribute('Pos')
+assert(ap.x == 4 and ap.y == 5 and ap.z == 6)
+lamp:SetAttribute('Tag', nil)
+assert(lamp:GetAttribute('Tag') == nil)
+-- CreateChild under services and nodes
+local box = world:CreateChild('Part', {Name = 'Box', Position = {x = 5, y = 0, z = 0}, Scale = {x = 2, y = 2, z = 2}})
+assert(box ~= nil and box.Name == 'Box' and box.ClassName == 'Part')
+assert(world:FindFirstChild('Box') == box)
+assert(box.Transform.Scale.x == 2)
+local group = world:CreateChild('Folder', {Name = 'Group'})
+assert(group ~= nil and group.ClassName == 'Folder' and group:IsA('Folder'))
+local thing = group:CreateChild('Entity', {Name = 'Thing'})
+assert(thing ~= nil and thing.Name == 'Thing')
+assert(group:FindFirstChild('Thing') == thing)
+local madeLight = world:CreateChild('Light', {Name = 'Spot', Position = {x = 1, y = 4, z = 1}, Intensity = 3, Range = 9})
+assert(madeLight ~= nil and madeLight.ClassName == 'Light')
+assert(math.abs(madeLight.Light.Intensity - 3) < 1e-4)
+-- unowned nodes cannot be destroyed; service nodes cannot be destroyed
+assert(not pcall(function() return crate:Destroy() end))
+assert(not pcall(function() return world:Destroy() end))
+assert(not pcall(function() return world:SetAttribute('x', 1) end))
+-- owned child destroy is recursive and cleans up
+thing:Destroy()
+assert(group:FindFirstChild('Thing') == nil)
+box:Destroy()
+assert(world:FindFirstChild('Box') == nil)
+madeLight:Destroy()
+assert(world:FindFirstChild('Spot') == nil)
+-- require by node handle, the service-qualified "Shared.Config" and "Shared/Config" forms
+local cfg = require('Shared.Config')
+assert(cfg.v == 42)
+assert(require('Shared/Config') == cfg)
+local cfgNode = services.Shared.Config
+assert(cfgNode ~= nil and cfgNode:IsA('ModuleScript'))
+assert(require(cfgNode) == cfg)
+local hiddenMod = require(services.ServerModules.Hidden)
+assert(hiddenMod.v == 7)
+-- pcall catches require failures
+local ok = pcall(function() return require('sm.Nope') end)
+assert(not ok)
+)LUAU", "v2_server_user", false);
+            if (!loaded) std::cerr << "[test] v2 server load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            const auto* tf = reg.try_get<crumblt::ecs::Transform>(lamp);
+            CHECK(tf && std::fabs(tf->position.x - 1.0f) < 1e-4f && std::fabs(tf->position.y - 2.0f) < 1e-4f);
+            const auto* lg = reg.try_get<crumblt::ecs::Light>(lamp);
+            CHECK(lg && std::fabs(lg->intensity - 2.5f) < 1e-4f);
+            sb.cleanup();
+        }
+        // 2. Client-like visibility: server-only services hidden, PlayerSpace visible.
+        {
+            LuauSandbox sb;
+            sb.caller_context = "Client";
+            sb.allow_server_services = false;
+            sb.player_service = "PlayerStorage[u1]";
+            CHECK(sb.init(nullptr, 600000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                          &full_caps, &users, "scripts/v2_client.luau", 1, false, 0, 32));
+            register_mods(sb);
+            const bool loaded = sb.load_source(R"LUAU(assert(services.World ~= nil)
+assert(services.Shared ~= nil)
+assert(services.Atmosphere ~= nil)
+assert(services.ServerModules == nil)
+assert(services.ServerVault == nil)
+local ps = services.PlayerSpace
+assert(ps ~= nil and ps.Name == 'PlayerSpace' and ps:IsA('PlayerSpace'))
+assert(ps:FindFirstChild('Mine') ~= nil)
+-- ServerStorage entity is not visible through any handle
+assert(services.World:FindFirstChild('VaultThing') == nil)
+-- hidden-service module cannot be required (even via string or pcall)
+assert(not pcall(function() return require('sm.Hidden') end))
+assert(not pcall(function() return require('ServerModules.Hidden') end))
+-- visible modules: Shared and own PlayerSpace
+assert(require('Shared.Config').v == 42)
+local pm = require('PlayerMod')
+assert(pm.v == 3)
+)LUAU", "v2_client_user", false);
+            if (!loaded) std::cerr << "[test] v2 client load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            sb.cleanup();
+        }
+        // 3. Capability enforcement and legacy manifest migration.
+        {
+            LuauSandbox sb;
+            std::unordered_set<std::string> read_only_caps{"hierarchy_read"};
+            CHECK(sb.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                          &read_only_caps, &users, "scripts/v2_ro.luau", 1, false, 0, 32));
+            const bool loaded = sb.load_source(R"LUAU(assert(services.World:FindFirstChild('Lamp') ~= nil)
+local ok = pcall(function() return services.World:CreateChild('Folder', {Name = 'Nope'}) end)
+assert(not ok)
+local ok2 = pcall(function() return services.World.Lamp:SetAttribute('a', 1) end)
+assert(not ok2)
+)LUAU", "v2_ro_user", false);
+            if (!loaded) std::cerr << "[test] v2 read-only load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            sb.cleanup();
+
+            LuauSandbox legacy;
+            std::unordered_set<std::string> legacy_caps{"spawn_prop", "set_transform", "identity", "read_transform"};
+            CHECK(legacy.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                              &legacy_caps, &users, "scripts/v2_legacy.luau", 1, false, 0, 32));
+            const bool legacy_loaded = legacy.load_source(R"LUAU(assert(services.World:FindFirstChild('Lamp') ~= nil)
+assert(services.World.Lamp:GetComponent('Light') ~= nil)
+)LUAU", "v2_legacy_user", false);
+            if (!legacy_loaded) std::cerr << "[test] v2 legacy load failed: " << legacy.last_error << "\n";
+            CHECK(legacy_loaded);
+            legacy.cleanup();
+        }
+    }
+
     // --- Client script runtime: contexts, local entities, require, stop ---
     {
         using crumblt::client_script::ClientScriptRuntime;
@@ -1655,10 +1899,10 @@ function on_tick(dt) if id ~= 0 then env.set_transform(id, 5.0, 3.0, 4.0) end en
 function M.add(a, b) return a + b end
 return M
 )LUAU"));
-        // Module lives in ServerModules (ServerScriptStorage); the client
-        // runtime resolves it via the service-qualified name.
-        snap.entities.back().service = "ServerScriptStorage";
-        snap.entities.push_back(make_entity(14, "ClientModuleUser", "Client", false, R"LUAU(local M = require('sm.AdvMath')
+        // Module lives in Shared (ReplicatedStorage): the real client resolves it
+        // via the service-qualified name; ServerModules modules stay hidden.
+        snap.entities.back().service = "ReplicatedStorage";
+        snap.entities.push_back(make_entity(14, "ClientModuleUser", "Client", false, R"LUAU(local M = require('Shared.AdvMath')
 function init()
   if M.add(2, 3) ~= 5 then error('bad module') end
   env.spawn_prop(1, 0.0, 1.0, 0.0)
