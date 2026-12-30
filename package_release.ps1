@@ -24,12 +24,18 @@
 #   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
 # Pass -LegacyClient to keep bundling build\src\client (pre-Qt client).
+#
+# Launcher setup zip: both launcher exes plus the MinGW runtime DLLs they
+# import (libgcc_s_seh-1, libstdc++-6, libwinpthread-1) from
+# -LauncherCompilerBin (default C:\mingw64\bin, the compiler for build\).
+# Without those DLLs the launcher fails to start on machines without MinGW.
 param(
   [string]$Version = '1.4.7',
   [switch]$LegacyStudio,
   [switch]$LegacyClient,
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
   [string]$QtCompilerBin = 'C:\Qt\Tools\mingw1510_64\bin',
+  [string]$LauncherCompilerBin = 'C:\mingw64\bin',
   [string]$OutDir = 'public-releases'
 )
 $ErrorActionPreference='Stop'
@@ -132,7 +138,12 @@ $ls=Join-Path $root 'build\src\launcher\crumblt-launcher-studio.exe'
 if(-not (Test-Path $lc) -or -not (Test-Path $ls)){ throw 'launcher exes not built' }
 Copy-Item $lc (Join-Path $stage 'crumblt-launcher-client.exe')
 Copy-Item $ls (Join-Path $stage 'crumblt-launcher-studio.exe')
-Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-launcher-client.exe (game) or crumblt-launcher-studio.exe (editor).`r`nThey check crumblt.com/latest.json, download updates to %LOCALAPPDATA%\Crumblt, and register in Add/Remove Programs.`r`n"
+foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+  $src = Join-Path $LauncherCompilerBin $f
+  if (-not (Test-Path $src)) { throw "missing $src - pass -LauncherCompilerBin <dir>" }
+  Copy-Item $src (Join-Path $stage $f) -Force
+}
+Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-launcher-client.exe (game) or crumblt-launcher-studio.exe (editor).`r`nKeep the bundled DLL files next to the exes (libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll).`r`nThey check crumblt.com/latest.json, download updates to %LOCALAPPDATA%\Crumblt, and register in Add/Remove Programs.`r`n"
 if(Test-Path $setupZip){ Remove-Item $setupZip }
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$setupZip)
 Remove-Item $stage -Recurse
