@@ -10,7 +10,8 @@ Supersedes the high-level picture in `Crumblt_Engine_Architecture_v3.1.pdf`
 
 A spatial game platform: a desktop **Studio** editor, a **room server** that runs
 authoritative rooms, a **supervisor** that spawns and proxies rooms over HTTP and
-WebSocket, a **client** with an ImGui/SDL3 game loop, two small **launchers**, and a
+WebSocket, a **client** with a Qt 6 Widgets UI shell over a `QOpenGLWidget` world
+viewport (ImGui/SDL3 legacy fallback), two small **launchers**, and a
 static **website** backed by Supabase. Logic on entities runs in sandboxed **WebAssembly
 (Wasmtime)** or **Luau** scripts.
 
@@ -25,7 +26,8 @@ C++20, CMake 3.20+.
 | `src/studio` | Editor. Qt 6 Widgets shell + `QOpenGLWidget` viewport (legacy Dear ImGui editor kept as `crumblt-studio-legacy`). |
 | `src/server` | Room server (ENet UDP with WebSocket expected-path framing, ECS world, replication, script runtimes). |
 | `src/supervisor` | HTTP API (`/api/v1/...`), `/room/<id>` tunnel, room process spawning, registry/tokens/audit. |
-| `src/client` | Game client: join/login UI and world loop are still Dear ImGui + SDL3/OpenGL (see section 12). |
+| `src/client` | Game client: Qt 6 Widgets shell (login, room browser, handshake, `QOpenGLWidget` world viewport + overlays) and shared `WorldRuntime`; legacy Dear ImGui/SDL client kept as `crumblt-client-legacy` (see section 10). |
+| `src/qt_common` | Shared Qt 6 theme (`crumblt_qt_theme.hpp`) used by the Qt Studio and Client shells. |
 | `src/launcher` | `crumblt-launcher-client` and `crumblt-launcher-studio`: download and launch versioned zips from `latest.json`. |
 | `tests` | Unit/integration test binary (`crumblt-tests`). |
 | `web` | Static site (GitHub Pages / plain Node static server) and Supabase SQL patches. |
@@ -54,7 +56,7 @@ C++20, CMake 3.20+.
                                crumblt-server (one per active room)
                                     ^ ENet/UDP (WebSocket-framed through tunnel)
                                     |
-                               crumblt-client (ImGui/SDL3/GL)
+                               crumblt-client (Qt 6 Widgets + QOpenGLWidget)
 
  website crumblt.com (static) <-- Supabase Auth/Postgres (anon key + RLS)
         |  downloads zips from public-releases/ on GitHub Releases
@@ -72,7 +74,7 @@ C++20, CMake 3.20+.
   - `crumblt-studio` — Qt shell (`main_qt.cpp`, `studio_qt_window.*`, `studio_qt_panels.cpp`, `studio_qt_viewport.cpp`): menus, docks (Hierarchy, Assets, Inspector, Developer Console, Script Editor), custom on-theme dialogs (Publish, Log In, Save Project, Import Asset, Open Project, Controls, About), `QOpenGLWidget` viewport with picking/gizmo/drag-drop.
   - `crumblt-studio-legacy` — unchanged ImGui editor. Owns `--headless`, `--capture-quality`, `--capture-rt`, `--duration`, `--frames`, `--aa`. The Qt exe parses argv and forwards those flags to `crumblt-studio-legacy.exe` beside itself (spawn + wait, propagates exit code).
 - If Qt is not found or `CRUMBLT_UI_QT=OFF`, only the legacy editor builds and keeps the output name `crumblt-studio.exe`.
-- Theme follows the website V1: near-black surfaces, red accent, thin seams, 2 px rounding.
+- Theme follows the website V1 (shared with the Qt client via `src/qt_common/crumblt_qt_theme.hpp`): near-black surfaces, red accent, thin seams, 2 px rounding.
 - Dev/automation hooks in the Qt exe: `CRUMBLT_QT_GRAB=<png>` (+ `CRUMBLT_QT_GRAB_MS`) for window grabs, `CRUMBLT_QT_ACTION=<publish|login|open|saveas|import|about|controls>` to open a dialog at launch.
 
 ### 4.2 Editor model (`studio_*.*`, shared by both shells)
@@ -163,20 +165,25 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 
 ## 10. Client (`src/client`)
 
-- Still **Dear ImGui + SDL3 + OpenGL** (legacy UI; Qt migration deliberately deferred).
-- `main.cpp`: CLI parse, windowed attach-console logic, headless mode for tests, launch of Studio for `--play-local`, GL init and main loop; supervisor-mode upload/join.
-- `join_menu.*`: login/join/upload screens over the ImGui overlay.
+- **Qt 6 Widgets shell** with a `QOpenGLWidget` world viewport, sharing the website V1 theme (near-black surfaces, red accent, thin seams, 2 px rounding; `src/qt_common/crumblt_qt_theme.hpp`). Requires Qt >= 6.5 Widgets/OpenGLWidgets/OpenGL (reference kit Qt 6.12.1 LTS + MinGW 15.1, Release, dynamic link).
+- Two binaries when Qt is found:
+  - `crumblt-client` — Qt shell (`main_qt.cpp`, `client_qt_window.*`, `client_qt_world.*`): login (account or guest device login) and remembered-session auto-login, room browser with upload / Start & Join, join handshake progress + cancel, and `WorldPage` overlays (chat log/input, join banner, session menu with Room/User/Entity/Joined/Quality/Anti-Aliasing/Resume/Leave Room/Quit).
+  - `crumblt-client-legacy` — the previous Dear ImGui + SDL3 + OpenGL client. Owns the automation/headless flags `--headless`, `--capture-quality`, `--capture-rt`, `--self-test-gravity`, `--play-local`, `--studio`, `--latency-probe`, `--simulate-wasd`, `--duration`, `--max-packets`, `--drop-rate`, `--verbose-network`. The Qt exe parses argv and forwards those flags to `crumblt-client-legacy.exe` beside itself (spawn + wait, propagates exit code).
+- If Qt is not found or `CRUMBLT_UI_QT=OFF`, only the legacy client builds and keeps the output name `crumblt-client.exe`.
+- Dev/automation hooks in the Qt exe: `CRUMBLT_QT_GRAB=<png>` (+ `CRUMBLT_QT_GRAB_MS`) for window grabs; `CRUMBLT_QT_ACTION=<guest|rooms|demo-rooms|handshake|demo-handshake|world|demo-world|login-error>` opens that state at launch (`guest` performs a live device login; demo states use local sample data). Auto-login is skipped while the action variable is set.
+- `client_world.*`: stepwise `WorldRuntime` shared by both shells — input, chat, prediction, interpolation, render call, overlay state, exit. Legacy `run_world_loop` drives it from SDL events + ImGui overlay; `WorldPage` drives it from a 60 Hz `QTimer`.
+- `client_qt_world.*`: `WorldView` (`QOpenGLWidget`) and `WorldPage` overlays. `client_qt_window.*`: login/rooms/handshake pages and supervisor worker-thread calls. `client_login_helpers.*`: shared login/session helpers in `crumblt::client_login`.
 - `client_session.*`: session state, handshake, snapshot application.
-- `client_world.*`: world loop — input, chat, prediction, interpolation, render call, overlay.
 - `client_render.*`: GL renderer using the same core quality tiers/AA/shadow/RT helpers as Studio.
 - `supervisor_client.*`: supervisor HTTP calls (device/account auth, room listing, upload, join).
-- Flags: `--ip --port --name --chat --supervisor --room --token --bearer --upload --max-packets --drop-rate --duration --simulate-wasd --headless --play-local --latency-probe --quality --aa --capture-quality --capture-rt`. Default packet-loss simulation is 0 (was 10%).
+- Client networking uses the WebSocket-framed ENet shim (`core/net_ws.hpp`); client sources never include `<enet/enet.h>` or link real ENet.
+- Flags: the Qt exe parses `--supervisor --room --name --chat --token --token-file --admin-token --bearer --bearer-file --upload --quality --aa` (and accepts legacy `--ip/--port` for compatibility); the automation flags above are forwarded to `crumblt-client-legacy`. Default packet-loss simulation is 0 (was 10%).
 
 ## 11. Launcher and releases
 
 - `launcher_core.*`: fetch `latest.json` (from `crumblt.com` / GitHub Releases), parse entries `{version, client:{url,sha256}, studio:{url,sha256}}`, download zip to `%LOCALAPPDATA%\Crumblt`, verify SHA-256, extract into versioned folder, record `.crumblt-zipsha256`, launch exe, register in Add/Remove Programs.
 - `public-releases/latest.json` is tracked; zips are built by `package_release.ps1` and uploaded by `publish_release.ps1`.
-- `package_release.ps1`: bundles the Qt Studio when `build/qt/src/studio/crumblt-studio.exe` exists (both exes, `wasmtime.dll`, `SDL3.dll`, `windeployqt` Qt runtime + plugins, MinGW runtime from the Qt kit, LGPLv3/GPLv3 texts + `QT-NOTICE.txt`, README), client zip from `build/src/client`, and the stable `crumblt-launcher-setup.zip`. `-LegacyStudio` forces the old build; `-QtBin`, `-QtCompilerBin`, `-OutDir` override paths.
+- `package_release.ps1`: bundles the Qt Studio when `build/qt/src/studio/crumblt-studio.exe` exists and the Qt Client when `build/qt/src/client/crumblt-client.exe` exists (for each: Qt exe, `-legacy.exe`, `wasmtime.dll`, `SDL3.dll`, `windeployqt` Qt runtime + plugins, MinGW runtime from the Qt kit, LGPLv3/GPLv3 texts + `QT-NOTICE.txt`, README); when a Qt build is absent the zip falls back to `build/src/studio` or `build/src/client`; also produces the stable `crumblt-launcher-setup.zip`. `-LegacyStudio` / `-LegacyClient` force the old builds; `-QtBin`, `-QtCompilerBin`, `-OutDir` override paths.
 
 ## 12. Web and Supabase
 
@@ -189,7 +196,7 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 
 ## 13. Build, CI, packaging
 
-- Root `CMakeLists.txt`: options `CRUMBLT_WARNINGS_AS_ERRORS`, `CRUMBLT_SANITIZERS`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE` (dev only; plaintext non-loopback refused by default), `CRUMBLT_BUILD_TESTS`, `CRUMBLT_UI_QT`; CMake FetchContent pins ENet, EnTT, wasmtime binary, SDL3, Dear ImGui.
+- Root `CMakeLists.txt`: options `CRUMBLT_WARNINGS_AS_ERRORS`, `CRUMBLT_SANITIZERS`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE` (dev only; plaintext non-loopback refused by default), `CRUMBLT_BUILD_TESTS`, `CRUMBLT_UI_QT` (Qt 6 Studio + Client shells when Qt is found; legacy fallback when OFF/unavailable); CMake FetchContent pins ENet, EnTT, wasmtime binary, SDL3, Dear ImGui.
 - Windows windowed executables (`WIN32_EXECUTABLE`); CLI flags attach the parent console.
 - Qt reference build: `cmake -S . -B build/qt -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.12.1/mingw_64 -DCMAKE_CXX_COMPILER=C:/Qt/Tools/mingw1510_64/bin/g++.exe -DCMAKE_C_COMPILER=C:/Qt/Tools/mingw1510_64/bin/gcc.exe`, then `cmake --build build/qt -j 8`. Do not mix the standard `C:/mingw64` runtime DLLs with a Qt kit build (entry-point mismatch).
 - CI (GitHub Actions `build.yml`): MSVC build (no Qt, so it exercises the legacy fallback) and tests.
@@ -198,15 +205,14 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 ## 14. Licensing
 
 - Project code: **PolyForm Noncommercial 1.0.0** (`LICENSE`).
-- Qt: **LGPLv3**, unmodified and dynamically linked; Qt DLLs/plugins ship beside `crumblt-studio.exe`, with `LICENSE.Qt-LGPLv3.txt`, `LICENSE.Qt-GPLv3.txt`, and `QT-NOTICE.txt` (source at download.qt.io, replaceable Qt files).
+- Qt: **LGPLv3**, unmodified and dynamically linked; Qt DLLs/plugins ship beside `crumblt-studio.exe` and `crumblt-client.exe`, with `LICENSE.Qt-LGPLv3.txt`, `LICENSE.Qt-GPLv3.txt`, and `QT-NOTICE.txt` (source at download.qt.io, replaceable Qt files).
 - Third-party: Luau (MIT), SDL3 (zlib), ENet (MIT), EnTT (MIT), Dear ImGui (MIT), Wasmtime (Apache-2.0 with LLVM exception) — see `third_party/` and `native/`.
 
 ## 15. Known constraints and deferred work
 
-- **Client UI migration to Qt is not done.** Studio is Qt; the client remains ImGui/SDL. The `CRUMBLT_UI_QT` option and docs describe Studio only.
 - **WASM path/object handles**, attribute persistence/network, and client→server event relay are deferred per API draft section 7.
-- **Legacy editor** stays in the tree as `crumblt-studio-legacy` for headless/automation/capture entry points and as the non-Qt fallback.
-- **OpenGL on-screen presentation** could not be visually confirmed in the remote session used for the Qt overhaul (Qt GL window and SDL GL both presented black/white on that host); Qt Widgets-only rendering and `QWidget::grab()` captures worked, and the legacy headless GL capture tests pass on the software path. Verify live rendering on a normal desktop GPU.
+- **Legacy shells** stay in the tree as `crumblt-studio-legacy` and `crumblt-client-legacy` for headless/automation/capture entry points and as the non-Qt fallback.
+- **OpenGL on-screen presentation** could not be visually confirmed in the remote session used for the Qt Studio/client overhauls (Qt GL windows and SDL GL both presented black/white on that host); Qt Widgets-only rendering, `QWidget::grab()` captures (including the client `QOpenGLWidget` content), injected clicks/keys, and the legacy GL capture checks (`--capture-quality`, `--capture-rt`) worked. Verify live on-screen rendering and input on a normal desktop GPU.
 - Binary wire snapshots are opt-in; JSON remains the default and the late-join snapshot is always JSON.
 - Web admin has no realtime/live updates by design.
 - Linux/macOS builds are not supported.

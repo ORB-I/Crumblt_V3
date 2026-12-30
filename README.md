@@ -9,7 +9,7 @@ WASM scripts run in a fuel- and memory-limited Wasmtime sandbox.
 - `src/studio` — editor (Qt 6 Widgets shell + GL viewport, Play Mode; ImGui fallback)
 - `src/server` — room server (ENet/WebSocket, ECS, WASM scripts)
 - `src/supervisor` — HTTP API + `/room/<id>` tunnel proxy; owns rooms, tokens, audit log
-- `src/client` — join menu + game client
+- `src/client` — game client (Qt 6 Widgets shell + GL viewport for login/rooms/handshake/in-world overlays; ImGui/SDL fallback)
 - `src/core` — shared math/ECS/JSON/IO/identity/crypto/WASM sandbox
 - `tests` — unit tests (`ctest`)
 
@@ -39,7 +39,7 @@ Avoid spaces in the build path — SDL's `windres` step breaks on them.
 Options: `CRUMBLT_WARNINGS_AS_ERRORS=ON`, `CRUMBLT_SANITIZERS=ON` (GCC/Clang
 Debug), `CRUMBLT_BUILD_TESTS=OFF`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE=ON` (dev
 only; normally plaintext `http`/`ws` to non-loopback hosts is refused),
-`CRUMBLT_UI_QT=ON/OFF` (default ON; Qt 6 Studio UI when Qt 6 is found).
+`CRUMBLT_UI_QT=ON/OFF` (default ON; Qt 6 Studio and Client UIs when Qt 6 is found).
 
 ## Studio UI (Qt 6)
 
@@ -76,6 +76,37 @@ Dev hooks: `CRUMBLT_QT_GRAB=<png>` (optionally `CRUMBLT_QT_GRAB_MS=<ms>`) saves
 a `QWidget::grab()` screenshot of the window and exits; `CRUMBLT_QT_ACTION=<publish|login|open|saveas|import|about|controls>`
 opens that dialog on launch for UI automation.
 
+## Client UI (Qt 6)
+
+With Qt 6 installed, CMake builds the game client as two executables:
+
+- `crumblt-client` — Qt 6 Widgets shell (login / Continue as Guest, room
+  browser + upload, join handshake screens) with a `QOpenGLWidget` world
+  viewport. Chat log/input, the join banner, and the in-game session menu are
+  Qt widgets layered over the viewport. It shares the website V1 theme
+  (`src/qt_common/crumblt_qt_theme.hpp`) with Studio.
+- `crumblt-client-legacy` — the previous Dear ImGui/SDL client. It still owns
+  the automation/headless flags (`--headless`, `--capture-quality`,
+  `--capture-rt`, `--self-test-gravity`, `--play-local`, `--latency-probe`,
+  `--simulate-wasd`, `--duration`, `--max-packets`, `--drop-rate`,
+  `--verbose-network`); `crumblt-client` forwards those flags to it and
+  returns its exit code.
+
+The stepwise world loop lives in the shared `WorldRuntime`
+(`client_world.*`), driven by either shell. When Qt 6 is not found, or
+`-DCRUMBLT_UI_QT=OFF`, only the legacy client is built and keeps the name
+`crumblt-client`.
+
+Run `build\qt\src\client\crumblt-client.exe` with Qt's `bin` and the MinGW
+`bin` on `PATH` (or after `package_release.ps1`, which stages the Qt runtime
+and LGPLv3 notices into the Client zip).
+
+Dev hooks: `CRUMBLT_QT_GRAB=<png>` (+ `CRUMBLT_QT_GRAB_MS`) works as for
+Studio; `CRUMBLT_QT_ACTION=<guest|rooms|demo-rooms|handshake|demo-handshake|world|demo-world|login-error>`
+opens that client state at launch (`guest` performs a live device login
+against the configured supervisor; the demo states and `world` use local
+sample data). Auto-login is skipped while `CRUMBLT_QT_ACTION` is set.
+
 ## Run
 
 ```powershell
@@ -85,6 +116,8 @@ opens that dialog on launch for UI automation.
 # 2. Client with that token (upload needs room:upload; join needs room:join)
 .\build\src\client\crumblt-client.exe --supervisor http://127.0.0.1:8080 --admin-token <token>
 ```
+
+For the Qt build under `build/qt`, use `build\qt\src\client\crumblt-client.exe` with the same flags.
 
 Supervisor flags (`--help` for all): `--rooms-dir`, `--max-upload-mb`,
 `--idle-timeout`, `--no-auth` (**dev only — disables bearer auth**),
