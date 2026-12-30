@@ -28,6 +28,26 @@ end; $$;
 revoke all on function public.set_role(uuid,text) from public;
 grant execute on function public.set_role(uuid,text) to anon, authenticated;
 
+-- Fix: guard_profile_role() (from admin_patch.sql) only allowed
+-- session_user postgres/service_role, which blocked the SECURITY DEFINER
+-- set_role RPC too (PostgREST's session_user stays 'authenticator'; the
+-- definer switch changes current_user to the function owner instead).
+-- Allow the definer context (current_user) while still blocking direct
+-- table updates from the API (current_user = authenticated there).
+create or replace function public.guard_profile_role()
+returns trigger
+language plpgsql
+as $$
+begin
+  if new.role is distinct from old.role
+     and session_user not in ('postgres', 'service_role')
+     and current_user not in ('postgres', 'service_role', 'supabase_admin') then
+    raise exception 'profile role can only be changed by an administrator';
+  end if;
+  return new;
+end;
+$$;
+
 -- Role lookup for the supervisor's verified account bridge: the caller
 -- presents their own Supabase access token and only gets their own role
 -- back. The supervisor maps tester/moderator/admin to the tester tier
