@@ -1,5 +1,6 @@
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/ecs.hpp"
+#include "crumblt/core/ecs/snapshot.hpp"
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -309,6 +310,18 @@ const ModuleSource* find_module(const LuauSandbox* sb, bool numeric, lua_Integer
     if (numeric) return id > 0 ? by_id(static_cast<uint32_t>(id)) : nullptr;
     for (const auto& m : sb->modules) if (!m.path.empty() && m.path == key) return &m;
     for (const auto& m : sb->modules) if (!m.name.empty() && m.name == key) return &m;
+    // Service-qualified Roblox-style reference: "sm.MyModule",
+    // "ServerModules.MyModule", "shared.Foo", "World.Bar".
+    const size_t dot = key.find('.');
+    if (dot != std::string::npos && dot > 0 && dot + 1 < key.size()) {
+        std::string svc;
+        if (crumblt::ecs::resolve_service_token(key.substr(0, dot), svc)) {
+            const std::string rest = key.substr(dot + 1);
+            for (const auto& m : sb->modules) {
+                if (m.name == rest && !m.service.empty() && m.service == svc) return &m;
+            }
+        }
+    }
     for (const auto& m : sb->modules) {
         if (m.path.empty()) continue;
         const std::string stem = std::filesystem::path(m.path).stem().string();
@@ -333,8 +346,21 @@ int fn_require(lua_State* L) {
         key = "id:" + std::to_string(static_cast<long long>(numeric_id));
     } else if (t == LUA_TSTRING) {
         key = lua_tostring(L, 1);
+    } else if (t == LUA_TTABLE) {
+        // Module handle from services.<Service>.<Name> (e.g. require(sm.MyModule)).
+        lua_getfield(L, 1, "__crumblt_module_id");
+        if (lua_isnumber(L, -1)) {
+            numeric = true;
+            numeric_id = lua_tointeger(L, -1);
+            key = "id:" + std::to_string(static_cast<long long>(numeric_id));
+        }
+        lua_pop(L, 1);
+        if (!numeric) {
+            luaL_error(L, "require expects an entity id (number), a module name/path (string), or services.<Service>.<Name>");
+            return 0;
+        }
     } else {
-        luaL_error(L, "require expects an entity id (number) or module path/name (string)");
+        luaL_error(L, "require expects an entity id (number), a module name/path (string), or services.<Service>.<Name>");
         return 0;
     }
     const ModuleSource* mod = find_module(sb, numeric, numeric_id, key);
@@ -402,17 +428,67 @@ int fn_require(lua_State* L) {
         luaL_error(L, "require '%s': load error: %s", display.c_str(), err.c_str());
         return 0;
     }
-    lua_remove(L, env_index); // stack: chunk function
+    // Keep the module env on the stack under the chunk (stack: arg, env, chunk):
+    // it doubles as the implied exports table when the module has no return.
     std::string perr;
     if (!safe_pcall(L, 0, 1, 0, perr)) {
         luaL_error(L, "require '%s': %s", display.c_str(), perr.c_str());
         return 0;
     }
-    if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 1); }
+    if (lua_isnil(L, -1)) {
+        // Roblox-style ModuleScript: no explicit return -> the module's own
+        // globals (e.g. "function init() ... end") become the exports table.
+        lua_pop(L, 1);
+        lua_pushvalue(L, env_index);
+    }
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
     sb->module_refs[cache_key] = ref;
     lua_getref(L, ref);
+    return 1;
+}
+
+int fn_module_handle_tostring(lua_State* L) {
+    if (!lua_istable(L, 1)) { lua_pushliteral(L, "ModuleScript"); return 1; }
+    lua_getfield(L, 1, "__crumblt_module_service");
+    lua_getfield(L, 1, "__crumblt_module_name");
+    const char* svc = lua_tostring(L, -2);
+    const char* name = lua_tostring(L, -1);
+    std::string s = "ModuleScript(";
+    s += svc ? svc : "?";
+    s += ".";
+    s += name ? name : "?";
+    s += ")";
+    lua_pop(L, 2);
+    lua_pushlstring(L, s.data(), s.size());
+    return 1;
+}
+
+// services.<Service>.<Name> lookup: returns a module handle table that
+// require() accepts. Upvalue 1 = sandbox, upvalue 2 = canonical service.
+int fn_services_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const char* svc = lua_tostring(L, lua_upvalueindex(2));
+    // __index metamethod args: (table, key).
+    const char* key = lua_tostring(L, 2);
+    if (!sb || !svc || !key) { lua_pushnil(L); return 1; }
+    for (const auto& m : sb->modules) {
+        if (!m.service.empty() && m.service == svc && m.name == key) {
+            lua_newtable(L);
+            lua_pushinteger(L, static_cast<lua_Integer>(m.entity_id));
+            lua_setfield(L, -2, "__crumblt_module_id");
+            lua_pushstring(L, key);
+            lua_setfield(L, -2, "__crumblt_module_name");
+            lua_pushstring(L, svc);
+            lua_setfield(L, -2, "__crumblt_module_service");
+            lua_newtable(L);
+            lua_pushcclosure(L, fn_module_handle_tostring, "__tostring", 0);
+            lua_setfield(L, -2, "__tostring");
+            lua_setmetatable(L, -2);
+            return 1;
+        }
+    }
+    lua_pushnil(L);
     return 1;
 }
 
@@ -445,6 +521,35 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
     bind_global("print", fn_print);
     bind_global("warn", fn_warn);
     bind_global("require", fn_require);
+    // Roblox-style services table: services.ServerModules.MyModule yields a
+    // module handle accepted by require(). Lookup is live against the
+    // sandbox's module registry.
+    lua_newtable(L);
+    static const struct { const char* field; const char* canonical; } svc_fields[] = {
+        {"ServerModules", "ServerScriptStorage"},
+        {"ServerScriptStorage", "ServerScriptStorage"},
+        {"ServerVault", "ServerStorage"},
+        {"ServerStorage", "ServerStorage"},
+        {"Shared", "ReplicatedStorage"},
+        {"ReplicatedStorage", "ReplicatedStorage"},
+        {"World", "Workspace"},
+        {"Workspace", "Workspace"},
+        {"Atmosphere", "Lighting"},
+        {"Lighting", "Lighting"},
+    };
+    for (const auto& f : svc_fields) {
+        lua_newtable(L); // service proxy
+        lua_newtable(L); // proxy metatable
+        lua_pushlightuserdata(L, sb);
+        lua_pushstring(L, f.canonical);
+        lua_pushcclosure(L, fn_services_index, f.field, 2);
+        lua_setfield(L, -2, "__index");
+        lua_pushliteral(L, "CrumbltService");
+        lua_setfield(L, -2, "__metatable");
+        lua_setmetatable(L, -2);
+        lua_setfield(L, -2, f.field);
+    }
+    lua_setglobal(L, "services");
 }
 
 void strip_globals(lua_State* L) {

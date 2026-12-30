@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -29,6 +30,10 @@ struct Options {
     bool allow_editor{false};
     std::unordered_set<std::string> capabilities{
         "spawn_prop", "set_transform", "identity", "read_transform"};
+    // Optional host relay for script output (print=0, warn=1, error=2).
+    // Studio Play forwards these into the Developer Console queue; the real
+    // client leaves it empty and prints to stdout.
+    std::function<void(int level, const std::string& source, const std::string& text)> output_sink;
 };
 
 // Runs client-side scripts (Client, Replicated, and Editor in Studio Play)
@@ -77,6 +82,7 @@ private:
         std::string runtime{"luau"};
         std::string source;
         uint32_t entity_id{0};
+        std::string service; // canonical service name for "sm.Name" lookup
     };
     struct ScriptCandidate {
         uint32_t entity_id{0};

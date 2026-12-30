@@ -51,6 +51,10 @@ bool is_replicated_service(const std::string& service);
 // to canonical on read (PlayerStorage[<uid>] passes through). Writes always
 // emit canonical names.
 std::string canonical_service_name(const std::string& service);
+// Resolve a service token used in require("token.MyModule"): short alias
+// ("sm", "sv", "shared", "ws"), display name ("ServerModules", "Shared",
+// "World") or canonical name ("ServerScriptStorage"). Case-insensitive.
+bool resolve_service_token(const std::string& token, std::string& out_canonical);
 std::string service_display_name(const std::string& canonical_service);
 bool is_known_service_name(const std::string& service);
 bool service_allows_transform(const std::string& canonical_service);

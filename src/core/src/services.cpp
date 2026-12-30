@@ -1,4 +1,5 @@
 #include "crumblt/core/ecs/snapshot.hpp"
+#include <cctype>
 namespace crumblt::ecs {
 
 std::string canonical_service_name(const std::string& service) {
@@ -10,6 +11,29 @@ std::string canonical_service_name(const std::string& service) {
     if (service == "ServerVault" || service == "ServerStorage") return "ServerStorage";
     if (service == "Shared" || service == "ReplicatedStorage") return "ReplicatedStorage";
     return service;
+}
+
+bool resolve_service_token(const std::string& token, std::string& out_canonical) {
+    if (token.empty()) return false;
+    std::string t;
+    t.reserve(token.size());
+    for (char ch : token) t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (t == "sm" || t == "servermodules" || t == "serverscriptstorage" || t == "serverscripts") {
+        out_canonical = "ServerScriptStorage"; return true;
+    }
+    if (t == "sv" || t == "ss" || t == "servervault" || t == "serverstorage") {
+        out_canonical = "ServerStorage"; return true;
+    }
+    if (t == "shared" || t == "rs" || t == "rep" || t == "replicatedstorage") {
+        out_canonical = "ReplicatedStorage"; return true;
+    }
+    if (t == "world" || t == "ws" || t == "workspace") {
+        out_canonical = "Workspace"; return true;
+    }
+    if (t == "atmosphere" || t == "lighting" || t == "lt") {
+        out_canonical = "Lighting"; return true;
+    }
+    return false;
 }
 
 std::string service_display_name(const std::string& canonical_service) {

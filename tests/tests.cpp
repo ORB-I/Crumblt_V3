@@ -1472,7 +1472,7 @@ int main() {
             CHECK(make_sb(sb, "scripts/req_user.luau"));
             ModuleSource lib;
             lib.name = "MathLib"; lib.path = "scripts/mathlib.luau"; lib.runtime = "luau";
-            lib.entity_id = 77;
+            lib.entity_id = 77; lib.service = "ServerScriptStorage";
             lib.source = R"LUAU(print('module-run')
 local count = 0
 local M = {}
@@ -1486,10 +1486,14 @@ local b = require('MathLib')
 local c = require('scripts/mathlib.luau')
 local d = require('mathlib')
 local e = require('id:77')
+-- Roblox-style service-qualified names: short alias, display, canonical.
+local f = require('sm.MathLib')
+local g = require('ServerModules.MathLib')
+local h = require('ServerScriptStorage.MathLib')
 local expected = 0
 function on_tick(dt)
   if a.double(21) ~= 42 then error('bad double') end
-  if a ~= b or b ~= c or c ~= d or d ~= e then error('not cached') end
+  if a ~= b or b ~= c or c ~= d or d ~= e or e ~= f or f ~= g or g ~= h then error('not cached') end
   -- Module state persists across ticks: bump() keeps counting 1, 2, ...
   expected = expected + 1
   if a.bump() ~= expected then error('state' .. expected) end
@@ -1558,6 +1562,45 @@ end
             CHECK(sb.last_error.find("only Luau modules") != std::string::npos);
             sb.cleanup();
         }
+        // 5b. Roblox-style ModuleScript: no return -> exported globals table,
+        //     services.<Service>.<Name> handle + require("sm.Name").
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/implicit_user.luau"));
+            ModuleSource imp;
+            imp.name = "MyModule"; imp.path = "scripts/my_module.luau";
+            imp.service = "ServerScriptStorage"; imp.entity_id = 120;
+            imp.source = "-- no return: functions/globals defined here are the exports\n"
+                          "greeting = 'hi'\n"
+                          "function init()\n"
+                          "  return 'Hello world'\n"
+                          "end\n";
+            sb.register_module(imp);
+            CHECK(sb.load_source(R"LUAU(local sm = services.ServerModules
+local handle = sm.MyModule
+local m = require('sm.MyModule')
+local m2 = require(handle)
+function on_tick(dt)
+  if m ~= m2 then error('handle differs') end
+  if m.greeting ~= 'hi' then error('greeting missing') end
+  if m.init() ~= 'Hello world' then error('init wrong') end
+  if not tostring(handle):find('ServerScriptStorage.MyModule') then error('tostring: ' .. tostring(handle)) end
+  -- writes inside the module stay local; the host env is untouched.
+  if greeting ~= nil then error('module leaked global') end
+end
+)LUAU", "implicit_user", false));
+            CHECK(sb.has_on_tick);
+            CHECK(sb.execute_on_tick(0.05));
+            sb.cleanup();
+        }
+        // 5c. Service-qualified miss reports a clean not-found error.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/svcmiss_user.luau"));
+            CHECK(!sb.load_source("local x = require('sm.DoesNotExist')\n", "svcmiss_user", false));
+            CHECK(sb.last_error.find("not found") != std::string::npos);
+            sb.cleanup();
+        }
         // 6. clear_modules removes the registry.
         {
             LuauSandbox sb;
@@ -1612,7 +1655,10 @@ function on_tick(dt) if id ~= 0 then env.set_transform(id, 5.0, 3.0, 4.0) end en
 function M.add(a, b) return a + b end
 return M
 )LUAU"));
-        snap.entities.push_back(make_entity(14, "ClientModuleUser", "Client", false, R"LUAU(local M = require(20)
+        // Module lives in ServerModules (ServerScriptStorage); the client
+        // runtime resolves it via the service-qualified name.
+        snap.entities.back().service = "ServerScriptStorage";
+        snap.entities.push_back(make_entity(14, "ClientModuleUser", "Client", false, R"LUAU(local M = require('sm.AdvMath')
 function init()
   if M.add(2, 3) ~= 5 then error('bad module') end
   env.spawn_prop(1, 0.0, 1.0, 0.0)

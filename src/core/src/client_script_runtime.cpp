@@ -83,8 +83,9 @@ void ClientScriptRuntime::drain_output(const Entry& entry) {
         for (const auto& line : lines) {
             const char* tag = line.level == 2 ? "[ClientScript Error] "
                             : (line.level == 1 ? "[ClientScript Warn] " : "[ClientScript] ");
-            std::cout << tag << (entry.name.empty() ? entry.script_id : entry.name)
-                      << ": " << line.text << "\n";
+            const std::string source = entry.name.empty() ? entry.script_id : entry.name;
+            std::cout << tag << source << ": " << line.text << "\n";
+            if (options_.output_sink) options_.output_sink(line.level, source, line.text);
         }
     }
 }
@@ -190,7 +191,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
 
         const std::string runtime = sc.runtime.empty() ? "wasm" : sc.runtime;
         if (sc.is_module) {
-            modules.push_back(ModuleData{name, sc.module_path, runtime, source, e.id});
+            modules.push_back(ModuleData{name, sc.module_path, runtime, source, e.id,
+                                         crumblt::ecs::canonical_service_name(e.service)});
             continue;
         }
 
@@ -229,6 +231,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         append_field(sig, m.name);
         append_field(sig, m.path);
         append_field(sig, m.runtime);
+        append_field(sig, m.service);
         append_field(sig, m.source);
     }
     for (const auto& s : scripts) {
@@ -299,6 +302,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
                 ms.runtime = m.runtime;
                 ms.source = m.source;
                 ms.entity_id = m.entity_id;
+                ms.service = m.service;
                 sb->register_module(ms);
             }
             const std::string chunk_name = cand.name.empty() ? "ClientScript" : cand.name;

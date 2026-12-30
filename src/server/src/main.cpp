@@ -755,6 +755,9 @@ int main(int argc, char* argv[]) {
                 ms.runtime = msc.runtime.empty() ? "wasm" : msc.runtime;
                 ms.source = std::move(msrc);
                 ms.entity_id = static_cast<uint32_t>(ment);
+                if (const auto* mpl = world_registry.try_get<crumblt::ecs::Placement>(ment)) {
+                    ms.service = crumblt::ecs::canonical_service_name(mpl->service);
+                }
                 candidate->register_module(ms);
             }
             bool loaded = rt.inline_script

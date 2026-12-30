@@ -1659,20 +1659,26 @@ drop
     {
         crumblt::Registry ps_reg;
         crumblt::WorldSnapshot::create_default().apply_to(ps_reg);
-        // ModuleScript in ReplicatedStorage (no auto-run; required by name).
+        // ModuleScript in ServerModules (no auto-run; required as "sm.PlayMath").
         const auto mod_ent = crumblt::studio_scene::create_script_entity(
-            ps_reg, "PlayMath", "ReplicatedStorage", "luau", "Server", true);
+            ps_reg, "PlayMath", "ServerScriptStorage", "luau", "Server", true);
         {
             auto& ms = ps_reg.get<crumblt::ecs::Script>(mod_ent);
-            ms.script_source = "local M = {}\nfunction M.offset() return 5.0 end\nreturn M\n";
+            // Roblox-style module: no return; top-level functions are exports.
+            ms.script_source = "function init()\n  print('Hello world')\nend\n"
+                               "function offset() return 5.0 end\n";
         }
-        // Client script: requires the module and spawns/moves a client prop.
+        // Client script placed in ServerModules too (the case that used to do
+        // nothing): Play Mode merges it locally, resolves sm.PlayMath, and
+        // spawns/moves a client-owned prop.
         const auto client_ent = crumblt::studio_scene::create_script_entity(
-            ps_reg, "PlayClientMove", "ReplicatedStorage", "luau", "Client", false);
+            ps_reg, "PlayClientMove", "ServerScriptStorage", "luau", "Client", false);
         ps_reg.get<crumblt::ecs::Script>(client_ent).script_source =
-            "local M = require('PlayMath')\n"
+            "local sm = services.ServerModules\n"
+            "local M = require('sm.PlayMath')\n"
             "local prop = 0\n"
             "function init()\n"
+            "  M.init()\n"
             "  prop = env.spawn_prop(1, 1.0, 2.0, 3.0)\n"
             "end\n"
             "function on_tick(dt)\n"
@@ -1751,6 +1757,16 @@ drop
         }
         const bool had_runtime = ps_session.client_scripts != nullptr;
         const bool no_errors = ps_session.script_errors.load() == 0;
+        // The module's print("Hello world") must reach the Studio console
+        // queue (drained by the Developer Console on the UI thread).
+        bool hello_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(ps_session.luau_output_mutex);
+            for (const auto& [label, line] : ps_session.luau_output_queue) {
+                if (label.find("client:PlayClientMove") != std::string::npos &&
+                    line.text.find("Hello world") != std::string::npos) hello_ok = true;
+            }
+        }
         bool server_script_ran = false;
         for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
             (void)ent;
@@ -1765,11 +1781,12 @@ drop
         }
         const bool stopped_ok = ps_session.client_scripts == nullptr && local_cleared;
         const bool play_client_ok = had_runtime && no_errors && client_ok && editor_ok &&
-                                    !server_on_client && !module_ran && local_count == 2 &&
+                                    hello_ok && !server_on_client && !module_ran && local_count == 2 &&
                                     server_script_ran && stopped_ok;
         std::cout << "[Studio] Play Mode ModuleScript/Client scripts: " << (play_client_ok ? "ok" : "FAIL")
                   << " (runtime=" << (had_runtime ? 1 : 0) << ", errors=" << ps_session.script_errors.load()
                   << ", module_require_tick=" << (client_ok ? 1 : 0)
+                  << ", console_hello=" << (hello_ok ? 1 : 0)
                   << ", editor_in_play=" << (editor_ok ? 1 : 0)
                   << ", server_not_on_client=" << (!server_on_client ? 1 : 0)
                   << ", server_ran=" << (server_script_ran ? 1 : 0)

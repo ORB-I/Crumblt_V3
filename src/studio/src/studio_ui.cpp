@@ -1782,6 +1782,27 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(),
                 editor_script->is_module ? "ModuleScript (require-able, no auto-run)" : "Script",
                 editor_script->script_context.c_str(), editor_script->runtime.c_str());
+            {
+                // Server-only services never replicate, so a Client script or
+                // module placed here only works locally in Studio Play.
+                const std::string ed_svc = entity_service(registry, edit_script_entity);
+                const bool sv_only = ed_svc == "ServerScriptStorage" || ed_svc == "ServerStorage" ||
+                                     ed_svc.rfind("PlayerStorage", 0) == 0;
+                const std::string sv_label = crumblt::ecs::service_display_name(ed_svc);
+                if (sv_only && editor_script->is_module) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
+                        "%s is server-only: clients cannot require this ModuleScript. Put shared modules in Shared (ReplicatedStorage) or World (Workspace).",
+                        sv_label.c_str());
+                } else if (sv_only) {
+                    crumblt::ecs::ScriptContext ed_ctx = crumblt::ecs::ScriptContext::Server;
+                    const bool ed_ctx_ok = crumblt::ecs::script_context_from_name(editor_script->script_context, ed_ctx);
+                    if (ed_ctx_ok && crumblt::ecs::script_context_runs_on_client(ed_ctx, true)) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.30f, 1.0f),
+                            "%s is server-only: this %s script runs only in Studio Play here. Move it to Shared (ReplicatedStorage) or World (Workspace) to run for clients online.",
+                            sv_label.c_str(), editor_script->script_context.c_str());
+                    }
+                }
+            }
             ImGui::BeginDisabled(session.is_playing);
             if (ImGui::InputTextMultiline("##script_source", &editor_script->script_source, ImVec2(-1.0f, -52.0f))) {
                 project.dirty = true;

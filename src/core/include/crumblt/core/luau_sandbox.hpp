@@ -27,6 +27,7 @@ struct ModuleSource {
     std::string runtime{"luau"};
     std::string source;
     uint32_t entity_id{0};
+    std::string service;    // canonical service (e.g. ServerScriptStorage) for "sm.Name" lookup
 };
 
 struct LuauSandbox {

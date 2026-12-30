@@ -47,25 +47,38 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
         crumblt::client_script::Options opts;
         opts.allow_editor = true;
         if (!session.script_capabilities.empty()) opts.capabilities = session.script_capabilities;
+        // Client script print/warn/error lines go to the Studio Developer
+        // Console (drained on the UI thread from luau_output_queue).
+        opts.output_sink = [&session](int level, const std::string& source, const std::string& text) {
+            std::lock_guard<std::mutex> lock(session.luau_output_mutex);
+            session.luau_output_queue.emplace_back(
+                "client:" + source,
+                crumblt::luau::LuauSandbox::OutputLine{level, text});
+        };
         session.client_scripts = std::make_unique<crumblt::client_script::ClientScriptRuntime>(
             registry, session.my_avatar_id, std::move(opts));
     }
-    // Wire snapshots only carry replicated services; Editor-context scripts
-    // run only in Studio Play Mode regardless of where the editor placed
-    // them, so merge any Editor-context script from the registry that the
-    // applied snapshot did not contain.
+    // Wire snapshots only carry replicated services. Studio Play runs on the
+    // edit machine, so merge any active client-runnable script
+    // (Client/Replicated/Editor context) or ModuleScript from the local
+    // registry that the applied snapshot did not contain -- e.g. a Client
+    // script or module placed in ServerModules/ServerVault. It then runs in
+    // Studio Play only; real clients still receive replicated services only.
     crumblt::WorldSnapshot runtime_snap = applied_snapshot;
     std::unordered_set<uint32_t> present;
     present.reserve(runtime_snap.entities.size() * 2 + 8);
     for (const auto& e : runtime_snap.entities) present.insert(e.id);
     for (auto [entity, sc] : registry.view<const crumblt::ecs::Script>().each()) {
-        if (sc.is_module || !sc.is_active) continue;
-        crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
-        if (!crumblt::ecs::script_context_from_name(sc.script_context, ctx)) {
-            if (!sc.script_context.empty()) continue;
-            ctx = crumblt::ecs::ScriptContext::Server;
+        if (!sc.is_active) continue;
+        if (sc.module_path.empty() && sc.script_source.empty()) continue;
+        if (!sc.is_module) {
+            crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+            if (!crumblt::ecs::script_context_from_name(sc.script_context, ctx)) {
+                if (!sc.script_context.empty()) continue;
+                ctx = crumblt::ecs::ScriptContext::Server;
+            }
+            if (!crumblt::ecs::script_context_runs_on_client(ctx, true)) continue;
         }
-        if (ctx != crumblt::ecs::ScriptContext::Editor) continue;
         const uint32_t id = static_cast<uint32_t>(entity);
         if (present.count(id) != 0) continue;
         crumblt::EntitySnapshot es;
@@ -816,6 +829,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 ms.runtime = msc.runtime.empty() ? "wasm" : msc.runtime;
                 ms.source = std::move(msrc);
                 ms.entity_id = static_cast<uint32_t>(ment);
+                if (const auto* mpl = srv_reg.try_get<crumblt::ecs::Placement>(ment)) {
+                    ms.service = crumblt::ecs::canonical_service_name(mpl->service);
+                }
                 candidate->register_module(ms);
             }
             const bool loaded = rt.inline_script
