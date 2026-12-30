@@ -35,7 +35,8 @@ std::string bearer_from_header(const std::string& authorization_header);
 
 // Bearer-token tiers. A tier is derived from scopes, never stored separately:
 //   owner  - room:admin (all permissions, any room)
-//   tester - room:inspect (join + upload + see any room's internal state)
+//   tester - room:inspect (join + upload + see any room's internal state and
+//            stop any room server; never delete)
 //   user   - read/join/upload (join + upload; may take down only own rooms)
 enum class Tier { User, Tester, Owner };
 Tier tier_of(const TokenRecord& rec);
@@ -46,12 +47,17 @@ std::vector<std::string> scopes_for_tier(const std::string& tier);
 // True when the token may see a room's full internal state: owners and
 // testers for any room, normal users only for rooms they uploaded.
 bool can_inspect_room(const TokenRecord& rec, const std::string& uploaded_by);
-// True when the token may stop/delete a room: owners for any room, everyone
-// else only for rooms whose uploaded_by matches the token's user_id.
+// True when the token may stop a room server: owners and testers for any
+// room, everyone else only for rooms whose uploaded_by matches the token's
+// user_id. Stopping does not delete the room directory.
+bool can_stop_room(const TokenRecord& rec, const std::string& uploaded_by);
+// True when the token may delete a room: owners for any room, everyone
+// else (including testers) only for rooms whose uploaded_by matches the
+// token's user_id.
 bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by);
 // True when the token may start (spawn) a room: any authenticated token with
 // room:join (user/tester/owner incl. tokenless guests) -- starting is how a
-// user joins an inactive world, so it is not ownership-gated. Stop/delete
-// stay owner-only via can_take_down_room.
+// user joins an inactive world, so it is not ownership-gated. Stop is gated
+// by can_stop_room; delete stays owner/uploader-only via can_take_down_room.
 bool can_spawn_room(const TokenRecord& rec);
 } // namespace crumblt::auth

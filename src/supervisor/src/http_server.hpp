@@ -52,6 +52,11 @@ public:
 
     bool start(const std::string& bind_host, uint16_t port, std::string& error);
     void stop();
+    // Allows browser requests from this exact origin (e.g. the crumblt.com
+    // website admin page) in addition to same-origin requests. Preflight
+    // OPTIONS responses are answered automatically; authorization stays
+    // bearer-token based (no cookies), so no credentials header is sent.
+    void add_cors_origin(const std::string& origin);
     void poll(int timeout_ms, const Handler& handler);
     void set_tunnel_handler(TunnelHandler handler) { tunnel_handler_ = std::move(handler); }
     uint16_t bound_port() const { return bound_port_; }
@@ -63,6 +68,7 @@ private:
     size_t max_body_bytes_{1u * 1024u * 1024u};
     uintptr_t listen_socket_{static_cast<uintptr_t>(~0)};
     uint16_t bound_port_{0};
+    std::vector<std::string> cors_origins_;
     TunnelHandler tunnel_handler_;
     std::vector<std::unique_ptr<Connection>> connections_;
 };

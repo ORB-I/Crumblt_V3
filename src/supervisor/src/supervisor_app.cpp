@@ -44,7 +44,9 @@ bool sup_owner_allowlisted(const crumblt::sup_main::Config& cfg, const std::stri
 std::string sup_random_hex(size_t bytes) { if(bytes==0) return {}; std::vector<unsigned char> raw(bytes); if(!crumblt::crypto::secure_random_bytes(raw.data(), raw.size())) return {}; static const char digits[] = "0123456789abcdef"; std::string out; out.reserve(bytes*2); for(unsigned char byte: raw){ out.push_back(digits[byte>>4]); out.push_back(digits[byte & 0x0F]); } return out; }
 }
 namespace crumblt::supervisor_app {
-Supervisor::Supervisor(crumblt::sup_main::Config config) : cfg_(std::move(config)), exe_dir_(crumblt::sup_main::current_executable_dir(g_exe_argv0)), server_(cfg_.max_upload_bytes, 1024u * 1024u) {}
+Supervisor::Supervisor(crumblt::sup_main::Config config) : cfg_(std::move(config)), exe_dir_(crumblt::sup_main::current_executable_dir(g_exe_argv0)), server_(cfg_.max_upload_bytes, 1024u * 1024u) {
+    for (const auto& origin : cfg_.cors_origins) server_.add_cors_origin(origin);
+}
 void Supervisor::set_argv0(const char* argv0) { g_exe_argv0 = argv0; }
 void Supervisor::request_stop() { g_stop = true; }
 bool Supervisor::stop_requested() { return g_stop.load(); }
@@ -419,13 +421,30 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         return require_any_valid(req, out, &matched);
     }
     bool Supervisor::can_take_down(const HttpRequest& req, const std::string& room_id, HttpResponse& out) {
+        // Delete gate: owners for any room, everyone else (testers included)
+        // only for rooms their own user_id uploaded.
         auto it = rooms_.find(room_id);
         if (it == rooms_.end()) { out = HttpResponse::json(404, sup_json_error("room not found")); return false; }
         crumblt::auth::TokenRecord rec;
         if (!require_valid_token(req, out, rec)) return false;
         if (!crumblt::auth::can_take_down_room(rec, it->second.uploaded_by)) {
             audit("auth_rejected", room_id, it->second.uploaded_by, req.remote_ip, "reason=take_down_not_owner tier=" + std::string(crumblt::auth::tier_name(crumblt::auth::tier_of(rec))));
-            out = HttpResponse::json(403, sup_json_error("only the room owner or an owner token may take down this room"));
+            out = HttpResponse::json(403, sup_json_error("only the room owner or an owner token may delete this room"));
+            return false;
+        }
+        return true;
+    }
+    bool Supervisor::can_stop(const HttpRequest& req, const std::string& room_id, HttpResponse& out) {
+        // Manual stop gate: owners and testers for any room (stopping only
+        // shuts the server process down, the room directory stays), everyone
+        // else only for rooms their own user_id uploaded.
+        auto it = rooms_.find(room_id);
+        if (it == rooms_.end()) { out = HttpResponse::json(404, sup_json_error("room not found")); return false; }
+        crumblt::auth::TokenRecord rec;
+        if (!require_valid_token(req, out, rec)) return false;
+        if (!crumblt::auth::can_stop_room(rec, it->second.uploaded_by)) {
+            audit("auth_rejected", room_id, it->second.uploaded_by, req.remote_ip, "reason=stop_not_allowed tier=" + std::string(crumblt::auth::tier_name(crumblt::auth::tier_of(rec))));
+            out = HttpResponse::json(403, sup_json_error("only the room owner, a tester, or an owner token may stop this room"));
             return false;
         }
         return true;
@@ -436,7 +455,9 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             // Spawn starts the room server. Any authenticated token with
             // room:join (user/tester/owner, incl. tokenless guests) may start
             // any inactive room -- otherwise a user could only join worlds
-            // someone else remembered to start. Stop/delete stay owner-only.
+            // someone else remembered to start. Stop is allowed for owners,
+            // testers and the room's uploader (can_stop); delete stays
+            // owner/uploader-only (can_take_down).
             crumblt::auth::TokenRecord rec; HttpResponse deny;
             if (!require_valid_token(req, deny, rec)) return deny;
             if (!crumblt::auth::can_spawn_room(rec)) {
@@ -446,7 +467,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             return handle_spawn(id);
         }
         if (action == "stop" && req.method == "POST") {
-            HttpResponse deny; if (!can_take_down(req, id, deny)) return deny;
+            HttpResponse deny; if (!can_stop(req, id, deny)) return deny;
             return handle_stop(id);
         }
         if (action == "delete" && req.method == "POST") {
@@ -819,7 +840,21 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                     return HttpResponse::json(403, root.dump());
                 }
             }
-            const std::string tier = is_owner ? "owner" : "user";
+            // Website staff roles (tester/moderator/admin) receive the
+            // supervisor tester tier: inspect every room's internal state and
+            // stop room servers, but never delete rooms they do not own.
+            // Owner tier still requires the host-local owner allowlist above;
+            // a website role is never trusted for deletion. A missing RPC or
+            // Supabase error fails closed to plain user tier.
+            std::string tier = is_owner ? "owner" : "user";
+            if (!is_owner) {
+                std::string site_role, role_err;
+                if (!crumblt::supabase::site_role_for_access_token(scfg, access_token, site_role, role_err)) {
+                    audit("site_role_lookup_failed", "", sup_uid, req.remote_ip, "error=" + role_err);
+                } else if (site_role == "tester" || site_role == "moderator" || site_role == "admin" || site_role == "owner") {
+                    tier = "tester";
+                }
+            }
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(tier);
             std::string plain;
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.account_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }

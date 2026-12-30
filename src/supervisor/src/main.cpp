@@ -172,6 +172,20 @@ int main(int argc, char* argv[]) {
                 if (comma == std::string::npos) break;
                 pos = comma + 1;
             }
+        } else if (arg == "--cors-origin") {
+            // Repeatable or comma-separated extra browser origins allowed
+            // to call the API cross-origin (defaults include crumblt.com
+            // and local web dev). Pass "none" to clear the default list.
+            std::string list = need_value("--cors-origin");
+            if (crumblt::io::trim_copy(list) == "none") { cfg.cors_origins.clear(); continue; }
+            size_t pos = 0;
+            while (pos <= list.size()) {
+                size_t comma = list.find(',', pos);
+                std::string item = crumblt::io::trim_copy(list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+                if (!item.empty()) cfg.cors_origins.push_back(item);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
         } else if (arg == "--admin-token-ttl") {
             int64_t s = 0;
             if (!crumblt::io::parse_duration(need_value("--admin-token-ttl"), s)) { std::cerr << "[Supervisor] Invalid --admin-token-ttl\n"; return 2; }

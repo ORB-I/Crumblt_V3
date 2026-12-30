@@ -406,6 +406,33 @@ bool verify_access_token(const Config& cfg, const std::string& access_token,
     return true;
 }
 
+bool site_role_for_access_token(const Config& cfg, const std::string& access_token,
+                                std::string& role_out, std::string& error) {
+    role_out = "user";
+    error.clear();
+    if (access_token.empty() || cfg.url.empty() || cfg.anon_key.empty()) {
+        error = "missing token or Supabase config"; return false;
+    }
+    http::Options opts; opts.timeout_ms = 10000;
+    auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/my_site_role"),
+                              "{}", auth_headers(cfg, access_token), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
+    Value root; std::string pe;
+    if (!Value::parse(resp.body, root, pe)) { error = "invalid site role response"; return false; }
+    std::string role;
+    if (root.is_string()) role = root.as_string();
+    else if (root.is_array() && !root.as_array().empty()) role = root.as_array().front().as_string();
+    else if (root.is_object()) role = root["my_site_role"].as_string();
+    std::string low;
+    for (char ch : role) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    if (low == "tester" || low == "moderator" || low == "admin" || low == "owner" || low == "user") {
+        role_out = low;
+    } else {
+        role_out = "user";
+    }
+    return true;
+}
+
 bool check_active_punishment(const Config& cfg, const std::string& access_token,
                              std::string& kind_out, std::string& reason_out,
                              std::string& expires_at_out, std::string& error) {

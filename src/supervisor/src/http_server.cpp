@@ -209,6 +209,7 @@ struct HttpServer::Connection {
     bool wants_continue{false};
     bool continue_sent{false};
     bool dead{false};
+    std::string cors_origin; // echo of an allowlisted cross-origin request
 };
 
 std::string HttpRequest::header(const std::string& name) const {
@@ -242,6 +243,15 @@ HttpServer::HttpServer(size_t max_upload_bytes, size_t max_body_bytes)
 
 HttpServer::~HttpServer() {
     stop();
+}
+
+void HttpServer::add_cors_origin(const std::string& origin) {
+    const std::string normalized = crumblt::sup_parse::normalize_origin(origin);
+    if (normalized.empty()) return;
+    for (const auto& existing : cors_origins_) {
+        if (existing == normalized) return;
+    }
+    cors_origins_.push_back(normalized);
 }
 
 bool HttpServer::start(const std::string& bind_host, uint16_t port, std::string& error) {
@@ -372,7 +382,11 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
         }
     }
 
-    auto queue_response = [](Connection& conn, const HttpResponse& response) {
+    auto queue_response = [](Connection& conn, HttpResponse response) {
+        if (!conn.cors_origin.empty()) {
+            response.headers["Access-Control-Allow-Origin"] = conn.cors_origin;
+            response.headers["Vary"] = "Origin";
+        }
         conn.output = serialize_response(response);
         conn.output_offset = 0;
         conn.phase = Connection::Phase::Write;
@@ -472,13 +486,21 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                     bool chunked = false;
                     bool wants_continue = false;
                     conn.request.remote_ip = conn.remote_ip;
+                    const std::vector<std::string>* cors = cors_origins_.empty() ? nullptr : &cors_origins_;
                     const int status = crumblt::sup_parse::parse_request_headers(header_block, conn.request, content_length,
-                                                             has_content_length, chunked, wants_continue, parse_error);
+                                                             has_content_length, chunked, wants_continue, parse_error, cors);
                     if (status != 0) {
                         queue_error(conn, status, parse_error);
                         break;
                     }
                     conn.wants_continue = wants_continue;
+                    {
+                        const std::string origin = conn.request.header("origin");
+                        if (!origin.empty() && cors &&
+                            crumblt::sup_parse::origin_in_allowlist(origin, cors_origins_)) {
+                            conn.cors_origin = origin;
+                        }
+                    }
 
                     if (tunnel_handler_ && conn.request.path.rfind("/room/", 0) == 0) {
                         const std::string initial_bytes = conn.input;
@@ -500,6 +522,11 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                     if (conn.request.method == "OPTIONS") {
                         HttpResponse options = HttpResponse::json(204, "");
                         options.headers["Allow"] = "GET, POST, OPTIONS";
+                        if (!conn.cors_origin.empty()) {
+                            options.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+                            options.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type";
+                            options.headers["Access-Control-Max-Age"] = "600";
+                        }
                         queue_response(conn, options);
                         break;
                     }

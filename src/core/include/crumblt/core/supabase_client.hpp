@@ -99,6 +99,15 @@ bool fetch_profile(const Config& cfg, const Session& session, Profile& out, std:
 bool verify_access_token(const Config& cfg, const std::string& access_token,
                          std::string& user_id_out, std::string& error);
 
+// Reads the caller's OWN website role via the my_site_role() RPC using
+// their verified Supabase access token ('user', 'tester', 'moderator',
+// 'admin', 'owner'; unknown values normalize to 'user'). The supervisor
+// uses this to grant the tester tier (inspect + stop, never delete) to
+// website staff. Returns false with error set on transport/RPC failure;
+// callers should fail closed to 'user' tier.
+bool site_role_for_access_token(const Config& cfg, const std::string& access_token,
+                                std::string& role_out, std::string& error);
+
 // Checks the caller's OWN active punishment (ban/suspend) via the
 // my_active_punishment() RPC, presented with their verified Supabase
 // access token. Returns true when a punishment is active; fills

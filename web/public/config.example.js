@@ -6,3 +6,6 @@ window.CRUMBLT_SUPABASE = {
   url: "https://YOUR-PROJECT-REF.supabase.co",
   anonKey: "YOUR-ANON-PUBLIC-KEY"
 };
+
+// Public Crumblt supervisor endpoint used by the Admin -> Servers pane.
+window.CRUMBLT_SUPERVISOR_URL = "https://YOUR-SUPERVISOR-HOST";

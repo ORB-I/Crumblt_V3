@@ -40,6 +40,17 @@ struct Config {
     std::string supabase_url;
     std::string supabase_anon_key;
     std::vector<std::string> owner_allowlist;
+    // Browser origins allowed to call the API cross-origin (CORS). The
+    // website admin Servers pane mints a verified account token with the
+    // user's Supabase access token and inspects/stops rooms. Same-origin
+    // requests, native clients and every other origin keep working exactly
+    // as before (unknown origins are still rejected with 403).
+    std::vector<std::string> cors_origins{
+        "https://crumblt.com",
+        "https://www.crumblt.com",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    };
 };
 struct RoomRecord {
     std::string id; std::string name; std::string uploaded_by{"anonymous"}; std::string uploaded_ip; std::string uploaded_at; std::string last_active; std::string status{"uploaded"};

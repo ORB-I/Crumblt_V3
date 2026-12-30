@@ -86,6 +86,11 @@ bool can_inspect_room(const TokenRecord& rec, const std::string& uploaded_by){
     if (tier == Tier::Owner || tier == Tier::Tester) return true;
     return !rec.user_id.empty() && rec.user_id == uploaded_by;
 }
+bool can_stop_room(const TokenRecord& rec, const std::string& uploaded_by){
+    const Tier tier = tier_of(rec);
+    if (tier == Tier::Owner || tier == Tier::Tester) return true;
+    return !rec.user_id.empty() && rec.user_id == uploaded_by;
+}
 bool can_take_down_room(const TokenRecord& rec, const std::string& uploaded_by){
     if (tier_of(rec) == Tier::Owner) return true;
     return !rec.user_id.empty() && rec.user_id == uploaded_by;

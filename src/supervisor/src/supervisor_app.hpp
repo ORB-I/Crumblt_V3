@@ -82,6 +82,7 @@ private:
         // matched record; used by spawn/takedown/inspect gates.
         bool require_valid_token(const HttpRequest& req, HttpResponse& out, crumblt::auth::TokenRecord& matched) ;
         bool can_take_down(const HttpRequest& req, const std::string& room_id, HttpResponse& out) ;
+        bool can_stop(const HttpRequest& req, const std::string& room_id, HttpResponse& out) ;
         HttpResponse room_action(const HttpRequest& req, const std::string& id, const std::string& action) ;
         Value room_public_json(const crumblt::sup_main::RoomRecord& room) const ;
         HttpResponse handle_health_redacted() const ;

@@ -202,6 +202,7 @@ void print_usage() {
         << "  --supabase-url <url>         Supabase project origin (verified account bridge)" << std::endl
         << "  --supabase-anon-key <key>    Supabase anon/publishable key (public, RLS-protected)" << std::endl
         << "  --owner-allowlist <id,...>   Comma-separated sb- ids / profile UUIDs minted owner tier (host-local only)" << std::endl
+        << "  --cors-origin <origin,...>   Extra browser origins allowed cross-origin (defaults: crumblt.com, localhost:3000; 'none' clears)" << std::endl
         << "  --help                       Show this help\n";
 }
 

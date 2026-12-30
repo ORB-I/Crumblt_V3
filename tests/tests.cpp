@@ -162,6 +162,57 @@ int main() {
         // Opaque token uniqueness (CSPRNG)
         CHECK(auth::issue_token(store, "u", {}, 0, now) != auth::issue_token(store, "u", {}, 0, now));
     }
+    // Tester tier: inspect any room + stop any room server, never delete
+    // rooms uploaded by others.
+    {
+        auto make_rec = [](const std::string& uid, const std::string& tier) {
+            auth::TokenRecord r;
+            r.user_id = uid;
+            r.scopes = auth::scopes_for_tier(tier);
+            return r;
+        };
+        const auth::TokenRecord user_rec = make_rec("alice", "user");
+        const auth::TokenRecord tester_rec = make_rec("tester-1", "tester");
+        const auth::TokenRecord owner_rec = make_rec("owner-1", "owner");
+        const auth::TokenRecord anon_rec = make_rec("", "user");
+
+        CHECK(auth::tier_of(user_rec) == auth::Tier::User);
+        CHECK(auth::tier_of(tester_rec) == auth::Tier::Tester);
+        CHECK(auth::tier_of(owner_rec) == auth::Tier::Owner);
+        CHECK(std::string(auth::tier_name(auth::tier_of(tester_rec))) == "tester");
+        CHECK(auth::has_scope(tester_rec, auth::kScopeInspect));
+        CHECK(auth::has_scope(tester_rec, auth::kScopeJoin));
+        CHECK(auth::has_scope(tester_rec, auth::kScopeUpload));
+        CHECK(!auth::has_scope(tester_rec, auth::kScopeAdmin));
+        CHECK(auth::scopes_for_tier("bogus") == auth::scopes_for_tier("user"));
+        CHECK(auth::tier_of(make_rec("x", "bogus")) == auth::Tier::User);
+
+        // Inspect: owners/testers any room, users only own uploads.
+        CHECK(auth::can_inspect_room(tester_rec, "alice"));
+        CHECK(auth::can_inspect_room(owner_rec, "alice"));
+        CHECK(auth::can_inspect_room(user_rec, "alice"));
+        CHECK(!auth::can_inspect_room(user_rec, "bob"));
+        CHECK(!auth::can_inspect_room(anon_rec, ""));
+        CHECK(!auth::can_inspect_room(anon_rec, "alice"));
+
+        // Stop: owners/testers any room, users only own uploads.
+        CHECK(auth::can_stop_room(tester_rec, "alice"));
+        CHECK(auth::can_stop_room(owner_rec, "alice"));
+        CHECK(auth::can_stop_room(user_rec, "alice"));
+        CHECK(!auth::can_stop_room(user_rec, "bob"));
+        CHECK(!auth::can_stop_room(anon_rec, "alice"));
+        CHECK(!auth::can_stop_room(anon_rec, ""));
+
+        // Delete: testers are NOT elevated; only owners or the uploader.
+        CHECK(!auth::can_take_down_room(tester_rec, "alice"));
+        CHECK(auth::can_take_down_room(tester_rec, "tester-1"));
+        CHECK(!auth::can_take_down_room(tester_rec, ""));
+        CHECK(auth::can_take_down_room(owner_rec, "alice"));
+        CHECK(auth::can_take_down_room(user_rec, "alice"));
+        CHECK(!auth::can_take_down_room(user_rec, "bob"));
+        CHECK(!auth::can_take_down_room(anon_rec, "alice"));
+        CHECK(!auth::can_take_down_room(anon_rec, ""));
+    }
     // Yellow: shared text helpers, header token, logger level, wasm defaults
     {
         CHECK(io::sanitize_display_name("  Bob\x01Smith  ", "fb") == "BobSmith");

@@ -48,6 +48,31 @@ derives the same `sb-…` id, and elevates to owner tier only for ids on the
 host-local `--owner-allowlist`. Configure with `--supabase-url` /
 `--supabase-anon-key` / `--owner-allowlist sb-…` on the supervisor.
 
+## Staff roles (Tester rank)
+
+Roles are ordered `user < tester < moderator < admin < owner`.
+Staff roles are granted from the website Admin -> User List
+(`set_role`); only admins and the owner can change roles.
+
+Run `moderator_patch.sql` first if you have not already, then run
+`tester_patch.sql` in the SQL Editor. It adds the `tester` role,
+ranks it at 30 (below the `rank >= 50` moderation gate, so testers get
+no punishments, badges, user list or termination tools), extends
+`set_role`, and adds the `my_site_role()` RPC.
+
+The supervisor's verified account bridge calls `my_site_role()` with
+the caller's own Supabase access token. Website roles `tester`,
+`moderator` and `admin` receive the supervisor **tester** tier:
+inspect any room's internal state and stop any room server, but never
+delete rooms they do not own. Owner tier still requires the host-local
+`--owner-allowlist`; a website role never grants delete.
+
+The website Admin -> Servers pane calls the supervisor cross-origin,
+so the supervisor allows the origins in `CRUMBLT_SUPERVISOR_URL`
+(default CORS allowlist: `https://crumblt.com`, `https://www.crumblt.com`,
+`http://localhost:3000`, `http://127.0.0.1:3000`; add more with
+`--cors-origin <origin,...>`, or clear with `--cors-origin none`).
+
 ## Local dev
 
     cd web

@@ -123,6 +123,34 @@ bool validate_origin(const std::string& origin, const std::string& host_header) 
     return origin_host == host_host;
 }
 
+std::string normalize_origin(const std::string& origin) {
+    if (origin.empty() || origin.size() > 255) return {};
+    std::string rest;
+    if (origin.rfind("http://", 0) == 0) rest = origin.substr(7);
+    else if (origin.rfind("https://", 0) == 0) rest = origin.substr(8);
+    else return {};
+    while (!rest.empty() && rest.back() == '/') rest.pop_back();
+    if (rest.find_first_of("/?#@ \t") != std::string::npos) return {};
+    std::string host;
+    if (!parse_authority_host(rest, host)) return {};
+    // Origin host is case-insensitive; lower-case the whole authority
+    // (host already lower-cased; any IPv6 literal hex letters too).
+    const std::string scheme = origin.rfind("https://", 0) == 0 ? "https://" : "http://";
+    std::string authority = rest;
+    for (char& c : authority) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return scheme + authority;
+}
+
+bool origin_in_allowlist(const std::string& origin, const std::vector<std::string>& allowed_origins) {
+    const std::string want = normalize_origin(origin);
+    if (want.empty()) return false;
+    for (const auto& entry : allowed_origins) {
+        const std::string normalized = normalize_origin(entry);
+        if (!normalized.empty() && normalized == want) return true;
+    }
+    return false;
+}
+
 bool parse_decimal_size(const std::string& text, size_t& value) {
     if (text.empty() || text.size() > 18) return false;
     size_t result = 0;
@@ -139,7 +167,8 @@ bool parse_decimal_size(const std::string& text, size_t& value) {
 // Parses and strictly validates a complete request header block.
 int parse_request_headers(const std::string& header_block, crumblt::sup::HttpRequest& request,
                           size_t& content_length, bool& has_content_length,
-                          bool& chunked, bool& wants_continue, std::string& error) {
+                          bool& chunked, bool& wants_continue, std::string& error,
+                          const std::vector<std::string>* cors_origins) {
     content_length = 0;
     has_content_length = false;
     chunked = false;
@@ -269,8 +298,10 @@ int parse_request_headers(const std::string& header_block, crumblt::sup::HttpReq
     }
     const std::string origin = request.header("origin");
     if (!origin.empty() && !validate_origin(origin, host_header)) {
-        error = "cross-origin requests are not allowed";
-        return 403;
+        if (!cors_origins || !origin_in_allowlist(origin, *cors_origins)) {
+            error = "cross-origin requests are not allowed";
+            return 403;
+        }
     }
 
     const std::string transfer_encoding = request.header("transfer-encoding");
