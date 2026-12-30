@@ -1,15 +1,15 @@
-# Publish a Crumblt release to GitHub Releases and generate latest.json.
+﻿# Publish a Crumblt release to GitHub Releases and generate latest.json.
 # Usage (from repo root, after gh auth login):
-#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.8
+#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.9
 # Creates/updates release v<Version> on ORB-I/Crumblt_V3 with:
 #   crumblt-client-v<Version>-win64.zip, crumblt-studio-v<Version>-win64.zip,
 #   crumblt-launcher-setup.zip (stable name), latest.json
 # The launcher prefers https://crumblt.com/latest.json and falls back to
 # https://github.com/ORB-I/Crumblt_V3/releases/latest/download/latest.json
 param(
-  [string]$Version = '1.4.8',
+  [string]$Version = '1.4.9',
   [string]$Repo = 'ORB-I/Crumblt_V3',
-  [string]$Notes = 'New Qt 6 Studio and Client UIs; tabbed script editors; ModuleScripts and Scripting API v2; ray-traced rendering tier, PBR, shadows, lights and Post FX; Crumbl Coins; moderation tools; legal pages and age gate; launcher bundles its runtime DLLs.',
+  [string]$Notes = 'Client: holding a movement key no longer stops after about a second (Qt auto-repeat release is now ignored). Also includes the Tester rank (inspect/stop room servers), supervisor site-role bridge + CORS support, and a refreshed admin panel.',
   [string]$LauncherCompilerBin = 'C:\mingw64\bin'
 )
 $ErrorActionPreference = 'Stop'
@@ -53,8 +53,12 @@ echo "latest.json written:"
 Get-Content $manifest
 gh auth status | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'gh is not logged in - run: gh auth login' }
-$existing = gh release view "v$Version" --repo $Repo 2>$null
-if ($LASTEXITCODE -eq 0) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+gh release view "v$Version" --repo $Repo 2>$null | Out-Null
+$releaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if ($releaseExists) {
   echo "Release v$Version exists - uploading assets (clobber)"
   gh release upload "v$Version" $clientZip $studioZip $setupZip $manifest --repo $Repo --clobber
 } else {
