@@ -50,7 +50,7 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"selection", "Show current selection."},
         {"focus <name|id>", "Move the editor camera to an entity."},
         {"gizmo [move|rotate|scale|world|local|on|off|snap on|off]", "Inspect or configure the transform gizmo."},
-        {"script list", "List validated/loaded modules, scripts/ autoload files, and entity Script components."},
+        {"script list", "List validated/loaded modules and entity Script components in the room."},
         {"script load <path>", "Compile/validate and register a WAT/WASM module."},
         {"script unload <name>", "Remove a module from the module registry."},
         {"script reload", "Re-validate modules and request a Play Mode script swap."},
@@ -792,14 +792,14 @@ void DeveloperConsole::execute(const std::string& raw_line) {
             if (session->script_specs.size() == 1) {
                 const auto& spec = session->script_specs[0];
                 script_desc = spec.inline_script ? "inline script_source"
-                    : (spec.autoloaded ? spec.resolved_path : spec.source_path);
+                    : spec.source_path;
             } else if (session->script_specs.size() > 1) {
                 script_desc = std::to_string(session->script_specs.size()) + " scripts (";
                 for (size_t i = 0; i < session->script_specs.size(); ++i) {
                     if (i > 0) script_desc += ", ";
                     const auto& spec = session->script_specs[i];
                     script_desc += spec.inline_script ? "inline script_source"
-                        : (spec.autoloaded ? spec.resolved_path : spec.source_path);
+                        : spec.source_path;
                 }
                 script_desc += ")";
             }
@@ -957,14 +957,6 @@ void DeveloperConsole::cmd_script(const std::vector<std::string>& args, bool for
                    " source_bytes=" + std::to_string(script.script_source.size()));
         }
         if (attached == 0) info("No entity Script components attached.");
-        const auto autoload_files = list_autoload_script_files();
-        for (const auto& path : autoload_files) {
-            output("autoload " + path + " status=scripts-folder");
-        }
-        if (!autoload_files.empty()) {
-            info("Autoload scripts/ folder: " + std::to_string(autoload_files.size()) +
-                 " module(s) will load automatically at Play Mode startup.");
-        }
         return;
     }
     if (sub == "load" || sub == "validate") {

@@ -28,7 +28,6 @@ std::string resolve_relative_file(const std::string& relative);
 bool is_script_module_extension(const std::filesystem::path& path);
 std::string canonical_script_key(const std::string& path);
 std::string stable_script_id(const std::string& path);
-std::vector<std::string> list_autoload_script_files();
 bool studio_manifest_bool_field(const std::string& json, const char* key, bool& out);
 std::string studio_manifest_norm_key(std::string value);
 bool studio_manifest_persist_for(const ScriptManifestInfo& manifest, const std::string& script_id);

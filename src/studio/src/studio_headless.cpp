@@ -488,56 +488,67 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
                   << ", ceiling=" << (ceiling_blocked ? "ok" : "FAIL") << ".\n";
     }
 
-    // Verify scripts/ folder autoload: drop-in modules run at Play Mode
-    // startup without requiring a Script component on any entity.
+    // Loose modules in scripts/ must NOT run by themselves: only Script
+    // components attached to entities that are actually in the room run.
     {
         namespace fs = std::filesystem;
         std::error_code ec;
         const fs::path scripts_dir = resolve_relative_file("scripts");
         const bool created_dir = !fs::exists(scripts_dir, ec);
         if (created_dir) fs::create_directories(scripts_dir, ec);
-        const fs::path autoload_path = scripts_dir / "crumblt_autoload_smoke_test.wat";
+        const fs::path loose_path = scripts_dir / "crumblt_loose_no_entity_test.wat";
         {
-            std::ofstream wat(autoload_path, std::ios::binary | std::ios::trunc);
+            std::ofstream wat(loose_path, std::ios::binary | std::ios::trunc);
             wat << R"WAT((module (func (export "on_tick"))))WAT";
         }
-        const auto discovered = list_autoload_script_files();
-        const std::string autoload_str = autoload_path.generic_string();
-        const std::string autoload_key = canonical_script_key(autoload_str);
-        bool discovered_ok = false;
-        for (const auto& p : discovered) {
-            if (canonical_script_key(p) == autoload_key) discovered_ok = true;
-        }
-        crumblt::Registry autoload_reg;
-        crumblt::WorldSnapshot::create_default().apply_to(autoload_reg);
-        size_t script_components = 0;
-        for (auto [entity, script] : autoload_reg.view<const crumblt::ecs::Script>().each()) {
-            (void)entity; (void)script;
-            ++script_components;
-        }
-        PlaySession autoload_session;
-        start_play_mode(autoload_session, autoload_reg);
+        const std::string loose_str = loose_path.generic_string();
+        const std::string loose_key = canonical_script_key(loose_str);
+
+        crumblt::Registry room_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(room_reg);
+        PlaySession loose_session;
+        start_play_mode(loose_session, room_reg);
         std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        const bool loose_ignored = loose_session.script_specs.empty();
+        const bool loose_loaded_none = loose_session.script_loaded_count.load() == 0;
+        const bool loose_ticks_none = loose_session.script_ticks.load() == 0;
+        stop_play_mode(loose_session, &room_reg);
+
+        // Attaching the Script component to a room entity makes it run.
+        entt::entity host = entt::null;
+        for (auto [entity, n] : room_reg.view<const crumblt::ecs::Name>().each()) {
+            if (n.value == "Baseplate") { host = entity; break; }
+        }
+        const bool host_ok = host != entt::null;
+        if (host_ok) {
+            crumblt::ecs::Script sc;
+            sc.module_path = loose_str;
+            sc.is_active = true;
+            room_reg.emplace<crumblt::ecs::Script>(host, sc);
+        }
+        PlaySession entity_session;
+        start_play_mode(entity_session, room_reg);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         bool spec_ok = false;
-        for (const auto& spec : autoload_session.script_specs) {
-            if (spec.autoloaded && canonical_script_key(spec.resolved_path) == autoload_key) {
+        for (const auto& spec : entity_session.script_specs) {
+            if (!spec.inline_script && canonical_script_key(spec.resolved_path) == loose_key &&
+                spec.entity_id == static_cast<uint32_t>(host)) {
                 spec_ok = true;
             }
         }
-        const uint32_t loaded = autoload_session.script_loaded_count.load();
-        const bool loaded_ok = loaded == autoload_session.script_specs.size() &&
-            loaded >= discovered.size() && loaded >= 1;
-        const bool ticks_ok = autoload_session.script_ticks.load() > 0;
-        const bool errors_ok = autoload_session.script_errors.load() == 0;
-        queue_play_script_reload(autoload_session, autoload_reg);
+        const uint32_t loaded = entity_session.script_loaded_count.load();
+        const bool loaded_ok = loaded == entity_session.script_specs.size() && loaded == 1;
+        const bool ticks_ok = entity_session.script_ticks.load() > 0;
+        const bool errors_ok = entity_session.script_errors.load() == 0;
+        queue_play_script_reload(entity_session, room_reg);
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
-        const bool reload_ok = autoload_session.script_loaded_count.load() == loaded && loaded > 0;
-        stop_play_mode(autoload_session, &autoload_reg);
-        fs::remove(autoload_path, ec);
+        const bool reload_ok = entity_session.script_loaded_count.load() == loaded && loaded > 0;
+        stop_play_mode(entity_session, &room_reg);
+        fs::remove(loose_path, ec);
         if (created_dir) fs::remove(scripts_dir, ec);
-        std::cout << "[Studio] scripts/ autoload (no Script components): discovery="
-                  << (discovered_ok ? "ok" : "FAIL")
-                  << ", component-free=" << (script_components == 0 ? "ok" : "FAIL")
+        std::cout << "[Studio] Room-only scripts (no scripts/ autoload): loose-ignored="
+                  << ((loose_ignored && loose_loaded_none && loose_ticks_none) ? "ok" : "FAIL")
+                  << ", host=" << (host_ok ? "ok" : "FAIL")
                   << ", spec=" << (spec_ok ? "ok" : "FAIL")
                   << ", loaded=" << (loaded_ok ? "ok" : "FAIL")
                   << ", ticks=" << (ticks_ok ? "ok" : "FAIL")
@@ -756,6 +767,21 @@ call $set_transform
             }
         };
 
+        auto attach_room_script = [](crumblt::Registry& reg, const fs::path& module) {
+            entt::entity host = entt::null;
+            for (auto [entity, n] : reg.view<const crumblt::ecs::Name>().each()) {
+                if (n.value == "Baseplate") { host = entity; break; }
+            }
+            if (host == entt::null) {
+                for (auto entity : reg.view<const crumblt::ecs::Transform>()) { host = entity; break; }
+            }
+            if (host == entt::null) return;
+            crumblt::ecs::Script sc;
+            sc.module_path = module.generic_string();
+            sc.is_active = true;
+            reg.emplace<crumblt::ecs::Script>(host, sc);
+        };
+
         struct OwnedStats {
             size_t count{0};
             uint64_t generation{0};
@@ -781,6 +807,7 @@ call $set_transform
         {
             crumblt::Registry reload_reg;
             crumblt::WorldSnapshot::create_default().apply_to(reload_reg);
+            attach_room_script(reload_reg, lifecycle_path);
             PlaySession reload_session;
             start_play_mode(reload_session, reload_reg);
             pump_play(reload_session, reload_reg, 45);
@@ -805,6 +832,7 @@ call $set_transform
         {
             crumblt::Registry persist_reg;
             crumblt::WorldSnapshot::create_default().apply_to(persist_reg);
+            attach_room_script(persist_reg, lifecycle_path);
             PlaySession persist_session;
             start_play_mode(persist_session, persist_reg);
             pump_play(persist_session, persist_reg, 45);
@@ -851,6 +879,7 @@ drop
         {
             crumblt::Registry trap_reg;
             crumblt::WorldSnapshot::create_default().apply_to(trap_reg);
+            attach_room_script(trap_reg, trap_path);
             PlaySession trap_session;
             start_play_mode(trap_session, trap_reg);
             pump_play(trap_session, trap_reg, 55);
@@ -862,6 +891,7 @@ drop
         {
             crumblt::Registry trap_reg;
             crumblt::WorldSnapshot::create_default().apply_to(trap_reg);
+            attach_room_script(trap_reg, trap_path);
             PlaySession trap_session;
             start_play_mode(trap_session, trap_reg);
             pump_play(trap_session, trap_reg, 55);

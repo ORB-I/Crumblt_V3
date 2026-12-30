@@ -430,7 +430,6 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         std::string module_name;
         std::string script_id;
         bool inline_script{false};
-        bool autoloaded{false};
         bool persist_across_reload{false};
         uint32_t entity_id{0};
         uint64_t fuel_limit{50000};
@@ -453,7 +452,6 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.module_name = spec.module_name.empty() ? "StudioPlayScript" : spec.module_name;
         rt.script_id = spec.script_id();
         rt.inline_script = spec.inline_script;
-        rt.autoloaded = spec.autoloaded;
         rt.persist_across_reload = spec.persist_across_reload;
         rt.entity_id = spec.entity_id;
         rt.fuel_limit = spec.fuel_limit;
@@ -463,10 +461,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     }
     // Slice 3.5 mirror of server slice 3: every Play Mode runtime is
     // materialized as a ServerScriptStorage entity in the embedded server
-    // registry (Script + Name ServerScript_N + Placement, 900000+ for
-    // autoloaded, existing entity reused for room-loaded). No Transform,
-    // so capture() places it structurally and the per-recipient filter
-    // below keeps it off the wire exactly like the real server.
+    // registry (Script + Name ServerScript_N + Placement). Room-loaded
+    // script entities reuse their existing id; anything else gets a fresh
+    // 900000+ id. No Transform, so capture() places it structurally and the
+    // per-recipient filter below keeps it off the wire exactly like the real server.
     {
         uint32_t next_sss_id = 900000;
         for (size_t si = 0; si < scripts.size(); ++si) {
@@ -1080,8 +1078,8 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     // than delete) the editor hierarchy's script entities.
     session.preserved_play_entity_ids = collect_preserved_play_entity_ids(current_reg);
 
-    // Build Play Mode scripts: autoload every module in scripts/ (no entity
-    // Script component required), then add active entity Script components.
+    // Build Play Mode scripts from active Script components on room entities
+    // only (no scripts/ folder autoload).
     {
         std::lock_guard<std::mutex> lock(session.inline_update_mutex);
         session.inline_source_updates.clear();
@@ -1100,24 +1098,10 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.play_last_acked_seq = 0;
     session.play_reconcile_active = false;
 
+    // Only active Script components on entities that are actually in the
+    // room run in Play Mode. Loose files in scripts/ are module storage;
+    // they are never autoloaded without an entity referencing them.
     std::unordered_set<std::string> seen_script_files;
-    std::unordered_map<std::string, size_t> autoloaded_spec_index;
-    for (const auto& file_path : list_autoload_script_files()) {
-        PlaySession::PlayScriptSpec spec;
-        spec.source_path = file_path;
-        spec.resolved_path = file_path;
-        spec.runtime = std::filesystem::path(file_path).extension() == ".luau" ? "luau" : "wasm";
-        spec.inline_script = false;
-        spec.autoloaded = true;
-        spec.fuel_limit = 50000;
-        spec.tick_interval = 1;
-        const std::filesystem::path fs_path(file_path);
-        spec.module_name = fs_path.stem().string();
-        if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
-        autoloaded_spec_index[canonical_script_key(file_path)] = session.script_specs.size();
-        session.script_specs.push_back(spec);
-        seen_script_files.insert(canonical_script_key(file_path));
-    }
 
     std::vector<entt::entity> script_entities;
     for (auto entity : current_reg.view<const crumblt::ecs::Script>()) {
@@ -1138,56 +1122,6 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         spec.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
         spec.source_path = script->module_path;
         if (!script->script_source.empty()) {
-            // An entity script saved to scripts/<stem>.<ext> is also
-            // autoloaded from that file. Running both copies would
-            // double init/tick/output (and ownership), so promote the
-            // autoloaded spec to this entity instead: it keeps loading
-            // from the file, gains entity identity (inline reloads,
-            // ServerModules mirror), and inline_source stays empty so
-            // hot reload re-reads the file. The entity settings win.
-            if (!script->module_path.empty()) {
-                const std::string resolved = resolve_script_path_studio(script->module_path);
-                const std::string key = canonical_script_key(resolved);
-                auto dup = autoloaded_spec_index.find(key);
-                if (dup != autoloaded_spec_index.end()) {
-                    // Identical copies (the create_server_script case:
-                    // template written to file AND stored inline) run
-                    // once via the file spec, promoted to this entity.
-                    // Differing copies mean the editor source was edited
-                    // without saving to the file -- the inline copy is
-                    // the newer intent, so drop the autoloaded spec and
-                    // fall through to the inline spec below.
-                    std::string file_source;
-                    {
-                        std::ifstream in(resolved, std::ios::binary);
-                        if (in) file_source.assign(std::istreambuf_iterator<char>(in),
-                                                   std::istreambuf_iterator<char>());
-                    }
-                    auto normalize = [](std::string s) {
-                        s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
-                        while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-                        return s;
-                    };
-                    if (normalize(file_source) == normalize(script->script_source)) {
-                        auto& existing = session.script_specs[dup->second];
-                        existing.entity_id = static_cast<uint32_t>(entity);
-                        existing.runtime = script->runtime.empty() ? "wasm" : script->runtime;
-                        existing.fuel_limit = std::max<uint64_t>(10000ULL, script->fuel_limit);
-                        existing.tick_interval = std::max<uint32_t>(1u, script->tick_interval);
-                        existing.autoloaded = false;
-                        session.script_fuel_limit = std::max(session.script_fuel_limit,
-                                                             existing.fuel_limit);
-                        continue;
-                    }
-                    const size_t drop_index = dup->second;
-                    session.script_specs.erase(session.script_specs.begin() + static_cast<std::ptrdiff_t>(drop_index));
-                    for (auto it = autoloaded_spec_index.begin(); it != autoloaded_spec_index.end(); ) {
-                        if (it->second == drop_index) it = autoloaded_spec_index.erase(it);
-                        else { if (it->second > drop_index) --it->second; ++it; }
-                    }
-                    seen_script_files.erase(key);
-                }
-            }
             spec.inline_script = true;
             spec.inline_source = script->script_source;
             spec.module_name = script->module_path.empty() ? "StudioInlineScript"
@@ -1199,11 +1133,10 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             spec.resolved_path = resolve_script_path_studio(script->module_path);
             const std::string key = canonical_script_key(spec.resolved_path);
             if (seen_script_files.find(key) != seen_script_files.end()) {
-                // Already autoloaded from scripts/; avoid executing it twice.
+                // Two entities referencing the same module file run once.
                 continue;
             }
             seen_script_files.insert(key);
-            spec.autoloaded = false;
             spec.module_name = std::filesystem::path(spec.resolved_path).stem().string();
             if (spec.module_name.empty()) spec.module_name = "StudioPlayScript";
             session.script_specs.push_back(std::move(spec));

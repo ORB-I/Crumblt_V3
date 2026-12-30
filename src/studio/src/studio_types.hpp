@@ -208,15 +208,14 @@ struct PlaySession {
     std::unordered_set<uint32_t> preserved_play_entity_ids;
     bool has_edit_snapshot{false};
 
-    // Scripts launched in the embedded Play Mode server. Scripts in scripts/
-    // are autoloaded; active entity Script components are added too.
+    // Scripts launched in the embedded Play Mode server: active Script
+    // components on entities in the room only (no folder autoload).
     struct PlayScriptSpec {
         std::string source_path;   // requested path or module_path from a component
         std::string resolved_path; // resolved file path for file-backed scripts
         std::string inline_source;
         std::string module_name;
         bool inline_script{false};
-        bool autoloaded{false};
         uint32_t entity_id{0};
         uint64_t fuel_limit{50000};
         uint32_t tick_interval{1};

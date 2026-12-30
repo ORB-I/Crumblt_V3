@@ -392,9 +392,8 @@ int main(int argc, char* argv[]) {
 
     // Resolve UGC scripts + capability manifest.
     // Priority: --script override > explicit --manifest script > active Script
-    // components in the loaded room > autoload every module in scripts/.
-    // Entities do not need Script components for scripts/ folder modules; all
-    // supported .wat/.wast/.wasm files there are autoloaded on startup.
+    // components on entities in the loaded room. Files sitting in scripts/ are
+    // module storage only; they never autoload without a room Script entity.
     std::string script_path_override;
     std::string manifest_path = manifest_override.empty()
         ? crumblt::server_helpers::resolve_repo_file("scripts/script_manifest.json")
@@ -461,7 +460,6 @@ int main(int argc, char* argv[]) {
         std::unique_ptr<crumblt::luau::LuauSandbox> luau_sandbox;
         std::string runtime{"wasm"}; // wasm | luau (per Script.runtime / .luau extension)
         bool inline_script{false};
-        bool autoloaded{false};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
     };
@@ -556,19 +554,6 @@ int main(int argc, char* argv[]) {
                 added = true;
             }
         }
-        // With no explicit/room selection, every script in scripts/ autoloads.
-        if (ugc_runtimes.empty()) {
-            for (const auto& path : crumblt::server_helpers::list_autoload_script_files()) {
-                if (runtime_limit_reached()) break;
-                ServerScriptRuntime rt;
-                rt.runtime = crumblt::server_helpers::is_script_module_extension(std::filesystem::path(path)) && std::filesystem::path(path).extension().string() == ".luau" ? "luau" : "wasm";
-                rt.path = path;
-                rt.module_name = "UGC_FolderScript";
-                rt.autoloaded = true;
-                attach_identity(rt);
-                ugc_runtimes.push_back(std::move(rt));
-            }
-        }
     };
 
     auto print_runtimes = [&]() {
@@ -576,17 +561,14 @@ int main(int argc, char* argv[]) {
             if (rt.inline_script) {
                 std::cout << "[Server] UGC script: inline script_source from " << room_path
                           << " (capabilities: " << script_capabilities.size() << ")\n";
-            } else if (rt.autoloaded) {
-                std::cout << "[Server] UGC script path: " << rt.path
-                          << " (autoloaded from scripts/, capabilities: " << script_capabilities.size() << ")\n";
             } else {
                 std::cout << "[Server] UGC script path: " << rt.path
                           << " (capabilities: " << script_capabilities.size() << ")\n";
             }
         }
         if (ugc_runtimes.empty()) {
-            std::cout << "[Server] No active UGC script (scripts/ folder empty and no --script, "
-                         "explicit --manifest script, or room Script component).\n";
+            std::cout << "[Server] No active UGC script (no --script, explicit --manifest "
+                         "script, or active Script component in the room).\n";
         }
     };
 
@@ -612,7 +594,7 @@ int main(int argc, char* argv[]) {
             if (rt.entity_id == 0) rt.entity_id = sid;
             while (id_to_entity.count(sid) != 0 && !(rt.entity_id != 0 && sid == rt.entity_id && world_registry.valid(id_to_entity[sid]))) { sid = next_sss_id++; rt.entity_id = sid; }
             // Room-loaded script entities already exist in the registry: reuse
-            // them (placement upgrade only). Autoloaded scripts get a fresh
+            // them (placement upgrade only). Explicit overrides get a fresh
             // ServerScriptStorage entity with no Transform (capture() skips it,
             // and the slice-2 service filter is the second gate if one appears).
             entt::entity se;
@@ -711,7 +693,7 @@ int main(int argc, char* argv[]) {
             rt.loaded = true;
             std::string where = rt.inline_script
                 ? ("inline room script from " + room_path)
-                : ((rt.autoloaded ? "Luau script from scripts/ folder: " : "Luau script from watch folder: ") + rt.path);
+                : ("Luau script from room entity: " + rt.path);
             crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
                 std::string(initial_load ? "Loaded " : "Reloaded ") + where);
             return true;
@@ -743,7 +725,7 @@ int main(int argc, char* argv[]) {
         rt.loaded = true;
         std::string where = rt.inline_script
             ? ("inline room script from " + room_path)
-            : ((rt.autoloaded ? "UGC script from scripts/ folder: " : "UGC script from watch folder: ") + rt.path);
+            : ("UGC script from room entity: " + rt.path);
         crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
             std::string(initial_load ? "Loaded " : "Reloaded ") + where);
         return true;

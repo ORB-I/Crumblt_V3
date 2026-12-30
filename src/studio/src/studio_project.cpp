@@ -373,24 +373,6 @@ std::string stable_script_id(const std::string& path) {
     return key;
 }
 
-// Discover every playable module dropped into the project scripts/ folder.
-// Folder scripts are autoloaded; entities do not need Script components for them.
-std::vector<std::string> list_autoload_script_files() {
-    namespace fs = std::filesystem;
-    std::vector<std::string> files;
-    std::error_code ec;
-    const fs::path scripts_dir = resolve_relative_file("scripts");
-    if (!fs::is_directory(scripts_dir, ec)) return files;
-    for (const auto& entry : fs::directory_iterator(scripts_dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        if (!is_script_module_extension(entry.path())) continue;
-        files.push_back(entry.path().generic_string());
-    }
-    std::sort(files.begin(), files.end());
-    return files;
-}
-
 bool studio_manifest_bool_field(const std::string& json, const char* key, bool& out) {
     size_t pos = json.find(std::string("\"") + key + "\"");
     if (pos == std::string::npos) return false;

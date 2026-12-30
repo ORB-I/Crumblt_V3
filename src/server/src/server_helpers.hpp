@@ -25,7 +25,6 @@ std::string resolve_repo_file(const std::string& relative);
 bool is_script_module_extension(const std::filesystem::path& path);
 std::string canonical_script_key(const std::string& path);
 std::string stable_script_id(const std::string& path);
-std::vector<std::string> list_autoload_script_files();
 std::string normalize_manifest_script_key(std::string value);
 struct ScriptManifest { std::string script_path; std::unordered_set<std::string> capabilities; bool persist_across_reload{false}; std::unordered_map<std::string, bool> persist_overrides; std::vector<std::string> trusted_native; };
 bool manifest_persist_for(const ScriptManifest& manifest, const std::string& script_id);

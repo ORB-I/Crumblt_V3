@@ -114,22 +114,6 @@ std::string stable_script_id(const std::string& path) {
     return key;
 }
 
-std::vector<std::string> list_autoload_script_files() {
-    namespace fs = std::filesystem;
-    std::vector<std::string> files;
-    std::error_code ec;
-    const fs::path scripts_dir = resolve_repo_file("scripts");
-    if (!fs::is_directory(scripts_dir, ec)) return files;
-    for (const auto& entry : fs::directory_iterator(scripts_dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        if (!is_script_module_extension(entry.path())) continue;
-        files.push_back(entry.path().generic_string());
-    }
-    std::sort(files.begin(), files.end());
-    return files;
-}
-
 std::string normalize_manifest_script_key(std::string value) {
     std::replace(value.begin(), value.end(), '\\', '/');
     while (value.size() > 2 && value[0] == '.' && value[1] == '/') {
