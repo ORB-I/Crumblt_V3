@@ -824,8 +824,9 @@ JoinMenuResult ClientQtWindow::makeJoinRequest(const std::string& room_id) const
         result.ws_path = "/room/" + room_id;
         result.error = "invalid supervisor address: " + parse_error;
     }
-    result.username = uploaderName();
-    result.face_name = faceName();
+    const std::string face = faceName();
+    result.username = join_username_for_display(face, uploaderName());
+    result.face_name = face;
     return result;
 }
 

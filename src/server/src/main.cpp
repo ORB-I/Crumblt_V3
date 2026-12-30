@@ -1654,8 +1654,17 @@ int main(int argc, char* argv[]) {
                         broadcast["sender"] = crumblt::json::Value::make_string(sender);
                         broadcast["text"] = crumblt::json::Value::make_string(text);
                         const std::string out = broadcast.dump();
-                        ENetPacket* chat_packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
-                        enet_host_broadcast(server, 0, chat_packet);
+                        // Senders append their own chat line locally; echoing it
+                        // back to the source peer would show every message twice.
+                        for (size_t i = 0; i < server->peerCount; ++i) {
+                            ENetPeer* other = &server->peers[i];
+                            if (other == event.peer || other->state != ENET_PEER_STATE_CONNECTED) continue;
+                            auto* other_session = static_cast<PeerSession*>(other->data);
+                            if (!other_session || !other_session->joined) continue;
+                            ENetPacket* chat_packet = enet_packet_create(
+                                out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+                            if (enet_peer_send(other, 0, chat_packet) < 0) enet_packet_destroy(chat_packet);
+                        }
                         enet_host_flush(server);
                     } else if (payload.find("\"player_input\"") != std::string::npos) {
                         if (!session || !session->joined || session->join_rejected ||

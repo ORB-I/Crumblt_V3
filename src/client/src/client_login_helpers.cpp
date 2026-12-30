@@ -162,4 +162,10 @@ crumblt::http::SecureUrlPolicy join_secure_policy() {
     return policy;
 }
 
+std::string join_username_for_display(const std::string& face_name,
+                                      const std::string& fallback_name) {
+    const std::string fallback = crumblt::io::sanitize_username(fallback_name, "Player");
+    return crumblt::io::sanitize_username(face_name, fallback);
+}
+
 } // namespace crumblt::client_login

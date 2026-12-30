@@ -543,7 +543,7 @@ void JoinMenu::poll_work() {
                 result.ws_path = "/room/" + pending_join_room_;
                 result.error = "invalid supervisor address: " + parse_error;
             }
-            result.username = uploader_name();
+            result.username = join_username_for_display(face_name(), uploader_name());
             result.face_name = face_name();
             ready_result_ = result;
             if (cfg_.account_login) {
@@ -837,7 +837,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
                     result.ws_path = "/room/" + selected->id;
                     result.error = "invalid supervisor address: " + parse_error;
                 }
-                result.username = uploader_name();
+                result.username = join_username_for_display(face_name(), uploader_name());
                 result.face_name = face_name();
                 join_now = true;
             } else {
@@ -905,7 +905,7 @@ JoinMenuResult JoinMenu::draw(float dt) {
     ImGui::Separator();
     if (ImGui::Button("Play Local / Studio", ImVec2(220, 0))) {
         result.action = JoinMenuResult::Action::PlayLocal;
-        result.username = uploader_name();
+        result.username = join_username_for_display(face_name(), uploader_name());
         result.face_name = face_name();
     }
     ImGui::SameLine();
