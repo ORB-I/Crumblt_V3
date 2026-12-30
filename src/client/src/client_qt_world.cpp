@@ -84,11 +84,20 @@ void WorldView::keyPressEvent(QKeyEvent* event) {
         event->accept();
         return;
     }
-    if (!event->isAutoRepeat()) held_.insert(key);
+    // Keep the key held across auto-repeat. Qt synthesizes a release/press
+    // pair for repeats on some platforms, so inserting on every press lets a
+    // repeat recover the key if a synthetic release slipped through.
+    held_.insert(key);
     event->accept();
 }
 
 void WorldView::keyReleaseEvent(QKeyEvent* event) {
+    // Ignore the synthetic release Qt emits with auto-repeat; only a real
+    // key-up should clear the held state.
+    if (event->isAutoRepeat()) {
+        event->accept();
+        return;
+    }
     held_.remove(event->key());
     event->accept();
 }
