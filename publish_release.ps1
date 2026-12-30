@@ -1,15 +1,16 @@
 # Publish a Crumblt release to GitHub Releases and generate latest.json.
 # Usage (from repo root, after gh auth login):
-#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.3
+#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.8
 # Creates/updates release v<Version> on ORB-I/Crumblt_V3 with:
 #   crumblt-client-v<Version>-win64.zip, crumblt-studio-v<Version>-win64.zip,
 #   crumblt-launcher-setup.zip (stable name), latest.json
 # The launcher prefers https://crumblt.com/latest.json and falls back to
 # https://github.com/ORB-I/Crumblt_V3/releases/latest/download/latest.json
 param(
-  [string]$Version = '1.4.3',
+  [string]$Version = '1.4.8',
   [string]$Repo = 'ORB-I/Crumblt_V3',
-  [string]$Notes = 'Luau server scripts, verified account login (owner tier), remember-me persistent login, V1-style launcher with auto-update.'
+  [string]$Notes = 'New Qt 6 Studio and Client UIs; tabbed script editors; ModuleScripts and Scripting API v2; ray-traced rendering tier, PBR, shadows, lights and Post FX; Crumbl Coins; moderation tools; legal pages and age gate; launcher bundles its runtime DLLs.',
+  [string]$LauncherCompilerBin = 'C:\mingw64\bin'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
@@ -29,7 +30,12 @@ if (-not (Test-Path $setupZip)) {
   if (-not (Test-Path $lc) -or -not (Test-Path $ls)) { throw 'launcher exes not built - build crumblt-launcher-client/crumblt-launcher-studio first' }
   Copy-Item $lc (Join-Path $stage 'crumblt-launcher-client.exe')
   Copy-Item $ls (Join-Path $stage 'crumblt-launcher-studio.exe')
-  Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-launcher-client.exe (game) or crumblt-launcher-studio.exe (editor).`r`nThey check crumblt.com/latest.json, download updates to %LOCALAPPDATA%\Crumblt, and register in Add/Remove Programs.`r`n"
+  foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+    $src = Join-Path $LauncherCompilerBin $f
+    if (-not (Test-Path $src)) { throw "missing $src - pass -LauncherCompilerBin <dir>" }
+    Copy-Item $src (Join-Path $stage $f) -Force
+  }
+  Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-launcher-client.exe (game) or crumblt-launcher-studio.exe (editor).`r`nKeep the bundled DLL files next to the exes (libgcc_s_seh-1.dll, libstdc++-6.dll, libwinpthread-1.dll).`r`nThey check crumblt.com/latest.json, download updates to %LOCALAPPDATA%\Crumblt, and register in Add/Remove Programs.`r`n"
   [IO.Compression.ZipFile]::CreateFromDirectory($stage, $setupZip)
   Remove-Item $stage -Recurse
 }

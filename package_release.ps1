@@ -1,5 +1,5 @@
 # Package client+studio zips (and stable launcher setup zip) for a release.
-# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.7
+# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.8
 # IMPORTANT: version is just a label for the zip names + latest.json.
 # It does NOT rebuild anything - the zips bundle whatever exes already
 # exist in build/ (or build/qt/). Rebuild only when code actually changed, then run
@@ -30,7 +30,7 @@
 # -LauncherCompilerBin (default C:\mingw64\bin, the compiler for build\).
 # Without those DLLs the launcher fails to start on machines without MinGW.
 param(
-  [string]$Version = '1.4.7',
+  [string]$Version = '1.4.8',
   [switch]$LegacyStudio,
   [switch]$LegacyClient,
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
@@ -78,6 +78,13 @@ if ($useQtStudio) {
     $dst = Join-Path $studioStage $d
     if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
   }
+  # The staging folder persists between runs; Studio writes project scripts
+  # (scripts*.luau) next to its exe when launched from the staged folder.
+  # Those are user project data, not part of the editor install.
+  if (Test-Path (Join-Path $studioStage 'scripts')) { Remove-Item (Join-Path $studioStage 'scripts') -Recurse -Force }
+  # Account login config next to the exe (URL + publishable anon key).
+  $supa = Join-Path $root 'supabase.json'
+  if (Test-Path $supa) { Copy-Item $supa (Join-Path $studioStage 'supabase.json') -Force }
   & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $studioStage (Join-Path $studioStage 'crumblt-studio.exe') | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
   foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
@@ -111,6 +118,9 @@ if ($useQtClient) {
     $dst = Join-Path $clientStage $d
     if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
   }
+  # Account login config next to the exe (URL + publishable anon key).
+  $supa = Join-Path $root 'supabase.json'
+  if (Test-Path $supa) { Copy-Item $supa (Join-Path $clientStage 'supabase.json') -Force }
   & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $clientStage (Join-Path $clientStage 'crumblt-client.exe') | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
   foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
