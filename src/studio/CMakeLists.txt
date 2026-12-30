@@ -62,6 +62,7 @@ if(CRUMBLT_UI_QT_ENABLED)
         WIN32_EXECUTABLE TRUE
     )
     target_compile_definitions(crumblt-studio PRIVATE CRUMBLT_UI_QT=1)
+    target_include_directories(crumblt-studio PRIVATE ${CMAKE_SOURCE_DIR}/src/qt_common)
     target_link_libraries(crumblt-studio PRIVATE
         crumblt-core
         Qt6::Widgets
