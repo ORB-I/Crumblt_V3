@@ -468,8 +468,30 @@ WorldDelta WorldDelta::capture_delta(const WorldSnapshot& baseline, const WorldS
     for (const auto& e : current.entities) {
         current_ids.insert(e.id);
         auto it = baseline_by_id.find(e.id);
-        if (it == baseline_by_id.end() || !snapshot_write::entity_snapshot_equal(*it->second, e)) {
+        if (it == baseline_by_id.end()) {
+            // New entity: carry every present component plus service so a
+            // sparse decode reconstructs it completely.
+            uint16_t mask = kEntityFieldService;
+            if (e.has_parent) mask |= kEntityFieldParent;
+            if (e.has_name) mask |= kEntityFieldName;
+            if (e.has_transform) mask |= kEntityFieldTransform;
+            if (e.has_mesh) mask |= kEntityFieldMesh;
+            if (e.has_collider) mask |= kEntityFieldCollider;
+            if (e.has_avatar) mask |= kEntityFieldAvatar;
+            if (e.has_script) mask |= kEntityFieldScript;
+            if (e.has_space) mask |= kEntityFieldSpace;
+            if (e.has_ugc_owner) mask |= kEntityFieldUgcOwner;
+            if (e.has_sun) mask |= kEntityFieldSun;
+            if (e.has_post) mask |= kEntityFieldPost;
+            if (e.has_light) mask |= kEntityFieldLight;
             delta.entities.push_back(e);
+            delta.changed_fields.push_back(mask);
+        } else {
+            const uint16_t mask = snapshot_write::entity_changed_fields(*it->second, e);
+            if (mask != 0) {
+                delta.entities.push_back(e);
+                delta.changed_fields.push_back(mask);
+            }
         }
     }
 
@@ -489,14 +511,34 @@ void WorldDelta::apply_to_snapshot(WorldSnapshot& snapshot) const {
         index_by_id[snapshot.entities[i].id] = i;
     }
 
-    for (const auto& update : entities) {
+    const bool partial = !changed_fields.empty() && changed_fields.size() == entities.size();
+    for (size_t i = 0; i < entities.size(); ++i) {
+        const auto& update = entities[i];
         auto it = index_by_id.find(update.id);
         if (it == index_by_id.end()) {
             index_by_id[update.id] = snapshot.entities.size();
             snapshot.entities.push_back(update);
-        } else {
-            snapshot.entities[it->second] = update;
+            continue;
         }
+        EntitySnapshot& dst = snapshot.entities[it->second];
+        if (!partial) {
+            dst = update;
+            continue;
+        }
+        const uint16_t mask = changed_fields[i];
+        if (mask & kEntityFieldService) dst.service = update.service;
+        if (mask & kEntityFieldParent) { dst.has_parent = update.has_parent; dst.parent_id = update.parent_id; }
+        if (mask & kEntityFieldName) { dst.has_name = update.has_name; dst.name = update.name; }
+        if (mask & kEntityFieldTransform) { dst.has_transform = update.has_transform; dst.transform = update.transform; }
+        if (mask & kEntityFieldMesh) { dst.has_mesh = update.has_mesh; dst.mesh = update.mesh; }
+        if (mask & kEntityFieldCollider) { dst.has_collider = update.has_collider; dst.collider = update.collider; }
+        if (mask & kEntityFieldAvatar) { dst.has_avatar = update.has_avatar; dst.avatar = update.avatar; }
+        if (mask & kEntityFieldScript) { dst.has_script = update.has_script; dst.script = update.script; }
+        if (mask & kEntityFieldSpace) { dst.has_space = update.has_space; dst.space = update.space; }
+        if (mask & kEntityFieldUgcOwner) { dst.has_ugc_owner = update.has_ugc_owner; dst.ugc_owner = update.ugc_owner; }
+        if (mask & kEntityFieldSun) { dst.has_sun = update.has_sun; dst.sun = update.sun; }
+        if (mask & kEntityFieldPost) { dst.has_post = update.has_post; dst.post = update.post; }
+        if (mask & kEntityFieldLight) { dst.has_light = update.has_light; dst.light = update.light; }
     }
 
     if (!removed_ids.empty()) {

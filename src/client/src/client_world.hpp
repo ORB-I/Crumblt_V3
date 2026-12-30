@@ -21,7 +21,8 @@ struct WorldParams {
     bool simulate_wasd{false};
     int duration_seconds{-1};
     int max_packets{-1};
-    float simulated_loss_rate{0.10f};
+    float simulated_loss_rate{0.0f};
+    bool verbose_network{false};
     bool latency_probe{false};
 };
 enum class WorldExit {

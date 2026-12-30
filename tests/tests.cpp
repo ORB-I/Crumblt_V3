@@ -685,6 +685,91 @@ int main() {
         CHECK(!WorldSnapshot::from_binary(trunc, junk));
     }
 
+    // --- Compact partial-field binary deltas (mass-moving entity path) ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::WorldDelta;
+        using crumblt::ecs::EntitySnapshot;
+        WorldSnapshot base; base.tick = 10; base.room_name = "CompactRoom";
+        EntitySnapshot prop; prop.id = 7; prop.service = "Workspace";
+        prop.has_name = true; prop.name = crumblt::ecs::Name("Prop");
+        prop.has_transform = true;
+        prop.transform = crumblt::ecs::Transform({1,2,3}, crumblt::math::Quat::identity(), {1,1,1});
+        prop.has_mesh = true; prop.mesh.mesh_asset = "models/ugc_prop.obj"; prop.mesh.material_id = "materials/x.mat";
+        prop.has_collider = true; prop.collider.half_extents = {0.5f,0.5f,0.5f};
+        prop.has_ugc_owner = true; prop.ugc_owner = crumblt::ecs::UgcOwner("scripts/perf.luau", 1, 900001);
+        base.entities.push_back(prop);
+
+        WorldSnapshot cur = base; cur.tick = 11;
+        cur.entities[0].transform.position = {4,5,6};
+        EntitySnapshot added; added.id = 8; added.service = "Workspace";
+        added.has_transform = true; added.transform = crumblt::ecs::Transform({9,9,9}, crumblt::math::Quat::identity(), {2,2,2});
+        added.has_light = true; added.light.intensity = 2.0f; added.light.range = 12.0f;
+        cur.entities.push_back(added);
+
+        WorldDelta delta = WorldDelta::capture_delta(base, cur);
+        CHECK(delta.entities.size() == 2);
+        CHECK(delta.changed_fields.size() == 2);
+        const size_t moved_idx = delta.entities[0].id == 7 ? 0 : 1;
+        const size_t added_idx = 1 - moved_idx;
+        CHECK((delta.changed_fields[moved_idx] & crumblt::ecs::kEntityFieldTransform) != 0);
+        CHECK((delta.changed_fields[moved_idx] & ~crumblt::ecs::kEntityFieldTransform) == 0);
+        CHECK((delta.changed_fields[added_idx] & crumblt::ecs::kEntityFieldService) != 0);
+        CHECK((delta.changed_fields[added_idx] & crumblt::ecs::kEntityFieldLight) != 0);
+        CHECK((delta.changed_fields[added_idx] & crumblt::ecs::kEntityFieldTransform) != 0);
+
+        const std::string compact_wire = delta.to_binary();
+        WorldDelta out;
+        CHECK(WorldDelta::from_binary(compact_wire, out));
+        CHECK(out.changed_fields == delta.changed_fields);
+        CHECK(out.base_tick == 10 && out.tick == 11);
+        bool saw_sparse = false;
+        for (const auto& e : out.entities) {
+            if (e.id == 7) { saw_sparse = true; CHECK(e.has_transform && !e.has_mesh && !e.has_collider && !e.has_ugc_owner && !e.has_name); }
+        }
+        CHECK(saw_sparse);
+        // Legacy full-entity delta is still decodable and much larger.
+        WorldDelta legacy; legacy.base_tick = 10; legacy.tick = 11; legacy.room_name = "CompactRoom"; legacy.entities = delta.entities;
+        WorldDelta legacy_out;
+        CHECK(WorldDelta::from_binary(legacy.to_binary(), legacy_out));
+        CHECK(legacy_out.changed_fields.empty());
+        CHECK(legacy.to_binary().size() > compact_wire.size() + 100);
+
+        WorldSnapshot applied = base;
+        out.apply_to_snapshot(applied);
+        CHECK(applied.tick == 11 && applied.entities.size() == 2);
+        bool moved_ok = false, added_ok = false;
+        for (const auto& e : applied.entities) {
+            if (e.id == 7) {
+                moved_ok = true;
+                CHECK(e.has_transform && e.transform.position.x == 4.0f && e.transform.position.y == 5.0f && e.transform.position.z == 6.0f);
+                CHECK(e.has_name && e.name.value == "Prop");
+                CHECK(e.has_mesh && e.mesh.mesh_asset == "models/ugc_prop.obj");
+                CHECK(e.has_collider && e.collider.half_extents.x == 0.5f);
+                CHECK(e.has_ugc_owner && e.ugc_owner.owner_entity_id == 900001);
+            } else if (e.id == 8) {
+                added_ok = true;
+                CHECK(e.service == "Workspace" && e.has_transform && e.transform.scale.x == 2.0f);
+                CHECK(e.has_light && e.light.intensity == 2.0f && e.light.range == 12.0f);
+                CHECK(!e.has_mesh && !e.has_name);
+            }
+        }
+        CHECK(moved_ok && added_ok);
+
+        // Component removal replicates as a masked presence=false byte.
+        WorldSnapshot cur2 = cur; cur2.tick = 12;
+        cur2.entities[0].has_mesh = false;
+        WorldDelta removal = WorldDelta::capture_delta(cur, cur2);
+        CHECK(removal.entities.size() == 1 && removal.entities[0].id == 7);
+        CHECK((removal.changed_fields[0] & crumblt::ecs::kEntityFieldMesh) != 0);
+        WorldDelta removal_out;
+        CHECK(WorldDelta::from_binary(removal.to_binary(), removal_out));
+        removal_out.apply_to_snapshot(applied);
+        for (const auto& e : applied.entities) {
+            if (e.id == 7) CHECK(!e.has_mesh && e.has_name && e.has_collider);
+        }
+    }
+
     // --- Phase 2b item 3: WASM state blob capture/restore ---
     {
         crumblt::Registry reg;

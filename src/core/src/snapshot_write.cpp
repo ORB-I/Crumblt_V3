@@ -113,6 +113,95 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
     return true;
 }
 
+uint16_t entity_changed_fields(const EntitySnapshot& a, const EntitySnapshot& b) {
+    uint16_t m = 0;
+    if (a.service != b.service) m |= kEntityFieldService;
+    if (a.has_parent != b.has_parent || (a.has_parent && a.parent_id != b.parent_id)) m |= kEntityFieldParent;
+    if (a.has_name != b.has_name || (a.has_name && a.name.value != b.name.value)) m |= kEntityFieldName;
+    if (a.has_transform != b.has_transform ||
+        (a.has_transform && (!vec3_equal(a.transform.position, b.transform.position) ||
+                            !quat_equal(a.transform.rotation, b.transform.rotation) ||
+                            !vec3_equal(a.transform.scale, b.transform.scale)))) {
+        m |= kEntityFieldTransform;
+    }
+    if (a.has_mesh != b.has_mesh ||
+        (a.has_mesh && (a.mesh.mesh_asset != b.mesh.mesh_asset ||
+                        a.mesh.material_id != b.mesh.material_id ||
+                        !vec3_equal(a.mesh.tint_color, b.mesh.tint_color) ||
+                        a.mesh.is_visible != b.mesh.is_visible ||
+                        a.mesh.cast_shadows != b.mesh.cast_shadows))) {
+        m |= kEntityFieldMesh;
+    }
+    if (a.has_collider != b.has_collider ||
+        (a.has_collider && (!vec3_equal(a.collider.center, b.collider.center) ||
+                            !vec3_equal(a.collider.half_extents, b.collider.half_extents) ||
+                            a.collider.is_static != b.collider.is_static))) {
+        m |= kEntityFieldCollider;
+    }
+    if (a.has_avatar != b.has_avatar ||
+        (a.has_avatar && (a.avatar.user_id != b.avatar.user_id ||
+                          a.avatar.username != b.avatar.username ||
+                          a.avatar.peer_id != b.avatar.peer_id ||
+                          a.avatar.eye_height != b.avatar.eye_height ||
+                          a.avatar.is_grounded != b.avatar.is_grounded ||
+                          a.avatar.last_input_sent_ms != b.avatar.last_input_sent_ms ||
+                          a.avatar.last_input_seq != b.avatar.last_input_seq ||
+                          a.avatar.acked_input_seq != b.avatar.acked_input_seq ||
+                          a.avatar.acked_tick != b.avatar.acked_tick))) {
+        m |= kEntityFieldAvatar;
+    }
+    if (a.has_script != b.has_script ||
+        (a.has_script && (a.script.module_path != b.script.module_path ||
+                          a.script.script_source != b.script.script_source ||
+                          a.script.fuel_limit != b.script.fuel_limit ||
+                          a.script.is_active != b.script.is_active ||
+                          a.script.tick_interval != b.script.tick_interval ||
+                          a.script.script_context != b.script.script_context ||
+                          a.script.runtime != b.script.runtime ||
+                          a.script.is_module != b.script.is_module))) {
+        m |= kEntityFieldScript;
+    }
+    if (a.has_space != b.has_space ||
+        (a.has_space && (a.space.space_id != b.space.space_id ||
+                         a.space.name != b.space.name ||
+                         !vec3_equal(a.space.gravity, b.space.gravity) ||
+                         !vec3_equal(a.space.bounds_min, b.space.bounds_min) ||
+                         !vec3_equal(a.space.bounds_max, b.space.bounds_max) ||
+                         a.space.max_occupants != b.space.max_occupants))) {
+        m |= kEntityFieldSpace;
+    }
+    if (a.has_sun != b.has_sun ||
+        (a.has_sun && (a.sun.intensity != b.sun.intensity ||
+                       !vec3_equal(a.sun.color, b.sun.color) ||
+                       a.sun.cast_shadows != b.sun.cast_shadows ||
+                       !vec3_equal(a.sun.direction, b.sun.direction)))) {
+        m |= kEntityFieldSun;
+    }
+    if (a.has_post != b.has_post ||
+        (a.has_post && (a.post.kind != b.post.kind ||
+                        a.post.enabled != b.post.enabled ||
+                        a.post.strength != b.post.strength ||
+                        !vec3_equal(a.post.color, b.post.color) ||
+                        a.post.priority != b.post.priority))) {
+        m |= kEntityFieldPost;
+    }
+    if (a.has_light != b.has_light ||
+        (a.has_light && (a.light.enabled != b.light.enabled ||
+                         a.light.intensity != b.light.intensity ||
+                         !vec3_equal(a.light.color, b.light.color) ||
+                         a.light.range != b.light.range ||
+                         a.light.cone_angle != b.light.cone_angle))) {
+        m |= kEntityFieldLight;
+    }
+    if (a.has_ugc_owner != b.has_ugc_owner ||
+        (a.has_ugc_owner && (a.ugc_owner.script_id != b.ugc_owner.script_id ||
+                             a.ugc_owner.instance_generation != b.ugc_owner.instance_generation ||
+                             a.ugc_owner.owner_entity_id != b.ugc_owner.owner_entity_id))) {
+        m |= kEntityFieldUgcOwner;
+    }
+    return m;
+}
+
 void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
     ss << "    {\n";
     ss << "      \"id\": " << e.id;

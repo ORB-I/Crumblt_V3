@@ -85,7 +85,8 @@ struct ClientOptions {
     bool ip_explicit{false};
     bool port_explicit{false};
     int max_packets{-1};
-    float simulated_loss_rate{0.10f};
+    float simulated_loss_rate{0.0f};
+    bool verbose_network{false};
     std::string client_name{"AvatarClient"};
     std::string initial_chat;
     bool simulate_wasd{false};
@@ -120,7 +121,7 @@ static void attach_parent_console_for_cli(int argc, char* argv[]) {
     static const char* kConsoleFlags[] = {
         "--headless", "--help", "-h", "--self-test-gravity", "--capture-quality", "--capture-rt",
         "--latency-probe", "--simulate-wasd", "--duration", "--max-packets",
-        "--chat", "--upload", "--play-local", "--drop-rate", "--aa",
+        "--chat", "--upload", "--play-local", "--drop-rate", "--aa", "--verbose-network",
     };
     bool cli = false;
     for (int i = 1; i < argc && !cli; ++i) {
@@ -171,7 +172,7 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
-    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard|raytraced>  --aa <off|fxaa|dynamic>  --capture-quality <png-path> (side-by-side tier proof, no server)\n  --capture-rt <png-path> (software ray-traced proof, no server)\n"; };
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>  --verbose-network\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard|raytraced>  --aa <off|fxaa|dynamic>  --capture-quality <png-path> (side-by-side tier proof, no server)\n  --capture-rt <png-path> (software ray-traced proof, no server)\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
@@ -201,6 +202,8 @@ int main(int argc, char* argv[]) {
                 return 2;
             }
             opts.simulated_loss_rate = parsed;
+        } else if (arg == "--verbose-network") {
+            opts.verbose_network = true;
         } else if (arg == "--name") {
             opts.client_name = need_value(arg.c_str());
         } else if (arg == "--chat") {
@@ -817,6 +820,7 @@ int main(int argc, char* argv[]) {
         wp.duration_seconds = opts.duration_seconds;
         wp.max_packets = opts.max_packets;
         wp.simulated_loss_rate = opts.simulated_loss_rate;
+        wp.verbose_network = opts.verbose_network;
         wp.latency_probe = opts.latency_probe;
         crumblt::client_world::run_world_loop(session, wp);
         crumblt::client_session::teardown_connection(session, true);
@@ -1061,6 +1065,7 @@ int main(int argc, char* argv[]) {
         wp.duration_seconds = opts.duration_seconds;
         wp.max_packets = opts.max_packets;
         wp.simulated_loss_rate = opts.simulated_loss_rate;
+        wp.verbose_network = opts.verbose_network;
         wp.latency_probe = opts.latency_probe;
         WorldExit exit = crumblt::client_world::run_world_loop(session, wp);
         crumblt::client_session::teardown_connection(session, true);

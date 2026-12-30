@@ -244,6 +244,9 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     uint64_t reconcile_count = 0;
     double reconcile_err_sum = 0.0;
     double reconcile_err_max = 0.0;
+    double reconcile_snap_sum = 0.0;
+    double reconcile_snap_max = 0.0;
+    uint64_t reconcile_big_count = 0;
     auto last_probe_time = std::chrono::steady_clock::now();
     float probe_sign = 1.0f;
     int probe_steps = 0;
@@ -329,6 +332,12 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     // resyncs in 14s) and starves the very snapshot that ends the loop.
     bool resync_pending = false;
     auto resync_pending_since = std::chrono::steady_clock::now();
+    uint64_t resync_requested_count = 0;
+    uint64_t delta_applied_count = 0;
+    uint64_t keyframe_applied_count = 0;
+    uint64_t delta_bytes_applied = 0;
+    uint64_t delta_stale_count = 0;
+    uint64_t keyframe_stale_count = 0;
 
     // Rendering interpolation (Defect 3):
     //  - Remote entities render between the previous and current received
@@ -412,7 +421,9 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             ++reconcile_count;
             reconcile_err_sum += post_err;
             reconcile_err_max = std::max(reconcile_err_max, post_err);
-            (void)pre_err;
+            reconcile_snap_sum += pre_err;
+            reconcile_snap_max = std::max(reconcile_snap_max, pre_err);
+            if (pre_err > 0.25) ++reconcile_big_count;
             while (!pending_inputs.empty() && pending_inputs.front().seq <= acked) pending_inputs.pop_front();
             return;
         }
@@ -731,7 +742,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         }
                     } else if (ptype == "join_accepted" || ptype == "join_rejected") {
                         // Handshake control message; already handled before the world loop.
-                    } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && payload[4] == 2)) {
+                    } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && (payload[4] == 2 || payload[4] == 3))) {
                         crumblt::ecs::WorldDelta delta;
                         const bool delta_ok = crumblt::ecs::is_binary_snapshot_payload(payload)
                             ? crumblt::ecs::WorldDelta::from_binary(payload, delta)
@@ -740,6 +751,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             if (delta.base_tick < current_snapshot.tick) {
                                 // Stale delta overtaken by a newer snapshot:
                                 // drop it; the chain continues from current tick.
+                                ++delta_stale_count;
                             } else if (delta.base_tick != current_snapshot.tick) {
                                 const auto now = std::chrono::steady_clock::now();
                                 if (resync_pending && now - resync_pending_since < std::chrono::seconds(2)) {
@@ -750,6 +762,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                                         std::to_string(current_snapshot.tick) + ", delta base " +
                                         std::to_string(delta.base_tick) + "); requesting resync");
                                     send_resync_request(peer, client, my_entity_id, current_snapshot.tick);
+                                    ++resync_requested_count;
                                     resync_pending = true;
                                     resync_pending_since = now;
                                 }
@@ -757,6 +770,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                                 delta.apply_to_snapshot(current_snapshot);
                                 apply_authoritative_snapshot();
                                 processed_count++;
+                                ++delta_applied_count;
+                                delta_bytes_applied += payload.size();
                                 const auto recv_time = std::chrono::steady_clock::now();
                                 diag_last_snapshot_time = recv_time;
                                 ++diag_snapshot_apply_count;
@@ -777,25 +792,29 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                                     std::to_string(delta.removed_ids.size()) + ", total_entities=" +
                                     std::to_string(current_snapshot.entities.size()));
 
-                                std::cout << "[" << client_name << "] [ECS Delta] Tick "
-                                          << std::setw(4) << current_snapshot.tick
-                                          << " | Changed (" << delta.entities.size() << "), Removed ("
-                                          << delta.removed_ids.size() << "), Total Entities ("
-                                          << current_snapshot.entities.size() << "):\n";
-                                for (const auto& entity : delta.entities) {
-                                    if (entity.has_transform) {
-                                        std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
-                                                  << std::fixed << std::setprecision(3)
-                                                  << entity.transform.position.x << ", "
-                                                  << entity.transform.position.y << ", "
-                                                  << entity.transform.position.z << "]";
-                                        if (entity.has_mesh) {
-                                            std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                                // Per-entity dump is debug-only: 256 moving props
+                                // produce ~5k stdout lines/s and stall the frame.
+                                if (params.verbose_network) {
+                                    std::cout << "[" << client_name << "] [ECS Delta] Tick "
+                                              << std::setw(4) << current_snapshot.tick
+                                              << " | Changed (" << delta.entities.size() << "), Removed ("
+                                              << delta.removed_ids.size() << "), Total Entities ("
+                                              << current_snapshot.entities.size() << "):\n";
+                                    for (const auto& entity : delta.entities) {
+                                        if (entity.has_transform) {
+                                            std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
+                                                      << std::fixed << std::setprecision(3)
+                                                      << entity.transform.position.x << ", "
+                                                      << entity.transform.position.y << ", "
+                                                      << entity.transform.position.z << "]";
+                                            if (entity.has_mesh) {
+                                                std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                                            }
+                                            if (entity.has_avatar) {
+                                                std::cout << " | Avatar: " << entity.avatar.username;
+                                            }
+                                            std::cout << "\n";
                                         }
-                                        if (entity.has_avatar) {
-                                            std::cout << " | Avatar: " << entity.avatar.username;
-                                        }
-                                        std::cout << "\n";
                                     }
                                 }
                             }
@@ -805,11 +824,18 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         const bool snap_ok = crumblt::ecs::is_binary_snapshot_payload(payload)
                             ? crumblt::ecs::WorldSnapshot::from_binary(payload, incoming_snapshot)
                             : crumblt::WorldSnapshot::from_json(payload, incoming_snapshot);
-                        if (snap_ok) {
+                        if (snap_ok && incoming_snapshot.tick < current_snapshot.tick) {
+                            // Reliable keyframe/resync is on channel 0 while
+                            // deltas ride channel 1; a delayed keyframe must
+                            // never rewind an already-newer client state.
+                            ++keyframe_stale_count;
+                        } else if (snap_ok) {
                             resync_pending = false;
                             current_snapshot = incoming_snapshot;
                             apply_authoritative_snapshot();
                             processed_count++;
+                            ++keyframe_applied_count;
+                            delta_bytes_applied += payload.size();
                             const auto recv_time = std::chrono::steady_clock::now();
                             diag_last_snapshot_time = recv_time;
                             ++diag_snapshot_apply_count;
@@ -837,31 +863,33 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
                             crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
                                 "ClientReplication", std::string(is_late_join_sync
-                                    ? "Applied late-join full snapshot" : "Applied keyframe full snapshot") +
+                                    ? "Applied full snapshot (initial keyframe or resync)" : "Applied keyframe full snapshot") +
                                 ": entities=" + std::to_string(current_snapshot.entities.size()));
 
-                            std::cout << "[" << client_name << "] "
-                                      << (is_late_join_sync ? "[LATE-JOIN ECS SYNC]" : "[ECS Snapshot]")
-                                      << " Tick " << std::setw(4) << current_snapshot.tick
-                                      << " | Entities (" << current_snapshot.entities.size() << "):\n";
-                            for (const auto& entity : current_snapshot.entities) {
-                                if (entity.has_transform) {
-                                    std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
-                                              << std::fixed << std::setprecision(3)
-                                              << entity.transform.position.x << ", "
-                                              << entity.transform.position.y << ", "
-                                              << entity.transform.position.z << "] Rot: ["
-                                              << entity.transform.rotation.x << ", "
-                                              << entity.transform.rotation.y << ", "
-                                              << entity.transform.rotation.z << ", "
-                                              << entity.transform.rotation.w << "]";
-                                    if (entity.has_mesh) {
-                                        std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                            if (params.verbose_network) {
+                                std::cout << "[" << client_name << "] "
+                                          << (is_late_join_sync ? "[LATE-JOIN ECS SYNC]" : "[ECS Snapshot]")
+                                          << " Tick " << std::setw(4) << current_snapshot.tick
+                                          << " | Entities (" << current_snapshot.entities.size() << "):\n";
+                                for (const auto& entity : current_snapshot.entities) {
+                                    if (entity.has_transform) {
+                                        std::cout << "  -> [Entity ID " << entity.id << "] Transform Pos: ["
+                                                  << std::fixed << std::setprecision(3)
+                                                  << entity.transform.position.x << ", "
+                                                  << entity.transform.position.y << ", "
+                                                  << entity.transform.position.z << "] Rot: ["
+                                                  << entity.transform.rotation.x << ", "
+                                                  << entity.transform.rotation.y << ", "
+                                                  << entity.transform.rotation.z << ", "
+                                                  << entity.transform.rotation.w << "]";
+                                        if (entity.has_mesh) {
+                                            std::cout << " | Mesh: " << entity.mesh.mesh_asset;
+                                        }
+                                        if (entity.has_avatar) {
+                                            std::cout << " | Avatar: " << entity.avatar.username;
+                                        }
+                                        std::cout << "\n";
                                     }
-                                    if (entity.has_avatar) {
-                                        std::cout << " | Avatar: " << entity.avatar.username;
-                                    }
-                                    std::cout << "\n";
                                 }
                             }
                         }
@@ -1256,6 +1284,25 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     std::cout << "[" << client_name << "] Summary: Total Packets: " << received_count
               << ", Processed: " << processed_count
               << ", Dropped: " << dropped_count << "\n";
+    {
+        const double snap_avg = reconcile_count > 0
+            ? reconcile_snap_sum / static_cast<double>(reconcile_count) : 0.0;
+        const double replay_avg = reconcile_count > 0
+            ? reconcile_err_sum / static_cast<double>(reconcile_count) : 0.0;
+        std::ostringstream rs;
+        rs << std::fixed << std::setprecision(3)
+           << "[" << client_name << "] [Reconcile] acks=" << reconcile_count
+           << " snap_avg=" << snap_avg << " snap_max=" << reconcile_snap_max
+           << " big(>0.25)=" << reconcile_big_count
+           << " replay_avg=" << replay_avg
+           << " | deltas=" << delta_applied_count
+           << " keyframes=" << keyframe_applied_count
+           << " stale_delta=" << delta_stale_count
+           << " stale_keyframe=" << keyframe_stale_count
+           << " resyncs=" << resync_requested_count
+           << " wire_mb=" << (static_cast<double>(delta_bytes_applied) / (1024.0 * 1024.0));
+        std::cout << rs.str() << "\n";
+    }
     if (!latency_samples_ms.empty()) {
         std::vector<double> sorted = latency_samples_ms;
         std::sort(sorted.begin(), sorted.end());

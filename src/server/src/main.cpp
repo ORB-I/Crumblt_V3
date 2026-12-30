@@ -1047,10 +1047,12 @@ int main(int argc, char* argv[]) {
         else send_peer_json(target, snap.to_json(), true, 0);
         if (session) {
             session->rep.has_baseline = true;
-            session->rep.baseline = snap;
+            session->rep.sent_history.clear();
+            const uint32_t visible = static_cast<uint32_t>(snap.entities.size());
             session->rep.interest_kept.clear();
             for (const auto& e : snap.entities) session->rep.interest_kept.insert(e.id);
-            session->rep.last_visible_entities = static_cast<uint32_t>(snap.entities.size());
+            session->rep.last_visible_entities = visible;
+            session->rep.push_sent_snapshot(snap);
         }
         return snap;
     };
@@ -1561,11 +1563,13 @@ int main(int argc, char* argv[]) {
 
                     auto* session = new PeerSession();
                     session->rep.has_baseline = true;
-                    session->rep.baseline = late_join_snap;
+                    const size_t late_join_count = late_join_snap.entities.size();
+                    session->rep.sent_history.clear();
+                    session->rep.push_sent_snapshot(std::move(late_join_snap));
                     event.peer->data = session;
 
                     crumblt::log::info(room.tick, peer_id, -1, "Replication",
-                        "Dispatched late-join ECS world snapshot with " + std::to_string(late_join_snap.entities.size()) + " entities");
+                        "Dispatched late-join ECS world snapshot with " + std::to_string(late_join_count) + " entities");
                     break;
                 }
                 case ENET_EVENT_TYPE_RECEIVE: {
@@ -1583,10 +1587,53 @@ int main(int argc, char* argv[]) {
                         }
                     } else if (payload.find("\"resync_request\"") != std::string::npos) {
                         if (session && payload.size() <= 1024) {
-                            auto resync_snap = send_full_snapshot_to(event.peer, session);
-                            enet_host_flush(server);
-                            crumblt::log::info(room.tick, peer_id, -1, "Replication",
-                                "Resync requested; dispatched full snapshot with " + std::to_string(resync_snap.entities.size()) + " entities");
+                            uint64_t have_tick = 0;
+                            bool have_tick_ok = false;
+                            crumblt::json::Value req;
+                            std::string req_err;
+                            if (crumblt::json::Value::parse(payload, req, req_err) && req.is_object()) {
+                                if (const crumblt::json::Value* hv = req.find("have_tick");
+                                    hv && hv->is_number()) {
+                                    const double d = hv->as_number();
+                                    if (d >= 0.0 && d < 9007199254740992.0) {
+                                        have_tick = static_cast<uint64_t>(d);
+                                        have_tick_ok = true;
+                                    }
+                                }
+                            }
+                            const crumblt::ecs::WorldSnapshot* resync_base = nullptr;
+                            if (have_tick_ok) {
+                                auto& hist = session->rep.sent_history;
+                                for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+                                    if (it->tick == have_tick) { resync_base = &*it; break; }
+                                }
+                            }
+                            if (resync_base) {
+                                auto raw_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
+                                auto cur_snap = filtered_for(raw_snap, session);
+                                auto resync_delta = crumblt::ecs::WorldDelta::capture_delta(*resync_base, cur_snap);
+                                if (!resync_delta.empty()) {
+                                    const std::string wire = session->binary_wire ? resync_delta.to_binary() : resync_delta.to_json();
+                                    session->rep.sent_packets++;
+                                    session->rep.sent_bytes += wire.size() + 1;
+                                    ENetPacket* pkt = enet_packet_create(wire.data(), wire.size() + 1, ENET_PACKET_FLAG_RELIABLE);
+                                    enet_peer_send(event.peer, 0, pkt);
+                                    // Restart the chain from the current snapshot;
+                                    // earlier history entries are no longer valid baselines.
+                                    session->rep.sent_history.clear();
+                                    session->rep.push_sent_snapshot(std::move(cur_snap));
+                                    session->rep.has_baseline = true;
+                                }
+                                enet_host_flush(server);
+                                crumblt::log::info(room.tick, peer_id, -1, "Replication",
+                                    "Resync requested from tick " + std::to_string(have_tick) +
+                                    "; dispatched recovery delta (" + std::to_string(resync_delta.entities.size()) + " changed)");
+                            } else {
+                                auto resync_snap = send_full_snapshot_to(event.peer, session);
+                                enet_host_flush(server);
+                                crumblt::log::info(room.tick, peer_id, -1, "Replication",
+                                    "Resync requested; dispatched full snapshot with " + std::to_string(resync_snap.entities.size()) + " entities");
+                            }
                         }
                     } else if (payload.find("\"chat_message\"") != std::string::npos) {
                         // Chat is only relayed for joined identities; the sender
@@ -1893,7 +1940,7 @@ int main(int argc, char* argv[]) {
                 session->rep.last_visible_entities = static_cast<uint32_t>(recipient_snap.entities.size());
 
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
-                if (!rep_state->has_baseline || (room.tick % 100 == 0)) {
+                if (!rep_state->has_baseline || rep_state->sent_history.empty() || (room.tick % 100 == 0)) {
                     const auto ser_t0 = std::chrono::steady_clock::now();
                     const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary() : recipient_snap.to_json();
                     tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1902,13 +1949,14 @@ int main(int argc, char* argv[]) {
                     ENetPacket* keyframe = enet_packet_create(snapshot_wire.data(), snapshot_wire.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(peer, 0, keyframe);
                     rep_state->has_baseline = true;
-                    rep_state->baseline = recipient_snap;
                     rep_state->interest_kept.clear();
                     for (const auto& e : recipient_snap.entities) rep_state->interest_kept.insert(e.id);
+                    rep_state->sent_history.clear();
+                    rep_state->push_sent_snapshot(std::move(recipient_snap));
                     continue;
                 }
 
-                auto delta = crumblt::ecs::WorldDelta::capture_delta(rep_state->baseline, recipient_snap);
+                auto delta = crumblt::ecs::WorldDelta::capture_delta(rep_state->sent_history.back(), recipient_snap);
                 if (delta.empty()) continue;
 
                 const auto ser_t0 = std::chrono::steady_clock::now();
@@ -1923,7 +1971,7 @@ int main(int argc, char* argv[]) {
                 );
                 enet_peer_send(peer, 1, delta_packet);
                 rep_state->has_baseline = true;
-                rep_state->baseline = recipient_snap;
+                rep_state->push_sent_snapshot(std::move(recipient_snap));
             }
             enet_host_flush(server);
         }

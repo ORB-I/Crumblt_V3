@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <string>
 #include <unordered_set>
@@ -20,7 +21,19 @@ struct RoomRuntimePaths {
 };
 struct PeerReplicationState {
     bool has_baseline{false};
-    crumblt::ecs::WorldSnapshot baseline;
+    // Recent FILTERED snapshots sent to this peer (oldest..newest). The back
+    // entry is the current delta baseline. Bounded ring so a resync_request
+    // naming a tick the client still holds can be answered with a delta from
+    // that snapshot instead of a full keyframe.
+    std::deque<crumblt::ecs::WorldSnapshot> sent_history;
+    void push_sent_snapshot(crumblt::ecs::WorldSnapshot snap) {
+        sent_history.push_back(std::move(snap));
+        // 64 snapshots ~= 3.2 s at 20 Hz. Comfortably covers the client's
+        // 2 s resync-request retry window so a lost recovery delta still
+        // resolves via history instead of falling back to a full keyframe.
+        constexpr size_t kMaxSentHistory = 64;
+        while (sent_history.size() > kMaxSentHistory) sent_history.pop_front();
+    }
     // Interest (Phase 2b item 1): ids kept last tick (hysteresis prev set)
     // + wire counters surfaced in status.json.
     std::unordered_set<uint32_t> interest_kept;

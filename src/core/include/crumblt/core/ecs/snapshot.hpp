@@ -193,6 +193,24 @@ struct WorldSnapshot {
     void print_summary() const;
 };
 
+// Per-component change bits for compact binary deltas (wire kind 3).
+// A bit set means "this component presence/payload differs from baseline";
+// absent components are still encoded as a 0 presence byte so removals of a
+// component replicate correctly.
+inline constexpr uint16_t kEntityFieldParent    = 1u << 0;
+inline constexpr uint16_t kEntityFieldName      = 1u << 1;
+inline constexpr uint16_t kEntityFieldTransform = 1u << 2;
+inline constexpr uint16_t kEntityFieldMesh      = 1u << 3;
+inline constexpr uint16_t kEntityFieldCollider  = 1u << 4;
+inline constexpr uint16_t kEntityFieldAvatar    = 1u << 5;
+inline constexpr uint16_t kEntityFieldScript    = 1u << 6;
+inline constexpr uint16_t kEntityFieldSpace     = 1u << 7;
+inline constexpr uint16_t kEntityFieldUgcOwner  = 1u << 8;
+inline constexpr uint16_t kEntityFieldSun       = 1u << 9;
+inline constexpr uint16_t kEntityFieldPost      = 1u << 10;
+inline constexpr uint16_t kEntityFieldLight     = 1u << 11;
+inline constexpr uint16_t kEntityFieldService   = 1u << 12;
+
 // Authoritative state delta relative to a previous baseline snapshot.
 struct WorldDelta {
     uint32_t schema_version{kSupportedSchemaVersion};
@@ -203,6 +221,12 @@ struct WorldDelta {
     std::string room_name{"Room-Alpha"};
     std::vector<uint32_t> removed_ids;
     std::vector<EntitySnapshot> entities;
+    // Optional parallel per-entity field masks (same size as entities when
+    // present). capture_delta() fills it; binary kind 3 serializes only the
+    // masked components; apply_to_snapshot() merges masked components into
+    // the existing entity instead of replacing it. JSON deltas and legacy
+    // kind-2 binary deltas leave it empty (full entity replacement).
+    std::vector<uint16_t> changed_fields;
 
     bool empty() const { return removed_ids.empty() && entities.empty(); }
 
