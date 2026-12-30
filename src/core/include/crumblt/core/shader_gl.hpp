@@ -94,17 +94,50 @@ inline const char* kLitVertexShader =
     "}\n";
 inline const char* kLitFragmentShader =
     "#version 130\n"
-    "uniform vec3 u_base_color;\n"    "uniform vec3 u_key_color;\n"
+    "uniform vec3 u_base_color;\n"
+    "uniform vec3 u_emissive;\n"
+    "uniform float u_metallic;\n"
+    "uniform float u_roughness;\n"
+    "uniform vec3 u_key_color;\n"
     "uniform vec3 u_light_dir;\n"
     "uniform vec3 u_light_ambient;\n"
     "uniform vec3 u_fill_dir;\n"
     "uniform vec3 u_fill_color;\n"
     "uniform sampler2D u_shadow_map;\n"
     "uniform float u_shadow_texel;\n"
-    "uniform float u_use_shadow;\n"    "uniform vec3 u_camera_pos;\n"    "uniform float u_fog_density;\n"    "uniform vec3 u_fog_color;\n"    "uniform float u_gray;\n"    "uniform float u_invert;\n"    "uniform float u_grade;\n"    "uniform vec3 u_grade_tint;\n"    "uniform float u_vignette;\n"    "uniform vec2 u_viewport;\n"    "in vec3 v_world;\n"
+    "uniform float u_use_shadow;\n"
+    "uniform vec3 u_camera_pos;\n"
+    "uniform float u_fog_density;\n"
+    "uniform vec3 u_fog_color;\n"
+    "uniform float u_gray;\n"
+    "uniform float u_invert;\n"
+    "uniform float u_grade;\n"
+    "uniform vec3 u_grade_tint;\n"
+    "uniform float u_vignette;\n"
+    "uniform vec2 u_viewport;\n"
+    "in vec3 v_world;\n"
     "in vec3 v_normal;\n"
     "in vec4 v_light_pos;\n"
     "out vec4 frag_color;\n"
+    "const float PI = 3.14159265359;\n"
+    "float d_ggx(float NoH, float a) { float a2 = a * a; float d = NoH * NoH * (a2 - 1.0) + 1.0; return a2 / max(PI * d * d, 1e-7); }\n"
+    "float g_smith(float NoV, float NoL, float r) { float k = (r + 1.0); k = k * k / 8.0; return (NoV / (NoV * (1.0 - k) + k)) * (NoL / (NoL * (1.0 - k) + k)); }\n"
+    "vec3 f_schlick(float ct, vec3 F0) { return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - ct, 0.0, 1.0), 5.0); }\n"
+    "vec3 pbr_direct(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metallic, float roughness, vec3 F0) {\n"
+    "  float NoL = max(dot(N, L), 0.0);\n"
+    "  if (NoL <= 0.0) return vec3(0.0);\n"
+    "  vec3 H = normalize(V + L);\n"
+    "  float NoV = max(dot(N, V), 0.001);\n"
+    "  float NoH = max(dot(N, H), 0.0);\n"
+    "  float VoH = max(dot(V, H), 0.0);\n"
+    "  float a = max(roughness * roughness, 0.002);\n"
+    "  float D = d_ggx(NoH, a);\n"
+    "  float G = g_smith(NoV, NoL, roughness);\n"
+    "  vec3 F = f_schlick(VoH, F0);\n"
+    "  vec3 spec = (D * G * F) / max(4.0 * NoV * NoL, 1e-4);\n"
+    "  vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);\n"
+    "  return (kd * albedo + spec) * radiance * NoL;\n"
+    "}\n"
     "float shadow_factor(vec3 n) {\n"
     "  vec3 proj = v_light_pos.xyz / max(v_light_pos.w, 1e-5);\n"
     "  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;\n"
@@ -119,15 +152,17 @@ inline const char* kLitFragmentShader =
     "}\n"
     "void main() {\n"
     "  vec3 n = normalize(v_normal);\n"
-    "  float kd = clamp(dot(n, u_light_dir), 0.0, 1.0);\n"
-    "  float fd = clamp(dot(n, u_fill_dir), 0.0, 1.0);\n"
+    "  vec3 V = normalize(u_camera_pos - v_world);\n"
+    "  float metallic = clamp(u_metallic, 0.0, 1.0);\n"
+    "  float roughness = clamp(u_roughness, 0.03, 1.0);\n"
+    "  vec3 albedo = u_base_color;\n"
+    "  vec3 F0 = mix(vec3(0.04), albedo, metallic);\n"
     "  float sh = u_use_shadow > 0.5 ? shadow_factor(n) : 1.0;\n"
-    "  vec3 col = u_base_color * (u_light_ambient + u_key_color * kd * sh + u_fill_color * fd);\n"
-
-
-
-
-
+    "  vec3 col = pbr_direct(n, V, u_light_dir, u_key_color * sh, albedo, metallic, roughness, F0);\n"
+    "  col += pbr_direct(n, V, u_fill_dir, u_fill_color, albedo, metallic, roughness, F0);\n"
+    "  col += albedo * (1.0 - metallic) * u_light_ambient;\n"
+    "  col += F0 * u_light_ambient * (1.0 - roughness * 0.75);\n"
+    "  col += u_emissive;\n"
     "  if (u_fog_density > 0.0) { float d = length(v_world - u_camera_pos); float f = 1.0 - exp(-d * d * u_fog_density * u_fog_density); col = mix(col, u_fog_color, clamp(f, 0.0, 1.0)); }\n"
     "  if (u_grade > 0.0) col = mix(col, col * u_grade_tint, clamp(u_grade, 0.0, 1.0));\n"
     "  if (u_gray > 0.0) { float g = dot(col, vec3(0.299, 0.587, 0.114)); col = mix(col, vec3(g), clamp(u_gray, 0.0, 1.0)); }\n"
@@ -139,6 +174,7 @@ struct LitProgram {
     unsigned int program{0};
     bool ok{false}, tried{false};
     int u_mvp{-1}, u_model{-1}, u_light_mvp{-1}, u_base{-1}, u_light_dir{-1}, u_light_amb{-1};
+    int u_metallic{-1}, u_roughness{-1}, u_emissive{-1};
     int a_pos_loc{0}, a_normal_loc{1};
     int u_fill_dir{-1}, u_fill_color{-1}, u_shadow{-1}, u_texel{-1}, u_use{-1}, u_key_color{-1};
     int u_cam{-1}, u_fogd{-1}, u_fogc{-1}, u_gray{-1}, u_inv{-1}, u_grade{-1}, u_gtint{-1}, u_vig{-1}, u_vport{-1};
@@ -258,6 +294,9 @@ struct LitProgram {
         u_model = pGetLoc(program, "u_model");
         u_light_mvp = pGetLoc(program, "u_light_mvp");
         u_base = pGetLoc(program, "u_base_color");
+        u_metallic = pGetLoc(program, "u_metallic");
+        u_roughness = pGetLoc(program, "u_roughness");
+        u_emissive = pGetLoc(program, "u_emissive");
         u_light_dir = pGetLoc(program, "u_light_dir");
         u_light_amb = pGetLoc(program, "u_light_ambient");
         u_fill_dir = pGetLoc(program, "u_fill_dir");

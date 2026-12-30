@@ -1,7 +1,7 @@
 // Software ray-traced scene renderer (quality tier "Ray Traced").
 // Runs entirely in a GLSL 130 fragment shader (no hardware RT cores,
 // no compute shaders): the world snapshot is packed into RGBA32F data
-// textures (4 texels per primitive, 2 texels per BVH node) and each
+// textures (6 texels per primitive, 2 texels per BVH node) and each
 // viewport pixel traces primary, shadow, AO and (one-bounce) reflection
 // rays against a CPU-built BVH. Analytic intersections cover the engine
 // primitives (box, sphere, capsule, pyramid); imported glTF models
@@ -10,6 +10,8 @@
 #pragma once
 #include "crumblt/core/render_quality.hpp"
 #include "crumblt/core/shader_gl.hpp"
+#include "crumblt/core/aa_gl.hpp"
+#include "crumblt/core/assets.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/physics.hpp"
 #include <GL/gl.h>
@@ -51,7 +53,12 @@ struct Prim {
     float center[3]{0.0f, 0.0f, 0.0f};
     float half[3]{0.5f, 0.5f, 0.5f};
     float color[3]{1.0f, 1.0f, 1.0f};
-    float reflect{0.06f};
+    // glTF metallic-roughness PBR factors (resolved from Mesh.material_id;
+    // built-in/named overrides replace color too, otherwise the tint_color
+    // is used with the shape's default look).
+    float metallic{0.0f};
+    float roughness{0.7f};
+    float emissive[3]{0.0f, 0.0f, 0.0f};
     float q[4]{0.0f, 0.0f, 0.0f, 1.0f};
     float type{0.0f};   // 0 box, 1 sphere, 2 capsule (Y axis), 3 pyramid
     float flags{0.0f};  // 1 = baseplate grid top
@@ -182,20 +189,28 @@ struct Scene {
                 p.half[0] = r; p.half[1] = hy; p.half[2] = r;
                 if (is_local_avatar) { p.color[0] = 0.1f; p.color[1] = 0.9f; p.color[2] = 0.8f; }
                 else { p.color[0] = 0.2f; p.color[1] = 0.85f; p.color[2] = 0.4f; }
-                p.reflect = 0.04f;
+                p.metallic = 0.0f; p.roughness = 0.6f;
                 has = true;
             } else if (e.has_mesh && e.mesh.is_visible) {
                 const std::string& asset = e.mesh.mesh_asset;
                 p.color[0] = e.mesh.tint_color.x; p.color[1] = e.mesh.tint_color.y; p.color[2] = e.mesh.tint_color.z;
+                // glTF PBR material from material_id: built-in / named overrides
+                // (metal, gold, neon, wood, ...) replace the color and drive
+                // metallic/roughness/emissive; models without an override keep
+                // the tint and the shape's default dielectric roughness.
+                const auto pres = crumblt::assets::resolve_material(e.mesh.material_id, nullptr, -1);
+                const bool have_mat = pres.is_builtin_override || pres.has_named_override;
+                crumblt::assets::MaterialData eff;
+                if (have_mat) eff = crumblt::assets::effective_material(pres);
                 if (asset.find("orb") != std::string::npos) {
                     const float r = 0.5f * (sx + sy + sz) / 3.0f;
                     p.type = 1.0f;
                     p.half[0] = r; p.half[1] = r; p.half[2] = r;
-                    p.reflect = 0.25f;
+                    p.roughness = 0.35f;
                 } else if (asset.find("pyramid") != std::string::npos) {
                     p.type = 3.0f;
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
-                    p.reflect = 0.07f;
+                    p.roughness = 0.75f;
                 } else {
                     // Cubes, imported glTF/GLB models (box fallback until a
                     // triangle-mesh path exists) and the default baseplate.
@@ -203,7 +218,17 @@ struct Scene {
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
                     const bool baseplate = e.id == 0 || (e.has_name && e.name.value == "Baseplate");
                     p.flags = baseplate ? 1.0f : 0.0f;
-                    p.reflect = baseplate ? 0.30f : 0.06f;
+                    p.roughness = baseplate ? 0.55f : 0.7f;
+                }
+                if (have_mat) {
+                    p.color[0] = eff.base_color.x * e.mesh.tint_color.x;
+                    p.color[1] = eff.base_color.y * e.mesh.tint_color.y;
+                    p.color[2] = eff.base_color.z * e.mesh.tint_color.z;
+                    p.metallic = eff.metallic;
+                    p.roughness = eff.roughness;
+                    p.emissive[0] = eff.emissive.x;
+                    p.emissive[1] = eff.emissive.y;
+                    p.emissive[2] = eff.emissive.z;
                 }
                 has = true;
             }
@@ -213,7 +238,7 @@ struct Scene {
                     p.type = 0.0f;
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
                     p.color[0] = 0.85f; p.color[1] = 0.55f; p.color[2] = 0.25f;
-                    p.reflect = 0.06f;
+                    p.roughness = 0.7f;
                     has = true;
                 } else {
                     continue;
@@ -236,6 +261,7 @@ uniform sampler2D u_prims;
 uniform sampler2D u_nodes;
 uniform int u_root_node;
 uniform vec4 u_vp;
+uniform vec2 u_jitter;
 uniform vec3 u_cam_pos;
 uniform vec3 u_cam_forward;
 uniform vec3 u_cam_right;
@@ -259,10 +285,42 @@ struct Hit {
     vec3 pos;
     vec3 normal;
     vec3 color;
-    float reflect;
+    float metallic;
+    float roughness;
+    vec3 emissive;
     float grid;
     int prim;
 };
+
+const float RT_PI = 3.14159265359;
+float d_ggx(float NoH, float a) {
+    float a2 = a * a;
+    float d = NoH * NoH * (a2 - 1.0) + 1.0;
+    return a2 / max(RT_PI * d * d, 1e-7);
+}
+float g_smith(float NoV, float NoL, float r) {
+    float k = (r + 1.0);
+    k = k * k / 8.0;
+    return (NoV / (NoV * (1.0 - k) + k)) * (NoL / (NoL * (1.0 - k) + k));
+}
+vec3 f_schlick(float ct, vec3 F0) {
+    return F0 + (vec3(1.0) - F0) * pow(clamp(1.0 - ct, 0.0, 1.0), 5.0);
+}
+vec3 pbr_brdf(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, float roughness, vec3 F0) {
+    float NoL = max(dot(N, L), 0.0);
+    if (NoL <= 0.0) return vec3(0.0);
+    vec3 H = normalize(V + L);
+    float NoV = max(dot(N, V), 0.001);
+    float NoH = max(dot(N, H), 0.0);
+    float VoH = max(dot(V, H), 0.0);
+    float a = max(roughness * roughness, 0.002);
+    float D = d_ggx(NoH, a);
+    float G = g_smith(NoV, NoL, roughness);
+    vec3 F = f_schlick(VoH, F0);
+    vec3 spec = (D * G * F) / max(4.0 * NoV * NoL, 1e-4);
+    vec3 kd = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kd * albedo + spec) * NoL;
+}
 
 vec4 fetchPrim(int i) { return texelFetch(u_prims, ivec2(i % 1024, i / 1024), 0); }
 vec4 fetchNode(int i) { return texelFetch(u_nodes, ivec2(i % 1024, i / 1024), 0); }
@@ -300,15 +358,19 @@ bool aabb_intersect(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, float tmax, out floa
 }
 
 bool hit_prim(int pi, vec3 ro, vec3 rd, float tmax, out Hit h) {
-    int base = pi * 4;
+    int base = pi * 6;
     vec4 p0 = fetchPrim(base);
     vec4 p1 = fetchPrim(base + 1);
     vec4 p2 = fetchPrim(base + 2);
     vec4 p3 = fetchPrim(base + 3);
+    vec4 p4 = fetchPrim(base + 4);
+    vec4 p5 = fetchPrim(base + 5);
     vec3 center = p0.xyz;
     int type = int(p0.w + 0.5);
     vec3 col = p1.rgb;
-    float reflect = p1.w;
+    float metallic = clamp(p4.x, 0.0, 1.0);
+    float roughness = clamp(p4.y, 0.03, 1.0);
+    vec3 emissive = p5.rgb;
     vec3 halfv = p2.xyz;
     float grid = p2.w;
     vec4 q = p3;
@@ -405,7 +467,9 @@ bool hit_prim(int pi, vec3 ro, vec3 rd, float tmax, out Hit h) {
     h.pos = ro + rd * best;
     h.normal = normalize(qrot(q, ln));
     h.color = col;
-    h.reflect = reflect;
+    h.metallic = metallic;
+    h.roughness = roughness;
+    h.emissive = emissive;
     h.grid = grid;
     h.prim = pi;
     return true;
@@ -493,7 +557,7 @@ vec3 grid_albedo(vec3 albedo, Hit h) {
     return mix(albedo, vec3(0.22, 0.25, 0.32), max(lx, lz) * 0.9);
 }
 
-vec3 shade_direct(Hit h, vec3 N, vec3 albedo, bool with_ao) {
+vec3 shade_direct(Hit h, vec3 N, vec3 V, vec3 albedo, bool with_ao) {
     float ndl = max(dot(N, u_sun_dir), 0.0);
     float vis = 0.0;
     if (ndl > 0.0 && u_sun_on > 0.5) {
@@ -527,22 +591,35 @@ vec3 shade_direct(Hit h, vec3 N, vec3 albedo, bool with_ao) {
         }
         ao = 1.0 - occ / float(NA) * 0.8;
     }
-    float fd = max(dot(N, u_fill_dir), 0.0);
-    vec3 lit = u_ambient * (0.6 + 0.4 * ao) + u_sky * (0.28 * ao) * (0.5 + 0.5 * N.y) +
-               u_sun_color * (ndl * vis) + u_fill_color * fd;
-    return albedo * lit;
+    // PBR metallic-roughness: GGX direct key(fill) + diffuse/spec ambient + emissive.
+    vec3 F0 = mix(vec3(0.04), albedo, h.metallic);
+    vec3 col = vec3(0.0);
+    col += pbr_brdf(N, V, u_sun_dir, albedo, h.metallic, h.roughness, F0) * u_sun_color * vis;
+    col += pbr_brdf(N, V, u_fill_dir, albedo, h.metallic, h.roughness, F0) * u_fill_color;
+    vec3 amb = u_ambient * (0.6 + 0.4 * ao) + u_sky * (0.28 * ao) * (0.5 + 0.5 * N.y);
+    col += albedo * (1.0 - h.metallic) * amb;
+    col += F0 * amb * (1.0 - h.roughness * 0.75);
+    col += h.emissive;
+    return col;
 }
 
 vec3 shade_primary(vec3 ro, vec3 rd, Hit h) {
     vec3 N = h.normal;
     if (dot(N, rd) > 0.0) N = -N;
+    vec3 V = -rd;
     vec3 albedo = grid_albedo(h.color, h);
-    vec3 col = shade_direct(h, N, albedo, true);
-    if (h.reflect > 0.01) {
+    vec3 col = shade_direct(h, N, V, albedo, true);
+    // Fresnel-weighted environment reflection: metals reflect strongly and
+    // tint the reflection with F0; rough surfaces blur the bounce cone.
+    float NoV = max(dot(N, V), 0.0);
+    vec3 F0 = mix(vec3(0.04), albedo, h.metallic);
+    vec3 F = f_schlick(NoV, F0);
+    vec3 Fw = clamp(F * (1.0 - h.roughness * 0.8) * 1.5, 0.0, 0.9);
+    if (max(Fw.r, max(Fw.g, Fw.b)) > 0.004) {
         vec3 R = reflect(rd, N);
         float seed = ign(gl_FragCoord.xy + vec2(3.7, 9.1));
         vec2 u = hash22(vec2(seed * 23.1 + float(h.prim) * 3.3, seed * 11.7));
-        float blur = h.grid > 0.5 ? 0.022 : (h.reflect > 0.15 ? 0.035 : 0.14);
+        float blur = h.grid > 0.5 ? 0.06 : clamp(h.roughness * 1.1, 0.02, 1.2);
         vec3 rdir = jitter_cone(R, cos(blur), u);
         if (dot(rdir, N) < 0.01) rdir = R;
         vec3 rori = h.pos + N * 0.004;
@@ -551,19 +628,17 @@ vec3 shade_primary(vec3 ro, vec3 rd, Hit h) {
         if (hit_scene(rori, rdir, 60.0, rh)) {
             vec3 rN = rh.normal;
             if (dot(rN, rdir) > 0.0) rN = -rN;
-            rcol = shade_direct(rh, rN, grid_albedo(rh.color, rh), false);
+            rcol = shade_direct(rh, rN, -rdir, grid_albedo(rh.color, rh), false);
         } else {
             rcol = sky_color(rdir);
         }
-        float fres = 0.04 + 0.96 * pow(1.0 - max(dot(N, -rd), 0.0), 5.0);
-        float w = clamp(h.reflect + fres * h.reflect * 2.0, 0.0, 0.85);
-        col = mix(col, rcol, w);
+        col = col * (vec3(1.0) - Fw) + rcol * Fw;
     }
     return col;
 }
 
 void main() {
-    vec2 ndc = (gl_FragCoord.xy - u_vp.xy) / max(u_vp.zw, vec2(1.0)) * 2.0 - 1.0;
+    vec2 ndc = (gl_FragCoord.xy + u_jitter - u_vp.xy) / max(u_vp.zw, vec2(1.0)) * 2.0 - 1.0;
     vec3 rd = normalize(u_cam_forward + u_cam_right * (ndc.x * u_aspect * u_tan_half) + u_cam_up * (ndc.y * u_tan_half));
     vec3 ro = u_cam_pos;
     Hit h;
@@ -584,6 +659,7 @@ void main() {
 
 #ifdef _WIN32
 typedef void (APIENTRY *PFNRAYUNIFORM4F)(int, float, float, float, float);
+typedef void (APIENTRY *PFNRAYUNIFORM2F)(int, float, float);
 typedef void (APIENTRY *PFNRAYACTIVETEXTURE)(unsigned int);
 typedef int (APIENTRY *PFNRAYGETATTRIBLOCATION)(unsigned int, const char*);
 #endif
@@ -591,7 +667,7 @@ typedef int (APIENTRY *PFNRAYGETATTRIBLOCATION)(unsigned int, const char*);
 struct RayProgram {
     unsigned int program{0};
     bool ok{false}, tried{false};
-    int u_prims{-1}, u_nodes{-1}, u_root{-1}, u_vp{-1};
+    int u_prims{-1}, u_nodes{-1}, u_root{-1}, u_vp{-1}, u_jitter{-1};
     int u_cam_pos{-1}, u_cam_fwd{-1}, u_cam_right{-1}, u_cam_up{-1};
     int u_tan{-1}, u_aspect{-1}, u_near{-1}, u_far{-1};
     int u_sun_dir{-1}, u_sun_color{-1}, u_sun_on{-1}, u_sun_cast{-1};
@@ -608,6 +684,7 @@ struct RayProgram {
     PFNGLGETUNIFORMLOCATION pGetLoc{nullptr};
     PFNGLUNIFORM3F pUniform3{nullptr};
     PFNRAYUNIFORM4F pUniform4{nullptr};
+    PFNRAYUNIFORM2F pUniform2{nullptr};
     PFNGLUNIFORM1F pUniform1f{nullptr};
     PFNGLUNIFORM1I pUniform1i{nullptr};
     PFNGLGETPROGRAMIV pGetProgIv{nullptr};
@@ -639,6 +716,7 @@ struct RayProgram {
         pGetLoc = reinterpret_cast<PFNGLGETUNIFORMLOCATION>(get("glGetUniformLocation"));
         pUniform3 = reinterpret_cast<PFNGLUNIFORM3F>(get("glUniform3f"));
         pUniform4 = reinterpret_cast<PFNRAYUNIFORM4F>(get("glUniform4f"));
+        pUniform2 = reinterpret_cast<PFNRAYUNIFORM2F>(get("glUniform2f"));
         pUniform1f = reinterpret_cast<PFNGLUNIFORM1F>(get("glUniform1f"));
         pUniform1i = reinterpret_cast<PFNGLUNIFORM1I>(get("glUniform1i"));
         pGetProgIv = reinterpret_cast<PFNGLGETPROGRAMIV>(get("glGetProgramiv"));
@@ -658,7 +736,7 @@ struct RayProgram {
         pActiveTexture = reinterpret_cast<PFNRAYACTIVETEXTURE>(get("glActiveTexture"));
         if (!pActiveTexture) pActiveTexture = reinterpret_cast<PFNRAYACTIVETEXTURE>(get("glActiveTextureARB"));
         return pCreate && pCreateShader && pShaderSource && pCompile && pAttach && pLink && pUse && pGetLoc &&
-               pUniform3 && pUniform4 && pUniform1f && pUniform1i && pGetProgIv && pGetShaderIv && pGetProgLog &&
+               pUniform3 && pUniform4 && pUniform2 && pUniform1f && pUniform1i && pGetProgIv && pGetShaderIv && pGetProgLog &&
                pGetShaderLog && pGenVAO && pBindVAO && pEnableAttrib && pDisableAttrib && pAttribPointer &&
                pDrawArrays && pGenBuffers && pBindBuffer && pBufferData && pGetAttrib && pActiveTexture;
     }
@@ -697,6 +775,7 @@ struct RayProgram {
         }
         u_prims = pGetLoc(program, "u_prims"); u_nodes = pGetLoc(program, "u_nodes");
         u_root = pGetLoc(program, "u_root_node"); u_vp = pGetLoc(program, "u_vp");
+        u_jitter = pGetLoc(program, "u_jitter");
         u_cam_pos = pGetLoc(program, "u_cam_pos"); u_cam_fwd = pGetLoc(program, "u_cam_forward");
         u_cam_right = pGetLoc(program, "u_cam_right"); u_cam_up = pGetLoc(program, "u_cam_up");
         u_tan = pGetLoc(program, "u_tan_half"); u_aspect = pGetLoc(program, "u_aspect");
@@ -748,19 +827,21 @@ struct RayRenderer {
         if (!prog.ensure()) return false;
         const Scene scene = Scene::build(snap, opts);
         const int kTexW = 1024;
-        // Pack primitives: 4 RGBA texels each.
+        // Pack primitives: 6 RGBA texels each (geometry + PBR material).
         {
-            const int texels = std::max(1, static_cast<int>(scene.prims.size()) * 4);
+            const int texels = std::max(1, static_cast<int>(scene.prims.size()) * 6);
             const int w = kTexW;
             const int h = (texels + w - 1) / w;
             std::vector<float> data(static_cast<size_t>(w) * h * 4, 0.0f);
             for (size_t i = 0; i < scene.prims.size(); ++i) {
                 const Prim& p = scene.prims[i];
-                float* t = &data[i * 16];
+                float* t = &data[i * 24];
                 t[0] = p.center[0]; t[1] = p.center[1]; t[2] = p.center[2]; t[3] = p.type;
-                t[4] = p.color[0]; t[5] = p.color[1]; t[6] = p.color[2]; t[7] = p.reflect;
+                t[4] = p.color[0]; t[5] = p.color[1]; t[6] = p.color[2]; t[7] = 0.0f;
                 t[8] = p.half[0]; t[9] = p.half[1]; t[10] = p.half[2]; t[11] = p.flags;
                 t[12] = p.q[0]; t[13] = p.q[1]; t[14] = p.q[2]; t[15] = p.q[3];
+                t[16] = p.metallic; t[17] = p.roughness; t[18] = 0.0f; t[19] = 0.0f;
+                t[20] = p.emissive[0]; t[21] = p.emissive[1]; t[22] = p.emissive[2]; t[23] = 1.0f;
             }
             upload(prim_tex, prim_w, prim_h, data, w, h);
         }
@@ -834,6 +915,7 @@ struct RayRenderer {
         if (prog.u_root >= 0) prog.pUniform1i(prog.u_root, scene.root);
         if (prog.u_vp >= 0) prog.pUniform4(prog.u_vp, static_cast<float>(cam.vp_x), static_cast<float>(cam.vp_y),
                                            static_cast<float>(cam.vp_w), static_cast<float>(cam.vp_h));
+        if (prog.u_jitter >= 0) prog.pUniform2(prog.u_jitter, aa_jitter_px_x(), aa_jitter_px_y());
         if (prog.u_cam_pos >= 0) prog.pUniform3(prog.u_cam_pos, cam.pos.x, cam.pos.y, cam.pos.z);
         if (prog.u_cam_fwd >= 0) prog.pUniform3(prog.u_cam_fwd, fwd.x, fwd.y, fwd.z);
         if (prog.u_cam_right >= 0) prog.pUniform3(prog.u_cam_right, right.x, right.y, right.z);

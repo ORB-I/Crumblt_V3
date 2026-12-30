@@ -29,10 +29,10 @@ struct MaterialData {
     std::string name;
     int texture_index{-1};
     math::Vec3 base_color{1.0f, 1.0f, 1.0f};
-    // Item 6 polish: full glTF PBR fields (defaults per glTF spec). The
-    // current fixed-function Standard pipeline only consumes base_color/
-    // texture/alpha today; the rest is parsed so materials round-trip
-    // faithfully for a future pipeline without a format change.
+    // glTF metallic-roughness PBR fields (defaults per glTF spec). Consumed
+    // by the Standard lit shader (GGX metallic workflow), the fixed-function
+    // fallback (specular/shininess/emissive approximation) and the software
+    // ray tracer (GGX direct light + Fresnel-weighted environment reflection).
     float alpha{1.0f};
     float metallic{1.0f};
     float roughness{1.0f};
@@ -96,6 +96,11 @@ struct ModelData {
 
 ResolvedMaterial resolve_material(const std::string& material_id,
                                   const ModelData* model, int gltf_material_index);
+// Effective material for shading: builtin override > named override > glTF/default.
+MaterialData effective_material(const ResolvedMaterial& resolved);
+// Clamp PBR factors into valid ranges (metallic/roughness [0,1], alpha [0,1],
+// non-negative emissive) so malformed glTF values never produce NaN shading.
+MaterialData pbr_sanitize(const MaterialData& in);
 bool lookup_builtin_material(const std::string& material_id, MaterialData& out);
 const MaterialData& builtin_default_material();
 

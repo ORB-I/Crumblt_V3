@@ -14,6 +14,7 @@
 #include "crumblt/core/ecs/entity_class.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/render_quality.hpp"
+#include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
@@ -909,6 +910,97 @@ int main() {
         auto r_unknown = resolve_material("materials/custom.mat", &model, 0); CHECK(!r_unknown.is_builtin_override && r_unknown.has_gltf);
         MaterialData out; CHECK(lookup_builtin_material("WOOD", out) && std::fabs(out.base_color.x-0.62f)<1e-6f);
         CHECK(!lookup_builtin_material("nonexistent", out));
+    }
+
+    // --- PBR materials: built-ins, effective-material priority, sanitize ---
+    {
+        using namespace crumblt::assets;
+        MaterialData gold, neon;
+        CHECK(lookup_builtin_material("gold", gold));
+        CHECK(std::fabs(gold.metallic - 1.0f) < 1e-6f && gold.roughness > 0.15f && gold.roughness < 0.35f);
+        CHECK(gold.base_color.x > gold.base_color.y && gold.base_color.y > gold.base_color.z);
+        CHECK(lookup_builtin_material("neon", neon));
+        CHECK(neon.emissive.x > 0.19f && neon.emissive.y > 0.89f && neon.emissive.z > 0.99f);
+        // effective_material: builtin override beats glTF, named beats glTF
+        ModelData model; MaterialData m0; m0.name = "Goldish"; m0.base_color = math::Vec3(0.2f, 0.3f, 0.4f);
+        m0.metallic = 0.1f; m0.roughness = 0.8f; m0.emissive = math::Vec3(0.0f, 0.0f, 0.0f); m0.texture_index = 2;
+        model.materials.push_back(m0);
+        auto r_gold = resolve_material("gold", &model, 0);
+        auto e_gold = effective_material(r_gold);
+        CHECK(std::fabs(e_gold.metallic - gold.metallic) < 1e-6f && std::fabs(e_gold.base_color.x - gold.base_color.x) < 1e-6f);
+        auto r_named = resolve_material("Goldish", &model, 0);
+        auto e_named = effective_material(r_named);
+        CHECK(std::fabs(e_named.base_color.y - 0.3f) < 1e-6f && std::fabs(e_named.roughness - 0.8f) < 1e-6f);
+        auto r_gltf = resolve_material("materials/custom.mat", &model, 0);
+        auto e_gltf = effective_material(r_gltf);
+        CHECK(std::fabs(e_gltf.base_color.z - 0.4f) < 1e-6f && std::fabs(e_gltf.metallic - 0.1f) < 1e-6f && e_gltf.texture_index == 2);
+        // pbr_sanitize clamps out-of-range factors
+        MaterialData bad; bad.metallic = 3.0f; bad.roughness = -2.0f; bad.alpha = 5.0f;
+        bad.base_color = math::Vec3(-1.0f, 2.0f, 0.5f); bad.emissive = math::Vec3(-4.0f, 0.5f, 9.0f);
+        auto clean = pbr_sanitize(bad);
+        CHECK(clean.metallic == 1.0f && clean.roughness == 0.0f && clean.alpha == 1.0f);
+        CHECK(clean.base_color.x == 0.0f && clean.base_color.y == 1.0f && std::fabs(clean.base_color.z - 0.5f) < 1e-6f);
+        CHECK(clean.emissive.x == 0.0f && std::fabs(clean.emissive.y - 0.5f) < 1e-6f && clean.emissive.z == 9.0f);
+    }
+
+    // --- Dynamic anti-aliasing: mode parsing + jitter/accumulation state ---
+    {
+        using namespace crumblt::render;
+        AntiAliasingMode m = AntiAliasingMode::Off;
+        CHECK(parse_aa_mode("off", m) && m == AntiAliasingMode::Off);
+        CHECK(parse_aa_mode("none", m) && m == AntiAliasingMode::Off);
+        CHECK(parse_aa_mode("FXAA", m) && m == AntiAliasingMode::FXAA);
+        CHECK(parse_aa_mode("spatial", m) && m == AntiAliasingMode::FXAA);
+        CHECK(parse_aa_mode("dynamic", m) && m == AntiAliasingMode::Dynamic);
+        CHECK(parse_aa_mode("TAA", m) && m == AntiAliasingMode::Dynamic);
+        CHECK(parse_aa_mode("temporal", m) && m == AntiAliasingMode::Dynamic);
+        CHECK(!parse_aa_mode("bogus", m));
+        CHECK(!parse_aa_mode("", m));
+        CHECK(std::string(aa_mode_name(AntiAliasingMode::Off)) == "Off");
+        CHECK(std::string(aa_mode_name(AntiAliasingMode::FXAA)) == "FXAA");
+        CHECK(std::string(aa_mode_name(AntiAliasingMode::Dynamic)) == "Dynamic");
+        // Dynamic: first frame at a new view is unjittered, next frames jitter.
+        set_aa_mode(AntiAliasingMode::Dynamic);
+        aa_reset();
+        const float key[7] = {1, 2, 3, 4, 5, 6, 1};
+        aa_begin_frame(key, 7, 800, 600);
+        CHECK(aa_jitter_px_x() == 0.0f && aa_jitter_px_y() == 0.0f);
+        CHECK(aa_state().accum_frames == 0);
+        aa_begin_frame(key, 7, 800, 600);
+        CHECK(aa_jitter_px_x() != 0.0f || aa_jitter_px_y() != 0.0f);
+        CHECK(std::fabs(aa_jitter_ndc_x() + 2.0f * aa_jitter_px_x() / 800.0f) < 1e-6f);
+        // Accumulation continues for a static view.
+        aa_state().accum_frames = 1;
+        aa_begin_frame(key, 7, 800, 600);
+        CHECK(aa_state().accum_frames == 1);
+        // Camera key change resets history + jitter.
+        const float key2[7] = {9, 2, 3, 4, 5, 6, 1};
+        aa_begin_frame(key2, 7, 800, 600);
+        CHECK(aa_state().accum_frames == 0);
+        CHECK(aa_jitter_px_x() == 0.0f && aa_jitter_px_y() == 0.0f);
+        // FXAA / Off: no jitter, no history.
+        aa_state().accum_frames = 5;
+        set_aa_mode(AntiAliasingMode::Off);
+        aa_begin_frame(key2, 7, 800, 600);
+        CHECK(aa_state().accum_frames == 0);
+        CHECK(aa_jitter_px_x() == 0.0f && aa_jitter_px_y() == 0.0f);
+        set_aa_mode(AntiAliasingMode::FXAA);
+        aa_begin_frame(key2, 7, 800, 600);
+        aa_begin_frame(key2, 7, 800, 600);
+        CHECK(aa_state().accum_frames == 0);
+        CHECK(aa_jitter_px_x() == 0.0f && aa_jitter_px_y() == 0.0f);
+        set_aa_mode(AntiAliasingMode::Dynamic);
+        aa_begin_frame(key2, 7, 800, 600);
+        aa_begin_frame(key2, 7, 800, 600);
+        // aa_apply_jitter_to_mvp adds dx*w, dy*w to clip x/y (column-major).
+        float mv[16] = {};
+        mv[10] = -1.0f; mv[15] = 1.0f;
+        aa_apply_jitter_to_mvp(mv);
+        CHECK(std::fabs(mv[12] - aa_jitter_ndc_x()) < 1e-6f);
+        CHECK(std::fabs(mv[13] - aa_jitter_ndc_y()) < 1e-6f);
+        aa_state().accum_frames = 0;
+        set_aa_mode(AntiAliasingMode::Dynamic);
+        aa_reset();
     }
 
     // --- Quality tiers: parse + ground-plane shadow projection ---

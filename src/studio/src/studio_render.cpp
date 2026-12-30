@@ -8,7 +8,9 @@
 #include <cmath>
 namespace crumblt::studio_render {
 struct LitVert { float x, y, z, nx, ny, nz; };
-bool lit_push_triangles(const LitVert* verts, size_t count, float r, float g, float b);
+bool lit_push_triangles(const LitVert* verts, size_t count, float r, float g, float b,
+                        float metallic = 0.0f, float roughness = 0.7f,
+                        float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
 using crumblt::studio_types::Mat4;
 void setup_perspective(float fov_deg, float aspect, float near_z, float far_z) {
     glMatrixMode(GL_PROJECTION);
@@ -19,12 +21,26 @@ void setup_perspective(float fov_deg, float aspect, float near_z, float far_z) {
     float right = top * aspect;
     float left = -right;
     glFrustum(left, right, bottom, top, near_z, far_z);
+    // Dynamic AA: shift the projection by -jitter (NDC) so each jittered frame
+    // samples a different sub-pixel offset; the post pass accumulates them.
+    // Patch clip-space x/y directly (J * P) so the offset is exact pixels
+    // rather than being scaled by the projection terms.
+    if (crumblt::render::aa_jitter_ndc_x() != 0.0f || crumblt::render::aa_jitter_ndc_y() != 0.0f) {
+        GLfloat m[16];
+        glGetFloatv(GL_PROJECTION_MATRIX, m);
+        crumblt::render::aa_apply_jitter_to_mvp(m);
+        glLoadMatrixf(m);
+    }
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 }
 
 namespace {
-void specular_from_material(float metallic, float roughness);
+void specular_from_material(float metallic, float roughness, float r = 1.0f, float g = 1.0f, float b = 1.0f);
+void fixed_emission(float er, float eg, float eb) {
+    const GLfloat em[4] = {er, eg, eb, 1.0f};
+    glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, em);
+}
 crumblt::render::ShadowMap g_shadow_map;
 crumblt::ecs::RoomSettings g_ambient_tint{};
 crumblt::math::Vec3 ambient_color() {
@@ -250,7 +266,9 @@ crumblt::math::Quat euler_deg_to_quat(const crumblt::math::Vec3& euler_deg) {
     return q;
 }
 
-void draw_cube(float s, float r, float g, float b) {
+void draw_cube(float s, float r, float g, float b, float metallic, float roughness, float er, float eg, float eb) {
+    if (metallic < 0.0f) metallic = 0.0f;
+    if (roughness < 0.0f) roughness = 0.7f;
     const bool std_light = quality_is_standard();
     if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float h = s * 0.5f;
@@ -274,9 +292,9 @@ void draw_cube(float s, float r, float g, float b) {
             }
             (void)f.mul;
         }
-        if (lit_push_triangles(verts, n, r, g, b)) return;
+        if (lit_push_triangles(verts, n, r, g, b, metallic, roughness, er, eg, eb)) return;
     }
-    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.25f, 0.7f); }
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(metallic, roughness, r, g, b); fixed_emission(er, eg, eb); }
     float h = s * 0.5f;
     glBegin(GL_QUADS);
     if (std_light) glNormal3f(0.0f, 0.0f, 1.0f);
@@ -298,7 +316,7 @@ void draw_cube(float s, float r, float g, float b) {
     color_tinted(r * 0.8f, g * 0.8f, b * 0.8f);
     glVertex3f(-h, -h, -h); glVertex3f(-h, -h,  h); glVertex3f(-h,  h,  h); glVertex3f(-h,  h, -h);
     glEnd();
-    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
+    if (std_light) { fixed_emission(0.0f, 0.0f, 0.0f); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 // Unit cube with per-face UVs, used when a creator assigns an imported
@@ -348,7 +366,9 @@ void draw_textured_cube(float s, float r, float g, float b) {
 
 // Draws a vertical capsule centered on the entity transform. The height is
 // tip-to-tip (capsule total height), matching crumblt::physics::kCapsuleHeight.
-void draw_capsule(float radius, float height, float r, float g, float b) {
+void draw_capsule(float radius, float height, float r, float g, float b, float metallic, float roughness, float er, float eg, float eb) {
+    if (metallic < 0.0f) metallic = 0.0f;
+    if (roughness < 0.0f) roughness = 0.75f;
     const bool std_light = quality_is_standard();
     if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float half_h = std::max(0.0f, height * 0.5f - radius);
@@ -372,9 +392,9 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
             push(c0*radius, -half_h, s0*radius, 0, -1, 0);
             push(c1*radius, -half_h, s1*radius, 0, -1, 0);
         }
-        if (lit_push_triangles(verts, n, r, g, b)) return;
+        if (lit_push_triangles(verts, n, r, g, b, metallic, roughness, er, eg, eb)) return;
     }
-    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.2f, 0.8f); }
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(metallic, roughness, r, g, b); fixed_emission(er, eg, eb); }
     int segments = 16;
     const float half_h = std::max(0.0f, height * 0.5f - radius);
     glBegin(GL_QUAD_STRIP);
@@ -409,10 +429,12 @@ void draw_capsule(float radius, float height, float r, float g, float b) {
         glVertex3f(std::cos(theta) * radius, -half_h, std::sin(theta) * radius);
     }
     glEnd();
-    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
+    if (std_light) { fixed_emission(0.0f, 0.0f, 0.0f); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
-void draw_orb(float radius, float r, float g, float b) {
+void draw_orb(float radius, float r, float g, float b, float metallic, float roughness, float er, float eg, float eb) {
+    if (metallic < 0.0f) metallic = 0.0f;
+    if (roughness < 0.0f) roughness = 0.45f;
     const bool std_light = quality_is_standard();
     if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const int slices = 12, stacks = 8;
@@ -432,9 +454,9 @@ void draw_orb(float radius, float r, float g, float b) {
             verts[n++] = {x0,y0,z0,nx0,ny0,nz0}; verts[n++] = {x1,y1,z1,nx1,ny1,nz1}; verts[n++] = {x2,y2,z2,nx2,ny2,nz2};
             verts[n++] = {x0,y0,z0,nx0,ny0,nz0}; verts[n++] = {x2,y2,z2,nx2,ny2,nz2}; verts[n++] = {x3,y3,z3,nx3,ny3,nz3};
         }
-        if (lit_push_triangles(verts, n, r, g, b)) return;
+        if (lit_push_triangles(verts, n, r, g, b, metallic, roughness, er, eg, eb)) return;
     }
-    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.3f, 0.6f); }
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(metallic, roughness, r, g, b); fixed_emission(er, eg, eb); }
     int slices = 12, stacks = 8;
     for (int i = 0; i < stacks; ++i) {
         float lat0 = 3.14159265f * (-0.5f + static_cast<float>(i) / stacks);
@@ -454,9 +476,12 @@ void draw_orb(float radius, float r, float g, float b) {
         }
         glEnd();
     }
+    if (std_light) { fixed_emission(0.0f, 0.0f, 0.0f); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
-void draw_pyramid(float size, float r, float g, float b) {
+void draw_pyramid(float size, float r, float g, float b, float metallic, float roughness, float er, float eg, float eb) {
+    if (metallic < 0.0f) metallic = 0.0f;
+    if (roughness < 0.0f) roughness = 0.75f;
     const bool std_light = quality_is_standard();
     if (std_light && lit_frame_valid() && !g_lit_suspend) {
         const float h = size * 0.5f;
@@ -469,9 +494,9 @@ void draw_pyramid(float size, float r, float g, float b) {
             {0, top_y, 0, n2[0], n2[1], n2[2]}, {h, -h, -h, n2[0], n2[1], n2[2]}, {-h, -h, -h, n2[0], n2[1], n2[2]},
             {0, top_y, 0, n3[0], n3[1], n3[2]}, {-h, -h, -h, n3[0], n3[1], n3[2]}, {-h, -h, h, n3[0], n3[1], n3[2]},
         };
-        if (lit_push_triangles(verts, 12, r, g, b)) return;
+        if (lit_push_triangles(verts, 12, r, g, b, metallic, roughness, er, eg, eb)) return;
     }
-    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(0.2f, 0.8f); }
+    if (std_light) { glEnable(GL_LIGHTING); glEnable(GL_COLOR_MATERIAL); specular_from_material(metallic, roughness, r, g, b); fixed_emission(er, eg, eb); }
     float h = size * 0.5f;
     float top_y = size * 0.7f;
     glBegin(GL_TRIANGLES);
@@ -485,7 +510,7 @@ void draw_pyramid(float size, float r, float g, float b) {
     if (std_light) face_n(-1.5707963f);
     color_tinted(r * 0.9f, g * 0.9f, b * 0.9f); glVertex3f(0.0f, top_y, 0.0f); glVertex3f(-h, -h, -h); glVertex3f(-h, -h, h);
     glEnd();
-    if (std_light) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
+    if (std_light) { fixed_emission(0.0f, 0.0f, 0.0f); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
 }
 
 // Fixed-function lights for imported glTF/GLB meshes. Positions are given
@@ -493,11 +518,22 @@ void draw_pyramid(float size, float r, float g, float b) {
 // faces readable while the camera looks around.
 namespace {
 crumblt::render::QualityTier g_quality_tier{crumblt::render::QualityTier::Standard};
-void specular_from_material(float metallic, float roughness) {
-    const float s = metallic * (1.0f - roughness * 0.75f);
-    const GLfloat spec[4] = {s, s, s, 1.0f};
+void specular_from_material(float metallic, float roughness, float r, float g, float b) {
+    // PBR metallic workflow approximation for the fixed-function fallback:
+    // F0 = mix(0.04, baseColor, metallic), roughness drives Blinn-Phong
+    // shininess. Lights carry non-zero specular so this is visible.
+    roughness = std::max(0.03f, std::min(1.0f, roughness));
+    metallic = std::max(0.0f, std::min(1.0f, metallic));
+    const float f0[3] = {
+        0.04f * (1.0f - metallic) + r * metallic,
+        0.04f * (1.0f - metallic) + g * metallic,
+        0.04f * (1.0f - metallic) + b * metallic,
+    };
+    const float atten = 1.0f - roughness * 0.65f;
+    const GLfloat spec[4] = {f0[0] * atten, f0[1] * atten, f0[2] * atten, 1.0f};
     glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spec);
-    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - roughness));
+    const float shin = 2.0f + 126.0f * (1.0f - roughness) * (1.0f - roughness);
+    glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, shin);
 }
 } // namespace
 void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap) {
@@ -694,6 +730,7 @@ crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, con
                                      crumblt::math::Vec3{0.75f, -0.10f, 0.45f},
                                      ambient, fill_rgb, use_shadow, map_size, frame);
     frame.cam_pos[0] = cam_eye.x; frame.cam_pos[1] = cam_eye.y; frame.cam_pos[2] = cam_eye.z;
+    crumblt::render::aa_apply_jitter_to_mvp(frame.mvp);
     // Post effects are applied as a screen-space pass after the scene
     // (draw_post_process); keep the lit shader post inputs at zero so they
     // are not applied twice to lit primitives.
@@ -803,7 +840,7 @@ void draw_ground_slab(float size, float r, float g, float b) {
             {-h, 0.0f, -h, 0.0f, 1.0f, 0.0f}, {h, 0.0f, -h, 0.0f, 1.0f, 0.0f}, {h, 0.0f, h, 0.0f, 1.0f, 0.0f},
             {-h, 0.0f, -h, 0.0f, 1.0f, 0.0f}, {h, 0.0f, h, 0.0f, 1.0f, 0.0f}, {-h, 0.0f, h, 0.0f, 1.0f, 0.0f},
         };
-        if (lit_push_triangles(verts, 6, r, g, b)) return;
+        if (lit_push_triangles(verts, 6, r, g, b, 0.0f, 0.55f, 0.0f, 0.0f, 0.0f)) return;
     }
     const float h = size * 0.5f;
     glBegin(GL_QUADS);
@@ -837,13 +874,13 @@ void setup_model_lighting(const crumblt::ecs::RoomSettings& rs, const crumblt::m
     glLightfv(GL_LIGHT0, GL_POSITION, key_pos);
     glLightfv(GL_LIGHT0, GL_AMBIENT, key_ambient);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, key_diffuse);
-    glLightfv(GL_LIGHT0, GL_SPECULAR, zero);
+    glLightfv(GL_LIGHT0, GL_SPECULAR, key_diffuse);
 
     const GLfloat fill_diffuse[4] = {0.22f, 0.24f, 0.28f, 1.0f};
     glLightfv(GL_LIGHT1, GL_POSITION, fill_pos);
     glLightfv(GL_LIGHT1, GL_AMBIENT, zero);
     glLightfv(GL_LIGHT1, GL_DIFFUSE, fill_diffuse);
-    glLightfv(GL_LIGHT1, GL_SPECULAR, zero);
+    glLightfv(GL_LIGHT1, GL_SPECULAR, fill_diffuse);
 
     glEnable(GL_LIGHT0);
     glEnable(GL_LIGHT1);
@@ -862,7 +899,8 @@ void apply_rotation(const crumblt::math::Quat& q) {
 }
 
 
-bool lit_push_triangles(const LitVert* verts, size_t count, float r, float g, float b) {
+bool lit_push_triangles(const LitVert* verts, size_t count, float r, float g, float b,
+                        float metallic, float roughness, float er, float eg, float eb) {
     if (!g_lit_active || !g_lit_frame.valid || !g_lit_prog.ok) return false;
     g_lit_prog.bind();
     lit_set_frame_uniforms();
@@ -870,6 +908,9 @@ bool lit_push_triangles(const LitVert* verts, size_t count, float r, float g, fl
     g_lit_prog.set_m4(g_lit_prog.u_model, model);
     g_lit_prog.set_m4(g_lit_prog.u_mvp, g_lit_frame.mvp);
     g_lit_prog.set_3(g_lit_prog.u_base, r, g, b);
+    g_lit_prog.set_1f(g_lit_prog.u_metallic, metallic);
+    g_lit_prog.set_1f(g_lit_prog.u_roughness, roughness);
+    g_lit_prog.set_3(g_lit_prog.u_emissive, er, eg, eb);
     if (g_lit_shadow_tex != 0) {
         crumblt::render::shadow_active_texture(GL_TEXTURE0 + lit_unit());
         glEnable(GL_TEXTURE_2D);

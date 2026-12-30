@@ -39,6 +39,7 @@
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
@@ -911,6 +912,14 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
 
             float aspect = static_cast<float>(params.win_width) /
                            static_cast<float>(params.win_height > 0 ? params.win_height : 1);
+            {
+                const auto tier = crumblt::client_render::quality_tier();
+                const float tier_f = tier == crumblt::render::QualityTier::RayTraced ? 2.0f
+                                   : (tier == crumblt::render::QualityTier::Standard ? 1.0f : 0.0f);
+                const float view_key[7] = {camera.pos.x, camera.pos.y, camera.pos.z,
+                                           camera.target.x, camera.target.y, camera.target.z, tier_f};
+                crumblt::render::aa_begin_frame(view_key, 7, params.win_width, params.win_height);
+            }
             crumblt::client_render::setup_perspective(60.0f, aspect, 0.1f, 1000.0f);
 
             glMatrixMode(GL_MODELVIEW);
@@ -1013,6 +1022,24 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     crumblt::client_render::apply_rotation(render_transform.rotation);
                     glScalef(render_transform.scale.x, render_transform.scale.y, render_transform.scale.z);
 
+                    // Resolve material_id into PBR parameters for primitive entities:
+                    // built-in/named overrides replace the tint color and drive
+                    // metallic/roughness/emissive; otherwise the shape default applies.
+                    auto prim_pbr = [&](float& metal, float& rough, float& er, float& eg, float& eb,
+                                        float& pr, float& pg, float& pb) {
+                        metal = -1.0f; rough = -1.0f; er = eg = eb = 0.0f;
+                        pr = entity.mesh.tint_color.x; pg = entity.mesh.tint_color.y; pb = entity.mesh.tint_color.z;
+                        if (!entity.has_mesh) return;
+                        const auto pres = crumblt::assets::resolve_material(entity.mesh.material_id, nullptr, -1);
+                        if (pres.is_builtin_override || pres.has_named_override) {
+                            const auto eff = crumblt::assets::effective_material(pres);
+                            metal = eff.metallic; rough = eff.roughness;
+                            er = eff.emissive.x; eg = eff.emissive.y; eb = eff.emissive.z;
+                            pr = eff.base_color.x * entity.mesh.tint_color.x;
+                            pg = eff.base_color.y * entity.mesh.tint_color.y;
+                            pb = eff.base_color.z * entity.mesh.tint_color.z;
+                        }
+                    };
                     const bool is_avatar = entity.has_avatar || entity.id == my_entity_id ||
                         (entity.has_mesh && entity.mesh.mesh_asset.find("avatar") != std::string::npos);
                     if (entity.has_sun) {
@@ -1032,16 +1059,22 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         if (model && model->loaded) {
                             crumblt::client_render::draw_loaded_client_model(*model, entity.mesh);
                         } else {
-                            crumblt::client_render::draw_cube(1.0f, entity.mesh.tint_color.x,
-                                      entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                            float metal, rough, er, eg, eb, pr, pg, pb;
+                            prim_pbr(metal, rough, er, eg, eb, pr, pg, pb);
+                            crumblt::client_render::draw_cube(1.0f, pr, pg, pb, metal, rough, er, eg, eb);
                         }
                     } else if (entity.has_mesh && entity.mesh.mesh_asset.find("ugc_orb") != std::string::npos) {
-                        crumblt::client_render::draw_orb(0.5f, entity.mesh.tint_color.x, entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                        float metal, rough, er, eg, eb, pr, pg, pb;
+                        prim_pbr(metal, rough, er, eg, eb, pr, pg, pb);
+                        crumblt::client_render::draw_orb(0.5f, pr, pg, pb, metal, rough, er, eg, eb);
                     } else if (entity.has_mesh && entity.mesh.mesh_asset.find("ugc_pyramid") != std::string::npos) {
-                        crumblt::client_render::draw_pyramid(1.0f, entity.mesh.tint_color.x, entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                        float metal, rough, er, eg, eb, pr, pg, pb;
+                        prim_pbr(metal, rough, er, eg, eb, pr, pg, pb);
+                        crumblt::client_render::draw_pyramid(1.0f, pr, pg, pb, metal, rough, er, eg, eb);
                     } else if (entity.has_mesh) {
-                        crumblt::client_render::draw_cube(1.0f, entity.mesh.tint_color.x,
-                                  entity.mesh.tint_color.y, entity.mesh.tint_color.z);
+                        float metal, rough, er, eg, eb, pr, pg, pb;
+                        prim_pbr(metal, rough, er, eg, eb, pr, pg, pb);
+                        crumblt::client_render::draw_cube(1.0f, pr, pg, pb, metal, rough, er, eg, eb);
                     }
                     glPopMatrix();
                 }
@@ -1078,6 +1111,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                   int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
                   if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0Ray Traced\0"))
                       crumblt::client_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive)); }
+                { const auto cur_aa = crumblt::render::aa_mode();
+                  int am = cur_aa == crumblt::render::AntiAliasingMode::Dynamic ? 2 : (cur_aa == crumblt::render::AntiAliasingMode::FXAA ? 1 : 0);
+                  if (ImGui::Combo("Anti-Aliasing", &am, "Off\0FXAA\0Dynamic\0"))
+                      crumblt::render::set_aa_mode(am == 2 ? crumblt::render::AntiAliasingMode::Dynamic : (am == 1 ? crumblt::render::AntiAliasingMode::FXAA : crumblt::render::AntiAliasingMode::Off)); }
                 ImGui::Separator();
                 if (ImGui::Button("Resume")) {
                     show_session_menu = false;

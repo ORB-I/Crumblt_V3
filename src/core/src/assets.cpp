@@ -281,16 +281,20 @@ bool lookup_builtin_material(const std::string& material_id, MaterialData& out) 
     if (slash != std::string::npos) key = key.substr(slash + 1);
     const size_t dot = key.find_last_of('.');
     if (dot != std::string::npos) key = key.substr(0, dot);
-    auto named = [&](const char* name, float r, float g, float b, float alpha, float metallic, float roughness, const char* mode) {
+    auto named = [&](const char* name, float r, float g, float b, float alpha, float metallic, float roughness, const char* mode,
+                     float er = 0.0f, float eg = 0.0f, float eb = 0.0f) {
         if (key != name) return false;
         out = MaterialData{}; out.name = name; out.base_color = math::Vec3(r,g,b);
-        out.alpha = alpha; out.metallic = metallic; out.roughness = roughness; out.alpha_mode = mode; return true; };
+        out.alpha = alpha; out.metallic = metallic; out.roughness = roughness; out.alpha_mode = mode;
+        out.emissive = math::Vec3(er, eg, eb); return true; };
     if (named("default",1,1,1,1,0,0.9f,"OPAQUE")) return true;
     if (named("player",0.2f,0.85f,0.4f,1,0,0.85f,"OPAQUE")) return true;
     if (named("metal",0.75f,0.78f,0.82f,1,0.9f,0.35f,"OPAQUE")) return true;
+    if (named("gold",1.0f,0.78f,0.34f,1,1.0f,0.22f,"OPAQUE")) return true;
     if (named("wood",0.62f,0.4f,0.2f,1,0,0.9f,"OPAQUE")) return true;
     if (named("brick",0.72f,0.3f,0.25f,1,0,0.95f,"OPAQUE")) return true;
     if (named("glass",0.65f,0.85f,0.95f,0.4f,0,0.1f,"BLEND")) return true;
+    if (named("neon",0.2f,0.9f,1.0f,1,0,0.4f,"OPAQUE",0.2f,0.9f,1.0f)) return true;
     return false;
 }
 const MaterialData& builtin_default_material() {
@@ -305,6 +309,21 @@ ResolvedMaterial resolve_material(const std::string& material_id, const ModelDat
     if (lookup_builtin_material(material_id, builtin)) { if (builtin.name=="default") return r; r.is_builtin_override=true; r.builtin=builtin; return r; }
     if (model) for (const MaterialData& m : model->materials) if (material_id==m.name) { r.has_named_override=true; r.named=m; return r; }
     return r; }
+MaterialData effective_material(const ResolvedMaterial& resolved) {
+    if (resolved.is_builtin_override) return pbr_sanitize(resolved.builtin);
+    if (resolved.has_named_override) return pbr_sanitize(resolved.named);
+    return pbr_sanitize(resolved.gltf);
+}
+MaterialData pbr_sanitize(const MaterialData& in) {
+    MaterialData m = in;
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    m.metallic = clamp01(m.metallic);
+    m.roughness = clamp01(m.roughness);
+    m.alpha = clamp01(m.alpha);
+    m.base_color = math::Vec3(clamp01(m.base_color.x), clamp01(m.base_color.y), clamp01(m.base_color.z));
+    m.emissive = math::Vec3(std::max(0.0f, m.emissive.x), std::max(0.0f, m.emissive.y), std::max(0.0f, m.emissive.z));
+    return m;
+}
 
 bool is_model_path(const std::string& path) {
     const std::string ext = lowercase_extension(fs::path(path));

@@ -40,6 +40,7 @@
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/imgui_style.hpp"
+#include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/physics.hpp"
 #include "studio_types.hpp"
 #include "studio_all.hpp"
@@ -81,7 +82,7 @@ void signal_handler(int signal) {
 // re-attach to the parent console only when a console flag is present
 // and no usable stdout handle was inherited (e.g. pipe capture).
 static void attach_parent_console_for_cli(int argc, char* argv[]) {
-    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h", "--capture-quality", "--capture-rt" };
+    static const char* kConsoleFlags[] = { "--headless", "--duration", "--frames", "--help", "-h", "--capture-quality", "--capture-rt", "--aa" };
     bool cli = false;
     for (int i = 1; i < argc && !cli; ++i) {
         for (const char* f : kConsoleFlags) {
@@ -111,6 +112,7 @@ int max_frames = -1;
 bool headless = false;
 std::string capture_quality_path;
 std::string capture_rt_path;
+std::string aa_arg;
 
 for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -124,7 +126,18 @@ for (int i = 1; i < argc; ++i) {
         capture_quality_path = argv[++i];
     } else if (arg == "--capture-rt" && i + 1 < argc) {
         capture_rt_path = argv[++i];
+    } else if (arg == "--aa" && i + 1 < argc) {
+        aa_arg = argv[++i];
     }
+}
+if (!aa_arg.empty()) {
+    crumblt::render::AntiAliasingMode aa;
+    if (!crumblt::render::parse_aa_mode(aa_arg, aa)) {
+        std::cerr << "[Studio] Invalid --aa value (want off|fxaa|dynamic)\n";
+        return 2;
+    }
+    crumblt::render::set_aa_mode(aa);
+    std::cout << "[Studio] Anti-aliasing: " << crumblt::render::aa_mode_name(aa) << "\n";
 }
 
 EnetScope enet_scope;

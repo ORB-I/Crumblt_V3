@@ -1,6 +1,7 @@
 #include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
+#include "crumblt/core/aa_gl.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
 #include "imgui_internal.h"
@@ -1653,6 +1654,11 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
               if (ImGui::Combo("Quality Tier", &qt, "Primitive\0Standard\0Ray Traced\0"))
                   crumblt::studio_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive));
               ImGui::TextDisabled("Per-user preview setting; not saved in the room. Ray Traced is a software tracer (no RT cores needed)."); }
+            { const auto cur_aa = crumblt::render::aa_mode();
+              int am = cur_aa == crumblt::render::AntiAliasingMode::Dynamic ? 2 : (cur_aa == crumblt::render::AntiAliasingMode::FXAA ? 1 : 0);
+              if (ImGui::Combo("Anti-Aliasing", &am, "Off\0FXAA\0Dynamic\0"))
+                  crumblt::render::set_aa_mode(am == 2 ? crumblt::render::AntiAliasingMode::Dynamic : (am == 1 ? crumblt::render::AntiAliasingMode::FXAA : crumblt::render::AntiAliasingMode::Off));
+              ImGui::TextDisabled("Dynamic = FXAA + jittered temporal accumulation (converges on a static view)."); }
             ImGui::Separator();
             const size_t sun_count = registry.view<const crumblt::ecs::SunField>().size();
             const size_t post_count = registry.view<const crumblt::ecs::PostEffect>().size();

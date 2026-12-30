@@ -70,11 +70,19 @@ const crumblt::ecs::RoomSettings& ambient_tint();
 ClientModelAsset* get_client_model(const std::string& path);
 void draw_loaded_client_model(ClientModelAsset& asset, const crumblt::ecs::Mesh& mesh);
 void draw_grid(float size = 15.0f, float step = 1.0f);
-void draw_cube(float s = 1.0f, float r = 0.85f, float g = 0.55f, float b = 0.25f);
-void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f);
+void draw_cube(float s = 1.0f, float r = 0.85f, float g = 0.55f, float b = 0.25f,
+               float metallic = -1.0f, float roughness = -1.0f,
+               float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
+void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f,
+                  float metallic = -1.0f, float roughness = -1.0f,
+                  float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
 void apply_rotation(const crumblt::math::Quat& q);
-void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
-void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
+void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f,
+                  float metallic = -1.0f, float roughness = -1.0f,
+                  float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
+void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f,
+              float metallic = -1.0f, float roughness = -1.0f,
+              float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
 // Ground slab for captures/Standard demos: a lit plane at y=0 (receives shadows).
 void draw_ground_slab(float size = 12.0f, float r = 0.55f, float g = 0.57f, float b = 0.62f);
 // Minimal RGB8 PNG writer (zlib stored blocks) for --capture-quality proof.

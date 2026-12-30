@@ -1,4 +1,5 @@
 #include "studio_all.hpp"
+#include "crumblt/core/aa_gl.hpp"
 #include <GL/gl.h>
 #include <GL/glu.h>
 #include <algorithm>
@@ -84,6 +85,14 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     glDepthFunc(GL_LEQUAL);
 
     float aspect = static_cast<float>(viewport_width) / static_cast<float>(viewport_height > 0 ? viewport_height : 1);
+    {
+        const auto tier = crumblt::studio_render::quality_tier();
+        const float tier_f = tier == crumblt::render::QualityTier::RayTraced ? 2.0f
+                           : (tier == crumblt::render::QualityTier::Standard ? 1.0f : 0.0f);
+        const float view_key[7] = {camera.pos.x, camera.pos.y, camera.pos.z,
+                                   camera.target.x, camera.target.y, camera.target.z, tier_f};
+        crumblt::render::aa_begin_frame(view_key, 7, viewport_width, viewport_height);
+    }
     setup_perspective(60.0f, aspect, 0.1f, 1000.0f);
 
     glMatrixMode(GL_MODELVIEW);
@@ -141,9 +150,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         for (const auto& part : entry.data.meshes) {
             const crumblt::assets::ResolvedMaterial resolved =
                 crumblt::assets::resolve_material(mesh.material_id, &entry.data, part.material_index);
-            const crumblt::assets::MaterialData& effective =
-                resolved.is_builtin_override ? resolved.builtin :
-                (resolved.has_named_override ? resolved.named : resolved.gltf);
+            const crumblt::assets::MaterialData effective = crumblt::assets::effective_material(resolved);
             crumblt::math::Vec3 base_color = effective.base_color;
             int texture_index = -1;
             if (!resolved.is_builtin_override && !resolved.has_named_override) texture_index = effective.texture_index;
@@ -167,7 +174,22 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             } else {
                 glDisable(GL_TEXTURE_2D);
             }
-            if (standard) { const GLfloat sp[4] = {effective.metallic * (1.0f - effective.roughness * 0.75f), effective.metallic * (1.0f - effective.roughness * 0.75f), effective.metallic * (1.0f - effective.roughness * 0.75f), 1.0f}; glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, sp); glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 8.0f + 64.0f * (1.0f - effective.roughness)); }
+            if (standard) {
+                const float tcx = base_color.x * mesh.tint_color.x;
+                const float tcy = base_color.y * mesh.tint_color.y;
+                const float tcz = base_color.z * mesh.tint_color.z;
+                const float rough = std::max(0.03f, std::min(1.0f, effective.roughness));
+                const float metal = std::max(0.0f, std::min(1.0f, effective.metallic));
+                const float atten = 1.0f - rough * 0.65f;
+                const GLfloat sp[4] = {
+                    (0.04f * (1.0f - metal) + tcx * metal) * atten,
+                    (0.04f * (1.0f - metal) + tcy * metal) * atten,
+                    (0.04f * (1.0f - metal) + tcz * metal) * atten, 1.0f};
+                glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, sp);
+                glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 2.0f + 126.0f * (1.0f - rough) * (1.0f - rough));
+                const GLfloat em[4] = {effective.emissive.x, effective.emissive.y, effective.emissive.z, 1.0f};
+                glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, em);
+            }
             glColor4f(base_color.x * mesh.tint_color.x,
                       base_color.y * mesh.tint_color.y,
                       base_color.z * mesh.tint_color.z, alpha_use);
@@ -187,12 +209,30 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 glDisable(GL_TEXTURE_2D);
             }
         }
-        if (standard) { glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
+        if (standard) { const GLfloat em0[4] = {0.0f, 0.0f, 0.0f, 1.0f}; glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, em0); glDisable(GL_COLOR_MATERIAL); glDisable(GL_LIGHTING); }
     };
 
     const bool shadow_pass =
         crumblt::studio_render::quality_is_standard() &&
         crumblt::studio_render::shadow_begin_depth_pass(camera.target, camera.pos);
+    // Resolve material_id into PBR parameters + base color for primitive entities.
+    // Built-in/named overrides replace color and drive metallic/roughness/emissive;
+    // otherwise the entity tint_color is used with the primitive's default look.
+    auto resolve_prim_pbr = [](const crumblt::ecs::Mesh& m, float cr, float cg, float cb,
+                               float& metal, float& rough, float& er, float& eg, float& eb,
+                               float& out_r, float& out_g, float& out_b) {
+        const auto pres = crumblt::assets::resolve_material(m.material_id, nullptr, -1);
+        metal = -1.0f; rough = -1.0f; er = eg = eb = 0.0f;
+        out_r = cr; out_g = cg; out_b = cb;
+        if (pres.is_builtin_override || pres.has_named_override) {
+            const auto eff = crumblt::assets::effective_material(pres);
+            metal = eff.metallic; rough = eff.roughness;
+            er = eff.emissive.x; eg = eff.emissive.y; eb = eff.emissive.z;
+            out_r = eff.base_color.x * m.tint_color.x;
+            out_g = eff.base_color.y * m.tint_color.y;
+            out_b = eff.base_color.z * m.tint_color.z;
+        }
+    };
     auto draw_scene_entities = [&](bool depth_only) {
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
@@ -294,17 +334,16 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 } else {
                     draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
                 }
-            } else if (mesh->mesh_asset.find("orb") != std::string::npos) {
-                draw_orb(0.5f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
-            } else if (mesh->mesh_asset.find("pyramid") != std::string::npos) {
-                draw_pyramid(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
             } else {
-                // Item 6: built-in material ids tint primitives too (default/unknown = tint unchanged).
-                const crumblt::assets::ResolvedMaterial pres = crumblt::assets::resolve_material(mesh->material_id, nullptr, -1);
-                if (pres.is_builtin_override) {
-                    draw_cube(1.0f, pres.builtin.base_color.x * mesh->tint_color.x, pres.builtin.base_color.y * mesh->tint_color.y, pres.builtin.base_color.z * mesh->tint_color.z);
+                float metal, rough, er, eg, eb, pr, pg, pb;
+                resolve_prim_pbr(*mesh, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z,
+                                 metal, rough, er, eg, eb, pr, pg, pb);
+                if (mesh->mesh_asset.find("orb") != std::string::npos) {
+                    draw_orb(0.5f, pr, pg, pb, metal, rough, er, eg, eb);
+                } else if (mesh->mesh_asset.find("pyramid") != std::string::npos) {
+                    draw_pyramid(1.0f, pr, pg, pb, metal, rough, er, eg, eb);
                 } else {
-                    draw_cube(1.0f, mesh->tint_color.x, mesh->tint_color.y, mesh->tint_color.z);
+                    draw_cube(1.0f, pr, pg, pb, metal, rough, er, eg, eb);
                 }
             }
         } else {

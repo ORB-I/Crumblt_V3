@@ -15,11 +15,21 @@ crumblt::math::Quat quat_from_matrix(const Mat4& matrix);
 void mat4_to_trs(const Mat4& matrix, crumblt::math::Vec3& position, crumblt::math::Quat& rotation, crumblt::math::Vec3& scale);
 crumblt::math::Vec3 quat_to_euler_deg(const crumblt::math::Quat& q);
 crumblt::math::Quat euler_deg_to_quat(const crumblt::math::Vec3& euler_deg);
-void draw_cube(float s = 1.0f, float r = 0.85f, float g = 0.55f, float b = 0.25f);
+// Primitives take optional PBR material overrides (metallic/roughness/emissive).
+// Negative metallic/roughness selects the shape's default dielectric look.
+void draw_cube(float s = 1.0f, float r = 0.85f, float g = 0.55f, float b = 0.25f,
+               float metallic = -1.0f, float roughness = -1.0f,
+               float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
 void draw_textured_cube(float s = 1.0f, float r = 1.0f, float g = 1.0f, float b = 1.0f);
-void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f);
-void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f);
-void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f);
+void draw_capsule(float radius = crumblt::physics::kCapsuleRadius, float height = crumblt::physics::kCapsuleHeight, float r = 0.2f, float g = 0.85f, float b = 0.45f,
+                  float metallic = -1.0f, float roughness = -1.0f,
+                  float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
+void draw_orb(float radius = 0.45f, float r = 0.2f, float g = 0.75f, float b = 0.95f,
+              float metallic = -1.0f, float roughness = -1.0f,
+              float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
+void draw_pyramid(float size = 1.0f, float r = 0.85f, float g = 0.25f, float b = 0.85f,
+                  float metallic = -1.0f, float roughness = -1.0f,
+                  float er = 0.0f, float eg = 0.0f, float eb = 0.0f);
 void setup_model_lighting(const crumblt::ecs::RoomSettings& rs = crumblt::ecs::RoomSettings{}, const crumblt::math::Vec3* cam_eye = nullptr, const crumblt::math::Vec3* cam_target = nullptr);
 void set_quality_tier(crumblt::render::QualityTier tier);
 crumblt::render::QualityTier quality_tier();

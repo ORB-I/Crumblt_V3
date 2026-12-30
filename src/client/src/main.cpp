@@ -46,6 +46,7 @@
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/http_client.hpp"
 #include "crumblt/core/imgui_style.hpp"
+#include "crumblt/core/aa_gl.hpp"
 
 #include "join_menu.hpp"
 #include "client_render.hpp"
@@ -104,6 +105,7 @@ struct ClientOptions {
     bool play_local{false};
     bool latency_probe{false};
     std::string quality_arg;
+    std::string aa_arg;
     std::string capture_quality_path;
     std::string capture_rt_path;
 };
@@ -118,7 +120,7 @@ static void attach_parent_console_for_cli(int argc, char* argv[]) {
     static const char* kConsoleFlags[] = {
         "--headless", "--help", "-h", "--self-test-gravity", "--capture-quality", "--capture-rt",
         "--latency-probe", "--simulate-wasd", "--duration", "--max-packets",
-        "--chat", "--upload", "--play-local", "--drop-rate",
+        "--chat", "--upload", "--play-local", "--drop-rate", "--aa",
     };
     bool cli = false;
     for (int i = 1; i < argc && !cli; ++i) {
@@ -169,7 +171,7 @@ int main(int argc, char* argv[]) {
     };
 
     ClientOptions opts;
-    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard|raytraced>  --capture-quality <png-path> (side-by-side tier proof, no server)\n  --capture-rt <png-path> (software ray-traced proof, no server)\n"; };
+    auto print_client_usage = []() { std::cout << "Usage: crumblt-client [options]\n  --ip <addr>  --port <n>  --name <s>  --chat <s>  --supervisor <url>\n  --room <id>  --token <s>  --token-file <p>  --admin-token <s>  --bearer <s>  --bearer-file <p>\n  --upload <path>  --max-packets <n>  --drop-rate <0..1>  --duration <sec>\n  --simulate-wasd  --headless  --self-test-gravity  --play-local  --latency-probe  --help\n  --quality <primitive|standard|raytraced>  --aa <off|fxaa|dynamic>  --capture-quality <png-path> (side-by-side tier proof, no server)\n  --capture-rt <png-path> (software ray-traced proof, no server)\n"; };
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto need_value = [&](const char* flag) -> std::string { if (i + 1 >= argc) { std::cerr << "[Client] Missing value for " << flag << "\n"; print_client_usage(); std::exit(2); } return argv[++i]; };
@@ -240,6 +242,8 @@ int main(int argc, char* argv[]) {
             opts.latency_probe = true;
         } else if (arg == "--quality") {
             opts.quality_arg = need_value(arg.c_str());
+        } else if (arg == "--aa") {
+            opts.aa_arg = need_value(arg.c_str());
         } else if (arg == "--capture-quality") {
             opts.capture_quality_path = need_value(arg.c_str());
         } else if (arg == "--capture-rt") {
@@ -479,6 +483,16 @@ int main(int argc, char* argv[]) {
         }
         crumblt::client_render::set_quality_tier(qt);
         std::cout << "[Client] Quality tier: " << crumblt::render::quality_tier_name(qt) << "\n";
+    }
+    if (!opts.aa_arg.empty()) {
+        crumblt::render::AntiAliasingMode aa;
+        if (!crumblt::render::parse_aa_mode(opts.aa_arg, aa)) {
+            std::cerr << "[Client] Invalid --aa value (want off|fxaa|dynamic)\n";
+            std::cout.flush(); std::cerr.flush();
+            std::_Exit(2);
+        }
+        crumblt::render::set_aa_mode(aa);
+        std::cout << "[Client] Anti-aliasing: " << crumblt::render::aa_mode_name(aa) << "\n";
     }
     if (!opts.capture_quality_path.empty()) {
         if (!gl_context) {
