@@ -14,9 +14,20 @@
 #   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
 # Pass -LegacyStudio to keep bundling build\src\studio (pre-Qt editor).
+#
+# Client: when build\qt\src\client\crumblt-client.exe exists (the Qt UI build),
+# the Client zip bundles that build instead of the legacy one:
+#   crumblt-client.exe        - Qt 6 Widgets shell (login/rooms/handshake/world)
+#   crumblt-client-legacy.exe - ImGui/SDL client; owns --headless/--capture-quality/
+#                               --capture-rt/--self-test-gravity/--play-local and is
+#                               launched by crumblt-client.exe to forward those flags
+#   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
+#   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
+# Pass -LegacyClient to keep bundling build\src\client (pre-Qt client).
 param(
   [string]$Version = '1.4.7',
   [switch]$LegacyStudio,
+  [switch]$LegacyClient,
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
   [string]$QtCompilerBin = 'C:\Qt\Tools\mingw1510_64\bin',
   [string]$OutDir = 'public-releases'
@@ -76,7 +87,40 @@ if ($useQtStudio) {
   $studioExeSrc = Join-Path $root 'build\src\studio\crumblt-studio.exe'
 }
 
-Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") (Join-Path $root 'build\src\client\crumblt-client.exe')
+# ---- Client: pick the Qt build when present -------------------------------
+$qtClientDir = Join-Path $root 'build\qt\src\client'
+$qtClientExe = Join-Path $qtClientDir 'crumblt-client.exe'
+$useQtClient = (-not $LegacyClient) -and (Test-Path $qtClientExe)
+if ($useQtClient) {
+  if (-not (Test-Path $clientStage)) { New-Item -ItemType Directory -Path $clientStage | Out-Null }
+  $wd = Join-Path $QtBin 'windeployqt.exe'
+  if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>, or -LegacyClient)" }
+  foreach ($f in @('crumblt-client.exe','crumblt-client-legacy.exe','wasmtime.dll','SDL3.dll')) {
+    $src = Join-Path $qtClientDir $f
+    if (-not (Test-Path $src)) { throw "missing $src - build the Qt client first (cmake --build build/qt)" }
+    Copy-Item $src (Join-Path $clientStage $f) -Force
+  }
+  # Drop old Qt plugin folders so windeployqt stages a clean set.
+  foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
+    $dst = Join-Path $clientStage $d
+    if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+  }
+  & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $clientStage (Join-Path $clientStage 'crumblt-client.exe') | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
+  foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+    Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $clientStage $f) -Force
+  }
+  $licDir = Join-Path $root 'third_party\licenses'
+  Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-LGPLv3.txt') -Force
+  Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-GPLv3.txt') -Force
+  Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $clientStage 'QT-NOTICE.txt') -Force
+  Set-Content (Join-Path $clientStage 'README.txt') ("Crumblt Client (Qt UI)`r`nRun crumblt-client.exe.`r`n`r`nThe game client UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`ncrumblt-client-legacy.exe is the previous ImGui/SDL client. It is kept beside the Qt exe for`r`nheadless/automation flags (--headless, --capture-quality, --capture-rt, --self-test-gravity,`r`n--play-local, --latency-probe, --simulate-wasd, --duration, --max-packets, --drop-rate),`r`nwhich crumblt-client.exe forwards to it automatically.`r`n")
+  $clientExeSrc = Join-Path $clientStage 'crumblt-client.exe'
+} else {
+  $clientExeSrc = Join-Path $root 'build\src\client\crumblt-client.exe'
+}
+
+Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") $clientExeSrc
 Zip-Stage $studioStage (Join-Path $outRoot "crumblt-studio-v$Version-win64.zip") $studioExeSrc
 
 # Stable launcher setup zip (never versioned - website links here forever)
