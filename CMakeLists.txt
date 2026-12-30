@@ -192,8 +192,14 @@ endif()
 
 # ---- Install ----
 include(GNUInstallDirs)
-install(TARGETS crumblt-server crumblt-supervisor crumblt-client
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET crumblt-client)
+    install(TARGETS crumblt-server crumblt-supervisor crumblt-client
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+elseif(TARGET crumblt-client-legacy)
+    # Non-Qt fallback: the legacy client is built with OUTPUT_NAME crumblt-client.
+    install(TARGETS crumblt-server crumblt-supervisor crumblt-client-legacy
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 if(TARGET crumblt-studio)
     install(TARGETS crumblt-studio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
