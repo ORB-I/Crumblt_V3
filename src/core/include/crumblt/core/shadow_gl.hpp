@@ -89,6 +89,9 @@
 #ifndef GL_FRAMEBUFFER_COMPLETE
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #endif
+#ifndef GL_FRAMEBUFFER_BINDING
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+#endif
 #ifndef GL_DEPTH_ATTACHMENT
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #endif
@@ -175,6 +178,10 @@ struct ShadowMap {
     unsigned int fbo{0}, depth_tex{0};
     int size{0};
     unsigned int unit{0};
+    // GL draw framebuffer that was bound before begin_depth_pass(). Qt's
+    // QOpenGLWidget renders into an FBO, so the shadow pass must restore this
+    // instead of assuming the window's default framebuffer (0).
+    unsigned int saved_fbo{0};
     bool ok{false}, tried{false};
 #ifdef _WIN32
     PFNGLGENFRAMEBUFFERSPROC pGenFBO{nullptr};
@@ -217,10 +224,12 @@ struct ShadowMap {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, size, size, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
         glBindTexture(GL_TEXTURE_2D, 0);
         pGenFBO(1, &fbo);
+        GLint previous_fbo = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
         pBindFBO(GL_FRAMEBUFFER, fbo);
         pFBOTex(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth_tex, 0);
         const GLenum status = pCheckFBO(GL_FRAMEBUFFER);
-        pBindFBO(GL_FRAMEBUFFER, 0);
+        pBindFBO(GL_FRAMEBUFFER, static_cast<GLuint>(previous_fbo));
         glGetError();
         if (status != GL_FRAMEBUFFER_COMPLETE) {
             std::fprintf(stderr, "[Renderer] shadow map: FBO incomplete (0x%x), shadows disabled\n", status);
@@ -256,6 +265,9 @@ struct ShadowMap {
         const crumblt::math::Vec3 eye = center + light_dir * shadow_eye_distance_for_half_extent(he);
         glPushAttrib(GL_VIEWPORT_BIT | GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_TEXTURE_BIT |
                      GL_DEPTH_BUFFER_BIT | GL_FOG_BIT | GL_LIGHTING_BIT | GL_POLYGON_BIT | GL_SCISSOR_BIT);
+        GLint previous_fbo = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
+        saved_fbo = static_cast<unsigned int>(previous_fbo);
         pBindFBO(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, size, size);
         glDisable(GL_SCISSOR_TEST);
@@ -278,7 +290,7 @@ struct ShadowMap {
     void end_depth_pass() {
         glMatrixMode(GL_MODELVIEW); glPopMatrix();
         glMatrixMode(GL_PROJECTION); glPopMatrix();
-        pBindFBO(GL_FRAMEBUFFER, 0);
+        pBindFBO(GL_FRAMEBUFFER, saved_fbo);
         glPopAttrib();
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);

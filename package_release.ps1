@@ -2,29 +2,85 @@
 # Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.7
 # IMPORTANT: version is just a label for the zip names + latest.json.
 # It does NOT rebuild anything - the zips bundle whatever exes already
-# exist in build/. Rebuild only when code actually changed, then run
+# exist in build/ (or build/qt/). Rebuild only when code actually changed, then run
 # this to re-zip. Same-version re-publish is fine for content fixes:
 # the launcher re-downloads when latest.json's sha256 differs.
-param([string]$Version = '1.4.7')
+#
+# Studio: when build\qt\src\studio\crumblt-studio.exe exists (the Qt UI build),
+# the Studio zip bundles that build instead of the legacy one:
+#   crumblt-studio.exe        - Qt 6 Widgets shell (editor UI + viewport)
+#   crumblt-studio-legacy.exe - ImGui editor; owns --headless/--capture-quality/--capture-rt
+#                               and is launched by crumblt-studio.exe to forward those flags
+#   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
+#   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
+# Pass -LegacyStudio to keep bundling build\src\studio (pre-Qt editor).
+param(
+  [string]$Version = '1.4.7',
+  [switch]$LegacyStudio,
+  [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
+  [string]$QtCompilerBin = 'C:\Qt\Tools\mingw1510_64\bin',
+  [string]$OutDir = 'public-releases'
+)
 $ErrorActionPreference='Stop'
 $root=(Get-Location).Path
+$outRoot = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
+if (-not (Test-Path $outRoot)) { New-Item -ItemType Directory -Path $outRoot | Out-Null }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Zip-Stage($srcDir,$zipPath,$exeSrc){
   $stage=Join-Path $env:TEMP ('crumblt-stage-'+[guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $stage | Out-Null
-  Get-ChildItem $srcDir -File | ForEach-Object { Copy-Item $_.FullName (Join-Path $stage $_.Name) }
+  if (Test-Path $srcDir) {
+    Get-ChildItem $srcDir -Force | Where-Object { $_.Name -ne 'imgui.ini' } | ForEach-Object {
+      Copy-Item $_.FullName (Join-Path $stage $_.Name) -Recurse -Force
+    }
+  }
   if ($exeSrc) { Copy-Item $exeSrc (Join-Path $stage (Split-Path $exeSrc -Leaf)) -Force }
   Remove-Item (Join-Path $stage 'imgui.ini') -ErrorAction SilentlyContinue
   if (Test-Path $zipPath) { Remove-Item $zipPath }
   [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zipPath)
   Remove-Item $stage -Recurse
 }
-$clientStage=Join-Path $root 'public-releases\crumblt-client'
-$studioStage=Join-Path $root 'public-releases\crumblt-studio'
-Zip-Stage $clientStage (Join-Path $root "public-releases\crumblt-client-v$Version-win64.zip") (Join-Path $root 'build\src\client\crumblt-client.exe')
-Zip-Stage $studioStage (Join-Path $root "public-releases\crumblt-studio-v$Version-win64.zip") (Join-Path $root 'build\src\studio\crumblt-studio.exe')
+$clientStage=Join-Path $outRoot 'crumblt-client'
+$studioStage=Join-Path $outRoot 'crumblt-studio'
+
+# ---- Studio: pick the Qt build when present -------------------------------
+$qtStudioDir = Join-Path $root 'build\qt\src\studio'
+$qtStudioExe = Join-Path $qtStudioDir 'crumblt-studio.exe'
+$useQtStudio = (-not $LegacyStudio) -and (Test-Path $qtStudioExe)
+if ($useQtStudio) {
+  if (-not (Test-Path $studioStage)) { New-Item -ItemType Directory -Path $studioStage | Out-Null }
+  $wd = Join-Path $QtBin 'windeployqt.exe'
+  if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>, or -LegacyStudio)" }
+  foreach ($f in @('crumblt-studio.exe','crumblt-studio-legacy.exe','wasmtime.dll','SDL3.dll')) {
+    $src = Join-Path $qtStudioDir $f
+    if (-not (Test-Path $src)) { throw "missing $src - build the Qt studio first (cmake --build build/qt)" }
+    Copy-Item $src (Join-Path $studioStage $f) -Force
+  }
+  # Drop old Qt plugin folders so windeployqt stages a clean set.
+  foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
+    $dst = Join-Path $studioStage $d
+    if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+  }
+  & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $studioStage (Join-Path $studioStage 'crumblt-studio.exe') | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
+  foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+    Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $studioStage $f) -Force
+  }
+  $licDir = Join-Path $root 'third_party\licenses'
+  Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-LGPLv3.txt') -Force
+  Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-GPLv3.txt') -Force
+  Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $studioStage 'QT-NOTICE.txt') -Force
+  Set-Content (Join-Path $studioStage 'README.txt') ("Crumblt Studio (Qt UI)`r`nRun crumblt-studio.exe.`r`n`r`nThe editor UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`ncrumblt-studio-legacy.exe is the previous ImGui editor. It is kept beside the Qt exe for`r`nheadless/automation flags (--headless, --capture-quality, --capture-rt), which`r`ncrumblt-studio.exe forwards to it automatically.`r`n")
+  $studioExeSrc = Join-Path $studioStage 'crumblt-studio.exe'
+} else {
+  $studioExeSrc = Join-Path $root 'build\src\studio\crumblt-studio.exe'
+}
+
+Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") (Join-Path $root 'build\src\client\crumblt-client.exe')
+Zip-Stage $studioStage (Join-Path $outRoot "crumblt-studio-v$Version-win64.zip") $studioExeSrc
+
 # Stable launcher setup zip (never versioned - website links here forever)
-$setupZip=Join-Path $root 'public-releases\crumblt-launcher-setup.zip'
+$setupZip=Join-Path $outRoot 'crumblt-launcher-setup.zip'
 $stage=Join-Path $env:TEMP ('crumblt-setup-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 $lc=Join-Path $root 'build\src\launcher\crumblt-launcher-client.exe'
@@ -36,7 +92,7 @@ Set-Content (Join-Path $stage 'README.txt') "Crumblt Launcher`r`nRun crumblt-lau
 if(Test-Path $setupZip){ Remove-Item $setupZip }
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$setupZip)
 Remove-Item $stage -Recurse
-foreach($z in @("public-releases\crumblt-client-v$Version-win64.zip","public-releases\crumblt-studio-v$Version-win64.zip","public-releases\crumblt-launcher-setup.zip")){
-  $i=Get-Item (Join-Path $root $z); echo "$z $($i.Length) bytes"
+foreach($z in @("crumblt-client-v$Version-win64.zip","crumblt-studio-v$Version-win64.zip","crumblt-launcher-setup.zip")){
+  $i=Get-Item (Join-Path $outRoot $z); echo "$z $($i.Length) bytes"
 }
 echo 'Now run publish_release.ps1 to upload to GitHub Releases + write latest.json'

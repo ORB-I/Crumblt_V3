@@ -1,5 +1,7 @@
 #include "studio_all.hpp"
+#ifndef CRUMBLT_UI_QT
 #include "ImGuizmo.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -168,6 +170,12 @@ void assign_model_to_entity(crumblt::Registry& registry, AssetCache& assets,
 void draw_transform_gizmo(crumblt::Registry& registry, entt::entity selected_entity,
                           const Camera& camera, const ViewportRect& viewport,
                           GizmoState& gizmo, bool playing, ProjectState& project) {
+#if defined(CRUMBLT_UI_QT)
+    // The Qt viewport renders and manipulates its own OpenGL gizmo.
+    (void)registry; (void)selected_entity; (void)camera; (void)viewport;
+    (void)gizmo; (void)playing; (void)project;
+    return;
+#else
     if (playing || !gizmo.enabled) return;
     if (!viewport.valid || viewport.width < 1.0f || viewport.height < 1.0f) return;
     if (selected_entity == entt::null || !registry.valid(selected_entity)) return;
@@ -202,6 +210,7 @@ void draw_transform_gizmo(crumblt::Registry& registry, entt::entity selected_ent
         transform->scale = scale;
         project.dirty = true;
     }
+#endif
 }
 
 std::string sanitize_file_stem(const std::string& raw) {
@@ -234,6 +243,10 @@ std::vector<std::string> list_project_files() {
         for (const auto& entry : std::filesystem::directory_iterator(kRoomsDirectory, ec)) {
             if (!entry.is_regular_file(ec)) continue;
             if (entry.path().extension() == ".json") {
+                // rooms/ also holds supervisor bookkeeping (registry.json,
+                // tokens.json); those are not openable room projects.
+                const std::string fname = entry.path().filename().generic_string();
+                if (fname == "registry.json" || fname == "tokens.json") continue;
                 files.push_back(entry.path().generic_string());
             }
         }

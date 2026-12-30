@@ -1,0 +1,18 @@
+Crumblt Studio - Qt notice
+==========================
+
+Crumblt Studio uses the Qt Toolkit (https://www.qt.io/), version 6.x,
+under the GNU Lesser General Public License version 3 (LGPLv3).
+
+Qt is used unmodified and dynamically linked: the Qt6*.dll runtime files and
+the Qt plugins in the platforms/, styles/, imageformats/ and related folders
+ship beside crumblt-studio.exe. You may replace those files with compatible
+builds of Qt 6 (for example your own build of the same Qt release). The rest
+of Crumblt Studio is licensed under the PolyForm Noncommercial License 1.0.0
+(see LICENSE).
+
+License texts shipped in this folder:
+  LICENSE.Qt-LGPLv3.txt  - GNU Lesser General Public License v3
+  LICENSE.Qt-GPLv3.txt   - GNU General Public License v3 (terms LGPLv3 incorporates)
+
+Qt source code is available from https://download.qt.io/ .

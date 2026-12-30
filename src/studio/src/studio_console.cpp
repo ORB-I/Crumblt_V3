@@ -6,7 +6,9 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+#ifndef CRUMBLT_UI_QT
 #include "ImGuizmo.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1468,6 +1470,7 @@ std::string DeveloperConsole::complete(const std::string& line) const {
     return {};
 }
 
+#ifndef CRUMBLT_UI_QT
 int DeveloperConsole::input_callback(ImGuiInputTextCallbackData* data) {
     auto* self = static_cast<DeveloperConsole*>(data->UserData);
     if (!self) return 0;
@@ -1561,6 +1564,7 @@ void DeveloperConsole::render() {
     }
     ImGui::End();
 }
+#endif // !CRUMBLT_UI_QT
 
 
 

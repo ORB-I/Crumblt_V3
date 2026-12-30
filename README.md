@@ -6,7 +6,7 @@ WASM scripts run in a fuel- and memory-limited Wasmtime sandbox.
 
 ## Layout
 
-- `src/studio` — editor (ImGui/GL, Play Mode)
+- `src/studio` — editor (Qt 6 Widgets shell + GL viewport, Play Mode; ImGui fallback)
 - `src/server` — room server (ENet/WebSocket, ECS, WASM scripts)
 - `src/supervisor` — HTTP API + `/room/<id>` tunnel proxy; owns rooms, tokens, audit log
 - `src/client` — join menu + game client
@@ -38,7 +38,43 @@ Avoid spaces in the build path — SDL's `windres` step breaks on them.
 
 Options: `CRUMBLT_WARNINGS_AS_ERRORS=ON`, `CRUMBLT_SANITIZERS=ON` (GCC/Clang
 Debug), `CRUMBLT_BUILD_TESTS=OFF`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE=ON` (dev
-only; normally plaintext `http`/`ws` to non-loopback hosts is refused).
+only; normally plaintext `http`/`ws` to non-loopback hosts is refused),
+`CRUMBLT_UI_QT=ON/OFF` (default ON; Qt 6 Studio UI when Qt 6 is found).
+
+## Studio UI (Qt 6)
+
+With Qt 6 installed, CMake builds the Studio editor as two executables:
+
+- `crumblt-studio` — Qt 6 Widgets shell (menus, docks, Hierarchy, Assets,
+  Inspector, Developer Console, Script Editor) with a `QOpenGLWidget` viewport.
+  Close to the website theme: near-black surfaces, red accents, thin seams.
+- `crumblt-studio-legacy` — the previous Dear ImGui editor. It still owns the
+  automation/console entry points (`--headless`, `--capture-quality`,
+  `--capture-rt`); `crumblt-studio` forwards those flags to it and returns its
+  exit code.
+
+When Qt 6 is not found, or `-DCRUMBLT_UI_QT=OFF`, only the legacy editor is
+built and keeps the name `crumblt-studio`.
+
+Reference build with Qt 6.12.1 + MinGW 15.1 (Release only; Debug CRT mismatch
+with Qt's release DLLs causes `0xC0000139` entry-point errors):
+
+```powershell
+$env:Path = "C:\Qt\6.12.1\mingw_64\bin;C:\Qt\Tools\mingw1510_64\bin;" + $env:Path
+cmake -S . -B build/qt -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_PREFIX_PATH=C:/Qt/6.12.1/mingw_64 `
+  -DCMAKE_CXX_COMPILER=C:/Qt/Tools/mingw1510_64/bin/g++.exe `
+  -DCMAKE_C_COMPILER=C:/Qt/Tools/mingw1510_64/bin/gcc.exe
+cmake --build build/qt -j 8
+```
+
+Run `build\qt\src\studio\crumblt-studio.exe` with Qt's `bin` and the MinGW
+`bin` on `PATH` (or after `windeployqt` / `package_release.ps1`, which stages
+the Qt runtime and LGPLv3 notices into the Studio zip).
+
+Dev hooks: `CRUMBLT_QT_GRAB=<png>` (optionally `CRUMBLT_QT_GRAB_MS=<ms>`) saves
+a `QWidget::grab()` screenshot of the window and exits; `CRUMBLT_QT_ACTION=<publish|login|open|saveas|import|about|controls>`
+opens that dialog on launch for UI automation.
 
 ## Run
 

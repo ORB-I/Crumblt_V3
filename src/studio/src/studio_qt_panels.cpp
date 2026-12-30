@@ -1,0 +1,1749 @@
+#include "studio_qt_window.hpp"
+
+#include <QAction>
+#include <QCheckBox>
+#include <QColor>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QDockWidget>
+#include <QDoubleSpinBox>
+#include <QFont>
+#include <QFormLayout>
+#include <QHash>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollBar>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QStatusBar>
+#include <QStyle>
+#include <QTextEdit>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QVBoxLayout>
+
+#include "crumblt/core/aa_gl.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <unordered_set>
+
+namespace {
+
+const char* const kServiceList[5] = {
+    "Workspace", "Lighting", "ServerScriptStorage", "ServerStorage", "ReplicatedStorage"
+};
+
+QString qs(const std::string& s) { return QString::fromStdString(s); }
+std::string ss(const QString& s) { return s.toStdString(); }
+
+QString accentColorForLevel(int level) {
+    switch (level) {
+        case 1: return QStringLiteral("#F2F2F4"); // output
+        case 2: return QStringLiteral("#F0B54A"); // warn
+        case 3: return QStringLiteral("#FF6B72"); // error
+        default: return QStringLiteral("#9A9AA5"); // info
+    }
+}
+
+QString serviceChoiceLabel(const std::string& canon) {
+    if (canon == "Workspace") return QStringLiteral("World (Workspace)");
+    if (canon == "Lighting") return QStringLiteral("Atmosphere (Lighting)");
+    if (canon == "ServerScriptStorage") return QStringLiteral("ServerModules (ServerScriptStorage)");
+    if (canon == "ServerStorage") return QStringLiteral("ServerVault (ServerStorage)");
+    if (canon == "ReplicatedStorage") return QStringLiteral("Shared (ReplicatedStorage)");
+    return qs(canon);
+}
+
+QString postFxLabel(const std::string& kind) {
+    if (kind == "colorgrade") return QStringLiteral("Color Grade");
+    if (kind == "vignette") return QStringLiteral("Vignette");
+    if (kind == "grayscale") return QStringLiteral("Grayscale");
+    if (kind == "invert") return QStringLiteral("Invert");
+    if (kind == "fog") return QStringLiteral("Fog");
+    return qs(kind);
+}
+
+bool feedbackIsBad(const QString& text) {
+    return text.contains(QLatin1String("failed"), Qt::CaseInsensitive) ||
+           text.contains(QLatin1String("Invalid"), Qt::CaseInsensitive) ||
+           text.contains(QLatin1String("blocked"), Qt::CaseInsensitive);
+}
+
+void styleFeedback(QLabel* label, const QString& text) {
+    if (!label) return;
+    if (text.isEmpty()) {
+        label->clear();
+        label->hide();
+        return;
+    }
+    label->setStyleSheet(feedbackIsBad(text) ? QStringLiteral("color: #FF6B72; font-size: 11px;")
+                                             : QStringLiteral("color: #64E08A; font-size: 11px;"));
+    label->setText(text);
+    label->show();
+}
+
+void clearLayout(QLayout* layout) {
+    if (!layout) return;
+    while (QLayoutItem* item = layout->takeAt(0)) {
+        if (QWidget* w = item->widget()) w->deleteLater();
+        if (QLayout* child = item->layout()) {
+            clearLayout(child);
+            child->deleteLater();
+        }
+        delete item;
+    }
+}
+
+QLabel* makeSectionTitle(const QString& text, QWidget* parent) {
+    auto* lbl = new QLabel(text, parent);
+    lbl->setObjectName(QStringLiteral("sectionTitle"));
+    return lbl;
+}
+
+QFrame* addCard(QVBoxLayout* parent, const QString& title, const QString& hint = {}) {
+    auto* card = new QFrame(parent->parentWidget());
+    card->setObjectName(QStringLiteral("card"));
+    auto* cl = new QVBoxLayout(card);
+    cl->setContentsMargins(12, 10, 12, 12);
+    cl->setSpacing(7);
+    auto* t = new QLabel(title, card);
+    t->setObjectName(QStringLiteral("cardTitle"));
+    cl->addWidget(t);
+    if (!hint.isEmpty()) {
+        auto* h = new QLabel(hint, card);
+        h->setObjectName(QStringLiteral("cardHint"));
+        h->setWordWrap(true);
+        cl->addWidget(h);
+    }
+    parent->addWidget(card);
+    return card;
+}
+
+QVBoxLayout* cardBody(QFrame* card) {
+    return qobject_cast<QVBoxLayout*>(card->layout());
+}
+
+QFormLayout* addForm(QVBoxLayout* cardLayout, QWidget* parent) {
+    auto* form = new QFormLayout();
+    form->setContentsMargins(0, 2, 0, 0);
+    form->setHorizontalSpacing(8);
+    form->setVerticalSpacing(7);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    cardLayout->addLayout(form);
+    (void)parent;
+    return form;
+}
+
+QDoubleSpinBox* makeDoubleSpin(double value, double minV, double maxV, double step, int decimals,
+                               const QString& prefix = {}, QWidget* parent = nullptr) {
+    auto* spin = new QDoubleSpinBox(parent);
+    spin->setDecimals(decimals);
+    spin->setRange(minV, maxV);
+    spin->setSingleStep(step);
+    spin->setValue(std::clamp(value, minV, maxV));
+    spin->setKeyboardTracking(false);
+    if (!prefix.isEmpty()) spin->setPrefix(prefix);
+    spin->setMinimumWidth(52);
+    spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    return spin;
+}
+
+QWidget* makeVec3Editor(QWidget* parent, double step, const QString& prefixX,
+                        std::function<crumblt::math::Vec3()> read,
+                        std::function<void(const crumblt::math::Vec3&)> write) {
+    auto* w = new QWidget(parent);
+    auto* lay = new QHBoxLayout(w);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(4);
+    const crumblt::math::Vec3 v = read();
+    QDoubleSpinBox* sx = makeDoubleSpin(v.x, -100000.0, 100000.0, step, 3, prefixX + QStringLiteral("X "), w);
+    QDoubleSpinBox* sy = makeDoubleSpin(v.y, -100000.0, 100000.0, step, 3, QStringLiteral("Y "), w);
+    QDoubleSpinBox* sz = makeDoubleSpin(v.z, -100000.0, 100000.0, step, 3, QStringLiteral("Z "), w);
+    for (QDoubleSpinBox* s : {sx, sy, sz}) {
+        s->setParent(w);
+        lay->addWidget(s, 1);
+    }
+    auto apply = [sx, sy, sz, write]() {
+        write(crumblt::math::Vec3(static_cast<float>(sx->value()),
+                                  static_cast<float>(sy->value()),
+                                  static_cast<float>(sz->value())));
+    };
+    for (QDoubleSpinBox* s : {sx, sy, sz}) QObject::connect(s, &QDoubleSpinBox::valueChanged, w, [apply](double) { apply(); });
+    return w;
+}
+
+QWidget* makeColorEditor(QWidget* parent, const crumblt::math::Vec3& initial,
+                         std::function<void(const crumblt::math::Vec3&)> write,
+                         QDoubleSpinBox*& outX, QDoubleSpinBox*& outY, QDoubleSpinBox*& outZ,
+                         QPushButton*& outPick) {
+    auto* w = new QWidget(parent);
+    auto* lay = new QHBoxLayout(w);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(4);
+    QDoubleSpinBox* sx = makeDoubleSpin(initial.x, 0.0, 1.0, 0.02, 3, QStringLiteral("R "), w);
+    QDoubleSpinBox* sy = makeDoubleSpin(initial.y, 0.0, 1.0, 0.02, 3, QStringLiteral("G "), w);
+    QDoubleSpinBox* sz = makeDoubleSpin(initial.z, 0.0, 1.0, 0.02, 3, QStringLiteral("B "), w);
+    auto* pick = new QPushButton(QStringLiteral("Pick"), w);
+    pick->setFixedWidth(48);
+    pick->setToolTip(QStringLiteral("Open the colour picker"));
+    lay->addWidget(sx, 1);
+    lay->addWidget(sy, 1);
+    lay->addWidget(sz, 1);
+    lay->addWidget(pick);
+    outX = sx; outY = sy; outZ = sz; outPick = pick;
+    auto apply = [sx, sy, sz, write]() {
+        write(crumblt::math::Vec3(static_cast<float>(sx->value()),
+                                  static_cast<float>(sy->value()),
+                                  static_cast<float>(sz->value())));
+    };
+    auto choose = [sx, sy, sz, pick, apply]() {
+        QColor cur = QColor::fromRgbF(static_cast<float>(sx->value()),
+                                      static_cast<float>(sy->value()),
+                                      static_cast<float>(sz->value()));
+        const QColor picked = QColorDialog::getColor(cur, pick, QStringLiteral("Choose Color"));
+        if (!picked.isValid()) return;
+        const QSignalBlocker bx(sx);
+        const QSignalBlocker by(sy);
+        const QSignalBlocker bz(sz);
+        sx->setValue(picked.redF());
+        sy->setValue(picked.greenF());
+        sz->setValue(picked.blueF());
+        apply();
+    };
+    for (QDoubleSpinBox* s : {sx, sy, sz}) QObject::connect(s, &QDoubleSpinBox::valueChanged, w, [apply](double) { apply(); });
+    QObject::connect(pick, &QPushButton::clicked, w, [choose]() { choose(); });
+    return w;
+}
+
+struct ServiceStats {
+    size_t entities{0};
+    size_t scripts{0};
+    size_t avatars{0};
+};
+
+ServiceStats serviceStats(const crumblt::Registry& reg, const std::string& svc) {
+    ServiceStats st;
+    std::unordered_set<uint32_t> seen;
+    auto consider = [&](entt::entity e) {
+        const uint32_t id = static_cast<uint32_t>(e);
+        if (seen.count(id)) return;
+        if (!reg.try_get<const crumblt::ecs::Transform>(e) && !reg.try_get<const crumblt::ecs::Placement>(e)) return;
+        if (entity_service(reg, e) != svc) return;
+        seen.insert(id);
+        ++st.entities;
+        if (reg.try_get<const crumblt::ecs::Script>(e)) ++st.scripts;
+        if (reg.try_get<const crumblt::ecs::Avatar>(e)) ++st.avatars;
+    };
+    for (auto e : reg.view<const crumblt::ecs::Transform>()) consider(e);
+    for (auto e : reg.view<const crumblt::ecs::Name>()) consider(e);
+    return st;
+}
+
+std::vector<entt::entity> collectSceneEntities(const crumblt::Registry& reg) {
+    std::vector<entt::entity> out;
+    std::unordered_set<uint32_t> seen;
+    for (auto e : reg.view<const crumblt::ecs::Transform>()) {
+        if (seen.insert(static_cast<uint32_t>(e)).second) out.push_back(e);
+    }
+    for (auto e : reg.view<const crumblt::ecs::Name>()) {
+        if (reg.try_get<const crumblt::ecs::Transform>(e)) continue;
+        if (!reg.try_get<const crumblt::ecs::Placement>(e)) continue;
+        if (seen.insert(static_cast<uint32_t>(e)).second) out.push_back(e);
+    }
+    return out;
+}
+
+std::vector<entt::entity> serviceChildren(const crumblt::Registry& reg,
+                                          const std::vector<entt::entity>& all,
+                                          uint32_t parentId, bool rootOnly, const std::string& svc) {
+    std::vector<entt::entity> out;
+    for (entt::entity e : all) {
+        if (entity_service(reg, e) != svc) continue;
+        const auto* pl = reg.try_get<const crumblt::ecs::Placement>(e);
+        const bool hasParent = pl && pl->has_parent;
+        if (rootOnly) {
+            if (!hasParent) out.push_back(e);
+        } else if (hasParent && pl->parent_id == parentId) {
+            out.push_back(e);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](entt::entity a, entt::entity b) {
+        return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
+    });
+    return out;
+}
+
+bool classOwnsComponent(crumblt::ecs::EntityClass c, const std::string& cname) {
+    const auto& info = crumblt::ecs::entity_class_info(c);
+    if (cname == "Transform") return info.has_transform;
+    if (cname == "Mesh") return info.has_mesh;
+    if (cname == "BoxCollider") return info.has_collider;
+    if (cname == "Script") return info.has_script;
+    if (cname == "SunField") return info.has_sun;
+    if (cname == "PostEffect") return info.has_post;
+    if (cname == "Light") return info.has_light;
+    if (cname == "Avatar") return info.has_avatar;
+    return false;
+}
+
+void* componentPtr(crumblt::Registry& reg, entt::entity e, const std::string& cname) {
+    using namespace crumblt::ecs;
+    if (cname == "Transform") return reg.try_get<Transform>(e);
+    if (cname == "Mesh") return reg.try_get<Mesh>(e);
+    if (cname == "Avatar") return reg.try_get<Avatar>(e);
+    if (cname == "Script") return reg.try_get<Script>(e);
+    if (cname == "BoxCollider") return reg.try_get<BoxCollider>(e);
+    if (cname == "UgcOwner") return reg.try_get<UgcOwner>(e);
+    if (cname == "SunField") return reg.try_get<SunField>(e);
+    if (cname == "PostEffect") return reg.try_get<PostEffect>(e);
+    if (cname == "Light") return reg.try_get<Light>(e);
+    return nullptr;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Selection and scene callbacks
+// ---------------------------------------------------------------------------
+void StudioWindow::selectEntity(entt::entity entity, bool revealInTree) {
+    if (entity != entt::null && !registry.valid(entity)) entity = entt::null;
+    selected_entity = entity;
+    project.selected_service.clear();
+    project.atmosphere_selected = false;
+    if (hierarchy_) {
+        hierarchy_updating_ = true;
+        QTreeWidgetItem* found = nullptr;
+        if (selected_entity != entt::null) {
+            const QVariant target = QVariant::fromValue<qulonglong>(static_cast<qulonglong>(static_cast<uint32_t>(selected_entity)));
+            for (QTreeWidgetItemIterator it(hierarchy_); *it; ++it) {
+                QTreeWidgetItem* item = *it;
+                if (item->data(0, Qt::UserRole + 1).toString() == QLatin1String("entity") &&
+                    item->data(0, Qt::UserRole) == target) {
+                    found = item;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            if (revealInTree) {
+                for (QTreeWidgetItem* p = found->parent(); p; p = p->parent()) p->setExpanded(true);
+            }
+            hierarchy_->setCurrentItem(found);
+        } else {
+            hierarchy_->clearSelection();
+        }
+        hierarchy_updating_ = false;
+    }
+    refreshInspector();
+    syncActionStates();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::selectService(const std::string& service, bool revealInTree) {
+    const std::string canon = crumblt::ecs::canonical_service_name(service);
+    selected_entity = entt::null;
+    project.selected_service = canon;
+    project.atmosphere_selected = (canon == "Lighting");
+    if (hierarchy_) {
+        hierarchy_updating_ = true;
+        QTreeWidgetItem* found = nullptr;
+        for (QTreeWidgetItemIterator it(hierarchy_); *it; ++it) {
+            QTreeWidgetItem* item = *it;
+            if (item->data(0, Qt::UserRole + 1).toString() == QLatin1String("service") &&
+                item->data(0, Qt::UserRole).toString() == qs(canon)) {
+                found = item;
+                break;
+            }
+        }
+        if (found) {
+            if (revealInTree) found->setExpanded(true);
+            hierarchy_->setCurrentItem(found);
+        } else {
+            hierarchy_->clearSelection();
+        }
+        hierarchy_updating_ = false;
+    }
+    refreshInspector();
+    syncActionStates();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::clearSelection() {
+    selected_entity = entt::null;
+    project.selected_service.clear();
+    project.atmosphere_selected = false;
+    if (hierarchy_) {
+        hierarchy_updating_ = true;
+        hierarchy_->clearSelection();
+        hierarchy_updating_ = false;
+    }
+    refreshInspector();
+    syncActionStates();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::markDirty(const std::string& status) {
+    project.dirty = true;
+    if (!status.empty()) project.status_message = status;
+    updateWindowTitle();
+}
+
+void StudioWindow::setStatus(const std::string& message) {
+    project.status_message = message;
+    if (statusBar()) statusBar()->showMessage(qs(message), 6000);
+}
+
+void StudioWindow::afterSceneChanged(bool structureChanged, bool refreshInspectorNow) {
+    if (selected_entity != entt::null && !registry.valid(selected_entity)) {
+        selected_entity = entt::null;
+    }
+    if (selected_entity == entt::null && !project.selected_service.empty() &&
+        !crumblt::ecs::is_known_service_name(project.selected_service)) {
+        project.selected_service.clear();
+        project.atmosphere_selected = false;
+    }
+    if (edit_script_entity_ != entt::null &&
+        (!registry.valid(edit_script_entity_) || !registry.try_get<crumblt::ecs::Script>(edit_script_entity_))) {
+        edit_script_entity_ = entt::null;
+    }
+    if (structureChanged) refreshHierarchy();
+    if (refreshInspectorNow) refreshInspector();
+    syncActionStates();
+    updateWindowTitle();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::openScriptEditor(entt::entity entity) {
+    if (entity == entt::null || !registry.valid(entity) || !registry.try_get<crumblt::ecs::Script>(entity)) return;
+    edit_script_entity_ = entity;
+    script_feedback_.clear();
+    refreshScriptEditor();
+    if (script_dock_) {
+        script_dock_->show();
+        script_dock_->raise();
+    }
+    if (script_edit_ && !session.is_playing.load()) script_edit_->setFocus();
+}
+
+void StudioWindow::refreshAssets() {
+    try {
+        asset_listing = crumblt::studio_project::scan_assets();
+    } catch (...) {
+        // Leave the previous listing in place if scanning fails.
+    }
+    populateAssets();
+}
+
+void StudioWindow::placeModel(const std::string& path) {
+    if (session.is_playing.load()) { setStatus("Stop Play Mode before placing assets."); return; }
+    crumblt::math::Vec3 ground{camera.target.x, 0.0f, camera.target.z};
+    if (viewport_rect.valid && viewport_rect.width > 0.0f && viewport_rect.height > 0.0f) {
+        const ImVec2 center{viewport_rect.width * 0.5f, viewport_rect.height * 0.5f};
+        ground = crumblt::studio_scene::viewport_ground_point(camera, viewport_rect, center, 0.0f);
+    }
+    const entt::entity placed = crumblt::studio_project::place_model_entity(registry, assets, path, ground, project, selected_entity);
+    if (placed == entt::null) {
+        const std::string msg = "Could not place model: " + path;
+        console.error(msg);
+        setStatus(msg);
+        return;
+    }
+    selectEntity(placed, true);
+    afterSceneChanged(true, false);
+    setStatus(project.status_message);
+}
+
+void StudioWindow::assignTexture(const std::string& path) {
+    if (session.is_playing.load()) { setStatus("Stop Play Mode before assigning textures."); return; }
+    if (selected_entity == entt::null || !registry.valid(selected_entity)) {
+        setStatus("Select an entity first, then assign a texture.");
+        return;
+    }
+    crumblt::studio_project::assign_texture_to_entity(registry, selected_entity, path, project);
+    afterSceneChanged(false, true);
+    setStatus(project.status_message);
+}
+
+void StudioWindow::applyScriptAction(const QString& action) {
+    if (edit_script_entity_ == entt::null || !registry.valid(edit_script_entity_) ||
+        !registry.try_get<crumblt::ecs::Script>(edit_script_entity_)) {
+        script_feedback_ = QStringLiteral("No script open.");
+        refreshScriptEditor();
+        return;
+    }
+    if (session.is_playing.load()) {
+        script_feedback_ = QStringLiteral("Stop Play Mode before changing script files.");
+        refreshScriptEditor();
+        return;
+    }
+    QString feedback;
+    handleScriptAction(action, edit_script_entity_, feedback);
+    script_feedback_ = feedback;
+    refreshScriptEditor();
+    if (!project.status_message.empty()) setStatus(project.status_message);
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchy
+// ---------------------------------------------------------------------------
+void StudioWindow::refreshHierarchy() {
+    populateHierarchy();
+}
+
+void StudioWindow::populateHierarchy() {
+    if (!hierarchy_) return;
+    hierarchy_updating_ = true;
+    hierarchy_->clear();
+
+    const QString filter = hierarchy_filter_ ? hierarchy_filter_->text().trimmed() : QString();
+    const QString serviceFilter = filter.toLower();
+    const std::vector<entt::entity> all = collectSceneEntities(registry);
+
+    auto labelMatches = [&](const std::string& svc) {
+        if (serviceFilter.isEmpty()) return true;
+        const QString disp = qs(crumblt::ecs::service_display_name(svc)).toLower();
+        const QString canon = qs(svc).toLower();
+        return disp.contains(serviceFilter) || canon.contains(serviceFilter);
+    };
+    std::function<bool(entt::entity, const std::string&)> nodeMatches = [&](entt::entity e, const std::string& svc) {
+        if (serviceFilter.isEmpty()) return true;
+        return qs(crumblt::studio_scene::entity_display_name(registry, e)).toLower().contains(serviceFilter);
+    };
+    std::function<bool(entt::entity, const std::string&)> subtreeMatches = [&](entt::entity e, const std::string& svc) {
+        if (nodeMatches(e, svc)) return true;
+        for (entt::entity kid : serviceChildren(registry, all, static_cast<uint32_t>(e), false, svc)) {
+            if (subtreeMatches(kid, svc)) return true;
+        }
+        return false;
+    };
+
+    auto* roomItem = new QTreeWidgetItem(hierarchy_);
+    roomItem->setText(0, QStringLiteral("Room"));
+    roomItem->setData(0, Qt::UserRole + 1, QStringLiteral("room"));
+    roomItem->setForeground(0, QColor(QStringLiteral("#F2F2F4")));
+    // The root is a group label only: selecting it would show an empty
+    // inspector, so keep it clickable for expand/collapse but not selectable.
+    // Room-wide settings (space ID, gravity, bounds) live on Workspace.
+    roomItem->setFlags(roomItem->flags() & ~Qt::ItemIsSelectable);
+    roomItem->setToolTip(0, QStringLiteral("Room root. Select Workspace for room-wide settings."));
+    QFont bold = hierarchy_->font();
+    bold.setBold(true);
+
+    QHash<QString, QTreeWidgetItem*> serviceItems;
+    QHash<quint32, QTreeWidgetItem*> entityItems;
+
+    std::function<void(QTreeWidgetItem*, entt::entity, const std::string&, bool)> addEntity =
+        [&](QTreeWidgetItem* parentItem, entt::entity e, const std::string& svc, bool showAll) {
+        if (!showAll && !subtreeMatches(e, svc)) return;
+        auto* item = new QTreeWidgetItem(parentItem);
+        item->setText(0, qs(crumblt::studio_scene::entity_display_name(registry, e)));
+        item->setData(0, Qt::UserRole, QVariant::fromValue<qulonglong>(static_cast<qulonglong>(static_cast<uint32_t>(e))));
+        item->setData(0, Qt::UserRole + 1, QStringLiteral("entity"));
+        item->setToolTip(0, QStringLiteral("%1  ·  %2  ·  Entity #%3")
+                                .arg(qs(crumblt::ecs::entity_class_info(crumblt::ecs::entity_class_of(registry, e)).name),
+                                     qs(crumblt::ecs::service_display_name(svc)))
+                                .arg(static_cast<uint32_t>(e)));
+        entityItems.insert(static_cast<quint32>(static_cast<uint32_t>(e)), item);
+        const bool childAll = showAll || nodeMatches(e, svc);
+        for (entt::entity kid : serviceChildren(registry, all, static_cast<uint32_t>(e), false, svc)) {
+            addEntity(item, kid, svc, childAll);
+        }
+    };
+
+    for (const char* svcPtr : kServiceList) {
+        const std::string svc(svcPtr);
+        const std::vector<entt::entity> roots = serviceChildren(registry, all, 0, true, svc);
+        const bool svcLabelHit = labelMatches(svc);
+        bool anyMatch = svcLabelHit;
+        if (!anyMatch) {
+            for (entt::entity r : roots) {
+                if (subtreeMatches(r, svc)) { anyMatch = true; break; }
+            }
+        }
+        if (!filter.isEmpty() && !anyMatch) continue;
+
+        auto* svcItem = new QTreeWidgetItem(roomItem);
+        svcItem->setText(0, QStringLiteral("%1 (%2)  [%3]")
+                                .arg(qs(crumblt::ecs::service_display_name(svc)), qs(svc))
+                                .arg(roots.size()));
+        svcItem->setData(0, Qt::UserRole, qs(svc));
+        svcItem->setData(0, Qt::UserRole + 1, QStringLiteral("service"));
+        svcItem->setFont(0, bold);
+        svcItem->setForeground(0, QColor(QStringLiteral("#B9B9C2")));
+        svcItem->setToolTip(0, svc == "Lighting"
+            ? QStringLiteral("Atmosphere: room lighting settings singleton. Sun and Post FX live here.")
+            : QStringLiteral("%1 service (%2)").arg(qs(crumblt::ecs::service_display_name(svc)), qs(svc)));
+        serviceItems.insert(qs(svc), svcItem);
+
+        for (entt::entity root : roots) addEntity(svcItem, root, svc, svcLabelHit);
+        if (svcItem->childCount() == 0) {
+            auto* empty = new QTreeWidgetItem(svcItem);
+            empty->setText(0, QStringLiteral("(empty)"));
+            empty->setData(0, Qt::UserRole + 1, QStringLiteral("placeholder"));
+            empty->setForeground(0, QColor(QStringLiteral("#5C5C66")));
+            empty->setFlags(Qt::ItemIsEnabled);
+        }
+    }
+
+    roomItem->setExpanded(true);
+    for (QTreeWidgetItem* item : serviceItems) item->setExpanded(true);
+    for (QTreeWidgetItem* item : entityItems) {
+        if (item->childCount() > 0) item->setExpanded(true);
+    }
+
+    QTreeWidgetItem* selection = nullptr;
+    if (selected_entity != entt::null) {
+        selection = entityItems.value(static_cast<quint32>(static_cast<uint32_t>(selected_entity)), nullptr);
+    } else if (!project.selected_service.empty()) {
+        selection = serviceItems.value(qs(project.selected_service), nullptr);
+    }
+    if (selection) hierarchy_->setCurrentItem(selection);
+    hierarchy_updating_ = false;
+}
+
+QMenu* StudioWindow::buildHierarchyContextMenu(QTreeWidgetItem* item) {
+    if (!item) return nullptr;
+    const QString kind = item->data(0, Qt::UserRole + 1).toString();
+    if (kind != QLatin1String("entity") && kind != QLatin1String("service") && kind != QLatin1String("room")) {
+        return nullptr;
+    }
+
+    const bool playing = session.is_playing.load();
+    const bool isEntity = (kind == QLatin1String("entity"));
+    const bool isService = (kind == QLatin1String("service"));
+    entt::entity entity = entt::null;
+    std::string svc = "Workspace";
+    uint32_t parentId = 0;
+    std::string parentLabel;
+    if (isEntity) {
+        entity = static_cast<entt::entity>(static_cast<uint32_t>(item->data(0, Qt::UserRole).toULongLong()));
+        if (!registry.valid(entity)) return nullptr;
+        svc = entity_service(registry, entity);
+        parentId = static_cast<uint32_t>(entity);
+        parentLabel = crumblt::studio_scene::entity_display_name(registry, entity);
+    } else if (isService) {
+        svc = ss(item->data(0, Qt::UserRole).toString());
+    } else {
+        svc = "Workspace";
+    }
+    const std::string disp = crumblt::ecs::service_display_name(svc);
+    const bool isLighting = (svc == "Lighting");
+    const bool canParentChildren = isEntity ? crumblt::ecs::service_allows_children(svc) : !isLighting;
+    const bool canAddEffects = isEntity ? true : true;
+
+    auto* menu = new QMenu(this);
+
+    // Add Part / Light.
+    QAction* addPartAct = menu->addAction(QStringLiteral("Add Part"));
+    addPartAct->setEnabled(!playing && canParentChildren);
+    connect(addPartAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
+        addPart(svc, parentId, parentLabel, false);
+    });
+    QAction* addLightAct = menu->addAction(QStringLiteral("Add Light"));
+    addLightAct->setEnabled(!playing && canParentChildren);
+    connect(addLightAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
+        addLight(svc, parentId, parentLabel);
+    });
+    QAction* addSunAct = menu->addAction(QStringLiteral("Add Sun"));
+    addSunAct->setEnabled(!playing && canAddEffects);
+    connect(addSunAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
+        addSun(svc, parentId, parentLabel);
+    });
+
+    QMenu* fxMenu = menu->addMenu(QStringLiteral("Add Post FX"));
+    fxMenu->setEnabled(!playing && canAddEffects);
+    for (const char* fx : {"vignette", "colorgrade", "grayscale", "invert", "fog"}) {
+        const std::string kindFx(fx);
+        QAction* a = fxMenu->addAction(postFxLabel(kindFx));
+        connect(a, &QAction::triggered, this, [this, svc, kindFx, parentId, parentLabel]() {
+            addPostEffect(svc, kindFx, parentId, parentLabel);
+        });
+    }
+
+    menu->addSeparator();
+
+    auto addScriptEntry = [&](const QString& label, const std::string& runtime, const std::string& context, bool isModule) {
+        QAction* a = menu->addAction(label);
+        a->setEnabled(!playing && canParentChildren);
+        connect(a, &QAction::triggered, this, [this, svc, runtime, context, isModule, parentId, parentLabel]() {
+            addScript(svc, runtime, context, isModule, parentId, parentLabel);
+        });
+    };
+    addScriptEntry(QStringLiteral("Add WASM Server Script"), "wasm", "Server", false);
+    addScriptEntry(QStringLiteral("Add Luau Server Script"), "luau", "Server", false);
+    addScriptEntry(QStringLiteral("Add WASM Client Script"), "wasm", "Client", false);
+    addScriptEntry(QStringLiteral("Add Luau Client Script"), "luau", "Client", false);
+    addScriptEntry(QStringLiteral("Add WASM Replicated Script"), "wasm", "Replicated", false);
+    addScriptEntry(QStringLiteral("Add Luau Replicated Script"), "luau", "Replicated", false);
+    menu->addSeparator();
+    addScriptEntry(QStringLiteral("Add WASM ModuleScript"), "wasm", "Server", true);
+    addScriptEntry(QStringLiteral("Add Luau ModuleScript"), "luau", "Server", true);
+
+    menu->addSeparator();
+
+    QAction* renameAct = menu->addAction(QStringLiteral("Rename"));
+    renameAct->setEnabled(!playing);
+    connect(renameAct, &QAction::triggered, this, [this, isEntity, isService, svc, entity]() {
+        if (isEntity) {
+            selectEntity(entity, false);
+            startRenameSelected();
+        } else if (isService) {
+            selectService(svc, false);
+            const std::string dispS = crumblt::ecs::service_display_name(svc);
+            setStatus(dispS + " (" + svc + ") is a built-in service; its name is fixed.");
+        }
+    });
+
+    QAction* deleteAct = menu->addAction(QStringLiteral("Delete"));
+    deleteAct->setEnabled(!playing);
+    connect(deleteAct, &QAction::triggered, this, [this, isEntity, isService, svc, entity]() {
+        if (isEntity) {
+            selectEntity(entity, false);
+            deleteSelected();
+        } else if (isService) {
+            selectService(svc, false);
+            const std::string dispS = crumblt::ecs::service_display_name(svc);
+            setStatus(dispS + " (" + svc + ") is a built-in service and cannot be deleted.");
+        }
+    });
+
+    return menu;
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+void StudioWindow::populateAssets() {
+    auto fillList = [](AssetListWidget* list, const std::vector<AssetListEntry>& entries, const QString& emptyText) {
+        if (!list) return;
+        list->clear();
+        for (const auto& entry : entries) {
+            auto* item = new QListWidgetItem(qs(entry.name.empty() ? entry.path : entry.name), list);
+            item->setData(Qt::UserRole, qs(entry.path));
+            item->setToolTip(qs(entry.path));
+        }
+        if (entries.empty()) {
+            auto* empty = new QListWidgetItem(emptyText, list);
+            empty->setFlags(Qt::NoItemFlags);
+            empty->setForeground(QColor(QStringLiteral("#5C5C66")));
+        }
+    };
+    fillList(asset_models_, asset_listing.models, QStringLiteral("No models found. Import a .gltf or .glb file."));
+    fillList(asset_textures_, asset_listing.textures, QStringLiteral("No textures found. Import a .png file."));
+    if (asset_hint_) {
+        asset_hint_->setText(QStringLiteral("Drag a model into the viewport to place it. Drop a texture on an entity (or select it and double-click / right-click Assign)."));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inspector
+// ---------------------------------------------------------------------------
+void StudioWindow::refreshInspector() {
+    if (!inspector_layout_ || !inspector_body_) return;
+    inspector_updating_ = true;
+    clearLayout(inspector_layout_);
+
+    const bool playing = session.is_playing.load();
+    if (selected_entity != entt::null && registry.valid(selected_entity)) {
+        inspector_entity_ = selected_entity;
+        inspector_service_.clear();
+        buildEntityInspector(selected_entity, inspector_layout_);
+    } else {
+        selected_entity = entt::null;
+        std::string svc = project.selected_service;
+        if (svc.empty() && project.atmosphere_selected) svc = "Lighting";
+        inspector_entity_ = entt::null;
+        inspector_service_ = svc;
+        if (svc.empty()) {
+            if (inspector_body_->layout()) inspector_layout_->addStretch(1);
+            auto* ph = new QLabel(QStringLiteral("No entity or service selected."), inspector_body_);
+            ph->setObjectName(QStringLiteral("placeholderTitle"));
+            ph->setAlignment(Qt::AlignCenter);
+            ph->setWordWrap(true);
+            inspector_layout_->addWidget(ph);
+            auto* hint = new QLabel(QStringLiteral("Select an entity or a service in the Hierarchy, or click something in the viewport, to view and edit it."), inspector_body_);
+            hint->setObjectName(QStringLiteral("cardHint"));
+            hint->setAlignment(Qt::AlignCenter);
+            hint->setWordWrap(true);
+            inspector_layout_->addWidget(hint);
+            inspector_layout_->addStretch(1);
+        } else {
+            buildServiceInspector(svc, inspector_layout_);
+            inspector_layout_->addStretch(1);
+        }
+    }
+    inspector_body_->setEnabled(!playing);
+    inspector_updating_ = false;
+}
+
+void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout) {
+    using namespace crumblt::ecs;
+    const bool playing = session.is_playing.load();
+    const uint32_t entityId = static_cast<uint32_t>(entity);
+    const auto cls = entity_class_of(registry, entity);
+    const auto& clsInfo = entity_class_info(cls);
+    const std::string svcCanon = entity_service(registry, entity);
+    const std::string displayName = crumblt::studio_scene::entity_display_name(registry, entity);
+
+    auto* meta = new QLabel(QStringLiteral("%1  ·  %2  ·  Entity #%3")
+                                    .arg(qs(clsInfo.name), qs(svcCanon))
+                                    .arg(entityId), inspector_body_);
+    meta->setObjectName(QStringLiteral("entityMeta"));
+    meta->setWordWrap(true);
+    layout->addWidget(meta);
+    auto* title = new QLabel(qs(displayName), inspector_body_);
+    title->setObjectName(QStringLiteral("entityTitle"));
+    title->setWordWrap(true);
+    layout->addWidget(title);
+    if (playing) {
+        auto* ro = new QLabel(QStringLiteral("Play Mode is active. Stop Play Mode to edit this entity."), inspector_body_);
+        ro->setObjectName(QStringLiteral("warningText"));
+        ro->setWordWrap(true);
+        layout->addWidget(ro);
+    }
+
+    // Entity identity card: class + name.
+    QFrame* idCard = addCard(layout, QStringLiteral("Entity"), qs(clsInfo.description));
+    QFormLayout* idForm = addForm(cardBody(idCard), idCard);
+
+    if (clsInfo.convertible) {
+        auto* classCombo = new QComboBox(idCard);
+        int currentIndex = -1;
+        for (const auto& info : entity_classes()) {
+            if (!info.convertible) continue;
+            classCombo->addItem(qs(info.name), static_cast<int>(info.cls));
+            if (info.cls == cls) currentIndex = classCombo->count() - 1;
+        }
+        if (currentIndex >= 0) classCombo->setCurrentIndex(currentIndex);
+        connect(classCombo, &QComboBox::currentIndexChanged, this, [this, classCombo, entity, entityId](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            const auto target = static_cast<EntityClass>(classCombo->itemData(idx).toInt());
+            if (target == entity_class_of(registry, entity)) return;
+            std::string err;
+            if (set_entity_class(registry, entity, target, &err)) {
+                if (target == EntityClass::Script || target == EntityClass::ModuleScript) {
+                    const std::string rt = registry.try_get<Script>(entity)
+                        ? registry.get<Script>(entity).runtime : std::string{"wasm"};
+                    ensure_script_defaults(registry, entity, rt.empty() ? "wasm" : rt);
+                }
+                const std::string status = std::string("Changed class to ") + entity_class_info(target).name;
+                markDirty(status);
+                afterSceneChanged(true, false);
+                QTimer::singleShot(0, this, [this, entityId]() {
+                    const entt::entity e = static_cast<entt::entity>(entityId);
+                    if (registry.valid(e)) {
+                        selectEntity(e, true);
+                    } else {
+                        refreshHierarchy();
+                        refreshInspector();
+                    }
+                    refreshScriptEditor();
+                });
+            } else {
+                const std::string msg = "Class change rejected: " + err;
+                console.error(msg);
+                setStatus(msg);
+                QTimer::singleShot(0, this, [this]() { refreshInspector(); });
+            }
+        });
+        idForm->addRow(QStringLiteral("Class"), classCombo);
+    } else {
+        auto* runtimeOnly = new QLabel(QStringLiteral("%1 (runtime-only)").arg(qs(clsInfo.name)), idCard);
+        runtimeOnly->setObjectName(QStringLiteral("cardHint"));
+        idForm->addRow(QStringLiteral("Class"), runtimeOnly);
+    }
+
+    auto* nameEdit = new QLineEdit(qs(displayName), idCard);
+    nameEdit->setPlaceholderText(QStringLiteral("Entity name"));
+    connect(nameEdit, &QLineEdit::editingFinished, this, [this, nameEdit, entity, displayName]() {
+        if (inspector_updating_) return;
+        const std::string before = crumblt::studio_scene::entity_display_name(registry, entity);
+        const std::string clean = crumblt::studio_scene::sanitize_entity_name(ss(nameEdit->text()));
+        if (clean.empty() || clean == before) {
+            nameEdit->setText(qs(before));
+            return;
+        }
+        rename_entity(registry, entity, clean);
+        markDirty("Renamed " + before + " to " + clean);
+        afterSceneChanged(true, false);
+        setStatus(project.status_message);
+        QTimer::singleShot(0, this, [this]() {
+            refreshHierarchy();
+            refreshInspector();
+            refreshScriptEditor();
+        });
+    });
+    idForm->addRow(QStringLiteral("Name"), nameEdit);
+
+    // Placement card.
+    const auto* placement = registry.try_get<Placement>(entity);
+    const bool hasParent = placement && placement->has_parent;
+    const uint32_t curParent = hasParent ? placement->parent_id : 0u;
+    QFrame* placeCard = addCard(layout, QStringLiteral("Placement"),
+                                QStringLiteral("Where this entity lives and which entity owns it. Changes are validated."));
+    QFormLayout* placeForm = addForm(cardBody(placeCard), placeCard);
+
+    auto* svcCombo = new QComboBox(placeCard);
+    int svcIdx = 0;
+    for (int i = 0; i < 5; ++i) {
+        svcCombo->addItem(serviceChoiceLabel(kServiceList[i]), qs(kServiceList[i]));
+        if (svcCanon == kServiceList[i]) svcIdx = i;
+    }
+    svcCombo->setCurrentIndex(svcIdx);
+    connect(svcCombo, &QComboBox::currentIndexChanged, this, [this, svcCombo, entity, entityId](int idx) {
+        if (inspector_updating_ || idx < 0) return;
+        const std::string target = ss(svcCombo->itemData(idx).toString());
+        if (target == entity_service(registry, entity)) return;
+        std::string err;
+        if (set_entity_service(registry, entity, target, err)) {
+            markDirty("Moved entity to " + target);
+            afterSceneChanged(true, false);
+            setStatus(project.status_message);
+            QTimer::singleShot(0, this, [this, entityId]() {
+                const entt::entity e = static_cast<entt::entity>(entityId);
+                if (registry.valid(e)) selectEntity(e, true); else { refreshHierarchy(); refreshInspector(); }
+                refreshScriptEditor();
+            });
+        } else {
+            const std::string msg = "Move rejected: " + err;
+            console.error(msg);
+            setStatus(msg);
+            QTimer::singleShot(0, this, [this]() { refreshInspector(); });
+        }
+    });
+    placeForm->addRow(QStringLiteral("Service"), svcCombo);
+
+    auto* parentCombo = new QComboBox(placeCard);
+    parentCombo->addItem(QStringLiteral("None (root of service)"), QVariant::fromValue<qulonglong>(0));
+    struct ParentChoice { uint32_t id; std::string label; };
+    std::vector<ParentChoice> parentChoices;
+    for (auto e : registry.view<const Name>()) {
+        if (e == entity) continue;
+        parentChoices.push_back({static_cast<uint32_t>(e),
+            crumblt::studio_scene::entity_display_name(registry, e) + " #" + std::to_string(static_cast<uint32_t>(e))});
+    }
+    std::sort(parentChoices.begin(), parentChoices.end(), [](const ParentChoice& a, const ParentChoice& b) { return a.id < b.id; });
+    int parentIdx = 0;
+    for (size_t i = 0; i < parentChoices.size(); ++i) {
+        parentCombo->addItem(qs(parentChoices[i].label), QVariant::fromValue<qulonglong>(parentChoices[i].id));
+        if (hasParent && parentChoices[i].id == curParent) parentIdx = static_cast<int>(i) + 1;
+    }
+    parentCombo->setCurrentIndex(parentIdx);
+    connect(parentCombo, &QComboBox::currentIndexChanged, this, [this, parentCombo, entity, entityId](int idx) {
+        if (inspector_updating_ || idx < 0) return;
+        const uint32_t targetId = static_cast<uint32_t>(parentCombo->itemData(idx).toULongLong());
+        std::string err;
+        if (set_entity_parent(registry, entity, targetId, err)) {
+            markDirty(targetId == 0 ? "Detached entity to service root"
+                                    : "Parented entity under " + ss(parentCombo->currentText()));
+            afterSceneChanged(true, false);
+            setStatus(project.status_message);
+            QTimer::singleShot(0, this, [this, entityId]() {
+                const entt::entity e = static_cast<entt::entity>(entityId);
+                if (registry.valid(e)) selectEntity(e, true); else { refreshHierarchy(); refreshInspector(); }
+                refreshScriptEditor();
+            });
+        } else {
+            const std::string msg = "Parent rejected: " + err;
+            console.error(msg);
+            setStatus(msg);
+            QTimer::singleShot(0, this, [this]() { refreshInspector(); });
+        }
+    });
+    placeForm->addRow(QStringLiteral("Parent"), parentCombo);
+
+    // Components.
+    auto addComponentSection = [&](bool baseSection, const QString& heading) {
+        layout->addWidget(makeSectionTitle(heading, inspector_body_));
+        bool any = false;
+        for (const auto& schema : component_schemas()) {
+            const std::string cname = schema.component;
+            if (cname == "Name" || cname == "Placement" || cname == "Space") continue;
+            if (classOwnsComponent(cls, cname) != baseSection) continue;
+            void* comp = componentPtr(registry, entity, cname);
+            if (!comp) continue;
+            any = true;
+            addSchemaComponent(entity, schema, comp, layout);
+        }
+        if (!any) {
+            auto* none = new QLabel(baseSection ? QStringLiteral("No base components present.")
+                                                : QStringLiteral("No attached components."), inspector_body_);
+            none->setObjectName(QStringLiteral("cardHint"));
+            layout->addWidget(none);
+        }
+    };
+    addComponentSection(true, QStringLiteral("BASE COMPONENTS"));
+    addComponentSection(false, QStringLiteral("ATTACHED COMPONENTS"));
+
+    // Script file actions.
+    if (auto* script = registry.try_get<Script>(entity)) {
+        QFrame* sc = addCard(layout, QStringLiteral("Script File"),
+            QStringLiteral("Source edits stay in the room until you Save. Module files live under scripts/."));
+        QVBoxLayout* scl = cardBody(sc);
+        auto* note = new QLabel(QStringLiteral("Module: %1").arg(script->module_path.empty() ? QStringLiteral("(not set)") : qs(script->module_path)), sc);
+        note->setObjectName(QStringLiteral("entityMeta"));
+        note->setWordWrap(true);
+        note->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        scl->addWidget(note);
+        auto* row = new QHBoxLayout();
+        row->setSpacing(6);
+        auto* loadBtn = new QPushButton(QStringLiteral("Load Source"), sc);
+        auto* saveBtn = new QPushButton(QStringLiteral("Save to Module"), sc);
+        auto* validateBtn = new QPushButton(QStringLiteral("Validate"), sc);
+        loadBtn->setToolTip(QStringLiteral("Replace the in-memory source with the module file"));
+        saveBtn->setToolTip(QStringLiteral("Write the current source to the module file"));
+        validateBtn->setToolTip(QStringLiteral("Compile-check the module file with the matching sandbox"));
+        row->addWidget(loadBtn);
+        row->addWidget(saveBtn);
+        row->addWidget(validateBtn);
+        row->addStretch(1);
+        scl->addLayout(row);
+        auto* fb = new QLabel(sc);
+        fb->setWordWrap(true);
+        fb->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        fb->hide();
+        scl->addWidget(fb);
+        styleFeedback(fb, script_feedback_);
+        auto run = [this, entity, fb](const QString& action) {
+            if (session.is_playing.load()) return;
+            QString feedback;
+            handleScriptAction(action, entity, feedback);
+            script_feedback_ = feedback;
+            styleFeedback(fb, feedback);
+            refreshScriptEditor();
+            if (!project.status_message.empty()) setStatus(project.status_message);
+        };
+        connect(loadBtn, &QPushButton::clicked, this, [run]() { run(QStringLiteral("load")); });
+        connect(saveBtn, &QPushButton::clicked, this, [run]() { run(QStringLiteral("save")); });
+        connect(validateBtn, &QPushButton::clicked, this, [run]() { run(QStringLiteral("validate")); });
+        loadBtn->setEnabled(!playing);
+        saveBtn->setEnabled(!playing);
+        validateBtn->setEnabled(!playing);
+        if (entity == edit_script_entity_) {
+            auto* openBtn = new QPushButton(QStringLiteral("Open in Script Editor"), sc);
+            openBtn->setEnabled(!playing);
+            connect(openBtn, &QPushButton::clicked, this, [this, entity]() { openScriptEditor(entity); });
+            scl->addWidget(openBtn);
+        }
+    }
+}
+
+void StudioWindow::addSchemaComponent(entt::entity entity, const crumblt::ecs::ComponentSchema& schema, void* comp, QVBoxLayout* layout) {
+    const bool playing = session.is_playing.load();
+    QFrame* card = addCard(layout, qs(schema.component), {});
+    QFormLayout* form = addForm(cardBody(card), card);
+    for (size_t i = 0; i < schema.field_count; ++i) {
+        addFieldRow(form, schema.fields[i], comp, entity);
+    }
+    if (playing) card->setEnabled(false);
+}
+
+void StudioWindow::addFieldRow(QFormLayout* form, const crumblt::ecs::FieldSchema& field, void* comp, entt::entity entity) {
+    using namespace crumblt::ecs;
+    if (!form || !comp) return;
+    char* base = static_cast<char*>(comp);
+    const QString labelText = qs(field.name ? field.name : "");
+    QWidget* host = form->parentWidget();
+
+    auto afterEdit = [this, entity, field](bool scriptHeaderChanged) {
+        markDirty();
+        afterSceneChanged(false, false);
+        if (scriptHeaderChanged && entity == edit_script_entity_) refreshScriptEditor();
+    };
+
+    switch (field.kind) {
+        case FieldKind::String: {
+            auto* v = reinterpret_cast<std::string*>(base + field.offset);
+            auto* edit = new QLineEdit(qs(*v), host);
+            connect(edit, &QLineEdit::editingFinished, this, [this, edit, v, afterEdit]() {
+                if (inspector_updating_) return;
+                const std::string next = ss(edit->text());
+                if (next == *v) return;
+                *v = next;
+                afterEdit(true);
+            });
+            form->addRow(labelText, edit);
+            break;
+        }
+        case FieldKind::Multiline: {
+            auto* v = reinterpret_cast<std::string*>(base + field.offset);
+            auto* edit = new QPlainTextEdit(qs(*v), host);
+            edit->setMinimumHeight(90);
+            edit->setMaximumHeight(150);
+            edit->setLineWrapMode(QPlainTextEdit::NoWrap);
+            QFont mono(QStringLiteral("Cascadia Mono, Consolas, monospace"));
+            mono.setStyleHint(QFont::Monospace);
+            mono.setPointSize(9);
+            edit->setFont(mono);
+            connect(edit, &QPlainTextEdit::textChanged, this, [this, edit, v, afterEdit]() {
+                if (inspector_updating_) return;
+                const std::string next = ss(edit->toPlainText());
+                if (next == *v) return;
+                *v = next;
+                afterEdit(true);
+            });
+            form->addRow(labelText, edit);
+            break;
+        }
+        case FieldKind::Vec3: {
+            auto* v = reinterpret_cast<crumblt::math::Vec3*>(base + field.offset);
+            const double step = std::max(0.01, static_cast<double>(field.drag_speed));
+            QWidget* editor = makeVec3Editor(host, step, QString(),
+                [v]() { return *v; },
+                [this, v, afterEdit](const crumblt::math::Vec3& next) {
+                    *v = next;
+                    afterEdit(false);
+                });
+            form->addRow(labelText, editor);
+            break;
+        }
+        case FieldKind::Color3: {
+            auto* v = reinterpret_cast<crumblt::math::Vec3*>(base + field.offset);
+            QDoubleSpinBox* sx = nullptr; QDoubleSpinBox* sy = nullptr; QDoubleSpinBox* sz = nullptr; QPushButton* pick = nullptr;
+            QWidget* editor = makeColorEditor(host, *v,
+                [this, v, afterEdit](const crumblt::math::Vec3& next) {
+                    *v = next;
+                    afterEdit(false);
+                }, sx, sy, sz, pick);
+            (void)sx; (void)sy; (void)sz; (void)pick;
+            form->addRow(labelText, editor);
+            break;
+        }
+        case FieldKind::Float: {
+            auto* v = reinterpret_cast<float*>(base + field.offset);
+            const double minV = field.has_range ? field.drag_min : -100000.0;
+            const double maxV = field.has_range ? field.drag_max : 100000.0;
+            const double step = std::max(0.005, static_cast<double>(field.drag_speed));
+            auto* spin = makeDoubleSpin(*v, minV, maxV, step, 3, {}, host);
+            connect(spin, &QDoubleSpinBox::valueChanged, this, [this, v, afterEdit](double val) {
+                if (inspector_updating_) return;
+                *v = static_cast<float>(val);
+                afterEdit(false);
+            });
+            form->addRow(labelText, spin);
+            break;
+        }
+        case FieldKind::Bool: {
+            auto* v = reinterpret_cast<bool*>(base + field.offset);
+            auto* check = new QCheckBox(host);
+            check->setChecked(*v);
+            connect(check, &QCheckBox::toggled, this, [this, v, afterEdit](bool on) {
+                if (inspector_updating_) return;
+                *v = on;
+                afterEdit(false);
+            });
+            form->addRow(labelText, check);
+            break;
+        }
+        case FieldKind::UInt32: {
+            auto* v = reinterpret_cast<uint32_t*>(base + field.offset);
+            auto* spin = new QSpinBox(host);
+            spin->setRange(0, 2000000000);
+            spin->setValue(static_cast<int>(*v));
+            spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+            connect(spin, &QSpinBox::valueChanged, this, [this, v, afterEdit](int val) {
+                if (inspector_updating_) return;
+                *v = static_cast<uint32_t>(std::max(0, val));
+                afterEdit(false);
+            });
+            form->addRow(labelText, spin);
+            break;
+        }
+        case FieldKind::UInt64: {
+            auto* v = reinterpret_cast<uint64_t*>(base + field.offset);
+            auto* edit = new QLineEdit(QString::number(static_cast<qulonglong>(*v)), host);
+            connect(edit, &QLineEdit::editingFinished, this, [this, edit, v, afterEdit]() {
+                if (inspector_updating_) return;
+                bool ok = false;
+                const qulonglong parsed = edit->text().trimmed().toULongLong(&ok);
+                if (!ok) { edit->setText(QString::number(static_cast<qulonglong>(*v))); return; }
+                if (parsed == *v) return;
+                *v = static_cast<uint64_t>(parsed);
+                afterEdit(false);
+            });
+            form->addRow(labelText, edit);
+            break;
+        }
+        case FieldKind::Int64: {
+            auto* v = reinterpret_cast<int64_t*>(base + field.offset);
+            auto* edit = new QLineEdit(QString::number(static_cast<qlonglong>(*v)), host);
+            connect(edit, &QLineEdit::editingFinished, this, [this, edit, v, afterEdit]() {
+                if (inspector_updating_) return;
+                bool ok = false;
+                const qlonglong parsed = edit->text().trimmed().toLongLong(&ok);
+                if (!ok) { edit->setText(QString::number(static_cast<qlonglong>(*v))); return; }
+                if (parsed == *v) return;
+                *v = static_cast<int64_t>(parsed);
+                afterEdit(false);
+            });
+            form->addRow(labelText, edit);
+            break;
+        }
+        case FieldKind::EulerDeg: {
+            auto* v = reinterpret_cast<crumblt::math::Quat*>(base + field.offset);
+            const crumblt::math::Vec3 euler = crumblt::studio_render::quat_to_euler_deg(*v);
+            auto* w = new QWidget(host);
+            auto* lay = new QHBoxLayout(w);
+            lay->setContentsMargins(0, 0, 0, 0);
+            lay->setSpacing(4);
+            QDoubleSpinBox* sx = makeDoubleSpin(euler.x, -3600.0, 3600.0, 0.5, 1, QStringLiteral("X "), w);
+            QDoubleSpinBox* sy = makeDoubleSpin(euler.y, -3600.0, 3600.0, 0.5, 1, QStringLiteral("Y "), w);
+            QDoubleSpinBox* sz = makeDoubleSpin(euler.z, -3600.0, 3600.0, 0.5, 1, QStringLiteral("Z "), w);
+            lay->addWidget(sx, 1);
+            lay->addWidget(sy, 1);
+            lay->addWidget(sz, 1);
+            auto apply = [this, v, sx, sy, sz, afterEdit]() {
+                *v = crumblt::studio_render::euler_deg_to_quat(crumblt::math::Vec3(
+                    static_cast<float>(sx->value()), static_cast<float>(sy->value()), static_cast<float>(sz->value())));
+                afterEdit(false);
+            };
+            for (QDoubleSpinBox* s : {sx, sy, sz}) QObject::connect(s, &QDoubleSpinBox::valueChanged, w, [apply](double) { apply(); });
+            form->addRow(labelText, w);
+            break;
+        }
+    }
+}
+
+void StudioWindow::buildServiceInspector(const std::string& service, QVBoxLayout* layout) {
+    using namespace crumblt::ecs;
+    const std::string svc = canonical_service_name(service.empty() ? std::string("Workspace") : service);
+    const std::string disp = service_display_name(svc);
+    const bool playing = session.is_playing.load();
+
+    auto* meta = new QLabel(QStringLiteral("Service  ·  %1").arg(qs(svc)), inspector_body_);
+    meta->setObjectName(QStringLiteral("entityMeta"));
+    layout->addWidget(meta);
+    auto* title = new QLabel(qs(disp), inspector_body_);
+    title->setObjectName(QStringLiteral("entityTitle"));
+    layout->addWidget(title);
+    if (playing) {
+        auto* ro = new QLabel(QStringLiteral("Play Mode is active. Stop Play Mode to edit room settings."), inspector_body_);
+        ro->setObjectName(QStringLiteral("warningText"));
+        ro->setWordWrap(true);
+        layout->addWidget(ro);
+    }
+
+    auto commitRoomSettings = [this]() {
+        set_room_settings(registry, project.room_settings);
+        markDirty();
+        afterSceneChanged(false, false);
+        if (viewport_) viewport_->update();
+    };
+
+    auto addRoomVec = [&](QFormLayout* form, const QString& label, crumblt::math::Vec3& vec, double step) {
+        form->addRow(label, makeVec3Editor(inspector_body_, step, QString(),
+            [&vec]() { return vec; },
+            [&vec, commitRoomSettings](const crumblt::math::Vec3& next) {
+                vec = next;
+                commitRoomSettings();
+            }));
+    };
+    auto addRoomColor = [&](QFormLayout* form, const QString& label, crumblt::math::Vec3& vec) {
+        QDoubleSpinBox* sx = nullptr; QDoubleSpinBox* sy = nullptr; QDoubleSpinBox* sz = nullptr; QPushButton* pick = nullptr;
+        QWidget* editor = makeColorEditor(inspector_body_, vec,
+            [&vec, commitRoomSettings](const crumblt::math::Vec3& next) {
+                vec = next;
+                commitRoomSettings();
+            }, sx, sy, sz, pick);
+        (void)sx; (void)sy; (void)sz; (void)pick;
+        form->addRow(label, editor);
+    };
+
+    if (svc == "Workspace") {
+        layout->addWidget(makeSectionTitle(QStringLiteral("WORLD (WORKSPACE)"), inspector_body_));
+        QFrame* rules = addCard(layout, QStringLiteral("Space Rules"),
+            QStringLiteral("Space rules for this room. They live on the Workspace service and are saved in room_settings."));
+        QFormLayout* form = addForm(cardBody(rules), rules);
+
+        auto* idEdit = new QLineEdit(qs(project.room_settings.space_id), rules);
+        connect(idEdit, &QLineEdit::editingFinished, this, [this, idEdit, commitRoomSettings]() {
+            if (inspector_updating_) return;
+            const std::string next = ss(idEdit->text());
+            if (next == project.room_settings.space_id) return;
+            project.room_settings.space_id = next;
+            commitRoomSettings();
+        });
+        form->addRow(QStringLiteral("Space ID"), idEdit);
+
+        auto* nameEdit = new QLineEdit(qs(project.room_settings.name), rules);
+        connect(nameEdit, &QLineEdit::editingFinished, this, [this, nameEdit, commitRoomSettings]() {
+            if (inspector_updating_) return;
+            const std::string next = ss(nameEdit->text());
+            if (next == project.room_settings.name) return;
+            project.room_settings.name = next;
+            commitRoomSettings();
+        });
+        form->addRow(QStringLiteral("Space Name"), nameEdit);
+
+        addRoomVec(form, QStringLiteral("Gravity"), project.room_settings.gravity, 0.05);
+        addRoomVec(form, QStringLiteral("Bounds Min"), project.room_settings.bounds_min, 0.25);
+        addRoomVec(form, QStringLiteral("Bounds Max"), project.room_settings.bounds_max, 0.25);
+
+        auto* occSpin = new QSpinBox(rules);
+        occSpin->setRange(1, 100000);
+        occSpin->setValue(static_cast<int>(std::clamp<uint32_t>(project.room_settings.max_occupants, 1u, 100000u)));
+        occSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        connect(occSpin, &QSpinBox::valueChanged, this, [this, commitRoomSettings](int val) {
+            if (inspector_updating_) return;
+            project.room_settings.max_occupants = static_cast<uint32_t>(std::clamp(val, 1, 100000));
+            commitRoomSettings();
+        });
+        form->addRow(QStringLiteral("Max Occupants"), occSpin);
+
+        auto* interestSpin = makeDoubleSpin(project.room_settings.interest_radius, 0.0, 100000.0, 0.5, 2, {}, rules);
+        connect(interestSpin, &QDoubleSpinBox::valueChanged, this, [this, commitRoomSettings](double val) {
+            if (inspector_updating_) return;
+            project.room_settings.interest_radius = static_cast<float>(val);
+            commitRoomSettings();
+        });
+        form->addRow(QStringLiteral("Interest Radius"), interestSpin);
+
+        // Quick add row.
+        auto* quickRow = new QHBoxLayout();
+        quickRow->setSpacing(6);
+        auto* addPartBtn = new QPushButton(QStringLiteral("+ Part"), rules);
+        auto* addLightBtn = new QPushButton(QStringLiteral("+ Light"), rules);
+        auto* addScriptBtn = new QPushButton(QStringLiteral("+ Luau Script"), rules);
+        addPartBtn->setToolTip(QStringLiteral("Add a Part to World"));
+        addLightBtn->setToolTip(QStringLiteral("Add a Light to World (no physical body)"));
+        addScriptBtn->setToolTip(QStringLiteral("Add a Luau Server Script to World"));
+        quickRow->addWidget(addPartBtn);
+        quickRow->addWidget(addLightBtn);
+        quickRow->addWidget(addScriptBtn);
+        quickRow->addStretch(1);
+        cardBody(rules)->addLayout(quickRow);
+        connect(addPartBtn, &QPushButton::clicked, this, [this]() { addPart("Workspace", 0, std::string(), false); });
+        connect(addLightBtn, &QPushButton::clicked, this, [this]() { addLight("Workspace", 0, std::string()); });
+        connect(addScriptBtn, &QPushButton::clicked, this, [this]() { addScript("Workspace", "luau", "Server", false, 0, std::string()); });
+
+        QFrame* stats = addCard(layout, QStringLiteral("World Stats"));
+        QFormLayout* sf = addForm(cardBody(stats), stats);
+        const ServiceStats st = serviceStats(registry, svc);
+        sf->addRow(QStringLiteral("Entities"), new QLabel(QString::number(st.entities), stats));
+        sf->addRow(QStringLiteral("Scripts"), new QLabel(QString::number(st.scripts), stats));
+        sf->addRow(QStringLiteral("Avatars"), new QLabel(QString::number(st.avatars), stats));
+        auto* hint = new QLabel(QStringLiteral("0 interest radius = replicate everything. Space fields are saved in room_settings."), stats);
+        hint->setObjectName(QStringLiteral("cardHint"));
+        hint->setWordWrap(true);
+        cardBody(stats)->addWidget(hint);
+    } else if (svc == "Lighting") {
+        layout->addWidget(makeSectionTitle(QStringLiteral("ATMOSPHERE (LIGHTING)"), inspector_body_));
+        QFrame* atm = addCard(layout, QStringLiteral("Atmosphere"),
+            QStringLiteral("Room settings singleton; Sun and Post FX are non-physical effects stored in this service."));
+        QFormLayout* form = addForm(cardBody(atm), atm);
+        addRoomColor(form, QStringLiteral("Ambient"), project.room_settings.lighting_ambient);
+        addRoomColor(form, QStringLiteral("Key Ambient"), project.room_settings.lighting_key_ambient);
+        addRoomColor(form, QStringLiteral("Sky / Clear"), project.room_settings.lighting_sky);
+
+        // Quick add row.
+        auto* quickRow = new QHBoxLayout();
+        quickRow->setSpacing(6);
+        auto* addSunBtn = new QPushButton(QStringLiteral("+ Sun"), atm);
+        auto* addVigBtn = new QPushButton(QStringLiteral("+ Vignette"), atm);
+        quickRow->addWidget(addSunBtn);
+        quickRow->addWidget(addVigBtn);
+        quickRow->addStretch(1);
+        cardBody(atm)->addLayout(quickRow);
+        connect(addSunBtn, &QPushButton::clicked, this, [this]() { addSun("Lighting", 0, std::string()); });
+        connect(addVigBtn, &QPushButton::clicked, this, [this]() { addPostEffect("Lighting", "vignette", 0, std::string()); });
+
+        QFrame* rq = addCard(layout, QStringLiteral("Render Quality"),
+            QStringLiteral("Per-user preview setting; not saved in the room."));
+        QFormLayout* rqf = addForm(cardBody(rq), rq);
+        auto* tierCombo = new QComboBox(rq);
+        tierCombo->addItems({QStringLiteral("Primitive"), QStringLiteral("Standard"), QStringLiteral("Ray Traced")});
+        const auto curTier = crumblt::studio_render::quality_tier();
+        tierCombo->setCurrentIndex(curTier == crumblt::render::QualityTier::RayTraced ? 2
+                                   : (curTier == crumblt::render::QualityTier::Standard ? 1 : 0));
+        connect(tierCombo, &QComboBox::currentIndexChanged, this, [this, tierCombo](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            crumblt::studio_render::set_quality_tier(
+                idx == 2 ? crumblt::render::QualityTier::RayTraced
+                         : (idx == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive));
+            syncActionStates();
+            if (viewport_) viewport_->update();
+        });
+        rqf->addRow(QStringLiteral("Quality Tier"), tierCombo);
+
+        auto* aaCombo = new QComboBox(rq);
+        aaCombo->addItems({QStringLiteral("Off"), QStringLiteral("FXAA"), QStringLiteral("Dynamic")});
+        const auto curAA = crumblt::render::aa_mode();
+        aaCombo->setCurrentIndex(curAA == crumblt::render::AntiAliasingMode::Dynamic ? 2
+                                 : (curAA == crumblt::render::AntiAliasingMode::FXAA ? 1 : 0));
+        connect(aaCombo, &QComboBox::currentIndexChanged, this, [this, aaCombo](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            crumblt::render::set_aa_mode(
+                idx == 2 ? crumblt::render::AntiAliasingMode::Dynamic
+                         : (idx == 1 ? crumblt::render::AntiAliasingMode::FXAA : crumblt::render::AntiAliasingMode::Off));
+            syncActionStates();
+            if (viewport_) viewport_->update();
+        });
+        rqf->addRow(QStringLiteral("Anti-Aliasing"), aaCombo);
+
+        auto* tierHint = new QLabel(QStringLiteral("Ray Traced is a software tracer (no RT cores needed). Dynamic AA = FXAA + jittered temporal accumulation."), rq);
+        tierHint->setObjectName(QStringLiteral("cardHint"));
+        tierHint->setWordWrap(true);
+        cardBody(rq)->addWidget(tierHint);
+
+        QFrame* stats = addCard(layout, QStringLiteral("Atmosphere Stats"));
+        QFormLayout* sf = addForm(cardBody(stats), stats);
+        sf->addRow(QStringLiteral("Sun effects"), new QLabel(QString::number(registry.view<const SunField>().size()), stats));
+        sf->addRow(QStringLiteral("Post FX effects"), new QLabel(QString::number(registry.view<const PostEffect>().size()), stats));
+        auto* hint = new QLabel(QStringLiteral("Lighting is a room singleton stored in room_settings (not an entity)."), stats);
+        hint->setObjectName(QStringLiteral("cardHint"));
+        hint->setWordWrap(true);
+        cardBody(stats)->addWidget(hint);
+
+        auto* doneBtn = new QPushButton(QStringLiteral("Done"), inspector_body_);
+        doneBtn->setObjectName(QStringLiteral("accentButton"));
+        doneBtn->setToolTip(QStringLiteral("Close the Atmosphere inspector"));
+        connect(doneBtn, &QPushButton::clicked, this, [this]() { clearSelection(); });
+        layout->addWidget(doneBtn);
+        if (playing) doneBtn->setEnabled(true);
+    } else {
+        // ServerScriptStorage, ServerStorage, ReplicatedStorage (and unknown services).
+        layout->addWidget(makeSectionTitle(qs(disp).toUpper(), inspector_body_));
+        const bool replicated = (svc == "ReplicatedStorage");
+        QFrame* card = addCard(layout, qs(disp),
+            replicated ? QStringLiteral("Shared service: replicated to clients (Shared / ReplicatedStorage).")
+                       : QStringLiteral("Server-only service: not replicated to clients (ServerModules / ServerVault)."));
+        QFormLayout* form = addForm(cardBody(card), card);
+        const ServiceStats st = serviceStats(registry, svc);
+        form->addRow(QStringLiteral("Entities in service"), new QLabel(QString::number(st.entities), card));
+        form->addRow(QStringLiteral("Scripts in service"), new QLabel(QString::number(st.scripts), card));
+        if (!playing) {
+            auto* quickRow = new QHBoxLayout();
+            quickRow->setSpacing(6);
+            auto* addLuauBtn = new QPushButton(QStringLiteral("+ Luau Server Script"), card);
+            auto* addModBtn = new QPushButton(QStringLiteral("+ Luau ModuleScript"), card);
+            quickRow->addWidget(addLuauBtn);
+            quickRow->addWidget(addModBtn);
+            quickRow->addStretch(1);
+            cardBody(card)->addLayout(quickRow);
+            connect(addLuauBtn, &QPushButton::clicked, this, [this, svc]() { addScript(svc, "luau", "Server", false, 0, std::string()); });
+            connect(addModBtn, &QPushButton::clicked, this, [this, svc]() { addScript(svc, "luau", "Server", true, 0, std::string()); });
+        }
+        auto* hint = new QLabel(QStringLiteral("%1 (%2) is a built-in service. Use the Hierarchy context menu to add scripts, effects or entities.").arg(qs(disp), qs(svc)), inspector_body_);
+        hint->setObjectName(QStringLiteral("cardHint"));
+        hint->setWordWrap(true);
+        layout->addWidget(hint);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Script editor
+// ---------------------------------------------------------------------------
+QString StudioWindow::readScriptFile(const std::string& modulePath, bool& ok) {
+    ok = false;
+    if (modulePath.empty()) return {};
+    const std::string resolved = crumblt::studio_play::resolve_script_path_studio(modulePath);
+    std::ifstream in(resolved, std::ios::binary);
+    if (!in.is_open()) return {};
+    ok = true;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return qs(content);
+}
+
+bool StudioWindow::writeScriptFile(const std::string& modulePath, const std::string& source, QString& error) {
+    if (modulePath.empty()) {
+        error = QStringLiteral("Save failed: set Module path first.");
+        return false;
+    }
+    if (!crumblt::studio_project::is_safe_subpath("scripts", modulePath, { ".wat", ".wasm", ".luau" })) {
+        error = QStringLiteral("Save blocked: path must stay inside scripts/ and end with .wat, .wasm or .luau.");
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path target(modulePath);
+    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path(), ec);
+    std::ofstream out(target, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        error = QStringLiteral("Save failed: cannot write %1").arg(qs(modulePath));
+        return false;
+    }
+    out << source;
+    out.close();
+    if (!out) {
+        error = QStringLiteral("Save failed while writing %1").arg(qs(modulePath));
+        return false;
+    }
+    return true;
+}
+
+bool StudioWindow::handleScriptAction(const QString& action, entt::entity entity, QString& feedback) {
+    using namespace crumblt::ecs;
+    auto* script = registry.valid(entity) ? registry.try_get<Script>(entity) : nullptr;
+    if (!script) {
+        feedback = QStringLiteral("No script selected.");
+        return false;
+    }
+    const std::string modulePath = script->module_path;
+    if (action == QLatin1String("save")) {
+        if (modulePath.empty()) {
+            feedback = QStringLiteral("Save failed: set Module path first.");
+            return false;
+        }
+        if (!crumblt::studio_project::is_safe_subpath("scripts", modulePath, { ".wat", ".wasm", ".luau" })) {
+            feedback = QStringLiteral("Save blocked: path must stay inside scripts/ and end with .wat, .wasm or .luau.");
+            return false;
+        }
+        QString err;
+        if (!writeScriptFile(modulePath, script->script_source, err)) {
+            feedback = err;
+            return false;
+        }
+        feedback = QStringLiteral("Saved %1 bytes to %2").arg(script->script_source.size()).arg(qs(modulePath));
+        project.status_message = "Saved script source to " + modulePath;
+        return true;
+    }
+    if (action == QLatin1String("validate")) {
+        if (modulePath.empty()) {
+            feedback = QStringLiteral("Validate failed: set Module path first.");
+            return false;
+        }
+        ScriptModuleInfo info;
+        if (console.validate_script_file(modulePath, info, false, script->runtime)) {
+            console.script_modules[info.name] = info;
+            console.drain_luau_output(info);
+            feedback = QStringLiteral("Valid: %1 (%2)").arg(qs(info.name), qs(info.runtime));
+            project.status_message = "Validated script " + modulePath;
+            syncConsole();
+            return true;
+        }
+        if (!info.luau_output.empty()) {
+            console.drain_luau_output(info);
+            syncConsole();
+        }
+        feedback = QStringLiteral("Invalid: %1").arg(qs(info.error));
+        return false;
+    }
+    if (action == QLatin1String("reload") || action == QLatin1String("load")) {
+        if (modulePath.empty()) {
+            feedback = QStringLiteral("Reload failed: set Module path first.");
+            return false;
+        }
+        const std::string resolved = crumblt::studio_play::resolve_script_path_studio(modulePath);
+        bool ok = false;
+        const QString content = readScriptFile(modulePath, ok);
+        if (!ok) {
+            feedback = QStringLiteral("Reload failed: cannot open %1").arg(qs(resolved));
+            return false;
+        }
+        if (content.isEmpty()) {
+            feedback = QStringLiteral("Reload failed: script is empty (%1)").arg(qs(resolved));
+            return false;
+        }
+        script->script_source = ss(content);
+        markDirty();
+        feedback = QStringLiteral("Loaded %1 (%2 bytes)").arg(qs(resolved)).arg(content.size());
+        project.status_message = "Loaded script source from " + resolved;
+        return true;
+    }
+    feedback = QStringLiteral("Unknown script action: %1").arg(action);
+    return false;
+}
+
+void StudioWindow::refreshScriptEditor() {
+    if (!script_edit_) return;
+    script_updating_ = true;
+    const bool playing = session.is_playing.load();
+    auto* script = (edit_script_entity_ != entt::null && registry.valid(edit_script_entity_))
+        ? registry.try_get<crumblt::ecs::Script>(edit_script_entity_) : nullptr;
+
+    auto* saveBtn = findChild<QPushButton*>(QStringLiteral("scriptSaveButton"));
+    auto* validateBtn = findChild<QPushButton*>(QStringLiteral("scriptValidateButton"));
+    auto* reloadBtn = findChild<QPushButton*>(QStringLiteral("scriptReloadButton"));
+
+    if (!script) {
+        edit_script_entity_ = entt::null;
+        if (script_header_) {
+            script_header_->setText(playing
+                ? QStringLiteral("No script open. Stop Play Mode to edit script files.")
+                : QStringLiteral("No script open. Double-click a Script or ModuleScript in the Hierarchy (or press Open in Script Editor) to edit its source."));
+        }
+        if (script_warning_) script_warning_->hide();
+        script_edit_->setReadOnly(true);
+        script_edit_->setPlaceholderText(QStringLiteral("Double-click a Script or ModuleScript in the Hierarchy to edit its source here."));
+        if (saveBtn) saveBtn->setEnabled(false);
+        if (validateBtn) validateBtn->setEnabled(false);
+        if (reloadBtn) reloadBtn->setEnabled(false);
+        if (act_script_save_) act_script_save_->setEnabled(false);
+        if (act_script_validate_) act_script_validate_->setEnabled(false);
+        if (act_script_reload_) act_script_reload_->setEnabled(false);
+        styleFeedback(script_feedback_label_, script_feedback_);
+        script_updating_ = false;
+        syncActionStates();
+        return;
+    }
+
+    const std::string name = crumblt::studio_scene::entity_display_name(registry, edit_script_entity_);
+    if (script_header_) {
+        script_header_->setText(QStringLiteral("%1  ·  %2  ·  context: %3  ·  runtime: %4  ·  module: %5")
+            .arg(qs(name),
+                 script->is_module ? QStringLiteral("ModuleScript (require-able, no auto-run)") : QStringLiteral("Script"),
+                 qs(script->script_context), qs(script->runtime),
+                 script->module_path.empty() ? QStringLiteral("(not set)") : qs(script->module_path)));
+    }
+
+    // Server-only service warning: client-runnable scripts or modules placed
+    // in a non-replicated service only work locally in Studio Play.
+    QString warning;
+    const std::string svc = entity_service(registry, edit_script_entity_);
+    const bool serverOnly = (svc == "ServerScriptStorage" || svc == "ServerStorage" || svc.rfind("PlayerStorage", 0) == 0);
+    const std::string svcLabel = crumblt::ecs::service_display_name(svc);
+    if (serverOnly && script->is_module) {
+        warning = QStringLiteral("%1 is server-only: clients cannot require this ModuleScript. Put shared modules in Shared (ReplicatedStorage) or World (Workspace).").arg(qs(svcLabel));
+    } else if (serverOnly) {
+        crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+        if (crumblt::ecs::script_context_from_name(script->script_context, ctx) &&
+            crumblt::ecs::script_context_runs_on_client(ctx, true)) {
+            warning = QStringLiteral("%1 is server-only: this %2 script runs only in Studio Play here. Move it to Shared (ReplicatedStorage) or World (Workspace) to run for clients online.")
+                .arg(qs(svcLabel), qs(script->script_context));
+        }
+    }
+    if (script_warning_) {
+        script_warning_->setText(warning);
+        script_warning_->setVisible(!warning.isEmpty());
+    }
+
+    const QString source = qs(script->script_source);
+    if (script_edit_->toPlainText() != source) {
+        const QSignalBlocker blocker(script_edit_);
+        script_edit_->setPlainText(source);
+    }
+    script_edit_->setReadOnly(playing);
+    script_edit_->setPlaceholderText(playing
+        ? QStringLiteral("Script source is read-only while Play Mode is active.")
+        : QStringLiteral("Write script source here, then Save to Module."));
+    if (saveBtn) saveBtn->setEnabled(!playing);
+    if (validateBtn) validateBtn->setEnabled(!playing);
+    if (reloadBtn) reloadBtn->setEnabled(!playing);
+    if (act_script_save_) act_script_save_->setEnabled(!playing);
+    if (act_script_validate_) act_script_validate_->setEnabled(!playing);
+    if (act_script_reload_) act_script_reload_->setEnabled(!playing);
+    styleFeedback(script_feedback_label_, script_feedback_);
+    script_updating_ = false;
+    syncActionStates();
+}
+
+// ---------------------------------------------------------------------------
+// Console + action state sync
+// ---------------------------------------------------------------------------
+void StudioWindow::syncConsole() {
+    if (console_view_) {
+        if (console.lines.size() < console_lines_rendered_) {
+            console_view_->clear();
+            console_lines_rendered_ = 0;
+        }
+        if (console_lines_rendered_ < console.lines.size()) {
+            for (size_t i = console_lines_rendered_; i < console.lines.size(); ++i) {
+                const ConsoleLine& line = console.lines[i];
+                QString text = qs(line.text).toHtmlEscaped();
+                text.replace(QLatin1Char('\n'), QStringLiteral("<br>"));
+                const QString color = accentColorForLevel(static_cast<int>(line.level));
+                console_view_->append(QStringLiteral("<span style=\"color:%1; white-space:pre-wrap;\">%2</span>").arg(color, text));
+            }
+            console_lines_rendered_ = console.lines.size();
+            console_view_->verticalScrollBar()->setValue(console_view_->verticalScrollBar()->maximum());
+        }
+        console.scroll_to_bottom = false;
+    }
+    if (console_pending_) {
+        if (console.pending_command.empty()) {
+            console_pending_->hide();
+        } else {
+            console_pending_->setText(QStringLiteral("Pending: %1  — press Enter again to force.").arg(qs(console.pending_command)));
+            console_pending_->show();
+        }
+    }
+    if (act_console_) {
+        const QSignalBlocker blocker(act_console_);
+        act_console_->setChecked(console.open);
+    }
+}
+
+void StudioWindow::syncActionStates() {
+    const bool playing = session.is_playing.load();
+    auto actionProp = [this](const char* name) -> QAction* {
+        return qobject_cast<QAction*>(property(name).value<QObject*>());
+    };
+    for (const char* prop : {"actNew", "actOpen", "actSave", "actSaveAs", "actImport", "actPublish"}) {
+        if (QAction* a = actionProp(prop)) a->setEnabled(!playing);
+    }
+    if (QAction* a = actionProp("actFocus")) a->setEnabled(!playing);
+
+    if (act_play_) act_play_->setEnabled(true);
+    if (act_reload_scripts_) act_reload_scripts_->setEnabled(playing);
+
+    // Gizmo actions.
+    for (QAction* a : {act_gizmo_move_, act_gizmo_rotate_, act_gizmo_scale_, act_gizmo_local_, act_gizmo_snap_, act_gizmo_show_}) {
+        if (a) a->setEnabled(!playing);
+    }
+    if (act_gizmo_move_) act_gizmo_move_->setChecked(gizmo.operation == ImGuizmo::TRANSLATE);
+    if (act_gizmo_rotate_) act_gizmo_rotate_->setChecked(gizmo.operation == ImGuizmo::ROTATE);
+    if (act_gizmo_scale_) act_gizmo_scale_->setChecked(gizmo.operation == ImGuizmo::SCALE);
+    if (act_gizmo_local_) act_gizmo_local_->setText(gizmo.mode == ImGuizmo::LOCAL ? QStringLiteral("Local") : QStringLiteral("World"));
+    if (act_gizmo_snap_) act_gizmo_snap_->setChecked(gizmo.snap);
+    if (act_gizmo_show_) act_gizmo_show_->setChecked(gizmo.enabled);
+
+    // Quality tiers / AA / autosave.
+    const auto tier = crumblt::studio_render::quality_tier();
+    if (act_tier_primitive_) act_tier_primitive_->setChecked(tier == crumblt::render::QualityTier::Primitive);
+    if (act_tier_standard_) act_tier_standard_->setChecked(tier == crumblt::render::QualityTier::Standard);
+    if (act_tier_rt_) act_tier_rt_->setChecked(tier == crumblt::render::QualityTier::RayTraced);
+    const auto aa = crumblt::render::aa_mode();
+    if (act_aa_off_) act_aa_off_->setChecked(aa == crumblt::render::AntiAliasingMode::Off);
+    if (act_aa_fxaa_) act_aa_fxaa_->setChecked(aa == crumblt::render::AntiAliasingMode::FXAA);
+    if (act_aa_dynamic_) act_aa_dynamic_->setChecked(aa == crumblt::render::AntiAliasingMode::Dynamic);
+    if (act_auto_save_) act_auto_save_->setChecked(console.autosave_enabled);
+
+    // Account actions.
+    if (act_account_label_) {
+        if (project.account_signed_in) {
+            std::string face = project.account_display_name;
+            if (face.empty()) face = project.account_username.empty() ? project.account_email : ("@" + project.account_username);
+            act_account_label_->setText(QStringLiteral("Signed in: %1").arg(qs(face)));
+        } else {
+            act_account_label_->setText(QStringLiteral("Not signed in"));
+        }
+    }
+    if (act_login_) act_login_->setVisible(!project.account_signed_in);
+    if (act_logout_) act_logout_->setVisible(project.account_signed_in);
+
+    // Hierarchy / assets / inspector editability.
+    if (hierarchy_filter_) hierarchy_filter_->setEnabled(!playing);
+    if (hierarchy_) hierarchy_->setEnabled(!playing);
+    for (const char* name : {"hierarchyAddPart", "hierarchyAddLight", "hierarchyAddSun", "hierarchyDup", "hierarchyDel"}) {
+        if (QPushButton* b = findChild<QPushButton*>(QString::fromLatin1(name))) b->setEnabled(!playing);
+    }
+    if (asset_models_) asset_models_->setEnabled(!playing);
+    if (asset_textures_) asset_textures_->setEnabled(!playing);
+    for (const char* name : {"assetImportButton", "assetRefreshButton"}) {
+        if (QPushButton* b = findChild<QPushButton*>(QString::fromLatin1(name))) b->setEnabled(!playing);
+    }
+    if (inspector_body_) inspector_body_->setEnabled(!playing && !inspector_updating_);
+
+    // Script buttons: enabled only with an open, valid script and not playing.
+    const bool hasScript = edit_script_entity_ != entt::null && registry.valid(edit_script_entity_) &&
+                           registry.try_get<crumblt::ecs::Script>(edit_script_entity_) != nullptr;
+    for (const char* name : {"scriptSaveButton", "scriptValidateButton", "scriptReloadButton"}) {
+        if (QPushButton* b = findChild<QPushButton*>(QString::fromLatin1(name))) b->setEnabled(!playing && hasScript);
+    }
+    for (QAction* a : {act_script_save_, act_script_validate_, act_script_reload_}) {
+        if (a) a->setEnabled(!playing && hasScript);
+    }
+
+    updateWindowTitle();
+}

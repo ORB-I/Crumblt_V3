@@ -132,6 +132,20 @@ option(CRUMBLT_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(CRUMBLT_SANITIZERS "Enable ASan+UBSan (GNU/Clang Debug)" OFF)
 option(CRUMBLT_ALLOW_PLAINTEXT_REMOTE "Allow http/ws to non-loopback hosts (dev only)" OFF)
 option(CRUMBLT_BUILD_TESTS "Build unit tests" ON)
+# Qt 6 Widgets UI for Studio. When Qt 6 is not found the build falls back to
+# the legacy Dear ImGui editor (output name crumblt-studio) so CI and fresh
+# clones still work. The client UI is still the ImGui/SDL build.
+option(CRUMBLT_UI_QT "Build Studio with the Qt 6 Widgets UI when Qt 6 is available" ON)
+set(CRUMBLT_UI_QT_ENABLED OFF)
+if(CRUMBLT_UI_QT)
+    find_package(Qt6 6.5 QUIET COMPONENTS Widgets OpenGLWidgets OpenGL)
+    if(Qt6_FOUND)
+        set(CRUMBLT_UI_QT_ENABLED ON)
+        message(STATUS "Crumblt UI: Qt ${Qt6_VERSION} Widgets (${Qt6_DIR})")
+    else()
+        message(STATUS "Crumblt UI: Qt 6 not found; building the legacy ImGui UI. Point CMAKE_PREFIX_PATH at a Qt 6 kit to enable Qt.")
+    endif()
+endif()
 
 function(crumblt_apply_warnings target)
     if(MSVC)
