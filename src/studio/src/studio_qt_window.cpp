@@ -1598,7 +1598,7 @@ entt::entity StudioWindow::addPostEffect(const std::string& service, const std::
 entt::entity StudioWindow::addScript(const std::string& service, const std::string& runtime, const std::string& context, bool isModule, uint32_t parentId, const std::string& parentLabel) {
     if (session.is_playing.load()) return entt::null;
     const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string("Workspace") : service);
-    entt::entity created = create_script_entity(registry, next_entity_name(registry), svc, runtime, context, isModule);
+    entt::entity created = create_script_entity(registry, next_script_name(registry, isModule), svc, runtime, context, isModule);
     if (!parentLabel.empty()) {
         std::string err;
         if (!set_entity_parent(registry, created, parentId, err)) {

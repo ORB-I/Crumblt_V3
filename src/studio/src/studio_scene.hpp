@@ -19,6 +19,12 @@ crumblt::math::Vec3 viewport_ground_point(const Camera& camera, const ViewportRe
 std::string entity_display_name(const crumblt::Registry& registry, entt::entity entity);
 std::string sanitize_entity_name(const std::string& raw);
 std::string next_entity_name(const crumblt::Registry& registry);
+// Default display name for a newly added script: "Script" or "ModuleScript",
+// with a numeric suffix ("Script 2", ...) when the base name is already used.
+std::string next_script_name(const crumblt::Registry& registry, bool is_module);
+// Renames an entity that still has an auto-generated "Entity N" name to the
+// script type name, so script entities are recognizable in the hierarchy.
+void name_script_from_class(crumblt::Registry& registry, entt::entity entity, bool is_module);
 entt::entity create_named_entity(crumblt::Registry& registry, const std::string& name, const crumblt::math::Vec3& position);
 void rename_entity(crumblt::Registry& registry, entt::entity entity, const std::string& raw_name);
 entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source);

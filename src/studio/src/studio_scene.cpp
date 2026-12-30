@@ -262,6 +262,43 @@ std::string next_entity_name(const crumblt::Registry& registry) {
     return "Entity";
 }
 
+namespace {
+bool is_auto_entity_name(const std::string& name) {
+    static const std::string prefix = "Entity ";
+    if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) return false;
+    for (size_t i = prefix.size(); i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    return true;
+}
+} // namespace
+
+std::string next_script_name(const crumblt::Registry& registry, bool is_module) {
+    const std::string base = is_module ? "ModuleScript" : "Script";
+    auto name_view = registry.view<const crumblt::ecs::Name>();
+    auto name_taken = [&](const std::string& candidate) {
+        for (auto [entity, name] : name_view.each()) {
+            (void)entity;
+            if (name.value == candidate) return true;
+        }
+        return false;
+    };
+    if (!name_taken(base)) return base;
+    for (int index = 2; index < 100000; ++index) {
+        const std::string candidate = base + " " + std::to_string(index);
+        if (!name_taken(candidate)) return candidate;
+    }
+    return base;
+}
+
+void name_script_from_class(crumblt::Registry& registry, entt::entity entity, bool is_module) {
+    if (entity == entt::null || !registry.valid(entity)) return;
+    auto* name = registry.try_get<crumblt::ecs::Name>(entity);
+    if (!name) return;
+    if (!is_auto_entity_name(name->value)) return;
+    name->value = next_script_name(registry, is_module);
+}
+
 entt::entity create_named_entity(crumblt::Registry& registry, const std::string& name,
                                  const crumblt::math::Vec3& position) {
     entt::entity entity = registry.create();

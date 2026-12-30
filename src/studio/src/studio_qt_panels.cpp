@@ -987,6 +987,7 @@ void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout
                 if (target == EntityClass::Script || target == EntityClass::ModuleScript) {
                     const std::string rt = registry.try_get<Script>(entity)
                         ? registry.get<Script>(entity).runtime : std::string{"wasm"};
+                    name_script_from_class(registry, entity, target == EntityClass::ModuleScript);
                     ensure_script_defaults(registry, entity, rt.empty() ? "wasm" : rt);
                 }
                 const std::string status = std::string("Changed class to ") + entity_class_info(target).name;

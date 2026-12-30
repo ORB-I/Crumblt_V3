@@ -1117,7 +1117,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                         const std::string kind = is_module
                             ? (std::string(context) + " ModuleScript")
                             : (std::string(context) + " Script");
-                        entt::entity created = create_script_entity(registry, next_entity_name(registry), svc,
+                        entt::entity created = create_script_entity(registry, next_script_name(registry, is_module), svc,
                                                                     runtime, context, is_module);
                         std::string err;
                         if (set_entity_parent(registry, created, eid, err)) {
@@ -1243,7 +1243,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     const std::string kind = is_module
                         ? (std::string(context) + " ModuleScript")
                         : (std::string(context) + " Script");
-                    entt::entity created = create_script_entity(registry, next_entity_name(registry), svc,
+                    entt::entity created = create_script_entity(registry, next_script_name(registry, is_module), svc,
                                                                 runtime, context, is_module);
                     selected_entity = created;
                     project.selected_service.clear();
@@ -1473,6 +1473,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                                 info.cls == crumblt::ecs::EntityClass::ModuleScript) {
                                 const std::string rt = registry.try_get<crumblt::ecs::Script>(selected_entity)
                                     ? registry.get<crumblt::ecs::Script>(selected_entity).runtime : std::string{"wasm"};
+                                name_script_from_class(registry, selected_entity,
+                                                       info.cls == crumblt::ecs::EntityClass::ModuleScript);
                                 ensure_script_defaults(registry, selected_entity, rt.empty() ? "wasm" : rt);
                             }
                             project.dirty = true;
