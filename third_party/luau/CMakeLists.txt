@@ -11,3 +11,8 @@ target_include_directories(crumblt-luau PUBLIC
 target_compile_features(crumblt-luau PUBLIC cxx_std_17)
 # Luau sources are upstream C++17; keep our warning policy for our files only.
 set_target_properties(crumblt-luau PROPERTIES CXX_VISIBILITY_PRESET hidden)
+# llvm-mingw's libc++ does not include <cstdlib> transitively through Luau's
+# headers, so malloc/abs/atoi need to be declared explicitly for that toolchain.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    target_compile_options(crumblt-luau PRIVATE -include cstdlib)
+endif()

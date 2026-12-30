@@ -40,25 +40,49 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(entt)
 
 # 3. Wasmtime (WebAssembly Host Engine & Sandbox)
+# x86_64 uses the v25 MinGW C API package. Windows on ARM (aarch64-w64-mingw32)
+# uses the v52 aarch64 Windows C API package; its import library links directly
+# with llvm-mingw. Keep this branch scoped to aarch64 so x64 builds are unchanged.
 if(WIN32)
-    FetchContent_Declare(
-        wasmtime_bin
-        URL https://github.com/bytecodealliance/wasmtime/releases/download/v25.0.0/wasmtime-v25.0.0-x86_64-mingw-c-api.zip
-        URL_HASH SHA256=3730DB3AB5899FA5A20141FC1A455F2C15B051464B6723893B35264D94DB2485
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    )
-    FetchContent_MakeAvailable(wasmtime_bin)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        FetchContent_Declare(
+            wasmtime_bin
+            URL https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-aarch64-windows-c-api.zip
+            URL_HASH SHA256=9D9EC846D20109CB2C9DD39A209FCE16BB98991B063673D831B8B83E093D7C66
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(wasmtime_bin)
 
-    add_library(wasmtime INTERFACE)
-    target_include_directories(wasmtime INTERFACE ${wasmtime_bin_SOURCE_DIR}/include)
-    target_link_libraries(wasmtime INTERFACE
-        ${wasmtime_bin_SOURCE_DIR}/lib/libwasmtime.dll.a
-        ws2_32
-        advapi32
-        userenv
-        bcrypt
-        ntdll
-    )
+        add_library(wasmtime INTERFACE)
+        target_include_directories(wasmtime INTERFACE ${wasmtime_bin_SOURCE_DIR}/include)
+        target_link_libraries(wasmtime INTERFACE
+            ${wasmtime_bin_SOURCE_DIR}/lib/wasmtime.dll.lib
+            ws2_32
+            advapi32
+            userenv
+            bcrypt
+            ntdll
+        )
+    else()
+        FetchContent_Declare(
+            wasmtime_bin
+            URL https://github.com/bytecodealliance/wasmtime/releases/download/v25.0.0/wasmtime-v25.0.0-x86_64-mingw-c-api.zip
+            URL_HASH SHA256=3730DB3AB5899FA5A20141FC1A455F2C15B051464B6723893B35264D94DB2485
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(wasmtime_bin)
+
+        add_library(wasmtime INTERFACE)
+        target_include_directories(wasmtime INTERFACE ${wasmtime_bin_SOURCE_DIR}/include)
+        target_link_libraries(wasmtime INTERFACE
+            ${wasmtime_bin_SOURCE_DIR}/lib/libwasmtime.dll.a
+            ws2_32
+            advapi32
+            userenv
+            bcrypt
+            ntdll
+        )
+    endif()
 endif()
 
 # 4. SDL3 (Windowing, Input & OpenGL Context)
