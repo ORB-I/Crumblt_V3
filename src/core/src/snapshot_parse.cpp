@@ -259,6 +259,12 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             uint64_t interval = e.script.tick_interval;
             if (!read_uint(*script, "tick_interval", 4294967295.0, interval, false)) return false;
             e.script.tick_interval = static_cast<uint32_t>(interval);
+            // Script.is_module (ModuleScript): legacy absent = false.
+            e.script.is_module = false;
+            if (const json::Value* mv = script->find("module")) {
+                if (!mv->is_bool()) return false;
+                e.script.is_module = mv->as_bool();
+            }
             // Script.runtime: legacy absent = wasm. Present-but-unknown rejected.
             {
                 std::string rt;

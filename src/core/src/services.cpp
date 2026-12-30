@@ -85,14 +85,30 @@ bool script_runtime_from_name(const std::string& name) {
 std::string validate_script_runtime_context(const std::string& runtime,
                                               ScriptContext context,
                                               const std::string& path) {
-    // Luau execution is Server-only this slice; Client/Replicated Luau is
-    // stubbed (rejected here until clients can run it). WASM keeps the
-    // existing context matrix and is unaffected.
-    if (runtime == "luau" && context != ScriptContext::Server) {
-        const std::string where = path.empty() ? std::string("entity") : path;
-        return where + ".script.runtime: luau scripts must use Server context (Client/Replicated Luau execution is not available yet)";
-    }
+    // Luau supports every script context now (Server, Client, Replicated,
+    // Editor in Studio Play Mode). Both runtimes keep the same matrix; the
+    // context decides where a script runs, not which runtime it may use.
+    (void)runtime; (void)context; (void)path;
     return "";
+}
+
+// Execution-side context matrix (amendment A-5 / run contexts):
+//   Server     -> server process only (real server + Studio Play embedded server)
+//   Client     -> client process only (real client + Studio Play host)
+//   Replicated -> one independent instance per machine (server AND client)
+//   Editor     -> Studio Play Mode only (host side); never ships in room JSON
+bool script_context_runs_on_server(ScriptContext context) {
+    return context == ScriptContext::Server || context == ScriptContext::Replicated;
+}
+
+bool script_context_runs_on_client(ScriptContext context, bool studio_play) {
+    switch (context) {
+        case ScriptContext::Client: return true;
+        case ScriptContext::Replicated: return true;
+        case ScriptContext::Editor: return studio_play;
+        case ScriptContext::Server: return false;
+    }
+    return false;
 }
 
 bool script_context_from_name(const std::string& name, ScriptContext& out) {

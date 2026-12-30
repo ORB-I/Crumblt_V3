@@ -46,6 +46,7 @@
 #include "crumblt/core/auth.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/http_client.hpp"
+#include "crumblt/core/client_script_runtime.hpp"
 
 #include "join_menu.hpp"
 #include "client_world.hpp"
@@ -198,6 +199,20 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     int& dropped_count = session.dropped_count;
     int& processed_count = session.processed_count;
     const bool gui = !params.headless && params.window && params.gl_context;
+
+    // Client-side script host: owns Client/Replicated scripts + ModuleScripts
+    // from the authoritative snapshot and tracks locally spawned entities.
+    crumblt::client_script::ClientScriptRuntime client_scripts(
+        client_registry, my_entity_id);
+    auto apply_authoritative_snapshot = [&]() {
+        auto local_ids = client_scripts.local_entity_ids();
+        if (!local_ids.empty()) {
+            current_snapshot.apply_to_preserving_server_only(client_registry, local_ids);
+        } else {
+            current_snapshot.apply_to(client_registry);
+        }
+        client_scripts.sync(current_snapshot);
+    };
 
     std::mt19937 rng(1337 + std::hash<std::string>{}(client_name));
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
@@ -730,7 +745,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                                 }
                             } else {
                                 delta.apply_to_snapshot(current_snapshot);
-                                current_snapshot.apply_to(client_registry);
+                                apply_authoritative_snapshot();
                                 processed_count++;
                                 const auto recv_time = std::chrono::steady_clock::now();
                                 diag_last_snapshot_time = recv_time;
@@ -783,7 +798,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                         if (snap_ok) {
                             resync_pending = false;
                             current_snapshot = incoming_snapshot;
-                            current_snapshot.apply_to(client_registry);
+                            apply_authoritative_snapshot();
                             processed_count++;
                             const auto recv_time = std::chrono::steady_clock::now();
                             diag_last_snapshot_time = recv_time;
@@ -870,6 +885,9 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             break;
         }
 
+        // Advance client-side scripts once per frame after network events.
+        client_scripts.tick(static_cast<double>(dt));
+
         // Smooth the local render position toward the predicted/reconciled
         // position (display only). Snap on first frame / large teleports.
         if (!player_render_pos_init ||
@@ -898,6 +916,31 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             }
         }
 
+        // Script set_transform effects live in the registry; merge them over
+        // the authoritative snapshot and append locally owned client entities
+        // so rendering reflects client-side script output.
+        crumblt::ecs::WorldSnapshot render_snapshot = current_snapshot;
+        for (auto& entity : render_snapshot.entities) {
+            if (!entity.has_transform) continue;
+            entt::entity reg_entity = static_cast<entt::entity>(entity.id);
+            if (!client_registry.valid(reg_entity)) continue;
+            if (const auto* tr = client_registry.try_get<crumblt::ecs::Transform>(reg_entity)) {
+                entity.transform = *tr;
+            }
+        }
+        {
+            const auto local_ids = client_scripts.local_entity_ids();
+            if (!local_ids.empty()) {
+                auto local_snap = crumblt::ecs::WorldSnapshot::capture(
+                    client_registry, render_snapshot.tick, render_snapshot.room_name);
+                for (auto& le : local_snap.entities) {
+                    if (local_ids.count(le.id) != 0) {
+                        render_snapshot.entities.push_back(std::move(le));
+                    }
+                }
+            }
+        }
+
         // 3. Render 3D OpenGL scene + ImGui overlay.
         if (gui) {
             const crumblt::math::Vec3 follow_delta = player_render_pos - camera_follow_anchor;
@@ -907,7 +950,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 camera_follow_anchor = player_render_pos;
             }
             glViewport(0, 0, params.win_width, params.win_height);
-            { const auto& rs = current_snapshot.room_settings; glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
+            { const auto& rs = render_snapshot.room_settings; glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
             float aspect = static_cast<float>(params.win_width) /
@@ -927,10 +970,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
                       camera.target.x, camera.target.y, camera.target.z,
                       0.0, 1.0, 0.0);
-            crumblt::client_render::apply_sun_state(&current_snapshot);
-            crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&current_snapshot));
-            crumblt::client_render::apply_light_state(&current_snapshot);
-            crumblt::client_render::setup_client_lighting(current_snapshot.room_settings, &camera.pos, &camera.target);
+            crumblt::client_render::apply_sun_state(&render_snapshot);
+            crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&render_snapshot));
+            crumblt::client_render::apply_light_state(&render_snapshot);
+            crumblt::client_render::setup_client_lighting(render_snapshot.room_settings, &camera.pos, &camera.target);
 
             const auto render_sample_time =
                 std::chrono::steady_clock::now() - kInterpDelay;
@@ -939,7 +982,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             // Falls back to the raster path below if the shader is missing.
             bool rt_drawn = false;
             if (crumblt::client_render::quality_tier() == crumblt::render::QualityTier::RayTraced) {
-                crumblt::ecs::WorldSnapshot rt_snap = current_snapshot;
+                crumblt::ecs::WorldSnapshot rt_snap = render_snapshot;
                 for (auto& entity : rt_snap.entities) {
                     if (!entity.has_transform) continue;
                     if (entity.id == my_entity_id) {
@@ -986,7 +1029,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 crumblt::client_render::quality_is_standard() &&
                 crumblt::client_render::shadow_begin_depth_pass(camera.target, camera.pos);
             auto draw_entities = [&](bool depth_only) {
-            for (const auto& entity : current_snapshot.entities) {
+            for (const auto& entity : render_snapshot.entities) {
                 // Light entities have no physical geometry and no client-side
                 // icon (the bulb/cone gizmo is Studio edit-mode only).
                 if (entity.has_light) continue;
@@ -1091,7 +1134,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     crumblt::client_render::shadow_apply_receiver(camera.pos, camera.target, camera.target);
                 }
                 const bool lit_ok = crumblt::client_render::quality_is_standard() &&
-                    crumblt::client_render::lit_begin_frame_with(crumblt::client_render::shadow_depth_texture(), camera.pos, camera.target, aspect, current_snapshot.room_settings, shadow_pass);
+                    crumblt::client_render::lit_begin_frame_with(crumblt::client_render::shadow_depth_texture(), camera.pos, camera.target, aspect, render_snapshot.room_settings, shadow_pass);
                 draw_entities(false);
                 if (lit_ok) crumblt::client_render::lit_end_frame();
                 if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
@@ -1099,7 +1142,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             crumblt::client_render::draw_post_process(0, 0, params.win_width, params.win_height, aspect);
 
             int avatar_count = 0;
-            for (const auto& entity : current_snapshot.entities) {
+            for (const auto& entity : render_snapshot.entities) {
                 if (entity.has_avatar) ++avatar_count;
             }
             if (show_session_menu) {
@@ -1110,7 +1153,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 ImGui::Text("User: %s", face_label.c_str());
                 ImGui::Text("Entity: %u", my_entity_id);
                 ImGui::Text("Joined space: %zu entities (%d avatars)",
-                            current_snapshot.entities.size(), avatar_count);
+                            render_snapshot.entities.size(), avatar_count);
                 { const auto cur_tier = crumblt::client_render::quality_tier();
                   int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
                   if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0Ray Traced\0"))
@@ -1144,7 +1187,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs);
                 ImGui::Text("Joined space: %s (%zu entities)",
-                            room_label.c_str(), current_snapshot.entities.size());
+                            room_label.c_str(), render_snapshot.entities.size());
                 ImGui::End();
             }
 
@@ -1196,6 +1239,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             next_frame_deadline = after_frame;
         }
     }
+
+    client_scripts.stop();
 
     std::cout << "========================================\n";
     std::cout << "[" << client_name << "] Summary: Total Packets: " << received_count

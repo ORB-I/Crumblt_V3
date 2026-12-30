@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 namespace fs = std::filesystem;
 namespace crumblt::studio_play {
 using crumblt::studio_types::AssetCache;
@@ -37,6 +38,65 @@ std::unordered_set<uint32_t> collect_preserved_play_entity_ids(
     // fall back to Workspace in apply_to, so they would already be kept by
     // replication; only mirror the Placement pass above.
     return ids;
+}
+
+void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
+                              const crumblt::WorldSnapshot& applied_snapshot) {
+    if (!session.is_playing && !session.has_edit_snapshot) return;
+    if (!session.client_scripts) {
+        crumblt::client_script::Options opts;
+        opts.allow_editor = true;
+        if (!session.script_capabilities.empty()) opts.capabilities = session.script_capabilities;
+        session.client_scripts = std::make_unique<crumblt::client_script::ClientScriptRuntime>(
+            registry, session.my_avatar_id, std::move(opts));
+    }
+    // Wire snapshots only carry replicated services; Editor-context scripts
+    // run only in Studio Play Mode regardless of where the editor placed
+    // them, so merge any Editor-context script from the registry that the
+    // applied snapshot did not contain.
+    crumblt::WorldSnapshot runtime_snap = applied_snapshot;
+    std::unordered_set<uint32_t> present;
+    present.reserve(runtime_snap.entities.size() * 2 + 8);
+    for (const auto& e : runtime_snap.entities) present.insert(e.id);
+    for (auto [entity, sc] : registry.view<const crumblt::ecs::Script>().each()) {
+        if (sc.is_module || !sc.is_active) continue;
+        crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+        if (!crumblt::ecs::script_context_from_name(sc.script_context, ctx)) {
+            if (!sc.script_context.empty()) continue;
+            ctx = crumblt::ecs::ScriptContext::Server;
+        }
+        if (ctx != crumblt::ecs::ScriptContext::Editor) continue;
+        const uint32_t id = static_cast<uint32_t>(entity);
+        if (present.count(id) != 0) continue;
+        crumblt::EntitySnapshot es;
+        es.id = id;
+        if (const auto* n = registry.try_get<crumblt::ecs::Name>(entity)) {
+            es.has_name = true;
+            es.name = *n;
+        }
+        es.has_script = true;
+        es.script = sc;
+        if (const auto* pl = registry.try_get<crumblt::ecs::Placement>(entity)) {
+            es.has_parent = pl->has_parent;
+            es.parent_id = pl->parent_id;
+            if (!pl->service.empty()) es.service = crumblt::ecs::canonical_service_name(pl->service);
+        }
+        runtime_snap.entities.push_back(std::move(es));
+        present.insert(id);
+    }
+    session.client_scripts->sync(runtime_snap);
+}
+
+void tick_play_client_scripts(PlaySession& session, double dt_seconds) {
+    if (!session.client_scripts) return;
+    session.client_scripts->tick(dt_seconds);
+}
+
+void stop_play_client_scripts(PlaySession& session) {
+    if (session.client_scripts) {
+        session.client_scripts->stop();
+        session.client_scripts.reset();
+    }
 }
 
 void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry) {
@@ -622,21 +682,31 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             auto existing = id_to_entity.find(sid);
             if (existing != id_to_entity.end() && srv_reg.valid(existing->second)) {
                 se = existing->second;
+                // Room-loaded script entity: keep its existing Script
+                // (source/context/module) and Placement so replicated
+                // Workspace/ReplicatedStorage scripts keep replicating.
+                if (!srv_reg.all_of<crumblt::ecs::Script>(se)) {
+                    crumblt::ecs::Script sc;
+                    sc.module_path = rt.inline_script ? std::string{} : rt.resolved_path;
+                    sc.runtime = rt.runtime;
+                    sc.is_active = true;
+                    srv_reg.emplace<crumblt::ecs::Script>(se, sc);
+                }
             } else {
                 while (id_to_entity.count(sid) != 0) { sid = next_sss_id++; rt.entity_id = sid; }
                 se = srv_reg.create(static_cast<entt::entity>(sid));
                 id_to_entity[sid] = se;
+                crumblt::ecs::Script sc;
+                sc.module_path = rt.inline_script ? std::string{} : rt.resolved_path;
+                sc.runtime = rt.runtime;
+                sc.is_active = true;
+                srv_reg.emplace_or_replace<crumblt::ecs::Script>(se, sc);
+                srv_reg.emplace_or_replace<crumblt::ecs::Name>(se, sname);
+                crumblt::ecs::Placement pl;
+                pl.service = "ServerScriptStorage";
+                pl.has_parent = false;
+                srv_reg.emplace_or_replace<crumblt::ecs::Placement>(se, pl);
             }
-            crumblt::ecs::Script sc;
-            sc.module_path = rt.inline_script ? std::string{} : rt.resolved_path;
-            sc.runtime = rt.runtime;
-            sc.is_active = true;
-            srv_reg.emplace_or_replace<crumblt::ecs::Script>(se, sc);
-            srv_reg.emplace_or_replace<crumblt::ecs::Name>(se, sname);
-            crumblt::ecs::Placement pl;
-            pl.service = "ServerScriptStorage";
-            pl.has_parent = false;
-            srv_reg.emplace_or_replace<crumblt::ecs::Placement>(se, pl);
         }
         if (!scripts.empty()) {
             std::cout << "[Studio] Play Mode: materialized " << scripts.size()
@@ -721,6 +791,33 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 return false;
             }
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            // Register every active ModuleScript entity for require().
+            for (auto [ment, msc] : srv_reg.view<const crumblt::ecs::Script>().each()) {
+                if (!msc.is_module || !msc.is_active) continue;
+                std::string msrc = msc.script_source;
+                if (msrc.empty() && !msc.module_path.empty()) {
+                    std::error_code mec;
+                    std::string mpath = msc.module_path;
+                    if (!std::filesystem::is_regular_file(mpath, mec)) {
+                        mpath = resolve_script_path_studio(msc.module_path);
+                    }
+                    if (std::filesystem::is_regular_file(mpath, mec)) {
+                        std::ifstream min(mpath, std::ios::binary);
+                        if (min.is_open()) {
+                            msrc.assign((std::istreambuf_iterator<char>(min)),
+                                        std::istreambuf_iterator<char>());
+                        }
+                    }
+                }
+                if (msrc.empty()) continue;
+                crumblt::luau::ModuleSource ms;
+                if (const auto* mn = srv_reg.try_get<crumblt::ecs::Name>(ment)) ms.name = mn->value;
+                ms.path = msc.module_path;
+                ms.runtime = msc.runtime.empty() ? "wasm" : msc.runtime;
+                ms.source = std::move(msrc);
+                ms.entity_id = static_cast<uint32_t>(ment);
+                candidate->register_module(ms);
+            }
             const bool loaded = rt.inline_script
                 ? candidate->load_source(rt.inline_source, rt.module_name)
                 : candidate->load_file(rt.resolved_path, rt.module_name);
@@ -1243,6 +1340,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.play_input_seq = 0;
     session.play_last_acked_seq = 0;
     session.play_reconcile_active = false;
+    stop_play_client_scripts(session);
 
     // Only active Script components on entities that are actually in the
     // room run in Play Mode. Loose files in scripts/ are module storage;
@@ -1261,6 +1359,18 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         const auto* script = current_reg.try_get<crumblt::ecs::Script>(entity);
         if (!script || !script->is_active) continue;
         if (script->module_path.empty() && script->script_source.empty()) continue;
+        // ModuleScripts never auto-run; they are required on demand.
+        if (script->is_module) continue;
+        // Only Server/Replicated contexts execute in the embedded server;
+        // Client/Replicated/Editor scripts run in the Play client runtime.
+        {
+            crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+            if (!crumblt::ecs::script_context_from_name(script->script_context, ctx)) {
+                if (!script->script_context.empty()) continue;
+                ctx = crumblt::ecs::ScriptContext::Server;
+            }
+            if (!crumblt::ecs::script_context_runs_on_server(ctx)) continue;
+        }
         PlaySession::PlayScriptSpec spec;
         spec.entity_id = static_cast<uint32_t>(entity);
         spec.runtime = script->runtime.empty() ? "wasm" : script->runtime;
@@ -1346,15 +1456,38 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             se.script.runtime = spec.runtime;
             se.script.is_active = true;
             if (snap_ids.count(sid) != 0) {
-                // Room-loaded script entity already present: upgrade placement.
-                for (auto& e : initial_snap.entities) {
-                    if (e.id == sid) { e.service = "ServerScriptStorage"; e.has_parent = false; e.has_script = true; }
-                }
-            } else {
-                initial_snap.entities.push_back(se);
-                snap_ids.insert(sid);
+                // Room-loaded script entity already present: leave its
+                // snapshot entry (source/context/module/service) untouched.
+                continue;
             }
+            initial_snap.entities.push_back(se);
+            snap_ids.insert(sid);
         }
+    }
+
+    // Replicated script/module entities that only carry a module_path need
+    // their source in the Play snapshot so client-side scripts and require()
+    // modules work in Play Mode (mirror of the standalone server backfill).
+    for (auto& e : initial_snap.entities) {
+        if (!e.has_script || !e.script.script_source.empty() || e.script.module_path.empty()) continue;
+        const std::string svc = e.service.empty() ? std::string("Workspace")
+                                                  : crumblt::ecs::canonical_service_name(e.service);
+        if (svc != "Workspace" && svc != "ReplicatedStorage" &&
+            svc.rfind("PlayerStorage", 0) != 0) {
+            continue;
+        }
+        std::error_code fec;
+        std::string spath = e.script.module_path;
+        if (!std::filesystem::is_regular_file(spath, fec)) {
+            spath = resolve_script_path_studio(e.script.module_path);
+        }
+        if (!std::filesystem::is_regular_file(spath, fec)) continue;
+        const auto fsize = std::filesystem::file_size(spath, fec);
+        if (fec || fsize > crumblt::client_script::kMaxClientScriptBytes) continue;
+        std::ifstream fin(spath, std::ios::binary);
+        if (!fin.is_open()) continue;
+        e.script.script_source.assign((std::istreambuf_iterator<char>(fin)),
+                                      std::istreambuf_iterator<char>());
     }
 
     uint32_t avatar_id = choose_avatar_entity_id(initial_snap);
@@ -1542,6 +1675,9 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     if (session.server_thread.joinable()) {
         session.server_thread.join();
     }
+    // Tear down Play host client scripts and their local entities before the
+    // edit snapshot restores the scene.
+    stop_play_client_scripts(session);
     if (registry && session.has_edit_snapshot) {
         session.edit_snapshot.apply_to(*registry);
     }

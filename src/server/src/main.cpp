@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <deque>
@@ -446,6 +447,40 @@ int main(int argc, char* argv[]) {
         return "";
     };
 
+    // Read a script file for either a raw room-relative path or an already
+    // resolved absolute path, bounded by the inline script size limit.
+    auto read_script_file_text = [&](const std::string& raw) -> std::string {
+        std::error_code ec;
+        if (raw.empty()) return "";
+        std::string path = raw;
+        if (!std::filesystem::is_regular_file(path, ec)) {
+            path = resolve_script_path(raw, false);
+        }
+        if (path.empty() || !std::filesystem::is_regular_file(path, ec)) return "";
+        const auto size = std::filesystem::file_size(path, ec);
+        if (ec || size > crumblt::server_helpers::kMaxInlineScriptBytes) return "";
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) return "";
+        return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    };
+
+    // Replicated script/module entities that only carry a module_path need
+    // their source in the registry snapshot so clients (and the Studio Play
+    // host) can run Client/Replicated/Editor scripts and require() modules.
+    auto backfill_replicated_script_sources = [&]() {
+        for (auto [entity, sc] : world_registry.view<crumblt::ecs::Script>().each()) {
+            if (!sc.script_source.empty() || sc.module_path.empty()) continue;
+            const auto* pl = world_registry.try_get<crumblt::ecs::Placement>(entity);
+            const std::string svc = pl ? crumblt::ecs::canonical_service_name(pl->service) : "Workspace";
+            if (svc != "Workspace" && svc != "ReplicatedStorage" &&
+                svc.rfind("PlayerStorage", 0) != 0) {
+                continue;
+            }
+            std::string src = read_script_file_text(sc.module_path);
+            if (!src.empty()) sc.script_source = std::move(src);
+        }
+    };
+
     struct ServerScriptRuntime {
         std::string path;
         std::string script_id;
@@ -518,6 +553,23 @@ int main(int argc, char* argv[]) {
         // Active room Script components select room-specific behavior.
         for (const auto& e : ecs_state.entities) {
             if (!e.has_script || !e.script.is_active) continue;
+            // ModuleScripts never auto-run; they are required on demand.
+            if (e.script.is_module) continue;
+            // Context decides which machine runs a script: only Server and
+            // Replicated contexts execute on the server process.
+            {
+                crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+                if (!crumblt::ecs::script_context_from_name(e.script.script_context, ctx)) {
+                    if (!e.script.script_context.empty()) {
+                        crumblt::log::warn(room.tick, static_cast<int32_t>(e.id),
+                            static_cast<int32_t>(e.id), "ScriptSandbox",
+                            "Unknown Script.context '" + e.script.script_context + "'; script ignored");
+                        continue;
+                    }
+                    ctx = crumblt::ecs::ScriptContext::Server; // legacy absent = Server
+                }
+                if (!crumblt::ecs::script_context_runs_on_server(ctx)) continue;
+            }
             if (runtime_limit_reached()) break;
             bool added = false;
             if (!e.script.module_path.empty()) {
@@ -572,6 +624,7 @@ int main(int argc, char* argv[]) {
         }
     };
 
+    backfill_replicated_script_sources();
     populate_runtimes();
     print_runtimes();
     // Amendment slice 3: every script runtime is materialized as a
@@ -593,28 +646,37 @@ int main(int argc, char* argv[]) {
             uint32_t sid = rt.entity_id != 0 ? rt.entity_id : next_sss_id++;
             if (rt.entity_id == 0) rt.entity_id = sid;
             while (id_to_entity.count(sid) != 0 && !(rt.entity_id != 0 && sid == rt.entity_id && world_registry.valid(id_to_entity[sid]))) { sid = next_sss_id++; rt.entity_id = sid; }
-            // Room-loaded script entities already exist in the registry: reuse
-            // them (placement upgrade only). Explicit overrides get a fresh
-            // ServerScriptStorage entity with no Transform (capture() skips it,
-            // and the slice-2 service filter is the second gate if one appears).
+            // Room-loaded script entities already exist in the registry:
+            // keep their Script (source/context/module) and their Placement
+            // (a Workspace/ReplicatedStorage script must keep replicating to
+            // clients). Explicit overrides get a fresh ServerScriptStorage
+            // entity with no Transform (capture() skips it, and the slice-2
+            // service filter is the second gate if one appears).
             entt::entity se;
             auto existing = id_to_entity.find(sid);
             if (existing != id_to_entity.end() && world_registry.valid(existing->second)) {
                 se = existing->second;
+                if (!world_registry.all_of<crumblt::ecs::Script>(se)) {
+                    crumblt::ecs::Script sc;
+                    sc.runtime = rt.runtime;
+                    sc.module_path = rt.inline_script ? std::string{} : rt.path;
+                    sc.is_active = true;
+                    world_registry.emplace<crumblt::ecs::Script>(se, sc);
+                }
             } else {
                 se = world_registry.create(static_cast<entt::entity>(sid));
                 id_to_entity[sid] = se;
+                crumblt::ecs::Script sc;
+                sc.runtime = rt.runtime;
+                sc.module_path = rt.inline_script ? std::string{} : rt.path;
+                sc.is_active = true;
+                world_registry.emplace<crumblt::ecs::Script>(se, sc);
+                world_registry.emplace<crumblt::ecs::Name>(se, name_of(i));
+                crumblt::ecs::Placement pl;
+                pl.service = "ServerScriptStorage";
+                pl.has_parent = false;
+                world_registry.emplace<crumblt::ecs::Placement>(se, pl);
             }
-            crumblt::ecs::Script sc;
-            sc.runtime = rt.runtime;
-            sc.module_path = rt.inline_script ? std::string{} : rt.path;
-            sc.is_active = true;
-            world_registry.emplace<crumblt::ecs::Script>(se, sc);
-            world_registry.emplace<crumblt::ecs::Name>(se, name_of(i));
-            crumblt::ecs::Placement pl;
-            pl.service = "ServerScriptStorage";
-            pl.has_parent = false;
-            world_registry.emplace<crumblt::ecs::Placement>(se, pl);
         }
         if (!ugc_runtimes.empty()) {
             crumblt::log::info(room.tick, -1, -1, "ScriptSandbox",
@@ -676,6 +738,25 @@ int main(int argc, char* argv[]) {
                 return false;
             }
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
+            // Register every active ModuleScript entity for require(). Modules
+            // never auto-run; Luau modules load lazily in the requirer's sandbox.
+            for (auto [ment, msc] : world_registry.view<const crumblt::ecs::Script>().each()) {
+                if (!msc.is_module || !msc.is_active) continue;
+                std::string msrc = msc.script_source;
+                if (msrc.empty() && !msc.module_path.empty()) {
+                    msrc = read_script_file_text(msc.module_path);
+                }
+                if (msrc.empty()) continue;
+                crumblt::luau::ModuleSource ms;
+                if (const auto* mn = world_registry.try_get<crumblt::ecs::Name>(ment)) {
+                    ms.name = mn->value;
+                }
+                ms.path = msc.module_path;
+                ms.runtime = msc.runtime.empty() ? "wasm" : msc.runtime;
+                ms.source = std::move(msrc);
+                ms.entity_id = static_cast<uint32_t>(ment);
+                candidate->register_module(ms);
+            }
             bool loaded = rt.inline_script
                 ? candidate->load_source(rt.inline_source, rt.module_name)
                 : candidate->load_file(rt.path, rt.module_name);
@@ -1227,6 +1308,7 @@ int main(int argc, char* argv[]) {
         // Re-select and reload scripts for the loaded room.
         script_manifest = crumblt::server_helpers::load_script_manifest(manifest_path);
         script_capabilities = script_manifest.capabilities;
+        backfill_replicated_script_sources();
         populate_runtimes();
         print_runtimes();
         size_t loaded_scripts_now = 0;

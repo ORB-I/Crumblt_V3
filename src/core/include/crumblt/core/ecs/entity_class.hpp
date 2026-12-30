@@ -15,6 +15,7 @@ enum class EntityClass : uint8_t {
     Entity,
     Part,
     Script,
+    ModuleScript,
     Sun,
     PostEffect,
     Light,
@@ -34,6 +35,7 @@ struct EntityClassInfo {
     bool has_post;
     bool has_avatar;
     bool has_light;
+    bool is_module_script{false}; // Script class variant: ModuleScript
 };
 
 const std::vector<EntityClassInfo>& entity_classes();

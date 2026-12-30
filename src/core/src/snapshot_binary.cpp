@@ -76,7 +76,7 @@ void put_entity(Writer& w, const EntitySnapshot& e){
     if(e.has_mesh) flags|=1<<3; if(e.has_collider) flags|=1<<4; if(e.has_avatar) flags|=1<<5;
     if(e.has_script) flags|=1<<6; if(e.has_space) flags|=1<<7;
     // ugc_owner needs a 9th bit: separate byte after flags byte 0.
-    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0) | (e.has_light ? 16 : 0);
+    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0) | (e.has_light ? 16 : 0) | ((e.has_script && e.script.is_module) ? 32 : 0);
     w.u8(flags); w.u8(flags2);
     if(e.has_parent) w.u32(e.parent_id);
     w.str(canonical_service_name(e.service.empty() ? std::string{"Workspace"} : e.service));
@@ -101,6 +101,7 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     // flags2 byte: bit0 ugc_owner, bit1 sun, bit2 post, bit3 sun direction
     // (old payloads: sun/post absent; dir absent defaults to the standard sun).
     bool has_sun = (f2 & 2) != 0; bool has_post = (f2 & 4) != 0; bool has_sun_dir = (f2 & 8) != 0; bool has_light = (f2 & 16) != 0;
+    const bool script_is_module = (f2 & 32) != 0;
     e.has_ugc_owner=f2&1;
     if(e.has_parent) e.parent_id=r.u32();
     if(!r.str(e.service,kMaxServiceStr)) return false;
@@ -110,7 +111,7 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     if(e.has_mesh){ if(!r.str(e.mesh.mesh_asset,kMaxAsset)||!r.str(e.mesh.material_id,1024)) return false; e.mesh.tint_color=r.vec3(); e.mesh.is_visible=r.u8()!=0; e.mesh.cast_shadows=r.u8()!=0; }
     if(e.has_collider){ e.collider.center=r.vec3(); e.collider.half_extents=r.vec3(); e.collider.is_static=r.u8()!=0; }
     if(e.has_avatar){ if(!r.str(e.avatar.user_id,kMaxStr)||!r.str(e.avatar.username,kMaxStr)) return false; e.avatar.peer_id=r.u32(); e.avatar.eye_height=r.f32(); e.avatar.is_grounded=r.u8()!=0; e.avatar.last_input_sent_ms=static_cast<int64_t>(r.u64()); e.avatar.last_input_seq=r.u64(); e.avatar.acked_input_seq=r.u64(); e.avatar.acked_tick=r.u64(); if(!r.fin(e.avatar.eye_height)) return false; }
-    if(e.has_script){ if(sv3){ if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.runtime,64)||!r.str(e.script.script_source,kMaxScript)) return false; } else { if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.script_source,kMaxScript)) return false; e.script.runtime="wasm"; } e.script.fuel_limit=r.u64(); e.script.is_active=r.u8()!=0; e.script.tick_interval=r.u32(); }
+    if(e.has_script){ if(sv3){ if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.runtime,64)||!r.str(e.script.script_source,kMaxScript)) return false; } else { if(!r.str(e.script.module_path,kMaxAsset)||!r.str(e.script.script_context,64)||!r.str(e.script.script_source,kMaxScript)) return false; e.script.runtime="wasm"; } e.script.fuel_limit=r.u64(); e.script.is_active=r.u8()!=0; e.script.tick_interval=r.u32(); e.script.is_module=script_is_module; }
     if(e.has_space){ if(!r.str(e.space.space_id,kMaxStr)||!r.str(e.space.name,kMaxStr)) return false; e.space.gravity=r.vec3(); e.space.bounds_min=r.vec3(); e.space.bounds_max=r.vec3(); e.space.max_occupants=r.u32(); }
     if(e.has_ugc_owner){ if(!r.str(e.ugc_owner.script_id,kMaxAsset)) return false; e.ugc_owner.instance_generation=r.u64(); e.ugc_owner.owner_entity_id=r.u32(); }
     if(has_sun){ e.has_sun=true; e.sun.intensity=r.f32(); e.sun.color=r.vec3(); e.sun.cast_shadows=r.u8()!=0; if(has_sun_dir) e.sun.direction=r.vec3(); if(!r.fin(e.sun.intensity)) return false; }

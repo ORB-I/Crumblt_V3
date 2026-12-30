@@ -21,6 +21,7 @@
 #include "ImGuizmo.h"
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/client_script_runtime.hpp"
 namespace crumblt::studio_types {
 std::string stable_script_id(const std::string& path);
 
@@ -206,6 +207,10 @@ struct PlaySession {
     // (see WorldSnapshot::apply_to_preserving_server_only). Captured at
     // play start; empty while not playing.
     std::unordered_set<uint32_t> preserved_play_entity_ids;
+    // Host-side runtime for Client/Replicated/Editor scripts + ModuleScripts
+    // during Studio Play Mode (created on first snapshot apply, stopped on
+    // Stop Play).
+    std::unique_ptr<crumblt::client_script::ClientScriptRuntime> client_scripts;
     bool has_edit_snapshot{false};
 
     // Scripts launched in the embedded Play Mode server: active Script

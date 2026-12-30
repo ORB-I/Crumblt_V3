@@ -39,6 +39,9 @@ entt::entity create_light(crumblt::Registry& registry, const std::string& name,
                           const crumblt::math::Vec3& position,
                           const std::string& service = "Workspace",
                           const crumblt::math::Quat& rotation = crumblt::math::Quat{});
+entt::entity create_script_entity(crumblt::Registry& registry, const std::string& name,
+                                  const std::string& service, const std::string& runtime = "wasm",
+                                  const std::string& context = "Server", bool is_module = false);
 entt::entity create_server_script(crumblt::Registry& registry, const std::string& name, const std::string& service,
                                  const std::string& runtime = "wasm");
 // Seeds starter source/module file when an entity is converted to a Script

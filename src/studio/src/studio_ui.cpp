@@ -1113,18 +1113,22 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                             project.status_message = "Add Part rejected: " + err;
                         }
                     }
-                    auto add_server_script = [&](const char* runtime) {
-                        entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
+                    auto add_script = [&](const char* runtime, const char* context, bool is_module) {
+                        const std::string kind = is_module
+                            ? (std::string(context) + " ModuleScript")
+                            : (std::string(context) + " Script");
+                        entt::entity created = create_script_entity(registry, next_entity_name(registry), svc,
+                                                                    runtime, context, is_module);
                         std::string err;
                         if (set_entity_parent(registry, created, eid, err)) {
                             selected_entity = created;
                             project.dirty = true;
-                            project.status_message = std::string("Added ") + runtime + " Server Script under " + label;
+                            project.status_message = std::string("Added ") + runtime + " " + kind + " under " + label;
                             edit_script_entity = created;
                             script_editor_open = true;
                         } else {
                             delete_entity(registry, created);
-                            project.status_message = std::string("Add ") + runtime + " Server Script rejected: " + err;
+                            project.status_message = std::string("Add ") + runtime + " " + kind + " rejected: " + err;
                         }
                     };
                     if (ImGui::MenuItem("Add Light")) {
@@ -1159,8 +1163,15 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                         }
                         ImGui::EndMenu();
                     }
-                    if (ImGui::MenuItem("Add WASM Server Script")) add_server_script("wasm");
-                    if (ImGui::MenuItem("Add Luau Server Script")) add_server_script("luau");
+                    if (ImGui::MenuItem("Add WASM Server Script")) add_script("wasm", "Server", false);
+                    if (ImGui::MenuItem("Add Luau Server Script")) add_script("luau", "Server", false);
+                    if (ImGui::MenuItem("Add WASM Client Script")) add_script("wasm", "Client", false);
+                    if (ImGui::MenuItem("Add Luau Client Script")) add_script("luau", "Client", false);
+                    if (ImGui::MenuItem("Add WASM Replicated Script")) add_script("wasm", "Replicated", false);
+                    if (ImGui::MenuItem("Add Luau Replicated Script")) add_script("luau", "Replicated", false);
+                    ImGui::Separator();
+                    if (ImGui::MenuItem("Add WASM ModuleScript")) add_script("wasm", "Server", true);
+                    if (ImGui::MenuItem("Add Luau ModuleScript")) add_script("luau", "Server", true);
                     ImGui::EndDisabled();
                     ImGui::Separator();
                     ImGui::BeginDisabled(playing);
@@ -1228,13 +1239,17 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             {
                 const bool playing = session.is_playing;
                 const bool is_lighting_svc = std::string(svc) == "Lighting";
-                auto add_service_script = [&](const char* runtime) {
-                    entt::entity created = create_server_script(registry, next_entity_name(registry), svc, runtime);
+                auto add_service_script = [&](const char* runtime, const char* context, bool is_module) {
+                    const std::string kind = is_module
+                        ? (std::string(context) + " ModuleScript")
+                        : (std::string(context) + " Script");
+                    entt::entity created = create_script_entity(registry, next_entity_name(registry), svc,
+                                                                runtime, context, is_module);
                     selected_entity = created;
                     project.selected_service.clear();
                     project.atmosphere_selected = false;
                     project.dirty = true;
-                    project.status_message = std::string("Added ") + runtime + " Server Script to " + display + " (" + std::string(svc) + ")";
+                    project.status_message = std::string("Added ") + runtime + " " + kind + " to " + display + " (" + std::string(svc) + ")";
                     edit_script_entity = created;
                     script_editor_open = true;
                 };
@@ -1291,8 +1306,15 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 }
                 ImGui::EndDisabled();
                 ImGui::BeginDisabled(playing || is_lighting_svc);
-                if (ImGui::MenuItem("Add WASM Server Script")) add_service_script("wasm");
-                if (ImGui::MenuItem("Add Luau Server Script")) add_service_script("luau");
+                if (ImGui::MenuItem("Add WASM Server Script")) add_service_script("wasm", "Server", false);
+                if (ImGui::MenuItem("Add Luau Server Script")) add_service_script("luau", "Server", false);
+                if (ImGui::MenuItem("Add WASM Client Script")) add_service_script("wasm", "Client", false);
+                if (ImGui::MenuItem("Add Luau Client Script")) add_service_script("luau", "Client", false);
+                if (ImGui::MenuItem("Add WASM Replicated Script")) add_service_script("wasm", "Replicated", false);
+                if (ImGui::MenuItem("Add Luau Replicated Script")) add_service_script("luau", "Replicated", false);
+                ImGui::Separator();
+                if (ImGui::MenuItem("Add WASM ModuleScript")) add_service_script("wasm", "Server", true);
+                if (ImGui::MenuItem("Add Luau ModuleScript")) add_service_script("luau", "Server", true);
                 ImGui::EndDisabled();
                 ImGui::Separator();
                 ImGui::BeginDisabled(playing);
@@ -1447,7 +1469,8 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     if (ImGui::Selectable(info.name, selected_cls) && !selected_cls) {
                         std::string err;
                         if (crumblt::ecs::set_entity_class(registry, selected_entity, info.cls, &err)) {
-                            if (info.cls == crumblt::ecs::EntityClass::Script) {
+                            if (info.cls == crumblt::ecs::EntityClass::Script ||
+                                info.cls == crumblt::ecs::EntityClass::ModuleScript) {
                                 const std::string rt = registry.try_get<crumblt::ecs::Script>(selected_entity)
                                     ? registry.get<crumblt::ecs::Script>(selected_entity).runtime : std::string{"wasm"};
                                 ensure_script_defaults(registry, selected_entity, rt.empty() ? "wasm" : rt);
@@ -1752,9 +1775,13 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         registry.try_get<crumblt::ecs::Script>(edit_script_entity)) {
         ImGui::SetNextWindowSize(ImVec2(560.0f, 420.0f), ImGuiCond_FirstUseEver);
         crumblt::ecs::Script* editor_script = registry.try_get<crumblt::ecs::Script>(edit_script_entity);
-        const std::string editor_title = "Script Editor - " + entity_display_name(registry, edit_script_entity);
+        const std::string editor_title = std::string(editor_script->is_module ? "ModuleScript Editor - " : "Script Editor - ") +
+            entity_display_name(registry, edit_script_entity);
         if (ImGui::Begin(editor_title.c_str(), &script_editor_open)) {
-            ImGui::TextDisabled("%s | context: %s | runtime: %s", editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(), editor_script->script_context.c_str(), editor_script->runtime.c_str());
+            ImGui::TextDisabled("%s | %s | context: %s | runtime: %s",
+                editor_script->module_path.empty() ? "(no module path)" : editor_script->module_path.c_str(),
+                editor_script->is_module ? "ModuleScript (require-able, no auto-run)" : "Script",
+                editor_script->script_context.c_str(), editor_script->runtime.c_str());
             ImGui::BeginDisabled(session.is_playing);
             if (ImGui::InputTextMultiline("##script_source", &editor_script->script_source, ImVec2(-1.0f, -52.0f))) {
                 project.dirty = true;

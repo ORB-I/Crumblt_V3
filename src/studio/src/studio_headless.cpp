@@ -755,7 +755,16 @@ call $set_transform
                             enet_packet_destroy(ev.packet);
                             crumblt::WorldSnapshot incoming;
                             if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
-                                incoming.apply_to(target);
+                                std::unordered_set<uint32_t> preserved = ps.preserved_play_entity_ids;
+                                if (ps.client_scripts) {
+                                    auto local_ids = ps.client_scripts->local_entity_ids();
+                                    preserved.insert(local_ids.begin(), local_ids.end());
+                                }
+                                if (preserved.empty())
+                                    incoming.apply_to(target);
+                                else
+                                    incoming.apply_to_preserving_server_only(target, preserved);
+                                crumblt::studio_play::sync_play_client_scripts(ps, target, incoming);
                             }
                         } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
                             ps.client_connected = false;
@@ -763,6 +772,7 @@ call $set_transform
                         }
                     }
                 }
+                crumblt::studio_play::tick_play_client_scripts(ps, 0.01);
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         };
@@ -1640,6 +1650,132 @@ drop
             legacy_snap.entities.size() == 1 && legacy_snap.entities[0].script.script_context == "Server";
         std::cout << "[Studio] Script context wire: surfaced=" << (wire_ok ? "ok" : "FAIL")
                   << ", legacy_absent=" << (legacy_ok ? "ok" : "FAIL") << ".\n";
+    }
+
+    // Verify ModuleScripts + Client/Replicated/Editor scripts in Studio Play Mode:
+    // the embedded server runs only Server/Replicated scripts; the Play client
+    // runtime runs Client/Replicated scripts plus Editor-context scripts
+    // (Play Mode only) and resolves require() against replicated ModuleScripts.
+    {
+        crumblt::Registry ps_reg;
+        crumblt::WorldSnapshot::create_default().apply_to(ps_reg);
+        // ModuleScript in ReplicatedStorage (no auto-run; required by name).
+        const auto mod_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayMath", "ReplicatedStorage", "luau", "Server", true);
+        {
+            auto& ms = ps_reg.get<crumblt::ecs::Script>(mod_ent);
+            ms.script_source = "local M = {}\nfunction M.offset() return 5.0 end\nreturn M\n";
+        }
+        // Client script: requires the module and spawns/moves a client prop.
+        const auto client_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayClientMove", "ReplicatedStorage", "luau", "Client", false);
+        ps_reg.get<crumblt::ecs::Script>(client_ent).script_source =
+            "local M = require('PlayMath')\n"
+            "local prop = 0\n"
+            "function init()\n"
+            "  prop = env.spawn_prop(1, 1.0, 2.0, 3.0)\n"
+            "end\n"
+            "function on_tick(dt)\n"
+            "  if prop ~= 0 then env.set_transform(prop, 1.0 + M.offset(), 2.0, 3.0) end\n"
+            "end\n";
+        // Editor script: runs only in Studio Play Mode client runtime.
+        const auto editor_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayEditorOnly", "Workspace", "luau", "Editor", false);
+        ps_reg.get<crumblt::ecs::Script>(editor_ent).script_source =
+            "function init() env.spawn_prop(1, 9.0, 9.0, 9.0) end\n";
+        // Server script: runs on the embedded server only, never the Play client.
+        const auto server_ent = crumblt::studio_scene::create_script_entity(
+            ps_reg, "PlayServerOnly", "Workspace", "luau", "Server", false);
+        ps_reg.get<crumblt::ecs::Script>(server_ent).script_source =
+            "function init() env.spawn_prop(1, 4.0, 4.0, 4.0) end\n";
+        const uint32_t client_id = static_cast<uint32_t>(client_ent);
+        const uint32_t editor_id = static_cast<uint32_t>(editor_ent);
+        const uint32_t server_id = static_cast<uint32_t>(server_ent);
+        const uint32_t mod_id = static_cast<uint32_t>(mod_ent);
+
+        PlaySession ps_session;
+        start_play_mode(ps_session, ps_reg);
+        for (int i = 0; i < 50; ++i) {
+            if (ps_session.client_host) {
+                ENetEvent ev;
+                while (enet_host_service(ps_session.client_host, &ev, 0) > 0) {
+                    if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+                        std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
+                        while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+                        enet_packet_destroy(ev.packet);
+                        crumblt::WorldSnapshot incoming;
+                        if (crumblt::WorldSnapshot::from_json(payload, incoming)) {
+                            std::unordered_set<uint32_t> preserved = ps_session.preserved_play_entity_ids;
+                            if (ps_session.client_scripts) {
+                                auto local_ids = ps_session.client_scripts->local_entity_ids();
+                                preserved.insert(local_ids.begin(), local_ids.end());
+                            }
+                            if (preserved.empty())
+                                incoming.apply_to(ps_reg);
+                            else
+                                incoming.apply_to_preserving_server_only(ps_reg, preserved);
+                            crumblt::studio_play::sync_play_client_scripts(ps_session, ps_reg, incoming);
+                        }
+                    } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+                        ps_session.client_connected = false;
+                        ps_session.server_peer = nullptr;
+                    }
+                }
+            }
+            crumblt::studio_play::tick_play_client_scripts(ps_session, 0.02);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        const std::string client_key = "client:" + std::to_string(client_id);
+        const std::string editor_key = "client:" + std::to_string(editor_id);
+        const std::string server_key = "client:" + std::to_string(server_id);
+        const std::string module_key = "client:" + std::to_string(mod_id);
+        bool client_ok = false, editor_ok = false, server_on_client = false, module_ran = false;
+        int local_count = 0;
+        for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
+            if (owner.script_id.rfind("client:", 0) != 0) continue;
+            ++local_count;
+            if (owner.script_id == client_key) {
+                const auto* tf = ps_reg.try_get<crumblt::ecs::Transform>(ent);
+                client_ok = tf && std::fabs(tf->position.x - 6.0f) < 1e-3f &&
+                            std::fabs(tf->position.y - 2.0f) < 1e-3f &&
+                            std::fabs(tf->position.z - 3.0f) < 1e-3f;
+            } else if (owner.script_id == editor_key) {
+                const auto* tf = ps_reg.try_get<crumblt::ecs::Transform>(ent);
+                editor_ok = tf && std::fabs(tf->position.x - 9.0f) < 1e-3f;
+            } else if (owner.script_id == server_key) {
+                server_on_client = true;
+            } else if (owner.script_id == module_key) {
+                module_ran = true;
+            }
+        }
+        const bool had_runtime = ps_session.client_scripts != nullptr;
+        const bool no_errors = ps_session.script_errors.load() == 0;
+        bool server_script_ran = false;
+        for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
+            (void)ent;
+            if (owner.script_id.rfind("client:", 0) != 0 && owner.owner_entity_id == server_id)
+                server_script_ran = true;
+        }
+        stop_play_mode(ps_session, &ps_reg);
+        bool local_cleared = true;
+        for (auto [ent, owner] : ps_reg.view<const crumblt::ecs::UgcOwner>().each()) {
+            (void)ent;
+            if (owner.script_id.rfind("client:", 0) == 0) local_cleared = false;
+        }
+        const bool stopped_ok = ps_session.client_scripts == nullptr && local_cleared;
+        const bool play_client_ok = had_runtime && no_errors && client_ok && editor_ok &&
+                                    !server_on_client && !module_ran && local_count == 2 &&
+                                    server_script_ran && stopped_ok;
+        std::cout << "[Studio] Play Mode ModuleScript/Client scripts: " << (play_client_ok ? "ok" : "FAIL")
+                  << " (runtime=" << (had_runtime ? 1 : 0) << ", errors=" << ps_session.script_errors.load()
+                  << ", module_require_tick=" << (client_ok ? 1 : 0)
+                  << ", editor_in_play=" << (editor_ok ? 1 : 0)
+                  << ", server_not_on_client=" << (!server_on_client ? 1 : 0)
+                  << ", server_ran=" << (server_script_ran ? 1 : 0)
+                  << ", module_not_autorun=" << (!module_ran ? 1 : 0)
+                  << ", local=" << local_count
+                  << ", stopped_clean=" << (stopped_ok ? 1 : 0) << ").\n";
     }
 
     // Verify basic IDE creation helpers (hierarchy context menu path):

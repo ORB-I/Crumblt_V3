@@ -10,8 +10,10 @@ const std::vector<EntityClassInfo> kClasses = {
      true, true, false, false, false, false, false, false, false},
     {EntityClass::Part, "Part", "Visible physical part: Entity + Mesh + BoxCollider.",
      true, true, true, true, false, false, false, false, false},
-    {EntityClass::Script, "Script", "Server script entity with no Transform.",
+    {EntityClass::Script, "Script", "Script entity with no Transform (Server/Client/Replicated/Editor context).",
      true, false, false, false, true, false, false, false, false},
+    {EntityClass::ModuleScript, "ModuleScript", "Reusable Luau module with no Transform; never auto-runs, loaded with require().",
+     true, false, false, false, true, false, false, false, false, true},
     {EntityClass::Sun, "Sun", "Non-physical atmosphere sun (key light).",
      true, false, false, false, false, true, false, false, false},
     {EntityClass::PostEffect, "PostEffect", "Non-physical full-screen post effect.",
@@ -39,9 +41,9 @@ EntityClass entity_class_of(const entt::registry& registry, entt::entity entity)
     if (registry.try_get<SunField>(entity) != nullptr) return EntityClass::Sun;
     if (registry.try_get<Light>(entity) != nullptr) return EntityClass::Light;
     if (registry.try_get<Mesh>(entity) != nullptr) return EntityClass::Part;
-    if (registry.try_get<Script>(entity) != nullptr &&
-        registry.try_get<Transform>(entity) == nullptr) {
-        return EntityClass::Script;
+    if (const auto* script = registry.try_get<Script>(entity);
+        script != nullptr && registry.try_get<Transform>(entity) == nullptr) {
+        return script->is_module ? EntityClass::ModuleScript : EntityClass::Script;
     }
     return EntityClass::Entity;
 }
@@ -79,6 +81,9 @@ bool set_entity_class(entt::registry& registry, entt::entity entity, EntityClass
     if (info.has_mesh && !registry.all_of<Mesh>(entity)) registry.emplace<Mesh>(entity);
     if (info.has_collider && !registry.all_of<BoxCollider>(entity)) registry.emplace<BoxCollider>(entity);
     if (info.has_script && !registry.all_of<Script>(entity)) registry.emplace<Script>(entity);
+    if (info.has_script) {
+        if (auto* sc = registry.try_get<Script>(entity)) sc->is_module = info.is_module_script;
+    }
     if (info.has_sun && !registry.all_of<SunField>(entity)) registry.emplace<SunField>(entity);
     if (info.has_post && !registry.all_of<PostEffect>(entity)) registry.emplace<PostEffect>(entity);
     if (info.has_light && !registry.all_of<Light>(entity)) registry.emplace<Light>(entity);

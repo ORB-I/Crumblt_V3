@@ -78,7 +78,8 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
             a.script.fuel_limit != b.script.fuel_limit || a.script.is_active != b.script.is_active ||
             a.script.tick_interval != b.script.tick_interval ||
             a.script.script_context != b.script.script_context ||
-            a.script.runtime != b.script.runtime) {
+            a.script.runtime != b.script.runtime ||
+            a.script.is_module != b.script.is_module) {
             return false;
         }
     }
@@ -171,7 +172,8 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         ss << "        \"is_active\": " << (e.script.is_active ? "true" : "false") << ",\n";
         ss << "        \"tick_interval\": " << e.script.tick_interval << ",\n";
         ss << "        \"runtime\": \"" << json_escape(e.script.runtime) << "\",\n";
-        ss << "        \"context\": \"" << json_escape(e.script.script_context) << "\"" << "\n";
+        ss << "        \"context\": \"" << json_escape(e.script.script_context) << "\",\n";
+        ss << "        \"module\": " << (e.script.is_module ? "true" : "false") << "\n";
         ss << "      }";
     }
 

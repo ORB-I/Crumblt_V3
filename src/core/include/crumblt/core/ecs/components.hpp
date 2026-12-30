@@ -83,6 +83,9 @@ struct Script {
     uint64_t fuel_limit{10000};
     bool is_active{true};
     uint32_t tick_interval{1};
+    // ModuleScript: never auto-runs; loaded on demand via require() by
+    // Luau scripts on the same machine (module runs in requirer's context).
+    bool is_module{false};
 
     Script() = default;
     Script(std::string path, uint64_t fuel = 10000)

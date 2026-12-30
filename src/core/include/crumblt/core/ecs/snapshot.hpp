@@ -77,6 +77,11 @@ std::string script_context_name(ScriptContext context);
 bool script_context_from_name(const std::string& name, ScriptContext& out);
 bool script_runtime_from_name(const std::string& name);
 std::string validate_script_runtime_context(const std::string& runtime, ScriptContext context, const std::string& path);
+// Execution-side context matrix (which side runs a Script entity):
+// Server/Replicated run in the server process; Client/Replicated (and Editor
+// in Studio Play Mode only) run in the client/host process.
+bool script_context_runs_on_server(ScriptContext context);
+bool script_context_runs_on_client(ScriptContext context, bool studio_play = false);
 // Matrix validation: returns "" when valid, else "<path>.script.context: <reason>".
 // Editor is allowed only when studio_only is true (Studio Play Mode).
 std::string validate_script_context_placement(ScriptContext context,

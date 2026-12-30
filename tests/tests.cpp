@@ -8,6 +8,7 @@
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/client_script_runtime.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
@@ -722,7 +723,7 @@ int main() {
         CHECK(find_schema("Transform") && find_schema("Transform")->field_count == 3);
         CHECK(find_schema("Mesh") && find_schema("Mesh")->field_count == 5);
         CHECK(find_schema("Avatar") && find_schema("Avatar")->field_count == 9); // incl. ack/last-input fields newly drawn
-        CHECK(find_schema("Script") && find_schema("Script")->field_count == 7); // incl. Context + Runtime
+        CHECK(find_schema("Script") && find_schema("Script")->field_count == 8); // incl. Context + Runtime + Module Script
         CHECK(find_schema("Space") && find_schema("Space")->field_count == 6);
         CHECK(find_schema("Name") && find_schema("BoxCollider") && find_schema("UgcOwner") && find_schema("Placement"));
         CHECK(find_schema("Light") && find_schema("Light")->field_count == 5);
@@ -775,7 +776,7 @@ int main() {
                 "  if io ~= nil then error('io present') end\n"
                 "  if os ~= nil then error('os present') end\n"
                 "  if package ~= nil then error('package present') end\n"
-                "  if require ~= nil then error('require present') end\n"
+                "  if type(require) ~= 'function' then error('require missing') end\n"
                 "  if loadstring ~= nil then error('loadstring present') end\n"
                 "  if socket ~= nil then error('socket present') end\n"
                 "end\n", "test", true));
@@ -848,7 +849,10 @@ int main() {
             CHECK(crumblt::ecs::script_runtime_from_name("luau"));
             CHECK(!crumblt::ecs::script_runtime_from_name("python"));
             CHECK(crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Server, "e").empty());
-            CHECK(!crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Client, "e").empty());
+            // Luau supports every context now; context decides execution site.
+            CHECK(crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Client, "e").empty());
+            CHECK(crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Replicated, "e").empty());
+            CHECK(crumblt::ecs::validate_script_runtime_context("luau", crumblt::ecs::ScriptContext::Editor, "e").empty());
             CHECK(crumblt::ecs::validate_script_runtime_context("wasm", crumblt::ecs::ScriptContext::Client, "e").empty());
         }
         // 9. State blob round-trip (item 3 parity with WASM).
@@ -1192,10 +1196,10 @@ int main() {
         std::string cls_err;
         CHECK(!set_entity_class(reg, e, EntityClass::Avatar, &cls_err));
         CHECK(!cls_err.empty());
-        // Default view: no Avatar, and 6 convertible classes (incl. Light).
+        // Default view: no Avatar, and 7 convertible classes (incl. Light + ModuleScript).
         size_t convertible = 0;
         for (const auto& info : entity_classes()) if (info.convertible) ++convertible;
-        CHECK(convertible == 6);
+        CHECK(convertible == 7);
     }
     {
         using namespace crumblt; using namespace crumblt::ecs;
@@ -1382,6 +1386,320 @@ int main() {
                 CHECK(std::fabs(ysc.lights[0].dir[1] - exp.y) < 1e-4f);
                 CHECK(std::fabs(ysc.lights[0].dir[2] - exp.z) < 1e-4f);
             }
+        }
+    }
+
+
+    // --- ModuleScript (is_module) + context execution helpers ---
+    {
+        using crumblt::ecs::ScriptContext;
+        CHECK(crumblt::ecs::script_context_runs_on_server(ScriptContext::Server));
+        CHECK(crumblt::ecs::script_context_runs_on_server(ScriptContext::Replicated));
+        CHECK(!crumblt::ecs::script_context_runs_on_server(ScriptContext::Client));
+        CHECK(!crumblt::ecs::script_context_runs_on_server(ScriptContext::Editor));
+        CHECK(crumblt::ecs::script_context_runs_on_client(ScriptContext::Client, false));
+        CHECK(crumblt::ecs::script_context_runs_on_client(ScriptContext::Replicated, false));
+        CHECK(!crumblt::ecs::script_context_runs_on_client(ScriptContext::Server, false));
+        CHECK(!crumblt::ecs::script_context_runs_on_client(ScriptContext::Editor, false));
+        CHECK(crumblt::ecs::script_context_runs_on_client(ScriptContext::Editor, true));
+        CHECK(!crumblt::ecs::script_context_runs_on_client(ScriptContext::Server, true));
+
+        // JSON + binary round-trip keeps is_module; plain scripts stay false.
+        crumblt::ecs::WorldSnapshot msnap;
+        msnap.room_name = "ModuleRoom";
+        crumblt::ecs::EntitySnapshot mod; mod.id = 900001; mod.has_name = true;
+        mod.name = crumblt::ecs::Name("MathLib"); mod.service = "ReplicatedStorage";
+        mod.has_script = true;
+        mod.script.module_path = "scripts/mathlib.luau";
+        mod.script.runtime = "luau";
+        mod.script.script_context = "Server";
+        mod.script.is_module = true;
+        mod.script.script_source = "return { double = function(x) return x * 2 end }";
+        msnap.entities.push_back(mod);
+        const std::string mj = msnap.to_json();
+        CHECK(mj.find("\"module\": true") != std::string::npos);
+        crumblt::ecs::WorldSnapshot mj_back;
+        CHECK(crumblt::ecs::WorldSnapshot::from_json(mj, mj_back));
+        CHECK(mj_back.entities.size() == 1 && mj_back.entities[0].has_script &&
+              mj_back.entities[0].script.is_module);
+        CHECK(mj_back.entities[0].script.script_source.find("double") != std::string::npos);
+        const std::string mb = msnap.to_binary();
+        crumblt::ecs::WorldSnapshot mb_back;
+        CHECK(crumblt::ecs::WorldSnapshot::from_binary(mb, mb_back));
+        CHECK(mb_back.entities.size() == 1 && mb_back.entities[0].script.is_module);
+        crumblt::ecs::Script plain;
+        CHECK(!plain.is_module);
+        std::string rerr;
+        CHECK(crumblt::room::validate_room_json(
+            "{\"schema_version\":2,\"entities\":[{\"id\":1,\"service\":\"ReplicatedStorage\",\"script\":{\"module_path\":\"scripts/mathlib.luau\",\"runtime\":\"luau\",\"module\":true}}]}", rerr));
+        CHECK(!crumblt::room::validate_room_json(
+            "{\"schema_version\":2,\"entities\":[{\"id\":1,\"script\":{\"module_path\":\"m.luau\",\"module\":\"yes\"}}]}", rerr));
+
+        // EntityClass Script <-> ModuleScript conversion keeps Script.is_module synced.
+        {
+            crumblt::Registry creg;
+            entt::entity ce = creg.create();
+            creg.emplace<crumblt::ecs::Name>(ce, "Conv");
+            creg.emplace<crumblt::ecs::Placement>(ce, crumblt::ecs::Placement{0, false, "Workspace"});
+            std::string cerr;
+            CHECK(crumblt::ecs::set_entity_class(creg, ce, crumblt::ecs::EntityClass::Script, &cerr));
+            CHECK(crumblt::ecs::entity_class_of(creg, ce) == crumblt::ecs::EntityClass::Script);
+            CHECK(creg.try_get<crumblt::ecs::Script>(ce) && !creg.get<crumblt::ecs::Script>(ce).is_module);
+            CHECK(crumblt::ecs::set_entity_class(creg, ce, crumblt::ecs::EntityClass::ModuleScript, &cerr));
+            CHECK(crumblt::ecs::entity_class_of(creg, ce) == crumblt::ecs::EntityClass::ModuleScript);
+            CHECK(creg.get<crumblt::ecs::Script>(ce).is_module);
+            CHECK(crumblt::ecs::set_entity_class(creg, ce, crumblt::ecs::EntityClass::Script, &cerr));
+            CHECK(!creg.get<crumblt::ecs::Script>(ce).is_module);
+        }
+    }
+
+    // --- Luau require(): cached single run, nested, missing, cycle, runtime, env ---
+    {
+        using crumblt::luau::LuauSandbox;
+        using crumblt::luau::ModuleSource;
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 500;
+        std::vector<uint32_t> users{42};
+        std::unordered_set<std::string> caps{"spawn_prop","set_transform","identity","read_transform"};
+        auto make_sb = [&](LuauSandbox& sb, const char* sid) {
+            return sb.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                           &caps, &users, sid, 1, false, 0, 8);
+        };
+        // 1. Resolve by numeric id, name, path, stem, id:N; module runs once.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/req_user.luau"));
+            ModuleSource lib;
+            lib.name = "MathLib"; lib.path = "scripts/mathlib.luau"; lib.runtime = "luau";
+            lib.entity_id = 77;
+            lib.source = R"LUAU(print('module-run')
+local count = 0
+local M = {}
+function M.double(x) return x * 2 end
+function M.bump() count = count + 1 return count end
+return M
+)LUAU";
+            sb.register_module(lib);
+            CHECK(sb.load_source(R"LUAU(local a = require(77)
+local b = require('MathLib')
+local c = require('scripts/mathlib.luau')
+local d = require('mathlib')
+local e = require('id:77')
+local expected = 0
+function on_tick(dt)
+  if a.double(21) ~= 42 then error('bad double') end
+  if a ~= b or b ~= c or c ~= d or d ~= e then error('not cached') end
+  -- Module state persists across ticks: bump() keeps counting 1, 2, ...
+  expected = expected + 1
+  if a.bump() ~= expected then error('state' .. expected) end
+end
+)LUAU", "req_user", false));
+            CHECK(sb.has_on_tick);
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(sb.execute_on_tick(0.05));
+            std::vector<LuauSandbox::OutputLine> out;
+            sb.drain_output(out);
+            int module_runs = 0;
+            for (const auto& l : out) if (l.text.find("module-run") != std::string::npos) ++module_runs;
+            CHECK(module_runs == 1);
+            sb.cleanup();
+        }
+        // 2. Nested require inside a module + env isolation (writes stay local).
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/nest_user.luau"));
+            ModuleSource b; b.name = "Inner"; b.path = "scripts/inner.luau"; b.entity_id = 81;
+            b.source = "return { v = 7 }\n";
+            ModuleSource a; a.name = "Outer"; a.path = "scripts/outer.luau"; a.entity_id = 82;
+            a.source = "local B = require('Inner')\nleaked_global = 42\nreturn { v = B.v + 1 }\n";
+            ModuleSource iso; iso.name = "Iso"; iso.path = "scripts/iso.luau"; iso.entity_id = 83;
+            iso.source = "leaked_global = 99\nreturn {}\n";
+            sb.register_module(b); sb.register_module(a); sb.register_module(iso);
+            CHECK(sb.load_source(R"LUAU(local A = require('Outer')
+require('Iso')
+function on_tick(dt)
+  if A.v ~= 8 then error('nested wrong') end
+  if leaked_global ~= nil then error('env leaked') end
+end
+)LUAU", "nest_user", false));
+            CHECK(sb.execute_on_tick(0.05));
+            sb.cleanup();
+        }
+        // 3. Missing module -> clean error, no crash.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/missing_user.luau"));
+            CHECK(!sb.load_source("local x = require('does_not_exist')\nreturn x\n", "missing_user", false));
+            CHECK(sb.last_error.find("not found") != std::string::npos);
+            sb.cleanup();
+        }
+        // 4. Cyclic require -> clean error, no hang.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/cycle_user.luau"));
+            ModuleSource a; a.name = "CycleA"; a.path = "scripts/cycle_a.luau"; a.entity_id = 91;
+            a.source = "local B = require('CycleB')\nreturn { b = B }\n";
+            ModuleSource b; b.name = "CycleB"; b.path = "scripts/cycle_b.luau"; b.entity_id = 92;
+            b.source = "local A = require('CycleA')\nreturn { a = A }\n";
+            sb.register_module(a); sb.register_module(b);
+            CHECK(!sb.load_source("local A = require('CycleA')\n", "cycle_user", false));
+            CHECK(sb.last_error.find("cyclic") != std::string::npos);
+            sb.cleanup();
+        }
+        // 5. Non-Luau (WASM) module refused by require().
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/wasmreq_user.luau"));
+            ModuleSource w; w.name = "WasmMod"; w.path = "scripts/wasm_mod.wat";
+            w.runtime = "wasm"; w.entity_id = 95; w.source = "(module)";
+            sb.register_module(w);
+            CHECK(!sb.load_source("local W = require('WasmMod')\n", "wasmreq_user", false));
+            CHECK(sb.last_error.find("only Luau modules") != std::string::npos);
+            sb.cleanup();
+        }
+        // 6. clear_modules removes the registry.
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/clear_user.luau"));
+            ModuleSource m; m.name = "M"; m.path = "scripts/m.luau"; m.entity_id = 99;
+            m.source = "return { ok = true }\n";
+            sb.register_module(m);
+            sb.clear_modules();
+            CHECK(!sb.load_source("local M = require('M')\n", "clear_user", false));
+            sb.cleanup();
+        }
+    }
+
+    // --- Client script runtime: contexts, local entities, require, stop ---
+    {
+        using crumblt::client_script::ClientScriptRuntime;
+        using crumblt::client_script::Options;
+        using crumblt::client_script::kClientScriptIdPrefix;
+        auto make_entity = [](uint32_t id, const std::string& name, const std::string& ctx,
+                              bool is_module, const std::string& source, bool active = true) {
+            crumblt::ecs::EntitySnapshot e;
+            e.id = id; e.has_name = true; e.name = crumblt::ecs::Name(name);
+            e.service = "Workspace";
+            e.has_script = true;
+            e.script.module_path = "scripts/" + name + ".luau";
+            e.script.runtime = "luau";
+            e.script.script_context = ctx;
+            e.script.is_module = is_module;
+            e.script.is_active = active;
+            e.script.script_source = source;
+            return e;
+        };
+        crumblt::ecs::WorldSnapshot snap;
+        snap.room_name = "ClientRoom"; snap.tick = 5;
+        crumblt::ecs::EntitySnapshot me;
+        me.id = 1; me.has_name = true; me.name = crumblt::ecs::Name("Me");
+        me.service = "Workspace"; me.has_avatar = true;
+        me.avatar = crumblt::ecs::Avatar("u1", "Me", 1);
+        me.has_transform = true;
+        snap.entities.push_back(me);
+        snap.entities.push_back(make_entity(10, "ClientMove", "Client", false, R"LUAU(local id = 0
+function init() id = env.spawn_prop(1, 2.0, 3.0, 4.0) end
+function on_tick(dt) if id ~= 0 then env.set_transform(id, 5.0, 3.0, 4.0) end end
+)LUAU"));
+        snap.entities.push_back(make_entity(11, "ServerSpawn", "Server", false, R"LUAU(function init() env.spawn_prop(1, 9.0, 9.0, 9.0) end
+)LUAU"));
+        snap.entities.push_back(make_entity(12, "ReplicatedNoop", "Replicated", false, R"LUAU(function on_tick(dt) end
+)LUAU"));
+        snap.entities.push_back(make_entity(13, "EditorSpawn", "Editor", false, R"LUAU(function init() env.spawn_prop(1, 8.0, 8.0, 8.0) end
+)LUAU"));
+        snap.entities.push_back(make_entity(20, "AdvMath", "Server", true, R"LUAU(local M = {}
+function M.add(a, b) return a + b end
+return M
+)LUAU"));
+        snap.entities.push_back(make_entity(14, "ClientModuleUser", "Client", false, R"LUAU(local M = require(20)
+function init()
+  if M.add(2, 3) ~= 5 then error('bad module') end
+  env.spawn_prop(1, 0.0, 1.0, 0.0)
+end
+)LUAU"));
+        snap.entities.push_back(make_entity(15, "EmptyClient", "Client", false, ""));
+
+        // Real client: Client + Replicated run; Server/Editor/module do not.
+        {
+            crumblt::Registry creg;
+            ClientScriptRuntime rt(creg, 1, Options{});
+            CHECK(rt.sync(snap));
+            CHECK(rt.script_count() == 3); // ids 10, 12, 14
+            CHECK(rt.module_count() == 1);
+            auto local_ids = rt.local_entity_ids();
+            CHECK(local_ids.size() == 2);
+            bool saw10 = false, saw14 = false, sawOther = false;
+            entt::entity move_entity = entt::null;
+            for (auto [ent, owner] : creg.view<const crumblt::ecs::UgcOwner>().each()) {
+                if (owner.script_id == std::string(kClientScriptIdPrefix) + "10") { saw10 = true; move_entity = ent; }
+                else if (owner.script_id == std::string(kClientScriptIdPrefix) + "14") saw14 = true;
+                else sawOther = true;
+            }
+            CHECK(saw10 && saw14 && !sawOther);
+            rt.tick(0.016);
+            const auto* tf = creg.try_get<crumblt::ecs::Transform>(move_entity);
+            CHECK(tf && std::fabs(tf->position.x - 5.0f) < 1e-4f && std::fabs(tf->position.y - 3.0f) < 1e-4f);
+
+            // Preserved across snapshot apply; unchanged sync is a no-op.
+            auto keep = rt.local_entity_ids();
+            snap.apply_to_preserving_server_only(creg, keep);
+            CHECK(rt.local_entity_ids().size() == 2);
+            CHECK(!rt.sync(snap));
+            rt.tick(0.016);
+            tf = creg.try_get<crumblt::ecs::Transform>(move_entity);
+            CHECK(tf && std::fabs(tf->position.x - 5.0f) < 1e-4f);
+
+            // Source change rebuilds sandboxes and despawns old owned props.
+            crumblt::ecs::WorldSnapshot changed = snap;
+            for (auto& e : changed.entities) {
+                if (e.id == 10) e.script.script_source = "function on_tick(dt) end\n";
+            }
+            CHECK(rt.sync(changed));
+            CHECK(rt.script_count() == 3);
+            auto after_rebuild = rt.local_entity_ids();
+            // 10 no longer spawns; 14 re-ran init and spawned its prop again.
+            CHECK(after_rebuild.size() == 1);
+            bool only14 = false;
+            for (auto [ent, owner] : creg.view<const crumblt::ecs::UgcOwner>().each()) {
+                (void)ent;
+                only14 = (owner.script_id == std::string(kClientScriptIdPrefix) + "14");
+            }
+            CHECK(only14);
+
+            rt.stop();
+            CHECK(rt.local_entity_ids().empty());
+            CHECK(rt.script_count() == 0);
+            CHECK(creg.view<const crumblt::ecs::UgcOwner>().empty());
+        }
+        // Editor-context scripts run only with allow_editor (Studio Play host).
+        {
+            crumblt::Registry ereg;
+            Options eo; eo.allow_editor = true;
+            ClientScriptRuntime ert(ereg, 1, eo);
+            CHECK(ert.sync(snap));
+            CHECK(ert.script_count() == 4); // + EditorSpawn (13)
+            bool editor_spawned = false;
+            for (auto [ent, owner] : ereg.view<const crumblt::ecs::UgcOwner>().each()) {
+                (void)ent;
+                if (owner.script_id == std::string(kClientScriptIdPrefix) + "13") editor_spawned = true;
+            }
+            CHECK(editor_spawned);
+            ert.stop();
+            CHECK(ereg.view<const crumblt::ecs::UgcOwner>().empty());
+        }
+        // Inactive scripts are skipped.
+        {
+            crumblt::ecs::WorldSnapshot inactive = snap;
+            for (auto& e : inactive.entities) {
+                if (e.id == 10 || e.id == 14) e.script.is_active = false;
+            }
+            crumblt::Registry ireg;
+            ClientScriptRuntime irt(ireg, 1, Options{});
+            CHECK(irt.sync(inactive));
+            CHECK(irt.script_count() == 1); // ReplicatedNoop only
+            CHECK(irt.local_entity_ids().empty());
+            irt.stop();
         }
     }
 

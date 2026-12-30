@@ -491,11 +491,18 @@ while (g_running) {
                     }
                     crumblt::studio_play::push_play_interp_transform(
                         session, incoming_snap, std::chrono::steady_clock::now());
-                    if (session.preserved_play_entity_ids.empty())
-                        incoming_snap.apply_to(registry);
-                    else
-                        incoming_snap.apply_to_preserving_server_only(
-                            registry, session.preserved_play_entity_ids);
+                    {
+                        std::unordered_set<uint32_t> preserved = session.preserved_play_entity_ids;
+                        if (session.client_scripts) {
+                            auto local_ids = session.client_scripts->local_entity_ids();
+                            preserved.insert(local_ids.begin(), local_ids.end());
+                        }
+                        if (preserved.empty())
+                            incoming_snap.apply_to(registry);
+                        else
+                            incoming_snap.apply_to_preserving_server_only(registry, preserved);
+                    }
+                    crumblt::studio_play::sync_play_client_scripts(session, registry, incoming_snap);
                     if (have_auth) {
                         // Rebuild a one-entity view carrying the authoritative
                         // transform so reconcile compares against the server
@@ -534,6 +541,11 @@ while (g_running) {
                 }
             }
         }
+    }
+
+    // Advance Play Mode host-side client scripts once per frame.
+    if (session.is_playing) {
+        crumblt::studio_play::tick_play_client_scripts(session, static_cast<double>(dt));
     }
 
     // Poll SDL events

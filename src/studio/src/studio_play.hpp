@@ -29,6 +29,13 @@ void sync_local_play_avatar(crumblt::Registry& registry, const PlaySession& sess
                             const crumblt::math::Vec3& pos);
 void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg, const std::unordered_set<std::string>& capabilities = {});
 void stop_play_mode(PlaySession& session, crumblt::Registry* registry = nullptr);
+// Studio Play host-side client scripts: sync with the applied authoritative
+// snapshot (plus Editor-context scripts captured from the editor registry),
+// tick each frame, and stop on leaving Play Mode.
+void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
+                              const crumblt::WorldSnapshot& applied_snapshot);
+void tick_play_client_scripts(PlaySession& session, double dt_seconds);
+void stop_play_client_scripts(PlaySession& session);
 // Studio Play camera reconciliation (mirrors the standalone client
 // correct_local_toward_server): rewind the predicted camera to the
 // authoritative avatar transform in the snapshot, replay still-unacked

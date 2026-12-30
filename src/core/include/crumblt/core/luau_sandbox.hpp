@@ -19,12 +19,30 @@ inline constexpr size_t kDefaultMemoryLimitBytes = 16u * 1024u * 1024u; // 16 MB
 inline constexpr size_t kMaxMemoryLimitBytes = 32u * 1024u * 1024u;
 inline constexpr size_t kMinMemoryLimitBytes = 4u * 1024u * 1024u; // floor: Luau openlibs+chunk load needs ~1MB; below this its page allocator corrupts on failure
 
+// A ModuleScript available to require(): never auto-runs; loaded lazily,
+// once per sandbox, in the requirer's context. Only Luau modules load.
+struct ModuleSource {
+    std::string name;       // entity display name / file stem
+    std::string path;       // module_path (e.g. scripts/lib.luau)
+    std::string runtime{"luau"};
+    std::string source;
+    uint32_t entity_id{0};
+};
+
 struct LuauSandbox {
     lua_State* L{nullptr};
     crumblt::wasm::HostContext host_ctx;
     std::vector<uint8_t> pending_restore_blob;
     std::vector<uint32_t> owned_entity_ids;
     uint32_t spawn_limit{256};
+    // ModuleScript registry for require(): sources + per-sandbox cache
+    // (lua_ref handles) + active load stack for cycle detection.
+    std::vector<ModuleSource> modules;
+    std::unordered_map<std::string, int> module_refs;
+    std::unordered_set<std::string> module_loading;
+
+    void register_module(const ModuleSource& module);
+    void clear_modules();
 
     bool has_init{false}, has_on_tick{false}, has_on_user_enter{false},
          has_on_user_leave{false}, has_on_serialize{false}, has_on_deserialize{false};

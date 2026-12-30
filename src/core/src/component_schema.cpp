@@ -37,6 +37,7 @@ const FieldSchema kScriptFields[] = {
     {"Fuel Limit", FieldKind::UInt64, offsetof(Script, fuel_limit)},
     {"Active", FieldKind::Bool, offsetof(Script, is_active)},
     {"Tick Interval", FieldKind::UInt32, offsetof(Script, tick_interval)},
+    {"Module Script", FieldKind::Bool, offsetof(Script, is_module)},
 };
 const FieldSchema kSpaceFields[] = {
     {"Space ID", FieldKind::String, offsetof(Space, space_id)},

@@ -1,0 +1,125 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "crumblt/core/ecs.hpp"
+#include "crumblt/core/ecs/components.hpp"
+#include "crumblt/core/ecs/snapshot.hpp"
+#include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/room_state.hpp"
+#include "crumblt/core/wasm_sandbox.hpp"
+
+namespace crumblt::client_script {
+
+// Local client-script entities use ids in [1,000,000, 2^20) so they never
+// collide with server entity ids (server UGC ids start at 500, avatars are
+// below 100,000). 1,048,575 is the EnTT 20-bit entity index ceiling.
+inline constexpr uint32_t kLocalEntityIdBase = 1000000;
+inline constexpr const char* kClientScriptIdPrefix = "client:";
+inline constexpr size_t kMaxClientScriptBytes = 512u * 1024u;
+
+struct Options {
+    // Studio Play Mode host: Editor-context scripts run in addition to
+    // Client/Replicated scripts. Real clients keep this false.
+    bool allow_editor{false};
+    std::unordered_set<std::string> capabilities{
+        "spawn_prop", "set_transform", "identity", "read_transform"};
+};
+
+// Runs client-side scripts (Client, Replicated, and Editor in Studio Play)
+// and ModuleScripts from the authoritative snapshot the client applied.
+// Each script gets its own sandbox (Luau or WASM); Luau sandboxes receive
+// every active ModuleScript for require(). Local entities spawned by these
+// scripts are owned with script_id "client:<entity_id>" so they can be
+// preserved across snapshot applies and cleaned up on stop/rebuild.
+class ClientScriptRuntime {
+public:
+    ClientScriptRuntime(crumblt::Registry& registry, uint32_t my_entity_id = 0,
+                        Options options = {});
+    ~ClientScriptRuntime();
+
+    ClientScriptRuntime(const ClientScriptRuntime&) = delete;
+    ClientScriptRuntime& operator=(const ClientScriptRuntime&) = delete;
+
+    // Reconcile runnable scripts/modules with the snapshot the client just
+    // applied. Rebuilds sandboxes only when the script/module set or a source
+    // changed. Delivers on_user_enter/on_user_leave for snapshot avatar
+    // changes. Returns true when a rebuild happened.
+    bool sync(const crumblt::WorldSnapshot& snapshot);
+
+    // Advance all sandboxes once: on_tick(dt) per tick_interval, then drain
+    // script output. Failed scripts despawn their owned local entities.
+    void tick(double dt_seconds);
+
+    // Stop every sandbox and despawn all locally spawned client entities.
+    void stop();
+
+    // Ids of locally spawned (client-script-owned) entities in the registry.
+    // Collected before a snapshot apply so those entities are preserved.
+    std::unordered_set<uint32_t> local_entity_ids() const;
+
+    size_t script_count() const { return entries_.size(); }
+    size_t module_count() const { return modules_.size(); }
+    const std::string& signature() const { return snapshot_signature_; }
+    uint32_t my_entity_id() const { return my_entity_id_; }
+    const std::unordered_map<uint32_t, entt::entity>& id_to_entity() const { return id_to_entity_; }
+    uint32_t next_local_id() const { return next_ugc_id_; }
+
+private:
+    struct ModuleData {
+        std::string name;
+        std::string path;
+        std::string runtime{"luau"};
+        std::string source;
+        uint32_t entity_id{0};
+    };
+    struct ScriptCandidate {
+        uint32_t entity_id{0};
+        std::string name;
+        std::string path;
+        std::string runtime{"wasm"};
+        std::string source;
+        uint64_t fuel_limit{10000};
+        uint32_t tick_interval{1};
+        bool binary_wasm{false};
+    };
+    struct Entry {
+        uint32_t entity_id{0};
+        std::string script_id;
+        std::string runtime;
+        std::string name;
+        uint64_t fuel_limit{10000};
+        uint32_t tick_interval{1};
+        uint64_t tick_counter{0};
+        uint64_t generation{0};
+        std::unique_ptr<crumblt::luau::LuauSandbox> luau;
+        std::unique_ptr<crumblt::wasm::WasmSandbox> wasm;
+        bool loaded{false};
+    };
+
+    void stop_sandboxes();
+    void drain_output(const Entry& entry);
+    void notify_enter(uint32_t avatar_id);
+    void notify_leave(uint32_t avatar_id);
+    void prune_id_map();
+
+    crumblt::Registry& registry_;
+    uint32_t my_entity_id_{0};
+    Options options_;
+    crumblt::RoomState room_;
+    std::unordered_map<uint32_t, entt::entity> id_to_entity_;
+    uint32_t next_ugc_id_{kLocalEntityIdBase};
+    std::vector<uint32_t> online_user_ids_;
+    std::unordered_set<uint32_t> seen_avatars_;
+    std::vector<ModuleData> modules_;
+    std::vector<Entry> entries_;
+    std::string snapshot_signature_;
+    uint64_t generation_counter_{0};
+};
+
+} // namespace crumblt::client_script

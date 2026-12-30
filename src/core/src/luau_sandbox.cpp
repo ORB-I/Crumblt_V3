@@ -2,6 +2,7 @@
 #include "crumblt/core/ecs.hpp"
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <algorithm>
@@ -295,6 +296,126 @@ int fn_get_entity_x(lua_State* L) { return fn_get_entity_axis(L, 0); }
 int fn_get_entity_y(lua_State* L) { return fn_get_entity_axis(L, 1); }
 int fn_get_entity_z(lua_State* L) { return fn_get_entity_axis(L, 2); }
 
+bool safe_pcall(lua_State* L, int nargs, int nresults, int errfunc, std::string& out_error);
+
+// ModuleScript lookup for require(arg): numeric arg = entity id;
+// string arg = exact module_path, then name, then path stem, then "id:<n>".
+const ModuleSource* find_module(const LuauSandbox* sb, bool numeric, lua_Integer id, const std::string& key) {
+    if (!sb) return nullptr;
+    auto by_id = [&](uint32_t want) -> const ModuleSource* {
+        for (const auto& m : sb->modules) if (m.entity_id == want && want != 0) return &m;
+        return nullptr;
+    };
+    if (numeric) return id > 0 ? by_id(static_cast<uint32_t>(id)) : nullptr;
+    for (const auto& m : sb->modules) if (!m.path.empty() && m.path == key) return &m;
+    for (const auto& m : sb->modules) if (!m.name.empty() && m.name == key) return &m;
+    for (const auto& m : sb->modules) {
+        if (m.path.empty()) continue;
+        const std::string stem = std::filesystem::path(m.path).stem().string();
+        if (!stem.empty() && stem == key) return &m;
+    }
+    if (key.rfind("id:", 0) == 0) {
+        try { return by_id(static_cast<uint32_t>(std::stoul(key.substr(3)))); } catch (...) { return nullptr; }
+    }
+    return nullptr;
+}
+
+int fn_require(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { luaL_error(L, "require: no sandbox"); return 0; }
+    bool numeric = false;
+    lua_Integer numeric_id = 0;
+    std::string key;
+    const int t = lua_type(L, 1);
+    if (t == LUA_TNUMBER) {
+        numeric = true;
+        numeric_id = lua_tointeger(L, 1);
+        key = "id:" + std::to_string(static_cast<long long>(numeric_id));
+    } else if (t == LUA_TSTRING) {
+        key = lua_tostring(L, 1);
+    } else {
+        luaL_error(L, "require expects an entity id (number) or module path/name (string)");
+        return 0;
+    }
+    const ModuleSource* mod = find_module(sb, numeric, numeric_id, key);
+    if (!mod) {
+        luaL_error(L, "require: module '%s' not found", key.c_str());
+        return 0;
+    }
+    const std::string display = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
+    if (mod->runtime != "luau") {
+        luaL_error(L, "require: module '%s' uses runtime '%s'; only Luau modules can be required",
+                   display.c_str(), mod->runtime.c_str());
+        return 0;
+    }
+    // Cache key prefers module_path, then name, then id.
+    std::string cache_key = !mod->path.empty() ? mod->path : (!mod->name.empty() ? mod->name : key);
+    auto cached = sb->module_refs.find(cache_key);
+    if (cached != sb->module_refs.end()) {
+        lua_getref(L, cached->second);
+        return 1;
+    }
+    if (sb->module_loading.count(cache_key) != 0) {
+        luaL_error(L, "require: cyclic module dependency on '%s'", display.c_str());
+        return 0;
+    }
+    struct LoadGuard {
+        std::unordered_set<std::string>& loading;
+        std::string key;
+        ~LoadGuard() { loading.erase(key); }
+    } guard{sb->module_loading, cache_key};
+    sb->module_loading.insert(cache_key);
+
+    Luau::CompileOptions opts;
+    opts.optimizationLevel = 1;
+    opts.debugLevel = 1;
+    std::string bytecode;
+    try {
+        bytecode = Luau::compile(mod->source, opts);
+    } catch (const Luau::CompileError& e) {
+        luaL_error(L, "require '%s': compile error: %s", display.c_str(), e.what());
+        return 0;
+    }
+    if (bytecode.empty()) {
+        luaL_error(L, "require '%s': empty bytecode", display.c_str());
+        return 0;
+    }
+    // Fresh module environment: reads fall through to globals via __index,
+    // writes stay local to the module (does not pollute _G).
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+    const int env_index = lua_gettop(L);
+    const std::string chunk_name = "@" + display;
+    int status = LUA_OK;
+    try {
+        status = luau_load(L, chunk_name.c_str(), bytecode.data(), bytecode.size(), env_index);
+    } catch (const std::exception& e) {
+        luaL_error(L, "require '%s': load error: %s", display.c_str(), e.what());
+        return 0;
+    }
+    if (status != LUA_OK) {
+        const char* msg = lua_tostring(L, -1);
+        std::string err = msg ? msg : "unknown load error";
+        luaL_error(L, "require '%s': load error: %s", display.c_str(), err.c_str());
+        return 0;
+    }
+    lua_remove(L, env_index); // stack: chunk function
+    std::string perr;
+    if (!safe_pcall(L, 0, 1, 0, perr)) {
+        luaL_error(L, "require '%s': %s", display.c_str(), perr.c_str());
+        return 0;
+    }
+    if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 1); }
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->module_refs[cache_key] = ref;
+    lua_getref(L, ref);
+    return 1;
+}
+
 void bind_host(lua_State* L, LuauSandbox* sb) {
     lua_pushlightuserdata(L, sb);
     lua_setglobal(L, "__crumblt_sandbox__");
@@ -323,6 +444,7 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
     };
     bind_global("print", fn_print);
     bind_global("warn", fn_warn);
+    bind_global("require", fn_require);
 }
 
 void strip_globals(lua_State* L) {
@@ -408,6 +530,25 @@ bool pcall_global(LuauSandbox* sb, const char* name, double arg, bool has_arg, c
 
 LuauSandbox::~LuauSandbox() { cleanup(); }
 
+void LuauSandbox::register_module(const ModuleSource& module) {
+    // Re-registering the same module (by path, name, or id) replaces it so
+    // a changed source never resolves to a stale entry.
+    for (auto& existing : modules) {
+        const bool same_path = !module.path.empty() && existing.path == module.path;
+        const bool same_id = module.entity_id != 0 && existing.entity_id == module.entity_id;
+        const bool same_name = !module.name.empty() && existing.name == module.name && existing.path == module.path;
+        if (same_path || same_id || same_name) { existing = module; return; }
+        (void)same_name;
+    }
+    modules.push_back(module);
+}
+
+void LuauSandbox::clear_modules() {
+    modules.clear();
+    module_refs.clear();
+    module_loading.clear();
+}
+
 bool LuauSandbox::init(crumblt::RoomState* room, uint64_t budget, size_t max_memory_bytes,
                        crumblt::Registry* registry,
                        std::unordered_map<uint32_t, entt::entity>* id_to_entity,
@@ -444,6 +585,9 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     memory_limit = max_memory_bytes;
     spawn_limit = spawn_limit_in;
     owned_entity_ids.clear();
+    modules.clear();
+    module_refs.clear();
+    module_loading.clear();
     last_error.clear(); loaded_path.clear(); module_name.clear(); module_byte_size = 0;
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 
@@ -626,6 +770,8 @@ void LuauSandbox::cleanup() {
     try { lua_close(st); } catch (...) { /* GC callbacks must never crash the room */ }
     delete static_cast<AllocState*>(alloc_ud);
     L = nullptr;
+    module_refs.clear();
+    module_loading.clear();
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }
 

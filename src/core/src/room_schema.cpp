@@ -225,7 +225,8 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
             !expect_string(*script, "script_source", base, error, kMaxScriptSourceBytes, true) ||
             !expect_number(*script, "fuel_limit", base, error, true, true, kMaxExactUint) ||
             !expect_bool(*script, "is_active", base, error) ||
-            !expect_number(*script, "tick_interval", base, error, true, true, kMaxUint32)) {
+            !expect_number(*script, "tick_interval", base, error, true, true, kMaxUint32) ||
+            (script->find("module") != nullptr && !script->find("module")->is_bool())) {
             return false;
         }
         // Script.context matrix (amendment A-5): legacy absent = Server.
