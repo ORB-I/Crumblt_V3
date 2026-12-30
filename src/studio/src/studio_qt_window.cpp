@@ -42,6 +42,7 @@
 #include <QStatusBar>
 #include <QStyle>
 #include <QTabBar>
+#include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolBar>
@@ -205,7 +206,7 @@ StudioWindow::StudioWindow(int durationSeconds, int maxFrames)
     });
 
     // Automation hook: open a specific dialog on launch for UI testing
-    // (CRUMBLT_QT_ACTION=publish|login|open|saveas|import|about|controls).
+    // (CRUMBLT_QT_ACTION=publish|login|open|saveas|import|about|controls|script).
     const QByteArray dbg_action = qgetenv("CRUMBLT_QT_ACTION");
     if (!dbg_action.isEmpty()) {
         const QString act = QString::fromLocal8Bit(dbg_action);
@@ -217,6 +218,10 @@ StudioWindow::StudioWindow(int durationSeconds, int maxFrames)
             else if (act == QLatin1String("import")) actionImportAsset();
             else if (act == QLatin1String("about")) actionAbout();
             else if (act == QLatin1String("controls")) actionControls();
+            else if (act == QLatin1String("script")) {
+                // Dev hook: open a ModuleScript editor tab for UI checks.
+                addScript("Workspace", "luau", "Server", true, 0, "");
+            }
         });
     }
 }
@@ -428,7 +433,6 @@ void StudioWindow::buildMenus() {
     view->addAction(assets_dock_->toggleViewAction());
     view->addAction(inspector_dock_->toggleViewAction());
     view->addAction(console_dock_->toggleViewAction());
-    view->addAction(script_dock_->toggleViewAction());
     view->addSeparator();
     view->addAction(act_gizmo_move_);
     view->addAction(act_gizmo_rotate_);
@@ -589,7 +593,18 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
 }
 
 QWidget* StudioWindow::buildViewportPanel() {
-    auto* central = new QWidget(this);
+    tabs_ = new QTabWidget(this);
+    tabs_->setObjectName(QStringLiteral("editorTabs"));
+    tabs_->setDocumentMode(true);
+    tabs_->setTabsClosable(true);
+    tabs_->setMovable(false);
+    tabs_->setElideMode(Qt::ElideNone);
+    tabs_->tabBar()->setExpanding(false);
+    tabs_->tabBar()->setUsesScrollButtons(true);
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int index) { onCurrentTabChanged(index); });
+    connect(tabs_, &QTabWidget::tabCloseRequested, this, [this](int index) { closeScriptTab(index); });
+
+    auto* central = new QWidget(tabs_);
     central->setObjectName(QStringLiteral("viewportPanel"));
     auto* lay = new QVBoxLayout(central);
     lay->setContentsMargins(0, 0, 0, 0);
@@ -623,7 +638,13 @@ QWidget* StudioWindow::buildViewportPanel() {
     viewport_ = new ViewportWidget(this, central);
     lay->addWidget(bar);
     lay->addWidget(viewport_, 1);
-    return central;
+
+    viewport_page_ = central;
+    tabs_->addTab(central, QStringLiteral("Viewport"));
+    // Viewport is permanent: drop its tab close button.
+    if (QTabBar* tabBar = tabs_->tabBar()) tabBar->setTabButton(0, QTabBar::RightSide, nullptr);
+    tabs_->setCurrentIndex(0);
+    return tabs_;
 }
 
 // ---------------------------------------------------------------------------
@@ -903,83 +924,16 @@ void StudioWindow::buildDocks() {
         syncConsole();
     });
 
-    // ---- Script Editor ---------------------------------------------------
-    script_dock_ = new QDockWidget(QStringLiteral("Script Editor"), this);
-    script_dock_->setObjectName(QStringLiteral("scriptDock"));
-    auto* sw = new QWidget(script_dock_);
-    sw->setObjectName(QStringLiteral("panel"));
-    auto* slay = new QVBoxLayout(sw);
-    slay->setContentsMargins(8, 8, 8, 8);
-    slay->setSpacing(6);
-
-    script_header_ = new QLabel(QStringLiteral("No script open. Double-click a Script in the Hierarchy to edit its source."), sw);
-    script_header_->setObjectName(QStringLiteral("entityMeta"));
-    script_header_->setWordWrap(true);
-    script_header_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    slay->addWidget(script_header_);
-
-    script_warning_ = new QLabel(sw);
-    script_warning_->setObjectName(QStringLiteral("warningText"));
-    script_warning_->setWordWrap(true);
-    script_warning_->hide();
-    slay->addWidget(script_warning_);
-
-    script_edit_ = new QPlainTextEdit(sw);
-    script_edit_->setObjectName(QStringLiteral("scriptEdit"));
-    script_edit_->setFont(consoleFont);
-    script_edit_->setLineWrapMode(QPlainTextEdit::NoWrap);
-    script_edit_->setPlaceholderText(QStringLiteral("Double-click a Script or ModuleScript in the Hierarchy to edit its source here."));
-    script_edit_->setReadOnly(true);
-    script_edit_->setTabStopDistance(QFontMetricsF(consoleFont).horizontalAdvance(QLatin1Char(' ')) * 4.0);
-    slay->addWidget(script_edit_, 1);
-
-    auto* sbtns = new QHBoxLayout();
-    sbtns->setSpacing(6);
-    auto* saveBtn = new QPushButton(QStringLiteral("Save to Module"), sw);
-    saveBtn->setObjectName(QStringLiteral("scriptSaveButton"));
-    auto* validateBtn = new QPushButton(QStringLiteral("Validate"), sw);
-    validateBtn->setObjectName(QStringLiteral("scriptValidateButton"));
-    auto* reloadBtn = new QPushButton(QStringLiteral("Reload from Module"), sw);
-    reloadBtn->setObjectName(QStringLiteral("scriptReloadButton"));
-    sbtns->addWidget(saveBtn);
-    sbtns->addWidget(validateBtn);
-    sbtns->addWidget(reloadBtn);
-    sbtns->addStretch(1);
-    slay->addLayout(sbtns);
-    script_feedback_label_ = new QLabel(sw);
-    script_feedback_label_->setWordWrap(true);
-    script_feedback_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    slay->addWidget(script_feedback_label_);
-    script_dock_->setWidget(sw);
-
-    connect(saveBtn, &QPushButton::clicked, this, [this]() { applyScriptAction(QStringLiteral("save")); });
-    connect(validateBtn, &QPushButton::clicked, this, [this]() { applyScriptAction(QStringLiteral("validate")); });
-    connect(reloadBtn, &QPushButton::clicked, this, [this]() { applyScriptAction(QStringLiteral("reload")); });
-    connect(script_edit_, &QPlainTextEdit::textChanged, this, [this]() {
-        if (script_updating_ || session.is_playing.load()) return;
-        if (edit_script_entity_ == entt::null || !registry.valid(edit_script_entity_)) return;
-        auto* script = registry.try_get<crumblt::ecs::Script>(edit_script_entity_);
-        if (!script) return;
-        const std::string text = ss(script_edit_->toPlainText());
-        if (script->script_source == text) return;
-        script->script_source = text;
-        markDirty();
-        updateWindowTitle();
-    });
-    connect(script_edit_, &QPlainTextEdit::cursorPositionChanged, this, [this]() {
-        // keep current line visible in the status hint area? (no-op)
-    });
-
     // ---- Dock layout -----------------------------------------------------
+    // Script editors are tabs in the central tab widget (buildViewportPanel),
+    // not a docked window.
     addDockWidget(Qt::LeftDockWidgetArea, hierarchy_dock_);
     addDockWidget(Qt::LeftDockWidgetArea, assets_dock_);
     splitDockWidget(hierarchy_dock_, assets_dock_, Qt::Vertical);
     addDockWidget(Qt::RightDockWidgetArea, inspector_dock_);
     addDockWidget(Qt::BottomDockWidgetArea, console_dock_);
-    tabifyDockWidget(console_dock_, script_dock_);
     console_dock_->raise();
     console_dock_->show();
-    script_dock_->hide();
     console.open = true;
 
     resizeDocks({ hierarchy_dock_, inspector_dock_ }, { 300, 340 }, Qt::Horizontal);
@@ -1012,8 +966,7 @@ void StudioWindow::actionNewProject() {
     hovered_entity = entt::null;
     project.selected_service.clear();
     project.atmosphere_selected = false;
-    edit_script_entity_ = entt::null;
-    script_feedback_.clear();
+    closeAllScriptTabs();
     afterSceneChanged(true, true);
     refreshScriptEditor();
     refreshAssets();
@@ -1094,8 +1047,7 @@ void StudioWindow::actionOpenProject() {
     hovered_entity = entt::null;
     project.selected_service.clear();
     project.atmosphere_selected = false;
-    edit_script_entity_ = entt::null;
-    script_feedback_.clear();
+    closeAllScriptTabs();
     afterSceneChanged(true, true);
     refreshScriptEditor();
     refreshAssets();
@@ -1696,10 +1648,7 @@ void StudioWindow::deleteSelected() {
         return;
     }
     const std::string name = crumblt::studio_scene::entity_display_name(registry, selected_entity);
-    if (edit_script_entity_ == selected_entity) {
-        edit_script_entity_ = entt::null;
-        script_feedback_.clear();
-    }
+    if (edit_script_entity_ == selected_entity) edit_script_entity_ = entt::null;
     delete_entity(registry, selected_entity);
     selected_entity = entt::null;
     hovered_entity = entt::null;

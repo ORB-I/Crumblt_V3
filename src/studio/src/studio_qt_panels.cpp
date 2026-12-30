@@ -8,6 +8,8 @@
 #include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QFont>
+#include <QFontDatabase>
+#include <QFontMetricsF>
 #include <QFormLayout>
 #include <QHash>
 #include <QFrame>
@@ -22,6 +24,8 @@
 #include <QSpinBox>
 #include <QStatusBar>
 #include <QStyle>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
 #include <QTreeWidget>
@@ -45,6 +49,13 @@ const char* const kServiceList[5] = {
 
 QString qs(const std::string& s) { return QString::fromStdString(s); }
 std::string ss(const QString& s) { return s.toStdString(); }
+
+QString scriptTabTitle(const crumblt::Registry& registry, entt::entity entity) {
+    const auto* script = registry.valid(entity) ? registry.try_get<crumblt::ecs::Script>(entity) : nullptr;
+    const std::string name = crumblt::studio_scene::entity_display_name(registry, entity);
+    return QStringLiteral("%1 Editor - %2")
+        .arg(script && script->is_module ? QStringLiteral("ModuleScript") : QStringLiteral("Script"), qs(name));
+}
 
 QString accentColorForLevel(int level) {
     switch (level) {
@@ -425,16 +436,154 @@ void StudioWindow::afterSceneChanged(bool structureChanged, bool refreshInspecto
     if (viewport_) viewport_->update();
 }
 
+int StudioWindow::findScriptTab(entt::entity entity) const {
+    if (entity == entt::null) return -1;
+    for (size_t i = 0; i < script_tabs_.size(); ++i) {
+        if (script_tabs_[i].entity == entity) return static_cast<int>(i);
+    }
+    return -1;
+}
+
 void StudioWindow::openScriptEditor(entt::entity entity) {
     if (entity == entt::null || !registry.valid(entity) || !registry.try_get<crumblt::ecs::Script>(entity)) return;
-    edit_script_entity_ = entity;
-    script_feedback_.clear();
-    refreshScriptEditor();
-    if (script_dock_) {
-        script_dock_->show();
-        script_dock_->raise();
+    if (!tabs_) return;
+
+    const int existing = findScriptTab(entity);
+    if (existing >= 0) {
+        if (QWidget* page = script_tabs_[static_cast<size_t>(existing)].page) tabs_->setCurrentWidget(page);
+        refreshScriptEditor();
+        if (script_tabs_[static_cast<size_t>(existing)].edit && !session.is_playing.load()) {
+            script_tabs_[static_cast<size_t>(existing)].edit->setFocus();
+        }
+        return;
     }
-    if (script_edit_ && !session.is_playing.load()) script_edit_->setFocus();
+
+    // One page per script: header, warning, source editor and action row.
+    const QString monoFamily = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+    QFont monoFont(monoFamily.isEmpty() ? QStringLiteral("Consolas") : monoFamily);
+    monoFont.setStyleHint(QFont::Monospace);
+    monoFont.setPointSize(9);
+
+    ScriptTab tab;
+    tab.entity = entity;
+    tab.page = new QWidget(tabs_);
+    tab.page->setObjectName(QStringLiteral("scriptTabPage"));
+    auto* lay = new QVBoxLayout(tab.page);
+    lay->setContentsMargins(8, 8, 8, 8);
+    lay->setSpacing(6);
+
+    tab.header = new QLabel(tab.page);
+    tab.header->setObjectName(QStringLiteral("entityMeta"));
+    tab.header->setWordWrap(true);
+    tab.header->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lay->addWidget(tab.header);
+
+    tab.warning = new QLabel(tab.page);
+    tab.warning->setObjectName(QStringLiteral("warningText"));
+    tab.warning->setWordWrap(true);
+    tab.warning->hide();
+    lay->addWidget(tab.warning);
+
+    tab.edit = new QPlainTextEdit(tab.page);
+    tab.edit->setObjectName(QStringLiteral("scriptEdit"));
+    tab.edit->setFont(monoFont);
+    tab.edit->setLineWrapMode(QPlainTextEdit::NoWrap);
+    tab.edit->setTabStopDistance(QFontMetricsF(monoFont).horizontalAdvance(QLatin1Char(' ')) * 4.0);
+    lay->addWidget(tab.edit, 1);
+
+    auto* btns = new QHBoxLayout();
+    btns->setSpacing(6);
+    tab.save_btn = new QPushButton(QStringLiteral("Save to Module"), tab.page);
+    tab.save_btn->setObjectName(QStringLiteral("scriptSaveButton"));
+    tab.validate_btn = new QPushButton(QStringLiteral("Validate"), tab.page);
+    tab.validate_btn->setObjectName(QStringLiteral("scriptValidateButton"));
+    tab.reload_btn = new QPushButton(QStringLiteral("Reload from Module"), tab.page);
+    tab.reload_btn->setObjectName(QStringLiteral("scriptReloadButton"));
+    btns->addWidget(tab.save_btn);
+    btns->addWidget(tab.validate_btn);
+    btns->addWidget(tab.reload_btn);
+    btns->addStretch(1);
+    lay->addLayout(btns);
+
+    tab.feedback_label = new QLabel(tab.page);
+    tab.feedback_label->setWordWrap(true);
+    tab.feedback_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lay->addWidget(tab.feedback_label);
+
+    QWidget* page = tab.page;
+    QPlainTextEdit* editor = tab.edit;
+    script_tabs_.push_back(tab);
+
+    connect(tab.save_btn, &QPushButton::clicked, this, [this, page]() {
+        tabs_->setCurrentWidget(page);
+        applyScriptAction(QStringLiteral("save"));
+    });
+    connect(tab.validate_btn, &QPushButton::clicked, this, [this, page]() {
+        tabs_->setCurrentWidget(page);
+        applyScriptAction(QStringLiteral("validate"));
+    });
+    connect(tab.reload_btn, &QPushButton::clicked, this, [this, page]() {
+        tabs_->setCurrentWidget(page);
+        applyScriptAction(QStringLiteral("reload"));
+    });
+    connect(editor, &QPlainTextEdit::textChanged, this, [this, editor, entity]() {
+        if (script_updating_ || session.is_playing.load()) return;
+        if (!registry.valid(entity)) return;
+        auto* script = registry.try_get<crumblt::ecs::Script>(entity);
+        if (!script) return;
+        const std::string text = ss(editor->toPlainText());
+        if (script->script_source == text) return;
+        script->script_source = text;
+        markDirty();
+        updateWindowTitle();
+    });
+
+    const int index = tabs_->addTab(page, scriptTabTitle(registry, entity));
+    tabs_->setCurrentIndex(index);
+    refreshScriptEditor();
+    if (editor && !session.is_playing.load()) editor->setFocus();
+}
+
+void StudioWindow::closeScriptTab(int tabIndex) {
+    if (!tabs_ || tabIndex <= 0 || tabIndex >= tabs_->count()) return; // Viewport tab is permanent.
+    QWidget* page = tabs_->widget(tabIndex);
+    if (!page) return;
+    {
+        const QSignalBlocker blocker(tabs_);
+        tabs_->removeTab(tabIndex);
+    }
+    for (auto it = script_tabs_.begin(); it != script_tabs_.end(); ++it) {
+        if (it->page == page) {
+            script_tabs_.erase(it);
+            break;
+        }
+    }
+    page->deleteLater();
+    refreshScriptEditor();
+}
+
+void StudioWindow::closeAllScriptTabs() {
+    if (!tabs_) return;
+    QList<QWidget*> pages;
+    {
+        const QSignalBlocker blocker(tabs_);
+        while (tabs_->count() > 1) {
+            QWidget* page = tabs_->widget(tabs_->count() - 1);
+            tabs_->removeTab(tabs_->count() - 1);
+            if (page) pages.append(page);
+        }
+        if (tabs_->count() > 0) tabs_->setCurrentIndex(0);
+    }
+    script_tabs_.clear();
+    for (QWidget* page : pages) page->deleteLater();
+    edit_script_entity_ = entt::null;
+    if (act_script_save_) act_script_save_->setEnabled(false);
+    if (act_script_validate_) act_script_validate_->setEnabled(false);
+    if (act_script_reload_) act_script_reload_->setEnabled(false);
+}
+
+void StudioWindow::onCurrentTabChanged(int /*tabIndex*/) {
+    refreshScriptEditor();
 }
 
 void StudioWindow::refreshAssets() {
@@ -479,18 +628,20 @@ void StudioWindow::assignTexture(const std::string& path) {
 void StudioWindow::applyScriptAction(const QString& action) {
     if (edit_script_entity_ == entt::null || !registry.valid(edit_script_entity_) ||
         !registry.try_get<crumblt::ecs::Script>(edit_script_entity_)) {
-        script_feedback_ = QStringLiteral("No script open.");
-        refreshScriptEditor();
+        setStatus("No script tab is active.");
         return;
     }
+    const int idx = findScriptTab(edit_script_entity_);
+    if (idx < 0) return;
+    QString& tabFeedback = script_tabs_[static_cast<size_t>(idx)].feedback;
     if (session.is_playing.load()) {
-        script_feedback_ = QStringLiteral("Stop Play Mode before changing script files.");
+        tabFeedback = QStringLiteral("Stop Play Mode before changing script files.");
         refreshScriptEditor();
         return;
     }
     QString feedback;
     handleScriptAction(action, edit_script_entity_, feedback);
-    script_feedback_ = feedback;
+    tabFeedback = feedback;
     refreshScriptEditor();
     if (!project.status_message.empty()) setStatus(project.status_message);
 }
@@ -1015,12 +1166,14 @@ void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout
         fb->setTextInteractionFlags(Qt::TextSelectableByMouse);
         fb->hide();
         scl->addWidget(fb);
-        styleFeedback(fb, script_feedback_);
+        const int openTab = findScriptTab(entity);
+        styleFeedback(fb, openTab >= 0 ? script_tabs_[static_cast<size_t>(openTab)].feedback : QString());
         auto run = [this, entity, fb](const QString& action) {
             if (session.is_playing.load()) return;
             QString feedback;
             handleScriptAction(action, entity, feedback);
-            script_feedback_ = feedback;
+            const int idx = findScriptTab(entity);
+            if (idx >= 0) script_tabs_[static_cast<size_t>(idx)].feedback = feedback;
             styleFeedback(fb, feedback);
             refreshScriptEditor();
             if (!project.status_message.empty()) setStatus(project.status_message);
@@ -1031,12 +1184,10 @@ void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout
         loadBtn->setEnabled(!playing);
         saveBtn->setEnabled(!playing);
         validateBtn->setEnabled(!playing);
-        if (entity == edit_script_entity_) {
-            auto* openBtn = new QPushButton(QStringLiteral("Open in Script Editor"), sc);
-            openBtn->setEnabled(!playing);
-            connect(openBtn, &QPushButton::clicked, this, [this, entity]() { openScriptEditor(entity); });
-            scl->addWidget(openBtn);
-        }
+        auto* openBtn = new QPushButton(QStringLiteral("Open in Script Editor"), sc);
+        openBtn->setEnabled(!playing);
+        connect(openBtn, &QPushButton::clicked, this, [this, entity]() { openScriptEditor(entity); });
+        scl->addWidget(openBtn);
     }
 }
 
@@ -1060,7 +1211,7 @@ void StudioWindow::addFieldRow(QFormLayout* form, const crumblt::ecs::FieldSchem
     auto afterEdit = [this, entity, field](bool scriptHeaderChanged) {
         markDirty();
         afterSceneChanged(false, false);
-        if (scriptHeaderChanged && entity == edit_script_entity_) refreshScriptEditor();
+        if (scriptHeaderChanged) refreshScriptEditor();
     };
 
     switch (field.kind) {
@@ -1556,88 +1707,97 @@ bool StudioWindow::handleScriptAction(const QString& action, entt::entity entity
 }
 
 void StudioWindow::refreshScriptEditor() {
-    if (!script_edit_) return;
-    script_updating_ = true;
+    if (!tabs_) return;
     const bool playing = session.is_playing.load();
-    auto* script = (edit_script_entity_ != entt::null && registry.valid(edit_script_entity_))
-        ? registry.try_get<crumblt::ecs::Script>(edit_script_entity_) : nullptr;
+    script_updating_ = true;
 
-    auto* saveBtn = findChild<QPushButton*>(QStringLiteral("scriptSaveButton"));
-    auto* validateBtn = findChild<QPushButton*>(QStringLiteral("scriptValidateButton"));
-    auto* reloadBtn = findChild<QPushButton*>(QStringLiteral("scriptReloadButton"));
-
-    if (!script) {
-        edit_script_entity_ = entt::null;
-        if (script_header_) {
-            script_header_->setText(playing
-                ? QStringLiteral("No script open. Stop Play Mode to edit script files.")
-                : QStringLiteral("No script open. Double-click a Script or ModuleScript in the Hierarchy (or press Open in Script Editor) to edit its source."));
+    // Drop tabs whose entity was deleted or is no longer a Script/ModuleScript.
+    for (size_t i = 0; i < script_tabs_.size();) {
+        const entt::entity e = script_tabs_[i].entity;
+        if (!registry.valid(e) || !registry.try_get<crumblt::ecs::Script>(e)) {
+            QWidget* page = script_tabs_[i].page;
+            {
+                const QSignalBlocker blocker(tabs_);
+                const int widgetIndex = tabs_->indexOf(page);
+                if (widgetIndex > 0) tabs_->removeTab(widgetIndex);
+            }
+            script_tabs_.erase(script_tabs_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (page) page->deleteLater();
+            continue;
         }
-        if (script_warning_) script_warning_->hide();
-        script_edit_->setReadOnly(true);
-        script_edit_->setPlaceholderText(QStringLiteral("Double-click a Script or ModuleScript in the Hierarchy to edit its source here."));
-        if (saveBtn) saveBtn->setEnabled(false);
-        if (validateBtn) validateBtn->setEnabled(false);
-        if (reloadBtn) reloadBtn->setEnabled(false);
-        if (act_script_save_) act_script_save_->setEnabled(false);
-        if (act_script_validate_) act_script_validate_->setEnabled(false);
-        if (act_script_reload_) act_script_reload_->setEnabled(false);
-        styleFeedback(script_feedback_label_, script_feedback_);
-        script_updating_ = false;
-        syncActionStates();
-        return;
+        ++i;
     }
 
-    const std::string name = crumblt::studio_scene::entity_display_name(registry, edit_script_entity_);
-    if (script_header_) {
-        script_header_->setText(QStringLiteral("%1  ·  %2  ·  context: %3  ·  runtime: %4  ·  module: %5")
-            .arg(qs(name),
-                 script->is_module ? QStringLiteral("ModuleScript (require-able, no auto-run)") : QStringLiteral("Script"),
-                 qs(script->script_context), qs(script->runtime),
-                 script->module_path.empty() ? QStringLiteral("(not set)") : qs(script->module_path)));
-    }
-
-    // Server-only service warning: client-runnable scripts or modules placed
-    // in a non-replicated service only work locally in Studio Play.
-    QString warning;
-    const std::string svc = entity_service(registry, edit_script_entity_);
-    const bool serverOnly = (svc == "ServerScriptStorage" || svc == "ServerStorage" || svc.rfind("PlayerStorage", 0) == 0);
-    const std::string svcLabel = crumblt::ecs::service_display_name(svc);
-    if (serverOnly && script->is_module) {
-        warning = QStringLiteral("%1 is server-only: clients cannot require this ModuleScript. Put shared modules in Shared (ReplicatedStorage) or World (Workspace).").arg(qs(svcLabel));
-    } else if (serverOnly) {
-        crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
-        if (crumblt::ecs::script_context_from_name(script->script_context, ctx) &&
-            crumblt::ecs::script_context_runs_on_client(ctx, true)) {
-            warning = QStringLiteral("%1 is server-only: this %2 script runs only in Studio Play here. Move it to Shared (ReplicatedStorage) or World (Workspace) to run for clients online.")
-                .arg(qs(svcLabel), qs(script->script_context));
+    // The active script is whichever script tab page is currently shown.
+    edit_script_entity_ = entt::null;
+    QWidget* current = tabs_->currentWidget();
+    if (current && current != viewport_page_) {
+        for (const ScriptTab& tab : script_tabs_) {
+            if (tab.page == current) { edit_script_entity_ = tab.entity; break; }
         }
     }
-    if (script_warning_) {
-        script_warning_->setText(warning);
-        script_warning_->setVisible(!warning.isEmpty());
+
+    for (ScriptTab& tab : script_tabs_) {
+        auto* script = registry.try_get<crumblt::ecs::Script>(tab.entity);
+        if (!script) continue;
+        if (tab.header) {
+            const std::string name = crumblt::studio_scene::entity_display_name(registry, tab.entity);
+            tab.header->setText(QStringLiteral("%1  ·  %2  ·  context: %3  ·  runtime: %4  ·  module: %5")
+                .arg(qs(name),
+                     script->is_module ? QStringLiteral("ModuleScript (require-able, no auto-run)") : QStringLiteral("Script"),
+                     qs(script->script_context), qs(script->runtime),
+                     script->module_path.empty() ? QStringLiteral("(not set)") : qs(script->module_path)));
+        }
+
+        // Server-only service warning: client-runnable scripts or modules placed
+        // in a non-replicated service only work locally in Studio Play.
+        QString warning;
+        const std::string svc = entity_service(registry, tab.entity);
+        const bool serverOnly = (svc == "ServerScriptStorage" || svc == "ServerStorage" || svc.rfind("PlayerStorage", 0) == 0);
+        const std::string svcLabel = crumblt::ecs::service_display_name(svc);
+        if (serverOnly && script->is_module) {
+            warning = QStringLiteral("%1 is server-only: clients cannot require this ModuleScript. Put shared modules in Shared (ReplicatedStorage) or World (Workspace).").arg(qs(svcLabel));
+        } else if (serverOnly) {
+            crumblt::ecs::ScriptContext ctx = crumblt::ecs::ScriptContext::Server;
+            if (crumblt::ecs::script_context_from_name(script->script_context, ctx) &&
+                crumblt::ecs::script_context_runs_on_client(ctx, true)) {
+                warning = QStringLiteral("%1 is server-only: this %2 script runs only in Studio Play here. Move it to Shared (ReplicatedStorage) or World (Workspace) to run for clients online.")
+                    .arg(qs(svcLabel), qs(script->script_context));
+            }
+        }
+        if (tab.warning) {
+            tab.warning->setText(warning);
+            tab.warning->setVisible(!warning.isEmpty());
+        }
+
+        if (tab.edit) {
+            const QString source = qs(script->script_source);
+            if (tab.edit->toPlainText() != source) {
+                const QSignalBlocker blocker(tab.edit);
+                tab.edit->setPlainText(source);
+            }
+            tab.edit->setReadOnly(playing);
+            tab.edit->setPlaceholderText(playing
+                ? QStringLiteral("Script source is read-only while Play Mode is active.")
+                : QStringLiteral("Write script source here, then Save to Module."));
+        }
+        if (tab.save_btn) tab.save_btn->setEnabled(!playing);
+        if (tab.validate_btn) tab.validate_btn->setEnabled(!playing);
+        if (tab.reload_btn) tab.reload_btn->setEnabled(!playing);
+        styleFeedback(tab.feedback_label, tab.feedback);
+        const int widgetIndex = tabs_->indexOf(tab.page);
+        if (widgetIndex >= 0) tabs_->setTabText(widgetIndex, scriptTabTitle(registry, tab.entity));
     }
 
-    const QString source = qs(script->script_source);
-    if (script_edit_->toPlainText() != source) {
-        const QSignalBlocker blocker(script_edit_);
-        script_edit_->setPlainText(source);
-    }
-    script_edit_->setReadOnly(playing);
-    script_edit_->setPlaceholderText(playing
-        ? QStringLiteral("Script source is read-only while Play Mode is active.")
-        : QStringLiteral("Write script source here, then Save to Module."));
-    if (saveBtn) saveBtn->setEnabled(!playing);
-    if (validateBtn) validateBtn->setEnabled(!playing);
-    if (reloadBtn) reloadBtn->setEnabled(!playing);
-    if (act_script_save_) act_script_save_->setEnabled(!playing);
-    if (act_script_validate_) act_script_validate_->setEnabled(!playing);
-    if (act_script_reload_) act_script_reload_->setEnabled(!playing);
-    styleFeedback(script_feedback_label_, script_feedback_);
+    const bool activeScript = edit_script_entity_ != entt::null &&
+                              registry.valid(edit_script_entity_) &&
+                              registry.try_get<crumblt::ecs::Script>(edit_script_entity_) != nullptr;
+    if (act_script_save_) act_script_save_->setEnabled(!playing && activeScript);
+    if (act_script_validate_) act_script_validate_->setEnabled(!playing && activeScript);
+    if (act_script_reload_) act_script_reload_->setEnabled(!playing && activeScript);
     script_updating_ = false;
     syncActionStates();
 }
-
 // ---------------------------------------------------------------------------
 // Console + action state sync
 // ---------------------------------------------------------------------------
@@ -1735,12 +1895,15 @@ void StudioWindow::syncActionStates() {
     }
     if (inspector_body_) inspector_body_->setEnabled(!playing && !inspector_updating_);
 
-    // Script buttons: enabled only with an open, valid script and not playing.
+    // Script buttons: each open tab's action row is enabled only while not
+    // playing; the Window actions apply to the active script tab.
+    for (const ScriptTab& tab : script_tabs_) {
+        if (tab.save_btn) tab.save_btn->setEnabled(!playing);
+        if (tab.validate_btn) tab.validate_btn->setEnabled(!playing);
+        if (tab.reload_btn) tab.reload_btn->setEnabled(!playing);
+    }
     const bool hasScript = edit_script_entity_ != entt::null && registry.valid(edit_script_entity_) &&
                            registry.try_get<crumblt::ecs::Script>(edit_script_entity_) != nullptr;
-    for (const char* name : {"scriptSaveButton", "scriptValidateButton", "scriptReloadButton"}) {
-        if (QPushButton* b = findChild<QPushButton*>(QString::fromLatin1(name))) b->setEnabled(!playing && hasScript);
-    }
     for (QAction* a : {act_script_save_, act_script_validate_, act_script_reload_}) {
         if (a) a->setEnabled(!playing && hasScript);
     }

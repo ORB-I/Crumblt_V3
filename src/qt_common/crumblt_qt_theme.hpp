@@ -87,8 +87,11 @@ QMainWindow::separator { background: #0C0C0E; width: 4px; height: 4px; }
 QMainWindow::separator:hover { background: #E63946; }
 QMainWindow::tabifiedDockWidgets QTabBar { background: #0C0C0E; }
 
+QTabBar { background: #0C0C0E; }
 QTabBar::tab { background: #0C0C0E; color: #8A8A94; padding: 6px 16px; border: 1px solid #33333A; border-bottom: none; border-top-left-radius: 2px; border-top-right-radius: 2px; margin-right: 2px; font-weight: 600; font-size: 11px; }
-QTabBar::tab:selected { background: #141416; color: #F2F2F4; }
+QTabBar::tab:hover { color: #F2F2F4; }
+QTabBar::tab:selected { background: #141416; color: #F2F2F4; border-top: 2px solid #E63946; padding-top: 5px; }
+QTabWidget::pane { border: none; border-top: 1px solid #33333A; background: #141416; }
 
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {
     background: #0C0C0E; color: #F2F2F4; border: 1px solid #33333A; border-radius: 2px;

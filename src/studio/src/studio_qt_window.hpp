@@ -12,6 +12,7 @@
 #include <QListWidget>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
@@ -29,6 +30,7 @@ class QMenu;
 class QPlainTextEdit;
 class QPushButton;
 class QScrollArea;
+class QTabWidget;
 class QTextEdit;
 class QTimer;
 class QToolBar;
@@ -167,6 +169,21 @@ private slots:
     void tick();
 
 private:
+    // One open script editor tab inside the central tab widget. Each tab owns
+    // its editor widgets and feedback so several scripts can stay open.
+    struct ScriptTab {
+        entt::entity entity = entt::null;
+        QWidget* page = nullptr;
+        QLabel* header = nullptr;
+        QLabel* warning = nullptr;
+        QPlainTextEdit* edit = nullptr;
+        QLabel* feedback_label = nullptr;
+        QPushButton* save_btn = nullptr;
+        QPushButton* validate_btn = nullptr;
+        QPushButton* reload_btn = nullptr;
+        QString feedback;
+    };
+
     // Construction helpers (studio_qt_window.cpp).
     void buildStyle();
     void buildActions();
@@ -175,6 +192,11 @@ private:
     void buildDocks();
     void buildStatusBar();
     QWidget* buildViewportPanel();
+    // Central editor tabs (studio_qt_panels.cpp).
+    int findScriptTab(entt::entity entity) const;
+    void closeScriptTab(int tabIndex);
+    void closeAllScriptTabs();
+    void onCurrentTabChanged(int tabIndex);
     void restoreRememberedAccount();
     void updateWindowTitle();
 
@@ -240,11 +262,9 @@ private:
     QDockWidget* assets_dock_ = nullptr;
     QDockWidget* inspector_dock_ = nullptr;
     QDockWidget* console_dock_ = nullptr;
-    QDockWidget* script_dock_ = nullptr;
-    QPlainTextEdit* script_edit_ = nullptr;
-    QLabel* script_header_ = nullptr;
-    QLabel* script_warning_ = nullptr;
-    QLabel* script_feedback_label_ = nullptr;
+    QTabWidget* tabs_ = nullptr;
+    QWidget* viewport_page_ = nullptr;
+    std::vector<ScriptTab> script_tabs_;
     QLabel* viewport_play_badge_ = nullptr;
     QLabel* viewport_camera_label_ = nullptr;
     QLabel* status_project_ = nullptr;
@@ -293,5 +313,4 @@ private:
     entt::entity inspector_entity_ = entt::null;
     std::string inspector_service_;
     entt::entity edit_script_entity_ = entt::null;
-    QString script_feedback_;
 };
