@@ -34,7 +34,8 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
         a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
         a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
         a.has_script != b.has_script || a.has_space != b.has_space ||
-        a.has_ugc_owner != b.has_ugc_owner || a.has_sun != b.has_sun || a.has_post != b.has_post) {
+        a.has_ugc_owner != b.has_ugc_owner || a.has_sun != b.has_sun || a.has_post != b.has_post ||
+        a.has_light != b.has_light) {
         return false;
     }
     if (a.has_name && a.name.value != b.name.value) {
@@ -95,6 +96,11 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
     }
     if (a.has_post) {
         if (a.post.kind != b.post.kind || a.post.enabled != b.post.enabled || a.post.strength != b.post.strength || !vec3_equal(a.post.color, b.post.color) || a.post.priority != b.post.priority) return false;
+    }
+    if (a.has_light) {
+        if (a.light.enabled != b.light.enabled || a.light.intensity != b.light.intensity ||
+            !vec3_equal(a.light.color, b.light.color) || a.light.range != b.light.range ||
+            a.light.cone_angle != b.light.cone_angle) return false;
     }
     if (a.has_ugc_owner) {
         if (a.ugc_owner.script_id != b.ugc_owner.script_id ||
@@ -195,6 +201,15 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         ss << "        \"strength\": " << e.post.strength << ",\n";
         ss << "        \"color\": [" << e.post.color.x << ", " << e.post.color.y << ", " << e.post.color.z << "],\n";
         ss << "        \"priority\": " << e.post.priority << "\n";
+        ss << "      }";
+    }
+    if (e.has_light) {
+        ss << ",\n      \"light\": {\n";
+        ss << "        \"enabled\": " << (e.light.enabled ? "true" : "false") << ",\n";
+        ss << "        \"intensity\": " << e.light.intensity << ",\n";
+        ss << "        \"color\": [" << e.light.color.x << ", " << e.light.color.y << ", " << e.light.color.z << "],\n";
+        ss << "        \"range\": " << e.light.range << ",\n";
+        ss << "        \"cone_angle\": " << e.light.cone_angle << "\n";
         ss << "      }";
     }
     if (e.has_ugc_owner) {

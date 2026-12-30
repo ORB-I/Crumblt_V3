@@ -7,17 +7,19 @@ namespace crumblt::ecs {
 namespace {
 const std::vector<EntityClassInfo> kClasses = {
     {EntityClass::Entity, "Entity", "Base physical entity: Name, Transform, Placement.",
-     true, true, false, false, false, false, false, false},
+     true, true, false, false, false, false, false, false, false},
     {EntityClass::Part, "Part", "Visible physical part: Entity + Mesh + BoxCollider.",
-     true, true, true, true, false, false, false, false},
+     true, true, true, true, false, false, false, false, false},
     {EntityClass::Script, "Script", "Server script entity with no Transform.",
-     true, false, false, false, true, false, false, false},
+     true, false, false, false, true, false, false, false, false},
     {EntityClass::Sun, "Sun", "Non-physical atmosphere sun (key light).",
-     true, false, false, false, false, true, false, false},
+     true, false, false, false, false, true, false, false, false},
     {EntityClass::PostEffect, "PostEffect", "Non-physical full-screen post effect.",
-     true, false, false, false, false, false, true, false},
+     true, false, false, false, false, false, true, false, false},
+    {EntityClass::Light, "Light", "Editor-only light emitter: emits from its position along its Transform rotation.",
+     true, true, false, false, false, false, false, false, true},
     {EntityClass::Avatar, "Avatar", "Runtime player avatar (not convertible).",
-     false, true, false, false, false, false, false, true},
+     false, true, false, false, false, false, false, true, false},
 };
 } // namespace
 
@@ -35,6 +37,7 @@ EntityClass entity_class_of(const entt::registry& registry, entt::entity entity)
     if (registry.try_get<Avatar>(entity) != nullptr) return EntityClass::Avatar;
     if (registry.try_get<PostEffect>(entity) != nullptr) return EntityClass::PostEffect;
     if (registry.try_get<SunField>(entity) != nullptr) return EntityClass::Sun;
+    if (registry.try_get<Light>(entity) != nullptr) return EntityClass::Light;
     if (registry.try_get<Mesh>(entity) != nullptr) return EntityClass::Part;
     if (registry.try_get<Script>(entity) != nullptr &&
         registry.try_get<Transform>(entity) == nullptr) {
@@ -63,6 +66,7 @@ bool set_entity_class(entt::registry& registry, entt::entity entity, EntityClass
     if (!info.has_sun) registry.remove<SunField>(entity);
     if (!info.has_post) registry.remove<PostEffect>(entity);
     if (!info.has_avatar) registry.remove<Avatar>(entity);
+    if (!info.has_light) registry.remove<Light>(entity);
 
     // Add missing base defaults without clobbering existing components.
     if (!registry.all_of<Name>(entity)) registry.emplace<Name>(entity, "Entity");
@@ -77,6 +81,7 @@ bool set_entity_class(entt::registry& registry, entt::entity entity, EntityClass
     if (info.has_script && !registry.all_of<Script>(entity)) registry.emplace<Script>(entity);
     if (info.has_sun && !registry.all_of<SunField>(entity)) registry.emplace<SunField>(entity);
     if (info.has_post && !registry.all_of<PostEffect>(entity)) registry.emplace<PostEffect>(entity);
+    if (info.has_light && !registry.all_of<Light>(entity)) registry.emplace<Light>(entity);
 
     // Placement: keep service unless the entity leaves Lighting for a
     // physical class; always detach from the old parent.

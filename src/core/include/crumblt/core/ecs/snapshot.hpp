@@ -121,6 +121,8 @@ struct EntitySnapshot {
     SunField sun;
     bool has_post{false};
     PostEffect post;
+    bool has_light{false};
+    Light light;
     bool has_ugc_owner{false};
     UgcOwner ugc_owner;
     uint32_t parent_id{0};

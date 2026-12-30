@@ -32,6 +32,13 @@ entt::entity create_sun(crumblt::Registry& registry, const std::string& name,
                         const crumblt::math::Vec3& direction = crumblt::math::Vec3{-0.45f, 0.65f, 1.0f});
 entt::entity create_post_effect(crumblt::Registry& registry, const std::string& name,
                                 const std::string& kind, const std::string& service = "Lighting");
+// Light entities have no physical geometry: only Name, Transform (position +
+// aim through rotation; local -Z is the emission direction), Light and
+// Placement. Lives in Workspace by default (Lighting rejects Transforms).
+entt::entity create_light(crumblt::Registry& registry, const std::string& name,
+                          const crumblt::math::Vec3& position,
+                          const std::string& service = "Workspace",
+                          const crumblt::math::Quat& rotation = crumblt::math::Quat{});
 entt::entity create_server_script(crumblt::Registry& registry, const std::string& name, const std::string& service,
                                  const std::string& runtime = "wasm");
 // Seeds starter source/module file when an entity is converted to a Script

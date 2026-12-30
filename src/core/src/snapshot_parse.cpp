@@ -324,6 +324,16 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             { double pv = e.post.priority; if (!read_number(*pe, "priority", pv)) return false; if (pv < -1000000.0 || pv > 1000000.0) return false; e.post.priority = static_cast<int>(pv); }
         }
 
+        if (const json::Value* li = ent.find("light")) {
+            if (!li->is_object()) return false;
+            e.has_light = true;
+            if (const json::Value* en = li->find("enabled")) { if (!en->is_bool()) return false; e.light.enabled = en->as_bool(); }
+            { double iv = e.light.intensity; if (!read_number(*li, "intensity", iv)) return false; if (iv < 0.0 || !std::isfinite(iv) || iv > 100.0) return false; e.light.intensity = static_cast<float>(iv); }
+            if (!read_float_array(*li, "color", 3, &e.light.color.x)) return false;
+            { double rv = e.light.range; if (!read_number(*li, "range", rv)) return false; if (rv < 0.1 || !std::isfinite(rv) || rv > 1000.0) return false; e.light.range = static_cast<float>(rv); }
+            { double av = e.light.cone_angle; if (!read_number(*li, "cone_angle", av)) return false; if (av < 1.0 || !std::isfinite(av) || av > 180.0) return false; e.light.cone_angle = static_cast<float>(av); }
+        }
+
         if (const json::Value* owner = ent.find("ugc_owner")) {
             if (!owner->is_object()) return false;
             e.has_ugc_owner = true;

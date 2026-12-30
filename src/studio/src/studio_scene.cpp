@@ -313,6 +313,9 @@ entt::entity duplicate_entity(crumblt::Registry& registry, entt::entity source) 
     if (const auto* post = registry.try_get<crumblt::ecs::PostEffect>(source)) {
         registry.emplace<crumblt::ecs::PostEffect>(copy, *post);
     }
+    if (const auto* light = registry.try_get<crumblt::ecs::Light>(source)) {
+        registry.emplace<crumblt::ecs::Light>(copy, *light);
+    }
     if (const auto* script = registry.try_get<crumblt::ecs::Script>(source)) {
         registry.emplace<crumblt::ecs::Script>(copy, *script);
     }
@@ -450,6 +453,23 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
     // Non-physical atmosphere effect: no Transform, no mesh, no marker.
     registry.emplace<crumblt::ecs::PostEffect>(entity, pe);
     const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string{"Lighting"} : service);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, svc});
+    return entity;
+}
+
+entt::entity create_light(crumblt::Registry& registry, const std::string& name,
+                          const crumblt::math::Vec3& position,
+                          const std::string& service,
+                          const crumblt::math::Quat& rotation) {
+    entt::entity entity = registry.create();
+    registry.emplace<crumblt::ecs::Name>(entity, name);
+    crumblt::ecs::Transform tf;
+    tf.position = position;
+    tf.rotation = rotation;
+    registry.emplace<crumblt::ecs::Transform>(entity, tf);
+    registry.emplace<crumblt::ecs::Light>(entity);
+    // No Mesh / BoxCollider / Avatar / Script: the light has no physical body.
+    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string{"Workspace"} : service);
     registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, svc});
     return entity;
 }

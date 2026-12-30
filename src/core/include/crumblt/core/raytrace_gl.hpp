@@ -10,6 +10,7 @@
 // written on hit so the screen-space post pass's depth fog still works.
 #pragma once
 #include "crumblt/core/render_quality.hpp"
+#include "crumblt/core/lit_frame.hpp"
 #include "crumblt/core/shader_gl.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/assets.hpp"
@@ -173,9 +174,17 @@ inline int build_node(std::vector<Prim>& prims, int start, int end, std::vector<
     return idx;
 }
 
+struct RtLight {
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float dir[3]{0.0f, 0.0f, -1.0f};
+    float color[3]{1.0f, 1.0f, 1.0f};  // colour * intensity
+    float params[3]{12.0f, -1.001f, -1.0f}; // range, cos_outer, cos_inner
+};
+
 struct Scene {
     std::vector<Prim> prims;
     std::vector<Node> nodes;
+    std::vector<RtLight> lights;
     int root{-1};
     static Scene from_prims(std::vector<Prim> in) {
         Scene s;
@@ -186,7 +195,44 @@ struct Scene {
     static Scene build(const crumblt::ecs::WorldSnapshot& snap, const RayTraceOptions& opts) {
         std::vector<Prim> out;
         out.reserve(snap.entities.size());
+        std::vector<RtLight> lights;
         for (const auto& e : snap.entities) {
+            // Light entities have no geometry: collect enabled ones as local
+            // lights (position/aim from Transform) and never emit a placeholder.
+            if (e.has_transform && e.has_light) {
+                if (!e.light.enabled) continue;
+                if (lights.size() >= static_cast<size_t>(kMaxLocalLights)) continue;
+                RtLight l;
+                float lq[4];
+                quat_normalize(e.transform.rotation, lq);
+                float lr[3][3];
+                quat_rows(lq, lr);
+                l.pos[0] = e.transform.position.x;
+                l.pos[1] = e.transform.position.y;
+                l.pos[2] = e.transform.position.z;
+                // Emission direction = rotation * (0,0,-1).
+                crumblt::math::Vec3 d{-lr[0][2], -lr[1][2], -lr[2][2]};
+                const float dl = d.length();
+                if (dl > 1e-5f) d = d * (1.0f / dl); else d = crumblt::math::Vec3{0.0f, 0.0f, -1.0f};
+                l.dir[0] = d.x; l.dir[1] = d.y; l.dir[2] = d.z;
+                const float inten = std::max(0.0f, e.light.intensity);
+                l.color[0] = std::max(0.0f, e.light.color.x) * inten;
+                l.color[1] = std::max(0.0f, e.light.color.y) * inten;
+                l.color[2] = std::max(0.0f, e.light.color.z) * inten;
+                const float range = std::max(0.1f, e.light.range);
+                const float cone = std::max(1.0f, std::min(180.0f, e.light.cone_angle));
+                float cos_outer = -1.001f, cos_inner = -1.0f;
+                if (cone < 179.5f) {
+                    const float half_rad = cone * 0.5f * 0.0174532925f;
+                    cos_outer = std::cos(half_rad);
+                    cos_inner = std::cos(std::max(0.0f, half_rad * 0.8f));
+                }
+                l.params[0] = range;
+                l.params[1] = cos_outer;
+                l.params[2] = cos_inner;
+                lights.push_back(l);
+                continue;
+            }
             if (!e.has_transform || e.has_sun) continue;
             const auto& tf = e.transform;
             const float sx = q_safe_scale(tf.scale.x);
@@ -301,7 +347,7 @@ struct Scene {
                 has = true;
             }
             if (!has) {
-                if (opts.bare_as_cube && !e.has_post && !e.has_sun) {
+                if (opts.bare_as_cube && !e.has_post && !e.has_sun && !e.has_light) {
                     // Studio draws a placeholder cube for bare Transform entities.
                     p.type = 0.0f;
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
@@ -315,7 +361,9 @@ struct Scene {
             for (int k = 0; k < 3; ++k) p.half[k] = std::max(p.half[k], 1e-3f);
             out.push_back(p);
         }
-        return from_prims(std::move(out));
+        Scene s = from_prims(std::move(out));
+        s.lights = std::move(lights);
+        return s;
     }
 };
 
@@ -346,6 +394,11 @@ uniform vec3 u_ambient;
 uniform vec3 u_sky;
 uniform vec3 u_fill_dir;
 uniform vec3 u_fill_color;
+uniform int u_local_count;
+uniform vec3 u_local_pos[8];
+uniform vec3 u_local_dir[8];
+uniform vec3 u_local_color[8];
+uniform vec3 u_local_params[8];
 out vec4 frag_color;
 
 struct Hit {
@@ -694,6 +747,18 @@ vec3 shade_direct(Hit h, vec3 N, vec3 V, vec3 albedo, bool with_ao) {
     vec3 col = vec3(0.0);
     col += pbr_brdf(N, V, u_sun_dir, albedo, h.metallic, h.roughness, F0) * u_sun_color * vis;
     col += pbr_brdf(N, V, u_fill_dir, albedo, h.metallic, h.roughness, F0) * u_fill_color;
+    for (int li = 0; li < 8; ++li) {
+        if (li >= u_local_count) break;
+        vec3 ld = u_local_pos[li] - h.pos;
+        float ldist = length(ld);
+        vec3 L = ld / max(ldist, 1e-4);
+        float lr = max(u_local_params[li].x, 1e-4);
+        float att = clamp(1.0 - pow(ldist / lr, 4.0), 0.0, 1.0);
+        att = att * att / (ldist * ldist + 1.0);
+        float spot = 1.0;
+        if (u_local_params[li].y > -1.0) spot = smoothstep(u_local_params[li].y, u_local_params[li].z, dot(-L, u_local_dir[li]));
+        col += pbr_brdf(N, V, L, albedo, h.metallic, h.roughness, F0) * u_local_color[li] * att * spot;
+    }
     vec3 amb = u_ambient * (0.6 + 0.4 * ao) + u_sky * (0.28 * ao) * (0.5 + 0.5 * N.y);
     col += albedo * (1.0 - h.metallic) * amb;
     col += F0 * amb * (1.0 - h.roughness * 0.75);
@@ -758,6 +823,7 @@ void main() {
 #ifdef _WIN32
 typedef void (APIENTRY *PFNRAYUNIFORM4F)(int, float, float, float, float);
 typedef void (APIENTRY *PFNRAYUNIFORM2F)(int, float, float);
+typedef void (APIENTRY *PFNRAYUNIFORM3FV)(int, int, const float*);
 typedef void (APIENTRY *PFNRAYACTIVETEXTURE)(unsigned int);
 typedef int (APIENTRY *PFNRAYGETATTRIBLOCATION)(unsigned int, const char*);
 #endif
@@ -770,6 +836,7 @@ struct RayProgram {
     int u_tan{-1}, u_aspect{-1}, u_near{-1}, u_far{-1};
     int u_sun_dir{-1}, u_sun_color{-1}, u_sun_on{-1}, u_sun_cast{-1};
     int u_ambient{-1}, u_sky{-1}, u_fill_dir{-1}, u_fill_color{-1};
+    int u_local_count{-1}, u_local_pos{-1}, u_local_dir{-1}, u_local_color{-1}, u_local_params{-1};
     int a_pos{-1};
 #ifdef _WIN32
     PFNGLCREATEPROGRAM pCreate{nullptr};
@@ -783,6 +850,7 @@ struct RayProgram {
     PFNGLUNIFORM3F pUniform3{nullptr};
     PFNRAYUNIFORM4F pUniform4{nullptr};
     PFNRAYUNIFORM2F pUniform2{nullptr};
+    PFNRAYUNIFORM3FV pUniform3v{nullptr};
     PFNGLUNIFORM1F pUniform1f{nullptr};
     PFNGLUNIFORM1I pUniform1i{nullptr};
     PFNGLGETPROGRAMIV pGetProgIv{nullptr};
@@ -815,6 +883,7 @@ struct RayProgram {
         pUniform3 = reinterpret_cast<PFNGLUNIFORM3F>(get("glUniform3f"));
         pUniform4 = reinterpret_cast<PFNRAYUNIFORM4F>(get("glUniform4f"));
         pUniform2 = reinterpret_cast<PFNRAYUNIFORM2F>(get("glUniform2f"));
+        pUniform3v = reinterpret_cast<PFNRAYUNIFORM3FV>(get("glUniform3fv"));
         pUniform1f = reinterpret_cast<PFNGLUNIFORM1F>(get("glUniform1f"));
         pUniform1i = reinterpret_cast<PFNGLUNIFORM1I>(get("glUniform1i"));
         pGetProgIv = reinterpret_cast<PFNGLGETPROGRAMIV>(get("glGetProgramiv"));
@@ -834,7 +903,7 @@ struct RayProgram {
         pActiveTexture = reinterpret_cast<PFNRAYACTIVETEXTURE>(get("glActiveTexture"));
         if (!pActiveTexture) pActiveTexture = reinterpret_cast<PFNRAYACTIVETEXTURE>(get("glActiveTextureARB"));
         return pCreate && pCreateShader && pShaderSource && pCompile && pAttach && pLink && pUse && pGetLoc &&
-               pUniform3 && pUniform4 && pUniform2 && pUniform1f && pUniform1i && pGetProgIv && pGetShaderIv && pGetProgLog &&
+               pUniform3 && pUniform4 && pUniform2 && pUniform3v && pUniform1f && pUniform1i && pGetProgIv && pGetShaderIv && pGetProgLog &&
                pGetShaderLog && pGenVAO && pBindVAO && pEnableAttrib && pDisableAttrib && pAttribPointer &&
                pDrawArrays && pGenBuffers && pBindBuffer && pBufferData && pGetAttrib && pActiveTexture;
     }
@@ -882,6 +951,11 @@ struct RayProgram {
         u_sun_on = pGetLoc(program, "u_sun_on"); u_sun_cast = pGetLoc(program, "u_sun_cast");
         u_ambient = pGetLoc(program, "u_ambient"); u_sky = pGetLoc(program, "u_sky");
         u_fill_dir = pGetLoc(program, "u_fill_dir"); u_fill_color = pGetLoc(program, "u_fill_color");
+        u_local_count = pGetLoc(program, "u_local_count");
+        u_local_pos = pGetLoc(program, "u_local_pos[0]");
+        u_local_dir = pGetLoc(program, "u_local_dir[0]");
+        u_local_color = pGetLoc(program, "u_local_color[0]");
+        u_local_params = pGetLoc(program, "u_local_params[0]");
         a_pos = pGetAttrib(program, "a_pos");
         if (a_pos < 0) { std::fprintf(stderr, "[RayTrace] missing a_pos attribute\n"); return false; }
         pGenVAO(1, &vao);
@@ -1041,6 +1115,23 @@ struct RayRenderer {
         if (prog.u_sky >= 0) prog.pUniform3(prog.u_sky, rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z);
         if (prog.u_fill_dir >= 0) prog.pUniform3(prog.u_fill_dir, fill.x, fill.y, fill.z);
         if (prog.u_fill_color >= 0) prog.pUniform3(prog.u_fill_color, 0.22f, 0.24f, 0.28f);
+        const int local_count = static_cast<int>(std::min<size_t>(scene.lights.size(), static_cast<size_t>(kMaxLocalLights)));
+        if (prog.u_local_count >= 0) prog.pUniform1i(prog.u_local_count, local_count);
+        if (local_count > 0) {
+            float lp[kMaxLocalLights][3]{}, ld[kMaxLocalLights][3]{}, lc[kMaxLocalLights][3]{}, lpar[kMaxLocalLights][3]{};
+            for (int i = 0; i < local_count; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    lp[i][k] = scene.lights[static_cast<size_t>(i)].pos[k];
+                    ld[i][k] = scene.lights[static_cast<size_t>(i)].dir[k];
+                    lc[i][k] = scene.lights[static_cast<size_t>(i)].color[k];
+                    lpar[i][k] = scene.lights[static_cast<size_t>(i)].params[k];
+                }
+            }
+            if (prog.u_local_pos >= 0) prog.pUniform3v(prog.u_local_pos, local_count, &lp[0][0]);
+            if (prog.u_local_dir >= 0) prog.pUniform3v(prog.u_local_dir, local_count, &ld[0][0]);
+            if (prog.u_local_color >= 0) prog.pUniform3v(prog.u_local_color, local_count, &lc[0][0]);
+            if (prog.u_local_params >= 0) prog.pUniform3v(prog.u_local_params, local_count, &lpar[0][0]);
+        }
 
         prog.pBindVAO(prog.vao);
         prog.pBindBuffer(0x8892, prog.vbo);

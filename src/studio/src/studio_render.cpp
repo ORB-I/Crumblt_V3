@@ -549,8 +549,48 @@ void apply_sun_state(const crumblt::ecs::WorldSnapshot* snap) {
         break;
     }
 }
-namespace { PostState g_post_state; }
+namespace {
+PostState g_post_state;
+struct LocalLightState {
+    int count{0};
+    float pos[crumblt::render::kMaxLocalLights][3]{};
+    float dir[crumblt::render::kMaxLocalLights][3]{};
+    float color[crumblt::render::kMaxLocalLights][3]{};
+    float params[crumblt::render::kMaxLocalLights][3]{};
+};
+LocalLightState g_local_lights;
+} // namespace
 void apply_post_state(const PostState& st) { g_post_state = st; }
+void apply_light_state(const crumblt::ecs::WorldSnapshot* snap) {
+    g_local_lights = LocalLightState{};
+    if (!snap) return;
+    for (const auto& e : snap->entities) {
+        if (!e.has_light || !e.light.enabled || !e.has_transform) continue;
+        if (g_local_lights.count >= crumblt::render::kMaxLocalLights) break;
+        const int i = g_local_lights.count++;
+        const crumblt::math::Vec3 p = e.transform.position;
+        crumblt::math::Vec3 d = crumblt::math::quat_rotate(e.transform.rotation, crumblt::math::Vec3{0.0f, 0.0f, -1.0f});
+        const float dl = d.length();
+        if (dl > 1e-5f) d = d * (1.0f / dl); else d = crumblt::math::Vec3{0.0f, 0.0f, -1.0f};
+        g_local_lights.pos[i][0] = p.x; g_local_lights.pos[i][1] = p.y; g_local_lights.pos[i][2] = p.z;
+        g_local_lights.dir[i][0] = d.x; g_local_lights.dir[i][1] = d.y; g_local_lights.dir[i][2] = d.z;
+        const float inten = std::max(0.0f, e.light.intensity);
+        g_local_lights.color[i][0] = std::max(0.0f, e.light.color.x) * inten;
+        g_local_lights.color[i][1] = std::max(0.0f, e.light.color.y) * inten;
+        g_local_lights.color[i][2] = std::max(0.0f, e.light.color.z) * inten;
+        const float range = std::max(0.1f, e.light.range);
+        const float cone = std::max(1.0f, std::min(180.0f, e.light.cone_angle));
+        float cos_outer = -1.001f, cos_inner = -1.0f;
+        if (cone < 179.5f) {
+            const float half_rad = cone * 0.5f * 0.0174532925f;
+            cos_outer = std::cos(half_rad);
+            cos_inner = std::cos(std::max(0.0f, half_rad * 0.8f));
+        }
+        g_local_lights.params[i][0] = range;
+        g_local_lights.params[i][1] = cos_outer;
+        g_local_lights.params[i][2] = cos_inner;
+    }
+}
 // Atmospheric sun in the sky: a bright disc (plus soft halo) placed far
 // along the sun direction from the camera, drawn with depth testing off
 // before the scene so geometry occludes it naturally. Billboarded to
@@ -684,6 +724,13 @@ void lit_set_frame_uniforms() {
     g_lit_prog.set_3(g_lit_prog.u_light_amb, g_lit_frame.base_ambient[0], g_lit_frame.base_ambient[1], g_lit_frame.base_ambient[2]);
     g_lit_prog.set_3(g_lit_prog.u_fill_dir, g_lit_frame.fill_dir[0], g_lit_frame.fill_dir[1], g_lit_frame.fill_dir[2]);
     g_lit_prog.set_3(g_lit_prog.u_fill_color, g_lit_frame.fill_color[0], g_lit_frame.fill_color[1], g_lit_frame.fill_color[2]);
+    g_lit_prog.set_1i(g_lit_prog.u_local_count, g_lit_frame.local_count);
+    if (g_lit_frame.local_count > 0) {
+        g_lit_prog.set_3v(g_lit_prog.u_local_pos, g_lit_frame.local_count, &g_lit_frame.local_pos[0][0]);
+        g_lit_prog.set_3v(g_lit_prog.u_local_dir, g_lit_frame.local_count, &g_lit_frame.local_dir[0][0]);
+        g_lit_prog.set_3v(g_lit_prog.u_local_color, g_lit_frame.local_count, &g_lit_frame.local_color[0][0]);
+        g_lit_prog.set_3v(g_lit_prog.u_local_params, g_lit_frame.local_count, &g_lit_frame.local_params[0][0]);
+    }
     g_lit_prog.set_1f(g_lit_prog.u_texel, g_lit_frame.shadow_texel);
     g_lit_prog.set_1f(g_lit_prog.u_use, g_lit_frame.use_shadow ? 1.0f : 0.0f);
     g_lit_prog.set_1i(g_lit_prog.u_shadow, static_cast<int>(lit_unit()));
@@ -739,6 +786,15 @@ crumblt::render::LitFrame lit_make_frame(const crumblt::math::Vec3& cam_eye, con
                                      ambient, fill_rgb, use_shadow, map_size, frame);
     frame.cam_pos[0] = cam_eye.x; frame.cam_pos[1] = cam_eye.y; frame.cam_pos[2] = cam_eye.z;
     crumblt::render::aa_apply_jitter_to_mvp(frame.mvp);
+    frame.local_count = g_local_lights.count;
+    for (int i = 0; i < g_local_lights.count; ++i) {
+        for (int k = 0; k < 3; ++k) {
+            frame.local_pos[i][k] = g_local_lights.pos[i][k];
+            frame.local_dir[i][k] = g_local_lights.dir[i][k];
+            frame.local_color[i][k] = g_local_lights.color[i][k];
+            frame.local_params[i][k] = g_local_lights.params[i][k];
+        }
+    }
     // Post effects are applied as a screen-space pass after the scene
     // (draw_post_process); keep the lit shader post inputs at zero so they
     // are not applied twice to lit primitives.
@@ -892,6 +948,33 @@ void setup_model_lighting(const crumblt::ecs::RoomSettings& rs, const crumblt::m
 
     glEnable(GL_LIGHT0);
     glEnable(GL_LIGHT1);
+    // Local Light entities: fixed-function fallback uses GL_LIGHT2..7 (6 max).
+    for (int i = 0; i < 6; ++i) {
+        const GLenum lid = static_cast<GLenum>(GL_LIGHT2 + i);
+        if (i >= g_local_lights.count) { glDisable(lid); continue; }
+        const GLfloat lpos[4] = {g_local_lights.pos[i][0], g_local_lights.pos[i][1], g_local_lights.pos[i][2], 1.0f};
+        const GLfloat ldiff[4] = {g_local_lights.color[i][0], g_local_lights.color[i][1], g_local_lights.color[i][2], 1.0f};
+        const float range = std::max(0.1f, g_local_lights.params[i][0]);
+        const float cos_outer = g_local_lights.params[i][1];
+        glLightfv(lid, GL_POSITION, lpos);
+        glLightfv(lid, GL_AMBIENT, zero);
+        glLightfv(lid, GL_DIFFUSE, ldiff);
+        glLightfv(lid, GL_SPECULAR, ldiff);
+        glLightf(lid, GL_CONSTANT_ATTENUATION, 1.0f);
+        glLightf(lid, GL_LINEAR_ATTENUATION, 0.0f);
+        glLightf(lid, GL_QUADRATIC_ATTENUATION, 1.0f / (range * range));
+        if (cos_outer <= -1.0f) {
+            glLightf(lid, GL_SPOT_CUTOFF, 180.0f);
+            glLightf(lid, GL_SPOT_EXPONENT, 0.0f);
+        } else {
+            const float half_deg = std::acos(std::max(-1.0f, std::min(1.0f, cos_outer))) * 57.2957795f;
+            const GLfloat sdir[3] = {g_local_lights.dir[i][0], g_local_lights.dir[i][1], g_local_lights.dir[i][2]};
+            glLightfv(lid, GL_SPOT_DIRECTION, sdir);
+            glLightf(lid, GL_SPOT_CUTOFF, std::max(1.0f, std::min(90.0f, half_deg)));
+            glLightf(lid, GL_SPOT_EXPONENT, 6.0f);
+        }
+        glEnable(lid);
+    }
     glEnable(GL_NORMALIZE);
     glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
     glShadeModel(GL_SMOOTH);

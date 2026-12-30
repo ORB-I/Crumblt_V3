@@ -76,7 +76,7 @@ void put_entity(Writer& w, const EntitySnapshot& e){
     if(e.has_mesh) flags|=1<<3; if(e.has_collider) flags|=1<<4; if(e.has_avatar) flags|=1<<5;
     if(e.has_script) flags|=1<<6; if(e.has_space) flags|=1<<7;
     // ugc_owner needs a 9th bit: separate byte after flags byte 0.
-    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0);
+    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0) | (e.has_light ? 16 : 0);
     w.u8(flags); w.u8(flags2);
     if(e.has_parent) w.u32(e.parent_id);
     w.str(canonical_service_name(e.service.empty() ? std::string{"Workspace"} : e.service));
@@ -90,6 +90,7 @@ void put_entity(Writer& w, const EntitySnapshot& e){
     if(e.has_ugc_owner){ w.str(e.ugc_owner.script_id); w.u64(e.ugc_owner.instance_generation); w.u32(e.ugc_owner.owner_entity_id); }
     if(e.has_sun){ w.f32(e.sun.intensity); w.vec3(e.sun.color); w.u8(e.sun.cast_shadows?1:0); w.vec3(e.sun.direction); }
     if(e.has_post){ w.str(e.post.kind); w.u8(e.post.enabled?1:0); w.f32(e.post.strength); w.vec3(e.post.color); w.i64(e.post.priority); }
+    if(e.has_light){ w.u8(e.light.enabled?1:0); w.f32(e.light.intensity); w.vec3(e.light.color); w.f32(e.light.range); w.f32(e.light.cone_angle); }
 }
 bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas carry Script.runtime; earlier payloads default wasm
     (void)sv3;
@@ -99,7 +100,7 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     e.has_collider=f&16; e.has_avatar=f&32; e.has_script=f&64; e.has_space=f&128;
     // flags2 byte: bit0 ugc_owner, bit1 sun, bit2 post, bit3 sun direction
     // (old payloads: sun/post absent; dir absent defaults to the standard sun).
-    bool has_sun = (f2 & 2) != 0; bool has_post = (f2 & 4) != 0; bool has_sun_dir = (f2 & 8) != 0;
+    bool has_sun = (f2 & 2) != 0; bool has_post = (f2 & 4) != 0; bool has_sun_dir = (f2 & 8) != 0; bool has_light = (f2 & 16) != 0;
     e.has_ugc_owner=f2&1;
     if(e.has_parent) e.parent_id=r.u32();
     if(!r.str(e.service,kMaxServiceStr)) return false;
@@ -114,6 +115,7 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     if(e.has_ugc_owner){ if(!r.str(e.ugc_owner.script_id,kMaxAsset)) return false; e.ugc_owner.instance_generation=r.u64(); e.ugc_owner.owner_entity_id=r.u32(); }
     if(has_sun){ e.has_sun=true; e.sun.intensity=r.f32(); e.sun.color=r.vec3(); e.sun.cast_shadows=r.u8()!=0; if(has_sun_dir) e.sun.direction=r.vec3(); if(!r.fin(e.sun.intensity)) return false; }
     if(has_post){ e.has_post=true; if(!r.str(e.post.kind,64)) return false; e.post.enabled=r.u8()!=0; e.post.strength=r.f32(); e.post.color=r.vec3(); e.post.priority=static_cast<int>(r.i64()); if(!r.fin(e.post.strength)) return false; }
+    if(has_light){ e.has_light=true; e.light.enabled=r.u8()!=0; e.light.intensity=r.f32(); e.light.color=r.vec3(); e.light.range=r.f32(); e.light.cone_angle=r.f32(); if(!r.fin(e.light.intensity)||!r.fin(e.light.range)||!r.fin(e.light.cone_angle)) return false; }
     return r.ok;
 }
 bool header(Reader& r, uint8_t want_kind){

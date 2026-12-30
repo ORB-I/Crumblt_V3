@@ -31,6 +31,7 @@ typedef void (APIENTRY *PFNGLUNIFORMMATRIX4FV)(int, int, unsigned char, const fl
 typedef void (APIENTRY *PFNGLUNIFORM3F)(int, float, float, float);
 typedef void (APIENTRY *PFNGLUNIFORM1F)(int, float);
 typedef void (APIENTRY *PFNGLUNIFORM1I)(int, int);
+typedef void (APIENTRY *PFNGLUNIFORM3FV)(int, int, const float*);
 typedef void (APIENTRY *PFNGLGETPROGRAMIV)(unsigned int, unsigned int, int*);
 typedef void (APIENTRY *PFNGLGETSHADERIV)(unsigned int, unsigned int, int*);
 typedef void (APIENTRY *PFNGLGETPROGRAMINFOLOG)(unsigned int, int, int*, char*);
@@ -103,6 +104,11 @@ inline const char* kLitFragmentShader =
     "uniform vec3 u_light_ambient;\n"
     "uniform vec3 u_fill_dir;\n"
     "uniform vec3 u_fill_color;\n"
+    "uniform int u_local_count;\n"
+    "uniform vec3 u_local_pos[8];\n"
+    "uniform vec3 u_local_dir[8];\n"
+    "uniform vec3 u_local_color[8];\n"
+    "uniform vec3 u_local_params[8];\n"
     "uniform sampler2D u_shadow_map;\n"
     "uniform float u_shadow_texel;\n"
     "uniform float u_use_shadow;\n"
@@ -160,6 +166,18 @@ inline const char* kLitFragmentShader =
     "  float sh = u_use_shadow > 0.5 ? shadow_factor(n) : 1.0;\n"
     "  vec3 col = pbr_direct(n, V, u_light_dir, u_key_color * sh, albedo, metallic, roughness, F0);\n"
     "  col += pbr_direct(n, V, u_fill_dir, u_fill_color, albedo, metallic, roughness, F0);\n"
+    "  for (int li = 0; li < 8; ++li) {\n"
+    "    if (li >= u_local_count) break;\n"
+    "    vec3 ld = u_local_pos[li] - v_world;\n"
+    "    float ldist = length(ld);\n"
+    "    vec3 L = ld / max(ldist, 1e-4);\n"
+    "    float lr = max(u_local_params[li].x, 1e-4);\n"
+    "    float att = clamp(1.0 - pow(ldist / lr, 4.0), 0.0, 1.0);\n"
+    "    att = att * att / (ldist * ldist + 1.0);\n"
+    "    float spot = 1.0;\n"
+    "    if (u_local_params[li].y > -1.0) spot = smoothstep(u_local_params[li].y, u_local_params[li].z, dot(-L, u_local_dir[li]));\n"
+    "    col += pbr_direct(n, V, L, u_local_color[li] * att * spot, albedo, metallic, roughness, F0);\n"
+    "  }\n"
     "  col += albedo * (1.0 - metallic) * u_light_ambient;\n"
     "  col += F0 * u_light_ambient * (1.0 - roughness * 0.75);\n"
     "  col += u_emissive;\n"
@@ -178,6 +196,7 @@ struct LitProgram {
     int a_pos_loc{0}, a_normal_loc{1};
     int u_fill_dir{-1}, u_fill_color{-1}, u_shadow{-1}, u_texel{-1}, u_use{-1}, u_key_color{-1};
     int u_cam{-1}, u_fogd{-1}, u_fogc{-1}, u_gray{-1}, u_inv{-1}, u_grade{-1}, u_gtint{-1}, u_vig{-1}, u_vport{-1};
+    int u_local_count{-1}, u_local_pos{-1}, u_local_dir{-1}, u_local_color{-1}, u_local_params{-1};
 #ifdef _WIN32
     PFNGLCREATEPROGRAM pCreate{nullptr};
     PFNGLCREATESHADER pCreateShader{nullptr};
@@ -194,6 +213,7 @@ struct LitProgram {
     PFNGLUNIFORM3F pUniform3{nullptr};
     PFNGLUNIFORM1F pUniform1f{nullptr};
     PFNGLUNIFORM1I pUniform1i{nullptr};
+    PFNGLUNIFORM3FV pUniform3v{nullptr};
     typedef void (APIENTRY *PFNGLUNIFORM2F)(int, float, float);
     PFNGLUNIFORM2F pUniform2f{nullptr};
     PFNGLGETPROGRAMIV pGetProgIv{nullptr};
@@ -228,6 +248,7 @@ struct LitProgram {
         pUniform3 = reinterpret_cast<PFNGLUNIFORM3F>(get("glUniform3f"));
         pUniform1f = reinterpret_cast<PFNGLUNIFORM1F>(get("glUniform1f"));
         pUniform1i = reinterpret_cast<PFNGLUNIFORM1I>(get("glUniform1i"));
+        pUniform3v = reinterpret_cast<PFNGLUNIFORM3FV>(get("glUniform3fv"));
         pUniform2f = reinterpret_cast<PFNGLUNIFORM2F>(get("glUniform2f"));
         pDetach = reinterpret_cast<PFNGLDETACHSHADER>(get("glDetachShader"));
         pDeleteShader = reinterpret_cast<PFNGLDELETESHADER>(get("glDeleteShader"));
@@ -308,6 +329,11 @@ struct LitProgram {
         u_cam = pGetLoc(program, "u_camera_pos"); u_fogd = pGetLoc(program, "u_fog_density"); u_fogc = pGetLoc(program, "u_fog_color");
         u_gray = pGetLoc(program, "u_gray"); u_inv = pGetLoc(program, "u_invert"); u_grade = pGetLoc(program, "u_grade");
         u_gtint = pGetLoc(program, "u_grade_tint"); u_vig = pGetLoc(program, "u_vignette"); u_vport = pGetLoc(program, "u_viewport");
+        u_local_count = pGetLoc(program, "u_local_count");
+        u_local_pos = pGetLoc(program, "u_local_pos[0]");
+        u_local_dir = pGetLoc(program, "u_local_dir[0]");
+        u_local_color = pGetLoc(program, "u_local_color[0]");
+        u_local_params = pGetLoc(program, "u_local_params[0]");
         { void* gp = shader_gl_proc("glGetAttribLocation"); if (gp) { typedef int (APIENTRY *PFN)(unsigned int, const char*); auto f = reinterpret_cast<PFN>(gp); int lp = f(program, "a_pos"); int ln = f(program, "a_normal"); if (lp >= 0) a_pos_loc = lp; if (ln >= 0) a_normal_loc = ln; } }
         pGenVAO(1, &vao);
         if (!vao) { std::fprintf(stderr, "[Shader] VAO gen failed, fixed fallback\n"); return false; }
@@ -324,6 +350,7 @@ struct LitProgram {
     void set_3(int loc, float x, float y, float z) { if (ok && loc >= 0 && pUniform3) pUniform3(loc, x, y, z); }
     void set_1f(int loc, float v) { if (ok && loc >= 0 && pUniform1f) pUniform1f(loc, v); }
     void set_1i(int loc, int v) { if (ok && loc >= 0 && pUniform1i) pUniform1i(loc, v); }
+    void set_3v(int loc, int count, const float* v) { if (ok && loc >= 0 && pUniform3v && count > 0) pUniform3v(loc, count, v); }
     void set_2f(int loc, float x, float y) { if (ok && loc >= 0 && pUniform2f) pUniform2f(loc, x, y); }
     // Draw interleaved [pos(3), normal(3)] vertices. Uploads into the
     // scratch VBO each call (primitives are tiny; simplicity first).

@@ -155,6 +155,10 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             e_snap.has_post = true;
             e_snap.post = *post;
         }
+        if (auto* light = registry.try_get<Light>(entity)) {
+            e_snap.has_light = true;
+            e_snap.light = *light;
+        }
         if (auto* space = registry.try_get<Space>(entity)) {
             e_snap.has_space = true;
             e_snap.space = *space;
@@ -198,6 +202,7 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             if (auto* space = registry.try_get<Space>(entity)) { e_snap.has_space = true; e_snap.space = *space; }
             if (auto* sun = registry.try_get<SunField>(entity)) { e_snap.has_sun = true; e_snap.sun = *sun; }
             if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; }
+            if (auto* light = registry.try_get<Light>(entity)) { e_snap.has_light = true; e_snap.light = *light; }
             if (auto* owner = registry.try_get<UgcOwner>(entity)) { e_snap.has_ugc_owner = true; e_snap.ugc_owner = *owner; }
             snap.entities.push_back(std::move(e_snap));
             have.insert(id);
@@ -220,6 +225,7 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             bool any = false;
             if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; any = true; }
             if (auto* sun = registry.try_get<SunField>(entity)) { e_snap.has_sun = true; e_snap.sun = *sun; any = true; }
+            if (auto* light = registry.try_get<Light>(entity)) { e_snap.has_light = true; e_snap.light = *light; any = true; }
             if (!any) return;
             if (auto* name = registry.try_get<Name>(entity)) { e_snap.has_name = true; e_snap.name = *name; }
             snap.entities.push_back(std::move(e_snap));
@@ -227,6 +233,7 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
         };
         for (auto entity : registry.view<const PostEffect>()) add(entity);
         for (auto entity : registry.view<const SunField>()) add(entity);
+        for (auto entity : registry.view<const Light>()) add(entity);
     }
 
     // Topological order (parents before children) so saved rooms and wire
@@ -351,6 +358,11 @@ void apply_snapshot_impl(const WorldSnapshot& snap, entt::registry& registry,
             registry.emplace_or_replace<PostEffect>(entity, e_snap.post);
         } else {
             registry.remove<PostEffect>(entity);
+        }
+        if (e_snap.has_light) {
+            registry.emplace_or_replace<Light>(entity, e_snap.light);
+        } else {
+            registry.remove<Light>(entity);
         }
         if (e_snap.has_space) {
             registry.emplace_or_replace<Space>(entity, e_snap.space);

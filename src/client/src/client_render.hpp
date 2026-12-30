@@ -50,6 +50,8 @@ struct PostState {
 PostState resolve_post_state(const crumblt::ecs::WorldSnapshot* snap);
 void apply_post_state(const PostState& st);
 const PostState& current_post_state();
+// Local Light entities (no physical geometry; up to 8 enabled lights).
+void apply_light_state(const crumblt::ecs::WorldSnapshot* snap);
 // Atmospheric sun disc in the sky (far along the sun direction, depth-off,
 // drawn before the scene). Returns false when intensity is ~0.
 bool draw_sun_disc(const crumblt::math::Vec3& cam_pos);

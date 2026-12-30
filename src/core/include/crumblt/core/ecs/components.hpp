@@ -177,4 +177,19 @@ struct PostEffect {
     PostEffect(std::string k, bool e, float s, const math::Vec3& c, int p)
         : kind(std::move(k)), enabled(e), strength(s), color(c), priority(p) {}
 };
+
+// 11. Light Component: an editor-placeable light source with NO physical
+// geometry. It emits from its Transform position along the Transform's local
+// -Z axis (rotation applied), so both position and aim live on Transform.
+// cone_angle is the full cone angle in degrees: 180 means omnidirectional.
+struct Light {
+    bool enabled{true};
+    float intensity{1.5f};
+    math::Vec3 color{1.0f, 0.94f, 0.82f};
+    float range{12.0f};
+    float cone_angle{45.0f};
+    Light() = default;
+    Light(bool e, float i, const math::Vec3& c, float r, float a)
+        : enabled(e), intensity(i), color(c), range(r), cone_angle(a) {}
+};
 } // namespace crumblt::ecs

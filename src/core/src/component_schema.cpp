@@ -72,6 +72,13 @@ const FieldSchema kPostFields[] = {
     {"Color", FieldKind::Color3, offsetof(PostEffect, color)},
     {"Priority", FieldKind::Int64, offsetof(PostEffect, priority)},
 };
+const FieldSchema kLightFields[] = {
+    {"Enabled", FieldKind::Bool, offsetof(Light, enabled)},
+    {"Intensity", FieldKind::Float, offsetof(Light, intensity), 0.05f, 0.0f, 100.0f, true},
+    {"Color", FieldKind::Color3, offsetof(Light, color)},
+    {"Range", FieldKind::Float, offsetof(Light, range), 0.1f, 0.1f, 1000.0f, true},
+    {"Cone Angle", FieldKind::Float, offsetof(Light, cone_angle), 0.5f, 1.0f, 180.0f, true},
+};
 const FieldSchema kPlacementFields[] = {
     {"Parent ID", FieldKind::UInt32, offsetof(Placement, parent_id)},
     {"Has Parent", FieldKind::Bool, offsetof(Placement, has_parent)},
@@ -97,6 +104,7 @@ const std::vector<ComponentSchema>& component_schemas() {
         make_schema("Placement", kPlacementFields),
         make_schema("SunField", kSunFields),
         make_schema("PostEffect", kPostFields),
+        make_schema("Light", kLightFields),
     };
     return schemas;
 }

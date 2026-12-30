@@ -17,6 +17,7 @@ enum class EntityClass : uint8_t {
     Script,
     Sun,
     PostEffect,
+    Light,
     Avatar,
 };
 
@@ -32,6 +33,7 @@ struct EntityClassInfo {
     bool has_sun;
     bool has_post;
     bool has_avatar;
+    bool has_light;
 };
 
 const std::vector<EntityClassInfo>& entity_classes();

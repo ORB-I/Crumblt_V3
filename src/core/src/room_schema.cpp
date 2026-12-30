@@ -182,6 +182,24 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         }
     }
 
+    if (const Value* light = entity.find("light")) {
+        const std::string base = path + ".light";
+        if (!light->is_object()) return fail(error, base, "expected object");
+        if (!expect_bool(*light, "enabled", base, error) ||
+            !expect_number(*light, "intensity", base, error, false, true, 100.0) ||
+            !expect_number_array(*light, "color", 3, base, error) ||
+            !expect_number(*light, "range", base, error, false, true, 1000.0) ||
+            !expect_number(*light, "cone_angle", base, error, false, true, 180.0)) {
+            return false;
+        }
+        if (const Value* rv = light->find("range")) {
+            if (rv->is_number() && rv->as_number() < 0.1) return fail(error, base + ".range", "expected number in [0.1, 1000]");
+        }
+        if (const Value* av = light->find("cone_angle")) {
+            if (av->is_number() && av->as_number() < 1.0) return fail(error, base + ".cone_angle", "expected number in [1, 180]");
+        }
+    }
+
     if (const Value* avatar = entity.find("avatar")) {
         const std::string base = path + ".avatar";
         if (!avatar->is_object()) return fail(error, base, "expected object");

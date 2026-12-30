@@ -950,6 +950,27 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             project.dirty = true;
             project.status_message = "Added Vignette to Atmosphere (edit it in Inspector)";
         }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Light")) {
+            const float sx = std::round(camera.target.x);
+            const float sz = std::round(camera.target.z);
+            const crumblt::math::Vec3 pos{sx, 2.5f, sz};
+            crumblt::math::Vec3 d{camera.target.x - pos.x, camera.target.y - pos.y, camera.target.z - pos.z};
+            const float len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            crumblt::math::Quat rot{};
+            if (len > 1e-4f) {
+                d.x /= len; d.y /= len; d.z /= len;
+                const float pitch = std::asin(std::max(-1.0f, std::min(1.0f, d.y))) * 57.2957795f;
+                const float yaw = std::atan2(-d.x, -d.z) * 57.2957795f;
+                rot = euler_deg_to_quat(crumblt::math::Vec3{pitch, yaw, 0.0f});
+            }
+            entt::entity li_ent = create_light(registry, "Light", pos, "Workspace", rot);
+            selected_entity = li_ent;
+            project.atmosphere_selected = false;
+            project.selected_service.clear();
+            project.dirty = true;
+            project.status_message = "Added Light (no physical body; position + aim are on its Transform)";
+        }
     }
     ImGui::BeginDisabled(session.is_playing);
     if (ImGui::SmallButton("+ Add")) {
@@ -1106,6 +1127,17 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                             project.status_message = std::string("Add ") + runtime + " Server Script rejected: " + err;
                         }
                     };
+                    if (ImGui::MenuItem("Add Light")) {
+                        const float sx = std::round(camera.target.x);
+                        const float sz = std::round(camera.target.z);
+                        entt::entity created = create_light(registry, "Light", crumblt::math::Vec3{sx, 2.5f, sz}, svc);
+                        std::string err;
+                        if (set_entity_parent(registry, created, eid, err)) {
+                            selected_entity = created; project.dirty = true;
+                            project.atmosphere_selected = false; project.selected_service.clear();
+                            project.status_message = "Added Light under " + label;
+                        } else { delete_entity(registry, created); project.status_message = "Add Light rejected: " + err; }
+                    }
                     if (ImGui::MenuItem("Add Sun")) {
                         entt::entity created = create_sun(registry, "Sun", svc);
                         std::string err;
@@ -1218,6 +1250,19 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     project.dirty = true;
                     project.status_message = "Added Part to " + display + " (" + std::string(svc) + ")";
                     begin_rename(created);
+                }
+                ImGui::EndDisabled();
+                // Light has a Transform so it is rejected in Lighting (Atmosphere).
+                ImGui::BeginDisabled(playing || is_lighting_svc);
+                if (ImGui::MenuItem("Add Light")) {
+                    const float sx = std::round(camera.target.x);
+                    const float sz = std::round(camera.target.z);
+                    entt::entity created = create_light(registry, "Light", crumblt::math::Vec3{sx, 2.5f, sz}, svc);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.atmosphere_selected = false;
+                    project.dirty = true;
+                    project.status_message = "Added Light to " + display + " (" + std::string(svc) + ")";
                 }
                 ImGui::EndDisabled();
                 // Atmosphere effects are allowed in Lighting (Atmosphere) as
@@ -1511,6 +1556,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             if (cname == "Script") return info.has_script;
             if (cname == "SunField") return info.has_sun;
             if (cname == "PostEffect") return info.has_post;
+            if (cname == "Light") return info.has_light;
             if (cname == "Avatar") return info.has_avatar;
             return false;
         };
@@ -1530,6 +1576,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 else if (cname == "UgcOwner") comp = registry.try_get<crumblt::ecs::UgcOwner>(selected_entity);
                 else if (cname == "SunField") comp = registry.try_get<crumblt::ecs::SunField>(selected_entity);
                 else if (cname == "PostEffect") comp = registry.try_get<crumblt::ecs::PostEffect>(selected_entity);
+                else if (cname == "Light") comp = registry.try_get<crumblt::ecs::Light>(selected_entity);
                 if (!comp) continue;
                 bool comp_dirty = false;
                 if (cname == "Transform") draw_component_fields<crumblt::ecs::Transform>(schema, static_cast<crumblt::ecs::Transform*>(comp), selected_entity, comp_dirty);
@@ -1540,6 +1587,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 else if (cname == "UgcOwner") draw_component_fields<crumblt::ecs::UgcOwner>(schema, static_cast<crumblt::ecs::UgcOwner*>(comp), selected_entity, comp_dirty);
                 else if (cname == "SunField") draw_component_fields<crumblt::ecs::SunField>(schema, static_cast<crumblt::ecs::SunField*>(comp), selected_entity, comp_dirty);
                 else if (cname == "PostEffect") draw_component_fields<crumblt::ecs::PostEffect>(schema, static_cast<crumblt::ecs::PostEffect*>(comp), selected_entity, comp_dirty);
+                else if (cname == "Light") draw_component_fields<crumblt::ecs::Light>(schema, static_cast<crumblt::ecs::Light*>(comp), selected_entity, comp_dirty);
                 if (comp_dirty) project.dirty = true;
             }
         };

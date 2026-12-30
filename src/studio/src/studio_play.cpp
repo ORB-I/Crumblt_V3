@@ -117,6 +117,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     crumblt::ecs::WorldSnapshot snap_now = crumblt::ecs::WorldSnapshot::capture(registry, 0, "");
     crumblt::studio_render::apply_sun_state(&snap_now);
     crumblt::studio_render::apply_post_state(crumblt::studio_render::resolve_post_state(&snap_now));
+    crumblt::studio_render::apply_light_state(&snap_now);
     setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
 
     // Ray Traced tier: trace the whole captured scene (interpolated in Play
@@ -248,6 +249,9 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     auto draw_scene_entities = [&](bool depth_only) {
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
+        // Light entities have no physical object: never rasterized (in either
+        // pass) or shadow-cast. Their editor-only icon is drawn later.
+        if (registry.try_get<crumblt::ecs::Light>(entity) != nullptr) continue;
         if (depth_only) {
             const auto* cmesh = registry.try_get<crumblt::ecs::Mesh>(entity);
             const auto* cavatar = registry.try_get<crumblt::ecs::Avatar>(entity);
@@ -384,6 +388,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     // Selection / hover outlines drawn on top of the scene geometry.
     auto draw_entity_outline = [&](entt::entity entity, float r, float g, float b, float inflate) {
         if (entity == entt::null || !registry.valid(entity)) return;
+        if (registry.try_get<crumblt::ecs::Light>(entity) != nullptr) return;
         const auto* tf = registry.try_get<crumblt::ecs::Transform>(entity);
         if (!tf) return;
         if (hide_local_avatar &&
@@ -437,7 +442,97 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         draw_entity_outline(hovered_entity, 0.85f, 0.92f, 1.0f, 1.06f);
     }
     draw_entity_outline(selected_entity, 1.0f, 0.82f, 0.2f, 1.05f);
-    glLineWidth(1.0f);
+
+    // Editor-only Light gizmos: bulb rings + rays, aim arrow along local -Z,
+    // and the emission cone. Never drawn in Play Mode (and never in the client).
+    const bool edit_mode = !(play_session && play_session->is_playing.load());
+    if (edit_mode) {
+        auto vsub = [](const crumblt::math::Vec3& a, const crumblt::math::Vec3& b) { return crumblt::math::Vec3{a.x - b.x, a.y - b.y, a.z - b.z}; };
+        auto vadd = [](const crumblt::math::Vec3& a, const crumblt::math::Vec3& b) { return crumblt::math::Vec3{a.x + b.x, a.y + b.y, a.z + b.z}; };
+        auto vmul = [](const crumblt::math::Vec3& a, float s) { return crumblt::math::Vec3{a.x * s, a.y * s, a.z * s}; };
+        auto vcross = [](const crumblt::math::Vec3& a, const crumblt::math::Vec3& b) {
+            return crumblt::math::Vec3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+        };
+        auto vnorm = [](const crumblt::math::Vec3& a) {
+            const float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+            return l > 1e-6f ? crumblt::math::Vec3{a.x / l, a.y / l, a.z / l} : crumblt::math::Vec3{0, 0, 1};
+        };
+        const crumblt::math::Vec3 fwd = vnorm(vsub(camera.target, camera.pos));
+        const crumblt::math::Vec3 right = vnorm(vcross(fwd, crumblt::math::Vec3{0, 1, 0}));
+        const crumblt::math::Vec3 up = vnorm(vcross(right, fwd));
+        glDisable(GL_LIGHTING);
+        glDisable(GL_TEXTURE_2D);
+        glLineWidth(2.0f);
+        for (auto entity : registry.view<const crumblt::ecs::Light, const crumblt::ecs::Transform>()) {
+            const auto& lt = registry.get<const crumblt::ecs::Light>(entity);
+            const auto& tf = registry.get<const crumblt::ecs::Transform>(entity);
+            const crumblt::math::Vec3 p0 = tf.position;
+            const crumblt::math::Vec3 dir = vnorm(rotate_by_quat(tf.rotation, crumblt::math::Vec3{0.0f, 0.0f, -1.0f}));
+            const float cr = lt.color.x * lt.intensity, cg = lt.color.y * lt.intensity, cb = lt.color.z * lt.intensity;
+            const float k = std::max(0.25f, std::min(1.0f, std::max(cr, std::max(cg, cb)) * 0.65f + 0.25f));
+            if (lt.enabled) glColor3f(std::min(1.0f, lt.color.x * 0.6f + 0.45f), std::min(1.0f, lt.color.y * 0.55f + 0.35f), std::min(1.0f, lt.color.z * 0.4f + 0.1f));
+            else glColor3f(0.45f * k, 0.45f * k, 0.45f * k);
+            auto ring = [&](const crumblt::math::Vec3& c, float radius, int segs) {
+                glBegin(GL_LINE_LOOP);
+                for (int i = 0; i < segs; ++i) {
+                    const float a = 6.2831853f * static_cast<float>(i) / static_cast<float>(segs);
+                    const crumblt::math::Vec3 q = vadd(c, vadd(vmul(right, std::cos(a) * radius), vmul(up, std::sin(a) * radius)));
+                    glVertex3f(q.x, q.y, q.z);
+                }
+                glEnd();
+            };
+            // Bulb (camera-facing double ring) + 8 radial rays.
+            ring(p0, 0.26f, 20);
+            ring(p0, 0.14f, 16);
+            glBegin(GL_LINES);
+            for (int i = 0; i < 8; ++i) {
+                const float a = 6.2831853f * static_cast<float>(i) / 8.0f;
+                const crumblt::math::Vec3 rd = vadd(vmul(right, std::cos(a)), vmul(up, std::sin(a)));
+                const crumblt::math::Vec3 a0 = vadd(p0, vmul(rd, 0.36f));
+                const crumblt::math::Vec3 a1 = vadd(p0, vmul(rd, 0.56f));
+                glVertex3f(a0.x, a0.y, a0.z);
+                glVertex3f(a1.x, a1.y, a1.z);
+            }
+            // Aim arrow along local -Z.
+            const crumblt::math::Vec3 tip = vadd(p0, vmul(dir, 1.7f));
+            const crumblt::math::Vec3 base = vadd(p0, vmul(dir, 1.25f));
+            glVertex3f(p0.x, p0.y, p0.z); glVertex3f(tip.x, tip.y, tip.z);
+            const crumblt::math::Vec3 ah1 = vnorm(vadd(vmul(dir, -0.8f), vmul(right, 0.6f)));
+            const crumblt::math::Vec3 ah2 = vnorm(vadd(vmul(dir, -0.8f), vmul(right, -0.6f)));
+            const crumblt::math::Vec3 e1 = vadd(base, vmul(ah1, 0.4f));
+            const crumblt::math::Vec3 e2 = vadd(base, vmul(ah2, 0.4f));
+            glVertex3f(tip.x, tip.y, tip.z); glVertex3f(e1.x, e1.y, e1.z);
+            glVertex3f(tip.x, tip.y, tip.z); glVertex3f(e2.x, e2.y, e2.z);
+            glEnd();
+            // Emission cone (skip near-omni): tip ring + 4 silhouette lines.
+            if (lt.cone_angle < 179.0f && lt.cone_angle > 1.0f) {
+                const float half = lt.cone_angle * 0.5f * 0.0174532925f;
+                const float d = 1.9f;
+                float rad = std::tan(half) * d;
+                rad = std::min(rad, 9.0f);
+                const crumblt::math::Vec3 c = vadd(p0, vmul(dir, d));
+                const crumblt::math::Vec3 ax = vnorm(vcross(dir, crumblt::math::Vec3{0, 1, 0}));
+                const crumblt::math::Vec3 ay = vnorm(vcross(ax, dir));
+                auto qpt = [&](float a) { return vadd(c, vadd(vmul(ax, std::cos(a) * rad), vmul(ay, std::sin(a) * rad))); };
+                glBegin(GL_LINE_LOOP);
+                for (int i = 0; i < 24; ++i) {
+                    const crumblt::math::Vec3 q = qpt(6.2831853f * static_cast<float>(i) / 24.0f);
+                    glVertex3f(q.x, q.y, q.z);
+                }
+                glEnd();
+                glBegin(GL_LINES);
+                for (int i = 0; i < 4; ++i) {
+                    const crumblt::math::Vec3 q = qpt(1.5707963f * static_cast<float>(i));
+                    glVertex3f(p0.x, p0.y, p0.z);
+                    glVertex3f(q.x, q.y, q.z);
+                }
+                glEnd();
+            }
+            g_last_draw_calls++;
+        }
+        glColor3f(1.0f, 1.0f, 1.0f);
+        glLineWidth(1.0f);
+    }
     glEnable(GL_DEPTH_TEST);
     crumblt::studio_render::draw_post_process(viewport_x, viewport_y, viewport_width, viewport_height, aspect);
 

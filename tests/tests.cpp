@@ -717,7 +717,7 @@ int main() {
     // --- Phase 2b item 4: component schema covers all 9 components, offsets sane ---
     {
         const auto& schemas = crumblt::ecs::component_schemas();
-        CHECK(schemas.size() == 11);
+        CHECK(schemas.size() == 12);
         auto find_schema = [&](const char* n) -> const crumblt::ecs::ComponentSchema* { for (const auto& s : schemas) if (std::string(s.name) == n) return &s; return nullptr; };
         CHECK(find_schema("Transform") && find_schema("Transform")->field_count == 3);
         CHECK(find_schema("Mesh") && find_schema("Mesh")->field_count == 5);
@@ -725,6 +725,7 @@ int main() {
         CHECK(find_schema("Script") && find_schema("Script")->field_count == 7); // incl. Context + Runtime
         CHECK(find_schema("Space") && find_schema("Space")->field_count == 6);
         CHECK(find_schema("Name") && find_schema("BoxCollider") && find_schema("UgcOwner") && find_schema("Placement"));
+        CHECK(find_schema("Light") && find_schema("Light")->field_count == 5);
         // Offset sanity: Mesh tint at offsetof round-trips through a Vec3 write.
         crumblt::ecs::Mesh mesh;
         const auto* ms = find_schema("Mesh");
@@ -1191,10 +1192,10 @@ int main() {
         std::string cls_err;
         CHECK(!set_entity_class(reg, e, EntityClass::Avatar, &cls_err));
         CHECK(!cls_err.empty());
-        // Default view: no Avatar, and 5 convertible classes.
+        // Default view: no Avatar, and 6 convertible classes (incl. Light).
         size_t convertible = 0;
         for (const auto& info : entity_classes()) if (info.convertible) ++convertible;
-        CHECK(convertible == 5);
+        CHECK(convertible == 6);
     }
     {
         using namespace crumblt; using namespace crumblt::ecs;
@@ -1265,6 +1266,123 @@ int main() {
         legacy.emplace<Space>(sp2, "s", "S");
         legacy.get<Space>(sp2).gravity = {0.0f, -7.0f, 0.0f};
         CHECK(std::fabs(crumblt::physics::world_gravity(legacy).y + 7.0f) < 1e-4f);
+    }
+
+    // --- Light entity: class conversion, wire round-trip, validation, RT collection ---
+    {
+        using namespace crumblt; using namespace crumblt::ecs;
+        const auto& lci = entity_class_info(EntityClass::Light);
+        CHECK(lci.cls == EntityClass::Light && lci.has_transform && lci.has_light);
+        CHECK(!lci.has_mesh && !lci.has_post && !lci.has_sun && !lci.has_avatar && !lci.has_script);
+
+        // Part -> Light strips Mesh/BoxCollider, keeps Transform/Name, adds Light.
+        entt::registry reg;
+        entt::entity e = reg.create();
+        reg.emplace<Name>(e, "L");
+        reg.emplace<Transform>(e);
+        reg.emplace<Mesh>(e);
+        reg.emplace<BoxCollider>(e);
+        reg.emplace<Placement>(e, Placement{0, false, "Lighting"});
+        CHECK(set_entity_class(reg, e, EntityClass::Light));
+        CHECK(entity_class_of(reg, e) == EntityClass::Light);
+        CHECK(reg.try_get<Light>(e) != nullptr && reg.try_get<Transform>(e) != nullptr);
+        CHECK(reg.try_get<Mesh>(e) == nullptr && reg.try_get<BoxCollider>(e) == nullptr);
+        // Light has a Transform so it cannot stay in Lighting; conversion moves it out.
+        CHECK(reg.get<Placement>(e).service == "Workspace");
+        CHECK(set_entity_class(reg, e, EntityClass::PostEffect));
+        CHECK(reg.try_get<Light>(e) == nullptr && reg.try_get<PostEffect>(e) != nullptr && reg.try_get<Transform>(e) == nullptr);
+
+        // JSON + binary round-trip of the light payload.
+        WorldSnapshot snap;
+        EntitySnapshot le;
+        le.id = 5; le.has_transform = true; le.has_name = true; le.name.value = "Key Light";
+        le.service = "Workspace";
+        le.transform.position = math::Vec3(1.0f, 4.0f, -2.0f);
+        le.transform.rotation = math::Quat::identity();
+        le.has_light = true;
+        le.light.enabled = true; le.light.intensity = 2.25f;
+        le.light.color = math::Vec3(0.9f, 0.8f, 0.7f);
+        le.light.range = 18.5f; le.light.cone_angle = 55.0f;
+        snap.entities.push_back(le);
+        WorldSnapshot from_json_s;
+        CHECK(WorldSnapshot::from_json(snap.to_json(), from_json_s));
+        CHECK(from_json_s.entities.size() == 1 && from_json_s.entities[0].has_light);
+        if (from_json_s.entities.size() == 1 && from_json_s.entities[0].has_light) {
+            const auto& l = from_json_s.entities[0].light;
+            CHECK(l.enabled && std::fabs(l.intensity - 2.25f) < 1e-4f && std::fabs(l.range - 18.5f) < 1e-4f && std::fabs(l.cone_angle - 55.0f) < 1e-4f);
+            CHECK(std::fabs(l.color.x - 0.9f) < 1e-4f && std::fabs(l.color.z - 0.7f) < 1e-4f);
+        }
+        WorldSnapshot from_bin_s;
+        CHECK(WorldSnapshot::from_binary(snap.to_binary(), from_bin_s));
+        CHECK(from_bin_s.entities.size() == 1 && from_bin_s.entities[0].has_light);
+        if (from_bin_s.entities.size() == 1 && from_bin_s.entities[0].has_light) {
+            const auto& l = from_bin_s.entities[0].light;
+            CHECK(l.enabled && std::fabs(l.intensity - 2.25f) < 1e-5f && std::fabs(l.range - 18.5f) < 1e-5f && std::fabs(l.cone_angle - 55.0f) < 1e-5f);
+            CHECK(std::fabs(l.color.y - 0.8f) < 1e-5f);
+        }
+        // JSON parser rejects out-of-range values.
+        WorldSnapshot bad;
+        CHECK(!WorldSnapshot::from_json("{\"entities\":[{\"id\":1,\"light\":{\"enabled\":true,\"intensity\":1.0,\"color\":[1,1,1],\"range\":10,\"cone_angle\":200}}]}", bad));
+        CHECK(!WorldSnapshot::from_json("{\"entities\":[{\"id\":1,\"light\":{\"enabled\":true,\"intensity\":1.0,\"color\":[1,1,1],\"range\":0.01,\"cone_angle\":45}}]}", bad));
+
+        // Room schema validation accepts a valid Light and rejects bad cone/range.
+        auto room_with_cone = [](const char* cone, const char* range) {
+            return std::string("{\"schema_version\":3,\"room_name\":\"R\",\"entities\":[{\"id\":1,\"name\":\"Key Light\",\"transform\":{\"position\":[0,3,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},\"light\":{\"enabled\":true,\"intensity\":1.5,\"color\":[1,0.9,0.8],\"range\":") + range + ",\"cone_angle\":" + cone + "}}]}";
+        };
+        std::string err;
+        CHECK(crumblt::room::validate_room_json(room_with_cone("60", "12"), err));
+        CHECK(!crumblt::room::validate_room_json(room_with_cone("200", "12"), err));
+        CHECK(!crumblt::room::validate_room_json(room_with_cone("60", "0.01"), err));
+        CHECK(!crumblt::room::validate_room_json(room_with_cone("0.5", "12"), err));
+
+        // RT scene: Light emits no geometry (even with bare_as_cube) and feeds
+        // the local-light list; disabled lights are skipped.
+        {
+            using namespace crumblt::render;
+            WorldSnapshot rs;
+            EntitySnapshot l = le;
+            l.id = 1;
+            l.transform.position = math::Vec3(0.0f, 3.0f, 0.0f);
+            l.transform.rotation = math::Quat::identity();
+            l.light.enabled = true; l.light.intensity = 2.0f;
+            l.light.color = math::Vec3(1.0f, 0.5f, 0.25f);
+            l.light.range = 9.0f; l.light.cone_angle = 60.0f;
+            rs.entities.push_back(l);
+            EntitySnapshot off = l; off.id = 2; off.light.enabled = false;
+            rs.entities.push_back(off);
+            EntitySnapshot omni = l; omni.id = 3; omni.light.cone_angle = 180.0f;
+            omni.transform.position = math::Vec3(4.0f, 3.0f, 0.0f);
+            rs.entities.push_back(omni);
+            RayTraceOptions o; o.bare_as_cube = true;
+            auto sc = raytrace_detail::Scene::build(rs, o);
+            CHECK(sc.prims.empty());
+            CHECK(sc.lights.size() == 2);
+            if (sc.lights.size() == 2) {
+                const auto& a = sc.lights[0];
+                CHECK(std::fabs(a.pos[1] - 3.0f) < 1e-5f && std::fabs(a.pos[2]) < 1e-5f);
+                CHECK(std::fabs(a.dir[2] + 1.0f) < 1e-5f && std::fabs(a.dir[0]) < 1e-5f);
+                CHECK(std::fabs(a.color[0] - 2.0f) < 1e-5f && std::fabs(a.color[1] - 1.0f) < 1e-5f && std::fabs(a.color[2] - 0.5f) < 1e-5f);
+                CHECK(std::fabs(a.params[0] - 9.0f) < 1e-5f);
+                CHECK(std::fabs(a.params[1] - std::cos(30.0f * 0.0174532925f)) < 1e-4f);
+                CHECK(a.params[2] > a.params[1]);
+                const auto& b = sc.lights[1];
+                CHECK(std::fabs(b.pos[0] - 4.0f) < 1e-5f && b.params[1] < -1.0f);
+            }
+            // Rotated light: RT direction matches quat_rotate of local -Z.
+            WorldSnapshot ys;
+            EntitySnapshot yl = l;
+            const float half = 45.0f * 0.0174532925f;
+            yl.transform.rotation = math::Quat{0.0f, std::sin(half), 0.0f, std::cos(half)};
+            ys.entities.push_back(yl);
+            auto ysc = raytrace_detail::Scene::build(ys, RayTraceOptions{});
+            CHECK(ysc.lights.size() == 1);
+            if (ysc.lights.size() == 1) {
+                const math::Vec3 exp = math::quat_rotate(yl.transform.rotation, math::Vec3{0.0f, 0.0f, -1.0f});
+                CHECK(std::fabs(ysc.lights[0].dir[0] - exp.x) < 1e-4f);
+                CHECK(std::fabs(ysc.lights[0].dir[1] - exp.y) < 1e-4f);
+                CHECK(std::fabs(ysc.lights[0].dir[2] - exp.z) < 1e-4f);
+            }
+        }
     }
 
 std::cout << "all tests passed\n";

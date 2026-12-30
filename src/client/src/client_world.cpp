@@ -929,6 +929,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                       0.0, 1.0, 0.0);
             crumblt::client_render::apply_sun_state(&current_snapshot);
             crumblt::client_render::apply_post_state(crumblt::client_render::resolve_post_state(&current_snapshot));
+            crumblt::client_render::apply_light_state(&current_snapshot);
             crumblt::client_render::setup_client_lighting(current_snapshot.room_settings, &camera.pos, &camera.target);
 
             const auto render_sample_time =
@@ -986,6 +987,9 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 crumblt::client_render::shadow_begin_depth_pass(camera.target, camera.pos);
             auto draw_entities = [&](bool depth_only) {
             for (const auto& entity : current_snapshot.entities) {
+                // Light entities have no physical geometry and no client-side
+                // icon (the bulb/cone gizmo is Studio edit-mode only).
+                if (entity.has_light) continue;
                 if (depth_only && !is_shadow_caster(entity)) continue;
                 if (entity.has_transform) {
                     crumblt::ecs::Transform render_transform = entity.transform;

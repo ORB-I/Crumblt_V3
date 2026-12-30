@@ -7,7 +7,16 @@
 #include <cmath>
 #include "crumblt/core/render_quality.hpp"
 namespace crumblt::render {
+inline constexpr int kMaxLocalLights = 8;
 struct LitFrame {
+    // Local Light entities (studio/client): position, normalized emission
+    // direction, colour*intensity, and params {range, cos_outer, cos_inner}.
+    // Omnidirectional lights use cos_outer=-1.001, cos_inner=-1.0.
+    int local_count{0};
+    float local_pos[kMaxLocalLights][3]{};
+    float local_dir[kMaxLocalLights][3]{};
+    float local_color[kMaxLocalLights][3]{};
+    float local_params[kMaxLocalLights][3]{};
     float view_inv[16]{};     // inverse(view), for deriving per-draw model matrix from GL_MODELVIEW
     float mvp[16]{};          // proj * view (model applied per-draw via u_model)
     float light_mvp[16]{};    // bias*ortho*viewLight * model (world->shadow UVW)
