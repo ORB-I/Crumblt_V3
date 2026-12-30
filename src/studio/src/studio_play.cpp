@@ -52,6 +52,17 @@ void queue_play_script_reload(PlaySession& session, const crumblt::Registry& reg
     session.script_reload_requested = true;
 }
 
+namespace {
+// Ray-traced tier model lookup: returns cached glTF geometry for imported
+// model entities so the tracer draws real triangles instead of a box.
+const crumblt::assets::ModelData* resolve_studio_rt_model(const std::string& asset_path, void* user) {
+    auto* cache = static_cast<AssetCache*>(user);
+    if (!cache || asset_path.empty() || !crumblt::assets::is_model_path(asset_path)) return nullptr;
+    AssetCache::ModelEntry* entry = cache->get_model(asset_path);
+    return (entry && entry->loaded && entry->data.has_geometry) ? &entry->data : nullptr;
+}
+} // namespace
+
 std::string resolve_script_path_studio(const std::string& raw) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -74,6 +85,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     viewport_width = std::min(viewport_width, framebuffer_width - viewport_x);
     viewport_height = std::min(viewport_height, framebuffer_height - viewport_y);
     if (viewport_width <= 0 || viewport_height <= 0) return;
+    crumblt::studio_render::set_raytrace_model_resolver(&resolve_studio_rt_model, &assets);
 
     // Render the 3D scene only inside the Viewport window's content rectangle.
     glEnable(GL_SCISSOR_TEST);

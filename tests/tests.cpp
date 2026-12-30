@@ -18,6 +18,8 @@
 #include "crumblt/core/native_plugin.hpp"
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/raytrace_gl.hpp"
+#include <filesystem>
 
 #include <cmath>
 #include <optional>
@@ -1001,6 +1003,109 @@ int main() {
         aa_state().accum_frames = 0;
         set_aa_mode(AntiAliasingMode::Dynamic);
         aa_reset();
+    }
+
+    // --- Ray traced tier: imported glTF models emit real triangle prims ---
+    {
+        using namespace crumblt::render;
+        using namespace crumblt::render::raytrace_detail;
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::EntitySnapshot;
+        // Synthetic 1-triangle model, scaled + translated entity.
+        crumblt::assets::ModelData model;
+        model.has_geometry = true;
+        crumblt::assets::MeshData part;
+        part.vertices = {
+            {math::Vec3(0.0f, 0.0f, 0.0f), math::Vec3(0.0f, 1.0f, 0.0f), 0.0f, 0.0f},
+            {math::Vec3(1.0f, 0.0f, 0.0f), math::Vec3(0.0f, 1.0f, 0.0f), 0.0f, 0.0f},
+            {math::Vec3(0.0f, 1.0f, 0.0f), math::Vec3(0.0f, 1.0f, 0.0f), 0.0f, 0.0f},
+        };
+        part.indices = {0, 1, 2};
+        part.material_index = 0;
+        model.meshes.push_back(part);
+        crumblt::assets::MaterialData mat;
+        mat.name = "BenchWood";
+        mat.base_color = math::Vec3(0.45f, 0.27f, 0.12f);
+        mat.metallic = 0.2f; mat.roughness = 0.3f;
+        model.materials.push_back(mat);
+
+        WorldSnapshot snap;
+        EntitySnapshot e;
+        e.id = 7; e.has_transform = true; e.has_mesh = true;
+        e.transform.position = math::Vec3(10.0f, 2.0f, -3.0f);
+        e.transform.rotation = math::Quat::identity();
+        e.transform.scale = math::Vec3(2.0f, 2.0f, 2.0f);
+        e.mesh.mesh_asset = "models/bench_test.glb";
+        e.mesh.material_id = "materials/default.mat";
+        snap.entities.push_back(e);
+
+        RayTraceOptions opts;
+        opts.resolve_model = [](const std::string& path, void* user) -> const crumblt::assets::ModelData* {
+            if (path != "models/bench_test.glb") return nullptr;
+            return static_cast<const crumblt::assets::ModelData*>(user);
+        };
+        opts.resolve_model_user = &model;
+        Scene sc = Scene::build(snap, opts);
+        CHECK(sc.prims.size() == 1);
+        if (sc.prims.size() == 1) {
+            const Prim& tri = sc.prims[0];
+            CHECK(tri.type == 4.0f);
+            CHECK(std::fabs(tri.center[0] - 10.0f) < 1e-5f);
+            CHECK(std::fabs(tri.center[1] - 2.0f) < 1e-5f);
+            CHECK(std::fabs(tri.v1[0] - 12.0f) < 1e-5f);
+            CHECK(std::fabs(tri.v2[1] - 4.0f) < 1e-5f);
+            CHECK(std::fabs(tri.color[0] - 0.45f) < 1e-5f && std::fabs(tri.color[2] - 0.12f) < 1e-5f);
+            CHECK(std::fabs(tri.metallic - 0.2f) < 1e-5f && std::fabs(tri.roughness - 0.3f) < 1e-5f);
+            float mn[3], mx[3], c[3];
+            prim_bounds(tri, mn, mx);
+            prim_centroid(tri, c);
+            CHECK(std::fabs(mn[0] - 10.0f) < 1e-5f && std::fabs(mx[0] - 12.0f) < 1e-5f);
+            CHECK(std::fabs(mx[1] - 4.0f) < 1e-5f);
+            CHECK(std::fabs(c[0] - (32.0f / 3.0f)) < 1e-5f && std::fabs(c[1] - (8.0f / 3.0f)) < 1e-5f);
+        }
+        // No resolver -> legacy bounding-box fallback stays intact.
+        opts.resolve_model = nullptr;
+        Scene box_sc = Scene::build(snap, opts);
+        CHECK(box_sc.prims.size() == 1 && box_sc.prims[0].type != 4.0f);
+        // Resolver returning null -> fallback too.
+        opts.resolve_model = [](const std::string&, void*) -> const crumblt::assets::ModelData* { return nullptr; };
+        Scene null_sc = Scene::build(snap, opts);
+        CHECK(null_sc.prims.size() == 1 && null_sc.prims[0].type != 4.0f);
+
+        // Real bench asset (when present): all 240 triangles emitted with its
+        // two glTF materials (wood dielectric, iron metal).
+        const std::string bench_path = "build/src/studio/assets/models/park_bench/park_bench.glb";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(bench_path, ec)) {
+            crumblt::assets::ModelData bench;
+            std::string err;
+            CHECK(crumblt::assets::load_gltf(bench_path, bench, err));
+            CHECK(bench.has_geometry && !bench.meshes.empty());
+            WorldSnapshot bsnap;
+            EntitySnapshot be;
+            be.id = 9; be.has_transform = true; be.has_mesh = true;
+            be.transform.rotation = math::Quat::identity();
+            be.mesh.mesh_asset = bench_path;
+            be.mesh.material_id = "materials/default.mat";
+            bsnap.entities.push_back(be);
+            RayTraceOptions bopts;
+            bopts.resolve_model = [](const std::string&, void* user) -> const crumblt::assets::ModelData* {
+                return static_cast<const crumblt::assets::ModelData*>(user);
+            };
+            bopts.resolve_model_user = &bench;
+            Scene bscene = Scene::build(bsnap, bopts);
+            size_t tris = 0;
+            bool saw_metal = false, saw_wood = false;
+            for (const Prim& p : bscene.prims) {
+                if (p.type != 4.0f) continue;
+                ++tris;
+                CHECK(p.color[0] > 0.0f || p.color[1] > 0.0f || p.color[2] > 0.0f || p.metallic > 0.5f);
+                if (p.metallic > 0.5f) saw_metal = true;
+                else if (p.color[0] > 0.3f && p.color[0] > p.color[2]) saw_wood = true;
+            }
+            CHECK(tris == 240);
+            CHECK(saw_metal && saw_wood);
+        }
     }
 
     // --- Quality tiers: parse + ground-plane shadow projection ---

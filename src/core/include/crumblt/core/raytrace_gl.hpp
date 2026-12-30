@@ -4,8 +4,9 @@
 // textures (6 texels per primitive, 2 texels per BVH node) and each
 // viewport pixel traces primary, shadow, AO and (one-bounce) reflection
 // rays against a CPU-built BVH. Analytic intersections cover the engine
-// primitives (box, sphere, capsule, pyramid); imported glTF models
-// degrade to a box until a mesh triangle path exists. gl_FragDepth is
+// primitives (box, sphere, capsule, pyramid) plus imported glTF model
+// triangle meshes (type 4); unresolved models / primitives fall back to a
+// box. gl_FragDepth is
 // written on hit so the screen-space post pass's depth fog still works.
 #pragma once
 #include "crumblt/core/render_quality.hpp"
@@ -42,6 +43,11 @@ struct RayTraceOptions {
     uint32_t local_avatar_id{0};
     bool hide_local_avatar{false};
     bool bare_as_cube{false}; // Studio shows placeholder cubes for bare Transform entities
+    // Resolves an entity's mesh_asset path to a loaded glTF model so the tracer
+    // can emit real triangle geometry instead of a bounding-box fallback.
+    // Null resolver (or a null/empty result) keeps the old box fallback.
+    const crumblt::assets::ModelData* (*resolve_model)(const std::string&, void*){nullptr};
+    void* resolve_model_user{nullptr};
 };
 
 namespace raytrace_detail {
@@ -60,7 +66,9 @@ struct Prim {
     float roughness{0.7f};
     float emissive[3]{0.0f, 0.0f, 0.0f};
     float q[4]{0.0f, 0.0f, 0.0f, 1.0f};
-    float type{0.0f};   // 0 box, 1 sphere, 2 capsule (Y axis), 3 pyramid
+    float v1[3]{0.0f, 0.0f, 0.0f}; // type 4 (triangle): vertex 1 (center = vertex 0)
+    float v2[3]{0.0f, 0.0f, 0.0f}; // type 4 (triangle): vertex 2
+    float type{0.0f};   // 0 box, 1 sphere, 2 capsule (Y axis), 3 pyramid, 4 triangle
     float flags{0.0f};  // 1 = baseplate grid top
 };
 struct Node {
@@ -83,6 +91,13 @@ inline void quat_rows(const float q[4], float r[3][3]) {
     r[2][0] = 2.0f * (x * z - w * y); r[2][1] = 2.0f * (y * z + w * x); r[2][2] = 1.0f - 2.0f * (x * x + y * y);
 }
 inline void prim_bounds(const Prim& p, float out_min[3], float out_max[3]) {
+    if (p.type == 4.0f) {
+        for (int k = 0; k < 3; ++k) {
+            out_min[k] = std::min(p.center[k], std::min(p.v1[k], p.v2[k]));
+            out_max[k] = std::max(p.center[k], std::max(p.v1[k], p.v2[k]));
+        }
+        return;
+    }
     float r[3][3];
     quat_rows(p.q, r);
     float lc[3] = {0.0f, 0.0f, 0.0f};
@@ -99,6 +114,10 @@ inline void prim_bounds(const Prim& p, float out_min[3], float out_max[3]) {
     }
 }
 inline void prim_centroid(const Prim& p, float out[3]) {
+    if (p.type == 4.0f) {
+        for (int k = 0; k < 3; ++k) out[k] = (p.center[k] + p.v1[k] + p.v2[k]) * (1.0f / 3.0f);
+        return;
+    }
     if (p.type != 3.0f) { out[0] = p.center[0]; out[1] = p.center[1]; out[2] = p.center[2]; return; }
     float r[3][3];
     quat_rows(p.q, r);
@@ -202,18 +221,67 @@ struct Scene {
                 const bool have_mat = pres.is_builtin_override || pres.has_named_override;
                 crumblt::assets::MaterialData eff;
                 if (have_mat) eff = crumblt::assets::effective_material(pres);
-                if (asset.find("orb") != std::string::npos) {
+                const bool is_orb_asset = asset.find("orb") != std::string::npos;
+                const bool is_pyramid_asset = asset.find("pyramid") != std::string::npos;
+                // Imported glTF/GLB model: emit one triangle primitive per mesh
+                // triangle (world space, per-part PBR material) so the tracer
+                // draws the real model instead of a bounding box.
+                if (!is_orb_asset && !is_pyramid_asset && opts.resolve_model) {
+                    const crumblt::assets::ModelData* model = opts.resolve_model(asset, opts.resolve_model_user);
+                    if (model && model->has_geometry && !model->meshes.empty()) {
+                        float r[3][3];
+                        quat_rows(p.q, r);
+                        const float tx = tf.position.x, ty = tf.position.y, tz = tf.position.z;
+                        const float tint_r = e.mesh.tint_color.x, tint_g = e.mesh.tint_color.y, tint_b = e.mesh.tint_color.z;
+                        auto xform = [&](const crumblt::assets::MeshVertex& v, float o[3]) {
+                            const float lx = v.position.x * sx, ly = v.position.y * sy, lz = v.position.z * sz;
+                            o[0] = tx + r[0][0] * lx + r[0][1] * ly + r[0][2] * lz;
+                            o[1] = ty + r[1][0] * lx + r[1][1] * ly + r[1][2] * lz;
+                            o[2] = tz + r[2][0] * lx + r[2][1] * ly + r[2][2] * lz;
+                        };
+                        size_t emitted = 0;
+                        for (const auto& part : model->meshes) {
+                            if (part.indices.size() < 3 || part.vertices.empty()) continue;
+                            const crumblt::assets::MaterialData em = crumblt::assets::pbr_sanitize(
+                                crumblt::assets::effective_material(
+                                    crumblt::assets::resolve_material(e.mesh.material_id, model, part.material_index)));
+                            for (size_t i = 0; i + 2 < part.indices.size(); i += 3) {
+                                const uint32_t i0 = part.indices[i];
+                                const uint32_t i1 = part.indices[i + 1];
+                                const uint32_t i2 = part.indices[i + 2];
+                                if (i0 >= part.vertices.size() || i1 >= part.vertices.size() || i2 >= part.vertices.size()) continue;
+                                Prim t;
+                                t.type = 4.0f;
+                                xform(part.vertices[i0], t.center);
+                                xform(part.vertices[i1], t.v1);
+                                xform(part.vertices[i2], t.v2);
+                                t.color[0] = em.base_color.x * tint_r;
+                                t.color[1] = em.base_color.y * tint_g;
+                                t.color[2] = em.base_color.z * tint_b;
+                                t.metallic = em.metallic;
+                                t.roughness = em.roughness;
+                                t.emissive[0] = em.emissive.x;
+                                t.emissive[1] = em.emissive.y;
+                                t.emissive[2] = em.emissive.z;
+                                out.push_back(t);
+                                ++emitted;
+                            }
+                        }
+                        if (emitted > 0) continue;
+                    }
+                }
+                if (is_orb_asset) {
                     const float r = 0.5f * (sx + sy + sz) / 3.0f;
                     p.type = 1.0f;
                     p.half[0] = r; p.half[1] = r; p.half[2] = r;
                     p.roughness = 0.35f;
-                } else if (asset.find("pyramid") != std::string::npos) {
+                } else if (is_pyramid_asset) {
                     p.type = 3.0f;
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
                     p.roughness = 0.75f;
                 } else {
-                    // Cubes, imported glTF/GLB models (box fallback until a
-                    // triangle-mesh path exists) and the default baseplate.
+                    // Cubes, unresolved imported models (box fallback) and the
+                    // default baseplate.
                     p.type = 0.0f;
                     p.half[0] = 0.5f * sx; p.half[1] = 0.5f * sy; p.half[2] = 0.5f * sz;
                     const bool baseplate = e.id == 0 || (e.has_name && e.name.value == "Baseplate");
@@ -368,11 +436,13 @@ bool hit_prim(int pi, vec3 ro, vec3 rd, float tmax, out Hit h) {
     vec3 center = p0.xyz;
     int type = int(p0.w + 0.5);
     vec3 col = p1.rgb;
-    float metallic = clamp(p4.x, 0.0, 1.0);
-    float roughness = clamp(p4.y, 0.03, 1.0);
+    // Type 4 (triangle) reuses the material slots: p1.w = metallic,
+    // p2.w = roughness, p3.xyz = vertex 1, p4.xyz = vertex 2.
+    float metallic = clamp(type == 4 ? p1.w : p4.x, 0.0, 1.0);
+    float roughness = clamp(type == 4 ? p2.w : p4.y, 0.03, 1.0);
     vec3 emissive = p5.rgb;
     vec3 halfv = p2.xyz;
-    float grid = p2.w;
+    float grid = (type == 4) ? 0.0 : p2.w;
     vec4 q = p3;
     vec4 qc = vec4(-q.xyz, q.w);
     vec3 lo = qrot(qc, ro - center);
@@ -380,7 +450,35 @@ bool hit_prim(int pi, vec3 ro, vec3 rd, float tmax, out Hit h) {
     float best = tmax;
     vec3 ln = vec3(0.0, 1.0, 0.0);
     bool any = false;
-    if (type == 0) {
+    if (type == 4) {
+        // Two-sided ray/triangle (Moller-Trumbore) in world space.
+        vec3 v0 = center;
+        vec3 v1 = p3.xyz;
+        vec3 v2 = p4.xyz;
+        vec3 e1 = v1 - v0;
+        vec3 e2 = v2 - v0;
+        vec3 pv = cross(rd, e2);
+        float det = dot(e1, pv);
+        if (abs(det) > 1e-12) {
+            float inv_det = 1.0 / det;
+            vec3 tv = ro - v0;
+            float u = dot(tv, pv) * inv_det;
+            if (u >= 0.0 && u <= 1.0) {
+                vec3 qv = cross(tv, e1);
+                float v = dot(rd, qv) * inv_det;
+                if (v >= 0.0 && u + v <= 1.0) {
+                    float t = dot(e2, qv) * inv_det;
+                    if (t > 1e-4 && t < best) {
+                        best = t;
+                        vec3 fn = cross(e1, e2);
+                        float fl = length(fn);
+                        ln = fl > 1e-12 ? fn / fl : vec3(0.0, 1.0, 0.0);
+                        any = true;
+                    }
+                }
+            }
+        }
+    } else if (type == 0) {
         vec3 s = vec3(ld.x >= 0.0 ? 1.0 : -1.0, ld.y >= 0.0 ? 1.0 : -1.0, ld.z >= 0.0 ? 1.0 : -1.0);
         vec3 inv = 1.0 / (s * max(abs(ld), vec3(1e-8)));
         vec3 ta = (-halfv - lo) * inv;
@@ -465,7 +563,7 @@ bool hit_prim(int pi, vec3 ro, vec3 rd, float tmax, out Hit h) {
     if (!any) return false;
     h.t = best;
     h.pos = ro + rd * best;
-    h.normal = normalize(qrot(q, ln));
+    h.normal = (type == 4) ? normalize(ln) : normalize(qrot(q, ln));
     h.color = col;
     h.metallic = metallic;
     h.roughness = roughness;
@@ -836,11 +934,21 @@ struct RayRenderer {
             for (size_t i = 0; i < scene.prims.size(); ++i) {
                 const Prim& p = scene.prims[i];
                 float* t = &data[i * 24];
-                t[0] = p.center[0]; t[1] = p.center[1]; t[2] = p.center[2]; t[3] = p.type;
-                t[4] = p.color[0]; t[5] = p.color[1]; t[6] = p.color[2]; t[7] = 0.0f;
-                t[8] = p.half[0]; t[9] = p.half[1]; t[10] = p.half[2]; t[11] = p.flags;
-                t[12] = p.q[0]; t[13] = p.q[1]; t[14] = p.q[2]; t[15] = p.q[3];
-                t[16] = p.metallic; t[17] = p.roughness; t[18] = 0.0f; t[19] = 0.0f;
+                if (p.type == 4.0f) {
+                    // Triangle: p0 = v0,type | p1 = color,metallic | p2 = 0,roughness
+                    //           p3 = v1 | p4 = v2 | p5 = emissive
+                    t[0] = p.center[0]; t[1] = p.center[1]; t[2] = p.center[2]; t[3] = p.type;
+                    t[4] = p.color[0]; t[5] = p.color[1]; t[6] = p.color[2]; t[7] = p.metallic;
+                    t[8] = 0.0f; t[9] = 0.0f; t[10] = 0.0f; t[11] = p.roughness;
+                    t[12] = p.v1[0]; t[13] = p.v1[1]; t[14] = p.v1[2]; t[15] = 0.0f;
+                    t[16] = p.v2[0]; t[17] = p.v2[1]; t[18] = p.v2[2]; t[19] = 0.0f;
+                } else {
+                    t[0] = p.center[0]; t[1] = p.center[1]; t[2] = p.center[2]; t[3] = p.type;
+                    t[4] = p.color[0]; t[5] = p.color[1]; t[6] = p.color[2]; t[7] = 0.0f;
+                    t[8] = p.half[0]; t[9] = p.half[1]; t[10] = p.half[2]; t[11] = p.flags;
+                    t[12] = p.q[0]; t[13] = p.q[1]; t[14] = p.q[2]; t[15] = p.q[3];
+                    t[16] = p.metallic; t[17] = p.roughness; t[18] = 0.0f; t[19] = 0.0f;
+                }
                 t[20] = p.emissive[0]; t[21] = p.emissive[1]; t[22] = p.emissive[2]; t[23] = 1.0f;
             }
             upload(prim_tex, prim_w, prim_h, data, w, h);

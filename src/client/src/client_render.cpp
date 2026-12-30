@@ -157,6 +157,15 @@ bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect) {
     return renderer.draw(p, vp_x, vp_y, vp_w, vp_h, aspect);
 }
 
+namespace {
+// Ray-traced tier model lookup: returns cached glTF geometry for imported
+// model entities so the tracer draws real triangles instead of a box.
+const crumblt::assets::ModelData* client_rt_resolve_model(const std::string& asset_path, void*) {
+    if (asset_path.empty() || !crumblt::assets::is_model_path(asset_path)) return nullptr;
+    ClientModelAsset* entry = get_client_model(asset_path);
+    return (entry && entry->loaded && entry->data.has_geometry) ? &entry->data : nullptr;
+}
+} // namespace
 bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
                           const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target,
                           int vp_x, int vp_y, int vp_w, int vp_h, float aspect,
@@ -169,6 +178,7 @@ bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
     crumblt::render::RayTraceOptions opts;
     opts.local_avatar_id = local_avatar_id;
     opts.hide_local_avatar = hide_local_avatar;
+    opts.resolve_model = &client_rt_resolve_model;
     return crumblt::render::render_raytraced_scene(snap, cam, opts);
 }
 const PostState& current_post_state() { return g_post_state; }

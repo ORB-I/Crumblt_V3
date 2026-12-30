@@ -612,6 +612,12 @@ bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect) {
     return renderer.draw(p, vp_x, vp_y, vp_w, vp_h, aspect);
 }
 
+const crumblt::assets::ModelData* (*g_rt_resolve_model)(const std::string&, void*) = nullptr;
+void* g_rt_resolve_user = nullptr;
+void set_raytrace_model_resolver(const crumblt::assets::ModelData* (*fn)(const std::string&, void*), void* user) {
+    g_rt_resolve_model = fn;
+    g_rt_resolve_user = user;
+}
 bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
                           const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target,
                           int vp_x, int vp_y, int vp_w, int vp_h, float aspect,
@@ -625,6 +631,8 @@ bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
     opts.local_avatar_id = local_avatar_id;
     opts.hide_local_avatar = hide_local_avatar;
     opts.bare_as_cube = true;
+    opts.resolve_model = g_rt_resolve_model;
+    opts.resolve_model_user = g_rt_resolve_user;
     return crumblt::render::render_raytraced_scene(snap, cam, opts);
 }
 const PostState& current_post_state() { return g_post_state; }

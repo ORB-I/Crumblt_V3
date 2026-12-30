@@ -75,6 +75,9 @@ bool draw_post_process(int vp_x, int vp_y, int vp_w, int vp_h, float aspect);
 // Software ray-traced pass (Ray Traced tier): traces the whole snapshot in a
 // GLSL fragment shader into the viewport rect. Returns false if the shader
 // is unavailable so callers can fall back to the raster path.
+// Optional resolver: maps a Mesh.mesh_asset path to loaded glTF geometry so
+// imported models are traced as triangles instead of bounding boxes.
+void set_raytrace_model_resolver(const crumblt::assets::ModelData* (*fn)(const std::string&, void*), void* user);
 bool draw_raytraced_scene(const crumblt::ecs::WorldSnapshot& snap,
                           const crumblt::math::Vec3& cam_eye, const crumblt::math::Vec3& cam_target,
                           int vp_x, int vp_y, int vp_w, int vp_h, float aspect,
