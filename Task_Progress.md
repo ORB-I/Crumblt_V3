@@ -149,7 +149,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 ## Commits
 - M0: 7672c1d Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
 - M1: 4502326 deterministic script clock, shared-world raycast, WASM parity imports; da08907 tests for shared-world raycast and WASM clock/JSON/raycast imports; 53f9a59 Luau stdlib (Vector/CFrame/Color3/UDim/Enum/JSON/RNG), task scheduler, clock, raycast; 059c37a M1 stage 2: signals, bindables, TweenService, services, WaitForChild/child events, rate limit, tests and docs.
-- M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs (docs: Task_Progress + Spike_Findings §23 in the following commit).
+- M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs; c6e3fd2 docs: Task_Progress M2 section + Spike_Findings §23.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
