@@ -55,6 +55,7 @@ if(CRUMBLT_UI_QT_ENABLED)
         src/studio_qt_window.cpp
         src/studio_qt_viewport.cpp
         src/studio_qt_panels.cpp
+        src/studio_qt_plugins.cpp
         ${STUDIO_CORE_SOURCES}
     )
     set_target_properties(crumblt-studio PROPERTIES

@@ -16,6 +16,7 @@
 #include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/remotes.hpp"
 #include "crumblt/core/datastore.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 
 #include <Luau/Compiler.h>
 #include <lua.h>
@@ -525,7 +526,9 @@ std::vector<uint32_t> all_entity_ids(const crumblt::Registry& reg) {
 }
 
 entt::entity node_entity(const LuauSandbox* sb, uint32_t id) {
-    if (!sb || !sb->host_ctx.registry || id == 0) return entt::null;
+    // Entity index 0 is a valid EnTT entity; nullness is carried by entt::null
+    // (0xFFFFFFFF), not by id 0.
+    if (!sb || !sb->host_ctx.registry) return entt::null;
     if (sb->host_ctx.id_to_entity) {
         auto it = sb->host_ctx.id_to_entity->find(id);
         if (it != sb->host_ctx.id_to_entity->end() && sb->host_ctx.registry->valid(it->second)) return it->second;
@@ -747,10 +750,24 @@ bool entity_has_component(const crumblt::Registry& reg, entt::entity e, const st
 
 void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp);
 
+bool is_plugin_write_cap(const char* cap) {
+    if (!cap) return false;
+    static const char* const kWrites[] = {
+        "hierarchy_write", "spawn_prop", "set_transform", "destroy_entity",
+        "clone_entity", "write_component", "call_scripts", "instance_events"};
+    for (const char* w : kWrites) if (std::strcmp(cap, w) == 0) return true;
+    return false;
+}
+
 int deny_object(lua_State* L, LuauSandbox* sb, const char* cap) {
     if (!sb || sb->host_ctx.note_capability_denial(cap)) {
         std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
                   << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
+    }
+    if (sb && sb->host_ctx.plugin_instance != nullptr && sb->host_ctx.plugin_instance->play_blocked &&
+        is_plugin_write_cap(cap)) {
+        luaL_error(L, "ERR_CAPABILITY studio_scene_write is blocked during Play Mode");
+        return 0;
     }
     luaL_error(L, "ERR_CAPABILITY capability denied: %s", cap);
     return 0;
@@ -3009,6 +3026,13 @@ bool entity_owned_strict(const LuauSandbox* sb, entt::entity e) {
     const auto* reg = sb ? sb->host_ctx.registry : nullptr;
     if (!reg || e == entt::null || !reg->valid(e)) return false;
     const auto* owner = reg->try_get<crumblt::ecs::UgcOwner>(e);
+    if (sb->host_ctx.plugin_instance != nullptr) {
+        // Studio plugins with studio_scene_write may destroy/edit scene
+        // entities (which have no UgcOwner) as well as their own spawns.
+        if (!owner) return true;
+        return owner->script_id == sb->host_ctx.script_id &&
+               owner->instance_generation == sb->host_ctx.instance_generation;
+    }
     if (!owner) return false;
     if (owner->script_id != sb->host_ctx.script_id) return false;
     if (owner->instance_generation != sb->host_ctx.instance_generation &&
@@ -3996,6 +4020,10 @@ int fn_component_index(lua_State* L) {
         if (key == "Strength" || key == "strength") { lua_pushnumber(L, p->strength); return 1; }
         if (key == "Color" || key == "color") { push_color(L, p->color); return 1; }
         if (key == "Priority" || key == "priority") { lua_pushnumber(L, p->priority); return 1; }
+    } else if (ref.comp == "Name") {
+        const auto* n = reg->try_get<crumblt::ecs::Name>(e);
+        if (!n) { lua_pushnil(L); return 1; }
+        if (key == "Value" || key == "value") { lua_pushlstring(L, n->value.data(), n->value.size()); return 1; }
     } else if (ref.comp == "Space") {
         const auto* sp = reg->try_get<crumblt::ecs::Space>(e);
         if (!sp) { lua_pushnil(L); return 1; }
@@ -4585,7 +4613,10 @@ bool find_script_target(const LuauSandbox* sb, bool numeric, lua_Integer id, con
 int fn_require(lua_State* L) {
     auto* sb = sandbox_of(L);
     if (!sb) { luaL_error(L, "require: no sandbox"); return 0; }
-    if (!sb->has_object_capability("call_scripts")) return require_fail(L, sb, "capability denied: call_scripts");
+    const bool plugin_mode = sb->host_ctx.plugin_instance != nullptr;
+    const bool plugin_pkg_only = plugin_mode && !sb->has_object_capability("call_scripts");
+    if (!sb->has_object_capability("call_scripts") && !plugin_mode)
+        return require_fail(L, sb, "capability denied: call_scripts");
     bool numeric = false;
     lua_Integer numeric_id = 0;
     std::string key;
@@ -4648,6 +4679,9 @@ int fn_require(lua_State* L) {
         }
     }
     if (!mod) {
+        // Plugin sandboxes may require modules bundled inside their own
+        // package only; scene ModuleScripts are never reachable this way.
+        if (plugin_pkg_only) return require_fail(L, sb, "module '" + key + "' not found");
         ScriptTargetInfo target;
         if (find_script_target(sb, numeric, numeric_id, key, target)) {
             const std::string caller = ascii_lower(sb->caller_context);
@@ -6675,6 +6709,9 @@ bool LuauSandbox::has_object_capability(const char* cap) const {
     const auto* caps = host_ctx.capabilities;
     if (!caps) return true;
     if (caps->find(cap) != caps->end()) return true;
+    // Studio plugins never get the legacy full-trust fallback: their sandbox
+    // capability set is mapped explicitly from granted plugin capabilities.
+    if (host_ctx.plugin_instance != nullptr) return false;
     // Legacy manifests (written before the scene object model) declared none
     // of the object capabilities; they keep full trust. A manifest that opts
     // into any object capability is enforced exactly.

@@ -177,6 +177,7 @@ StudioWindow::StudioWindow(int durationSeconds, int maxFrames)
     buildMenus();
     buildToolbar();
     buildStatusBar();
+    initPlugins();
 
     restoreRememberedAccount();
     refreshAssets();
@@ -229,6 +230,7 @@ StudioWindow::StudioWindow(int durationSeconds, int maxFrames)
 }
 
 StudioWindow::~StudioWindow() {
+    if (plugins_) shutdownPlugins();
     if (session.is_playing.load() || session.client_host || session.server_thread.joinable()) {
         crumblt::studio_play::stop_play_mode(session, &registry);
     }
@@ -585,6 +587,7 @@ void StudioWindow::closeEvent(QCloseEvent* event) {
         closing_ = true;
     }
     if (timer_) timer_->stop();
+    shutdownPlugins();
     if (session.is_playing.load() || session.client_host || session.server_thread.joinable()) {
         crumblt::studio_play::stop_play_mode(session, &registry);
     }
@@ -985,6 +988,7 @@ void StudioWindow::actionNewProject() {
     updateWindowTitle();
     setStatus(project.status_message);
     console.info(project.status_message);
+    reconfigurePluginsForProject(true);
 }
 
 void StudioWindow::actionOpenProject() {
@@ -1068,12 +1072,14 @@ void StudioWindow::actionOpenProject() {
     updateWindowTitle();
     setStatus(project.status_message);
     console.info(project.status_message);
+    reconfigurePluginsForProject(true);
 }
 
 bool StudioWindow::saveProjectTo(const std::string& path) {
     std::string error;
     if (crumblt::studio_project::save_project_to_file(project, registry, path, error)) {
         updateWindowTitle();
+        reconfigurePluginsForProject(false);
         setStatus(project.status_message);
         console.info(project.status_message);
         return true;
@@ -1173,6 +1179,7 @@ void StudioWindow::actionSaveProjectAs() {
         updateWindowTitle();
         setStatus(project.status_message);
         console.info(project.status_message);
+        reconfigurePluginsForProject(false);
     }
 }
 
@@ -1956,6 +1963,8 @@ void StudioWindow::tick() {
     if (dt <= 0.0f) dt = 0.001f;
     if (dt > 0.1f) dt = 0.1f;
     ++frame_count_;
+
+    tickPlugins(dt);
 
     if (session.is_playing.load()) {
         stepPlayMovement(dt);

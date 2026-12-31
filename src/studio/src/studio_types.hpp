@@ -41,6 +41,9 @@ enum MODE { LOCAL = 0, WORLD = 1 };
 #include "crumblt/core/client_script_runtime.hpp"
 #include "crumblt/core/gui.hpp"
 #include "crumblt/core/gui_render.hpp"
+namespace crumblt::studio_plugins {
+class PluginManager;
+}
 namespace crumblt::studio_types {
 std::string stable_script_id(const std::string& path);
 
@@ -392,6 +395,7 @@ struct DeveloperConsole {
     ProjectState* project{nullptr};
     GizmoState* gizmo{nullptr};
     entt::entity* hovered_entity{nullptr};
+    crumblt::studio_plugins::PluginManager* plugins{nullptr};
 
     bool open{false};
     bool focus_requested{false};
@@ -848,5 +852,6 @@ struct DeveloperConsole {
     void cmd_validate();
     void cmd_nancheck(const std::vector<std::string>& args);
     void cmd_gui(const std::vector<std::string>& args, const std::string& raw_line);
+    void cmd_plugins(const std::string& raw_line);
 };
 } // namespace crumblt::studio_types

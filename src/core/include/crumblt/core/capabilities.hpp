@@ -22,6 +22,7 @@ enum ContextMask : uint32_t {
     kCtxReplicated = 1u << 2,
     kCtxEditor     = 1u << 3,
     kCtxModule     = 1u << 4,
+    kCtxStudio     = 1u << 5, // Studio plugin host only (never room/server/client scripts)
     kCtxAny        = 0x1Fu
 };
 

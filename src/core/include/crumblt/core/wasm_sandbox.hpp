@@ -20,6 +20,7 @@
 namespace crumblt::physics { class PhysicsWorld; }
 namespace crumblt::remotes { class RemoteRuntime; }
 namespace crumblt::datastore { class DataStore; }
+namespace crumblt::studio_plugins { struct PluginInstance; }
 
 namespace crumblt::wasm {
 inline constexpr uint64_t kDefaultFuelLimit = 10000;
@@ -71,6 +72,11 @@ struct HostContext {
     crumblt::physics::PhysicsWorld* physics_world{nullptr};
     // M7 room-scoped datastore (server-machine hosts only; capability "datastore").
     crumblt::datastore::DataStore* datastore{nullptr};
+    // M8 Studio plugin host (editor-only). Non-null switches object capability
+    // checks to strict plugin capability mapping with no legacy fallback.
+    crumblt::studio_plugins::PluginInstance* plugin_instance{nullptr};
+    // Per-sandbox suspended/scheduled coroutine cap (0 = scheduler default 128).
+    uint32_t max_coroutines{0};
 
     // M4 avatar scripting: per-entity mutation rate limit (10 calls / second,
     // fixed 1 s window) keyed by entity id and timed from clock_seconds.

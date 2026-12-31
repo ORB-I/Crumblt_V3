@@ -1,0 +1,10 @@
+{
+  "id": "scene-stats",
+  "name": "Scene Stats",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_ui", "studio_scene_read"],
+  "description": "Read-only Workspace statistics with a refresh button and live selection info.",
+  "author": "Crumblt"
+}

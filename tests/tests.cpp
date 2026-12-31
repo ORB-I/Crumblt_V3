@@ -29,6 +29,7 @@
 #include "crumblt/core/gui_script.hpp"
 #include "crumblt/core/gui_render.hpp"
 #include "crumblt/core/datastore.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 #include "crumblt/core/api_reference.hpp"
 #include <chrono>
 #include <cstdlib>
@@ -10856,6 +10857,637 @@ assert(not ok and string.find(tostring(msg), "ERR_INVALID_STATE", 1, true) ~= ni
                 CHECK(p50 <= 8.0);
                 CHECK(p95 <= 8.0);
                 for (auto& s : scripts) s->cleanup();
+            }
+        }
+        // 17. M8 Studio plugins: package/manifest validation, deterministic
+        // packaging, consent/re-consent, sandbox API, scene writes/undo/rollback,
+        // Play blocking, UI/widget events, signals, budgets/quarantine, reload
+        // fallback, dev install/remove and settings persistence.
+        {
+            namespace sp = crumblt::studio_plugins;
+            using crumblt::json::Value;
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() /
+                ("crumblt_plugin_tests_" + std::to_string(
+                    std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base, ec);
+            auto write_text = [&](const fs::path& p, const std::string& text) {
+                std::error_code wec;
+                fs::create_directories(p.parent_path(), wec);
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                f.write(text.data(), static_cast<std::streamsize>(text.size()));
+            };
+            auto read_text = [&](const fs::path& p) {
+                std::ifstream f(p, std::ios::binary);
+                std::ostringstream ss; ss << f.rdbuf(); return ss.str();
+            };
+
+            // --- manifest validation ---
+            sp::PluginManifest mf;
+            std::string err;
+            CHECK(sp::parse_plugin_manifest(R"JSON({
+  "id": "probe-one", "name": "Probe", "version": "1.2.3", "studio_api": "1",
+  "entry": "main.luau", "capabilities": ["studio_ui", "studio_scene_read"],
+  "limits": {"instruction_budget": 500000, "callback_limit_ms": 400}
+})JSON", mf, err));
+            CHECK(mf.valid && mf.id == "probe-one" && mf.capabilities.size() == 2 &&
+                  mf.limits.instruction_budget == 500000 && mf.limits.callback_limit_ms == 400);
+            CHECK(!sp::parse_plugin_manifest("{", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"Bad Id","name":"X","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[]})JSON", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"x","name":"X","version":"1.0.0","studio_api":"2","entry":"main.luau","capabilities":[]})JSON", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"x","name":"X","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":["root"]})JSON", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"x","name":"X","version":"1.0.0","studio_api":"1","entry":"../evil.luau","capabilities":[]})JSON", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"x","name":"X","version":"1.0.0","studio_api":"1","entry":"main.exe","capabilities":[]})JSON", mf, err));
+            CHECK(!sp::parse_plugin_manifest(R"JSON({"id":"x","name":"X","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[],"extra":1})JSON", mf, err));
+            CHECK(!sp::is_valid_relative_path("../x", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/../../b", nullptr));
+            CHECK(!sp::is_valid_relative_path("/abs/x", nullptr));
+            CHECK(!sp::is_valid_relative_path(".hidden/x", nullptr));
+            CHECK(sp::is_valid_relative_path("sub/main.luau", nullptr));
+
+            // --- forbidden file in package ---
+            {
+                const fs::path badpkg = base / "src_badpkg";
+                write_text(badpkg / "plugin.json", R"JSON({"id":"badpkg","name":"Bad","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[]})JSON");
+                write_text(badpkg / "main.luau", "return 1\n");
+                write_text(badpkg / "tool.exe", "MZ");
+                sp::PluginManifest bm; std::string bh, be;
+                CHECK(!sp::validate_plugin_directory(badpkg, bm, bh, be));
+            }
+
+            // --- deterministic package archive + extract roundtrip ---
+            const fs::path src_probe = base / "src_probe";
+            write_text(src_probe / "plugin.json", R"JSON({
+  "id": "unit-probe", "name": "Unit Probe", "version": "1.0.0", "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_ui","studio_scene_read","studio_scene_write","studio_clipboard",
+                   "studio_network","studio_project_write","studio_files_read","studio_files_write"]
+})JSON");
+            write_text(src_probe / "lib/helper.luau", "return { tag = 'helper' }\n");
+            write_text(src_probe / "main.luau", R"LUAU(plugin.SetSetting("loaded", true)
+plugin.SetSetting("tag", plugin.GetSetting("tag", "none"))
+local theme = studio.GetTheme()
+plugin.SetSetting("theme_bg", theme.background or "")
+plugin.SetSetting("has_all", studio.HasCapability("studio_ui") and
+    studio.HasCapability("studio_scene_read") and studio.HasCapability("studio_scene_write") and
+    studio.HasCapability("studio_project_write") and studio.HasCapability("studio_files_read") and
+    studio.HasCapability("studio_files_write") and studio.HasCapability("studio_clipboard") and
+    studio.HasCapability("studio_network"))
+studio.CopyToClipboard("clip-unit")
+plugin.SetSetting("clip_in", studio.GetClipboard() or "nil")
+plugin.SetSetting("prompt", studio.Prompt({title = "Probe", message = "Go", default = "d"}) or "nil")
+plugin.SetSetting("confirm", studio.Confirm({title = "Probe", message = "Sure?"}))
+local http_ok, http_body = pcall(function() return studio.HttpGet("https://example.invalid/unit") end)
+plugin.SetSetting("http_ok", http_ok)
+plugin.SetSetting("http_body", tostring(http_body))
+
+local sel = studio.Selection:Get()
+if sel ~= nil then
+    plugin.SetSetting("sel_name", sel.Name)
+    local comp = sel:GetComponent("Name")
+    plugin.SetSetting("comp_name", comp.Value)
+    comp.Value = "ProbeRenamed"
+    sel:GetComponent("Transform").Position = {x = 2, y = 3, z = 4}
+    studio.Selection:Set(sel)
+end
+
+local imported = studio.Assets:Import(studio.PickFile({title = "Import Asset", mode = "read"}), {name = "probe"})
+plugin.SetSetting("asset_name", imported or "nil")
+local list = studio.Assets:List("")
+plugin.SetSetting("asset_count", tostring(#list))
+studio.WriteProjectFile("plugin/note.txt", "project-note")
+plugin.SetSetting("project_read", studio.ReadProjectFile("plugin/note.txt") or "nil")
+local bad_ok = pcall(function() studio.ReadProjectFile("../escape.txt") end)
+plugin.SetSetting("project_bad_ok", bad_ok)
+local rp = studio.PickFile("read")
+plugin.SetSetting("picked_read", studio.ReadFile(rp) or "nil")
+local wp = studio.PickFile("write")
+studio.WriteFile(wp, "picked-write")
+local unpicked_ok = pcall(function() studio.ReadFile(rp .. ".other") end)
+plugin.SetSetting("unpicked_ok", unpicked_ok)
+
+studio.Toolbar:AddButton({text = "Probe", on_click = function() plugin.SetSetting("toolbar", true) end})
+studio.Menus:AddItem({menu = "Plugins", label = "Mutate", on_click = function()
+    local s = studio.Selection:Get()
+    s:GetComponent("Transform").Position = {x = 4, y = 5, z = 6}
+end})
+studio.Menus:AddItem({menu = "Plugins", label = "Fail", on_click = function()
+    local s = studio.Selection:Get()
+    s:GetComponent("Transform").Position = {x = 9, y = 9, z = 9}
+    error("intentional failure")
+end})
+local panel = studio.CreatePanel({
+    title = "Probe Panel", dock = "right",
+    content = {
+        type = "Column", id = "root", children = {
+            {type = "Label", id = "lbl", text = "hello"},
+            {type = "Button", id = "btn", text = "Go", on_click = function(ev)
+                plugin.SetSetting("btn_val", tostring(ev.value))
+                plugin.SetSetting("btn_evt", tostring(ev.event))
+                plugin.SetSetting("btn_widget", tostring(ev.widget))
+            end},
+            {type = "TextInput", id = "inp", text = "", on_change = function(ev)
+                plugin.SetSetting("inp_val", tostring(ev.value))
+            end}
+        }
+    },
+    on_event = function(ev)
+        plugin.SetSetting("panel_evt", tostring(ev.event))
+        plugin.SetSetting("panel_val", tostring(ev.value))
+    end
+})
+plugin.SetSetting("panel_handle", panel.Handle)
+plugin.SetSetting("api_ok", true)
+
+studio.SelectionChanged:Connect(function(id)
+    plugin.SetSetting("sig_sel", tostring(id or "nil"))
+end)
+studio.PlayModeStarted:Once(function(mode)
+    plugin.SetSetting("sig_play", tostring(mode))
+end)
+studio.RoomOpened:Connect(function(room)
+    plugin.SetSetting("sig_room", type(room))
+end)
+studio.Log("unit log line")
+studio.Notify("unit note", "info")
+
+function on_play_start(mode) plugin.SetSetting("hook_play", tostring(mode)) end
+function on_play_stop() plugin.SetSetting("hook_stop", true) end
+function on_room_open(room) plugin.SetSetting("hook_room", type(room)) end
+function on_room_close() plugin.SetSetting("hook_close", true) end
+
+task.spawn(function()
+    task.wait(0.05)
+    plugin.SetSetting("wait_done", true)
+end)
+)LUAU");
+
+            sp::PluginManifest pmf;
+            std::string phash, perr;
+            std::vector<std::string> pfiles;
+            CHECK(sp::validate_plugin_directory(src_probe, pmf, phash, perr, &pfiles));
+            CHECK(pmf.valid && phash.size() == 64 && pfiles.size() == 3);
+            const fs::path zip1 = base / "probe1.crumblt-plugin";
+            const fs::path zip2 = base / "probe2.crumblt-plugin";
+            std::string zh1, zh2;
+            CHECK(sp::write_plugin_package(src_probe, zip1, zh1, perr));
+            CHECK(sp::write_plugin_package(src_probe, zip2, zh2, perr));
+            CHECK(zh1 == phash && zh2 == phash && read_text(zip1) == read_text(zip2));
+            const fs::path extracted = base / "extracted";
+            CHECK(sp::extract_plugin_package(zip1, extracted, perr));
+            sp::PluginManifest emf; std::string ehash;
+            CHECK(sp::validate_plugin_directory(extracted, emf, ehash, perr));
+            CHECK(ehash == phash && emf.id == "unit-probe");
+
+            // --- manager setup + project/asset sources ---
+            const fs::path cfg_dir = base / "cfg";
+            const fs::path proj_root = base / "project";
+            const fs::path asset_dir = proj_root / "assets";
+            fs::create_directories(asset_dir, ec);
+            const fs::path asset_src = base / "import_source.txt";
+            write_text(asset_src, "asset-bytes");
+            const fs::path picked_read_path = base / "picked_read.txt";
+            const fs::path picked_write_path = base / "picked_write.txt";
+            write_text(picked_read_path, "picked-content");
+            write_text(asset_dir / "existing_asset.txt", "existing");
+            std::string picker_filename;
+
+            crumblt::Registry reg;
+            crumblt::WorldSnapshot::create_default().apply_to(reg);
+            entt::entity selected = entt::null;
+            for (auto [entity, n] : reg.view<crumblt::ecs::Name>().each()) {
+                if (n.value == "Baseplate") { selected = entity; break; }
+            }
+            CHECK(selected != entt::null);
+            const auto initial_pos = selected != entt::null
+                ? reg.get<crumblt::ecs::Transform>(selected).position
+                : crumblt::math::Vec3{};
+
+            sp::PluginManager pm;
+            std::string cerr;
+            CHECK(pm.configure(cfg_dir.string(), proj_root.string(), cerr));
+            pm.set_scene(&reg, nullptr, nullptr, &selected, nullptr);
+            pm.set_asset_dir(asset_dir.string());
+            std::string clip = "seed";
+            int prompts = 0, confirms = 0;
+            pm.clipboard_set_hook = [&](const std::string& t) { clip = t; };
+            pm.clipboard_get_hook = [&](std::string& out) { out = clip; return true; };
+            pm.prompt_hook = [&](const std::string&, const std::string&, std::string& out) {
+                ++prompts; out = "unit-prompt"; return true;
+            };
+            pm.confirm_hook = [&](const std::string&, const std::string&) { ++confirms; return 1; };
+            pm.network_hook = [](const std::string& url, std::string& body, std::string& e) {
+                if (url.find("example.invalid") != std::string::npos) { body = "unit-net"; return true; }
+                e = "network stub refused"; return false;
+            };
+            pm.file_pick_hook = [&](const std::string& mode, const std::string& title,
+                                    const std::string&, std::string& out) {
+                if (title == "Import Asset") out = asset_src.string();
+                else if (mode == "write") out = picked_write_path.string();
+                else out = picked_read_path.string();
+                picker_filename = fs::path(out).filename().string();
+                return true;
+            };
+
+            auto setting_str = [](const sp::PluginInstance* inst, const char* key) -> std::string {
+                if (!inst) return {};
+                auto it = inst->settings.find(key);
+                if (it == inst->settings.end()) return {};
+                return it->second.is_string() ? it->second.as_string() : it->second.dump();
+            };
+            auto setting_bool = [](const sp::PluginInstance* inst, const char* key) -> bool {
+                if (!inst) return false;
+                auto it = inst->settings.find(key);
+                return it != inst->settings.end() && it->second.is_bool() && it->second.as_bool();
+            };
+
+            // Install as dev directory; consent required before enable.
+            std::string ierr;
+            CHECK(pm.install_plugin(src_probe, false, ierr));
+            auto* probe = pm.find("unit-probe");
+            CHECK(probe && probe->dev && probe->status == "consent_required" &&
+                  probe->needs_consent && !probe->enabled && probe->declared.size() == 8);
+            CHECK(!pm.enable_plugin("unit-probe", ierr));
+            CHECK(pm.handle_command("plugins list").find("unit-probe") != std::string::npos);
+            CHECK(pm.grant_consent("unit-probe", ierr));
+            CHECK(pm.enable_plugin("unit-probe", ierr));
+            probe = pm.find("unit-probe");
+            CHECK(probe && probe->enabled && probe->status == "enabled" &&
+                  probe->sandbox && probe->panels.size() == 1 &&
+                  probe->toolbar.size() == 1 && probe->menus.size() == 2);
+            CHECK(setting_bool(probe, "loaded") && setting_bool(probe, "has_all") &&
+                  setting_bool(probe, "api_ok") && setting_str(probe, "theme_bg") == "#1e1f22" &&
+                  setting_str(probe, "clip_in") == "clip-unit" && clip == "clip-unit" &&
+                  setting_str(probe, "prompt") == "unit-prompt" && prompts == 1 &&
+                  setting_bool(probe, "confirm") && confirms == 1 &&
+                  setting_bool(probe, "http_ok") && setting_str(probe, "http_body") == "unit-net");
+            CHECK(setting_str(probe, "sel_name") == "Baseplate" &&
+                  setting_str(probe, "comp_name") == "Baseplate");
+            CHECK(reg.try_get<crumblt::ecs::Name>(selected)->value == "ProbeRenamed");
+            {
+                const auto& pos = reg.get<crumblt::ecs::Transform>(selected).position;
+                CHECK(std::fabs(pos.x - 2.0f) < 1e-4f && std::fabs(pos.y - 3.0f) < 1e-4f &&
+                      std::fabs(pos.z - 4.0f) < 1e-4f);
+            }
+            CHECK(setting_str(probe, "asset_name") == "probe");
+            CHECK(setting_str(probe, "asset_count") == "2");
+            CHECK(fs::exists(asset_dir / "probe"));
+            CHECK(setting_str(probe, "project_read") == "project-note" &&
+                  read_text(proj_root / "plugin/note.txt") == "project-note");
+            CHECK(!setting_bool(probe, "project_bad_ok"));
+            CHECK(setting_str(probe, "picked_read") == "picked-content");
+            CHECK(read_text(picked_write_path) == "picked-write");
+            CHECK(!setting_bool(probe, "unpicked_ok"));
+            CHECK(!setting_bool(probe, "wait_done"));
+
+            // --- console surfaces ---
+            const std::string list_txt = pm.handle_command("plugins list");
+            CHECK(list_txt.find("unit-probe") != std::string::npos &&
+                  list_txt.find("enabled") != std::string::npos);
+            const std::string notes_txt = pm.handle_command("plugins notifications");
+            const std::string logs_txt = pm.handle_command("plugins logs unit-probe");
+            CHECK(notes_txt.find("unit-probe: unit note") != std::string::npos);
+            CHECK(logs_txt.find("unit log line") != std::string::npos);
+            CHECK(pm.handle_command("plugins bogus").rfind("error:", 0) == 0);
+
+            // --- UI/widget/panel events + undo entry + rollback ---
+            CHECK(pm.trigger_ui_click("unit-probe", probe->toolbar[0].handle));
+            CHECK(setting_bool(probe, "toolbar"));
+            pm.begin_undo("Probe undo");
+            CHECK(pm.trigger_ui_click("unit-probe", probe->menus[0].handle));
+            // Manual scope wraps the callback, so one undo entry is added at end.
+            pm.end_undo();
+            probe = pm.find("unit-probe");
+            CHECK(probe && pm.undo_depth() == 1);
+            {
+                const auto& pos = reg.get<crumblt::ecs::Transform>(selected).position;
+                CHECK(std::fabs(pos.x - 4.0f) < 1e-4f && std::fabs(pos.y - 5.0f) < 1e-4f &&
+                      std::fabs(pos.z - 6.0f) < 1e-4f);
+            }
+            CHECK(pm.undo_last(ierr));
+            {
+                const auto& pos = reg.get<crumblt::ecs::Transform>(selected).position;
+                CHECK(std::fabs(pos.x - 2.0f) < 1e-4f && std::fabs(pos.y - 3.0f) < 1e-4f &&
+                      std::fabs(pos.z - 4.0f) < 1e-4f);
+            }
+            CHECK(pm.undo_depth() == 0);
+            pm.trigger_ui_click("unit-probe", probe->menus[1].handle);
+            probe = pm.find("unit-probe");
+            {
+                const auto& pos = reg.get<crumblt::ecs::Transform>(selected).position;
+                CHECK(std::fabs(pos.x - 2.0f) < 1e-4f && std::fabs(pos.y - 3.0f) < 1e-4f &&
+                      std::fabs(pos.z - 4.0f) < 1e-4f);
+                CHECK(pm.undo_depth() == 0);
+            }
+            CHECK(probe && probe->last_error.find("intentional failure") != std::string::npos);
+
+            CHECK(pm.trigger_widget_event("unit-probe", probe->panels[0].handle, "btn",
+                                          "click", "\"pressed\""));
+            CHECK(pm.trigger_widget_event("unit-probe", probe->panels[0].handle, "inp",
+                                          "change", "\"changed\""));
+            CHECK(pm.trigger_panel_event("unit-probe", probe->panels[0].handle, "custom", "7"));
+            probe = pm.find("unit-probe");
+            CHECK(setting_str(probe, "btn_val") == "pressed" &&
+                  setting_str(probe, "btn_evt") == "click" &&
+                  setting_str(probe, "btn_widget") == "btn" &&
+                  setting_str(probe, "inp_val") == "changed" &&
+                  setting_str(probe, "panel_evt") == "custom" &&
+                  setting_str(probe, "panel_val") == "7");
+
+            // --- Play Mode hooks/signals + write blocking ---
+            pm.notify_play_started("play");
+            probe = pm.find("unit-probe");
+            CHECK(setting_str(probe, "hook_play") == "play" &&
+                  setting_str(probe, "sig_play") == "play");
+            pm.trigger_ui_click("unit-probe", probe->menus[0].handle);
+            probe = pm.find("unit-probe");
+            {
+                const auto& pos = reg.get<crumblt::ecs::Transform>(selected).position;
+                CHECK(std::fabs(pos.x - 2.0f) < 1e-4f && std::fabs(pos.y - 3.0f) < 1e-4f &&
+                      std::fabs(pos.z - 4.0f) < 1e-4f);
+            }
+            CHECK(probe && probe->last_error.find("blocked during Play Mode") != std::string::npos);
+            pm.notify_play_stopped();
+            probe = pm.find("unit-probe");
+            CHECK(setting_bool(probe, "hook_stop"));
+
+            // --- selection/room signals ---
+            selected = entt::null;
+            pm.notify_selection_changed();
+            probe = pm.find("unit-probe");
+            CHECK(setting_str(probe, "sig_sel") == "nil");
+            pm.notify_room_opened("{\"name\":\"UnitRoom\"}");
+            probe = pm.find("unit-probe");
+            CHECK(setting_str(probe, "hook_room") == "table" &&
+                  setting_str(probe, "sig_room") == "table");
+            pm.notify_room_closed();
+            probe = pm.find("unit-probe");
+            CHECK(setting_bool(probe, "hook_close"));
+
+            // --- settings persist in state file; reconfigure sees them ---
+            {
+                Value v = Value::make_string("persisted");
+                CHECK(pm.set_plugin_setting(*probe, "tag", &v, ierr));
+            }
+            pm.persist_state();
+            {
+                sp::PluginManager pm2;
+                std::string e2;
+                CHECK(pm2.configure(cfg_dir.string(), "", e2));
+                pm2.scan();
+                auto* p2 = pm2.find("unit-probe");
+                CHECK(p2 && p2->status == "enabled" && p2->granted.size() == 8 &&
+                      setting_str(p2, "tag") == "persisted" &&
+                      setting_str(p2, "sel_name") == "Baseplate");
+                // Do not start pm2 (would double-run the sandbox); just verify state.
+                pm2.shutdown();
+            }
+
+            // --- disable unloads sandbox and cancels pending task.wait ---
+            CHECK(pm.disable_plugin("unit-probe", ierr));
+            for (int i = 0; i < 4; ++i) pm.tick(0.25);
+            probe = pm.find("unit-probe");
+            CHECK(probe && !probe->enabled && probe->sandbox == nullptr &&
+                  probe->status == "disabled" && !setting_bool(probe, "wait_done"));
+
+            // --- read-only plugin: denied capabilities never mutate ---
+            {
+                const fs::path src_ro = base / "src_ro";
+                write_text(src_ro / "plugin.json", R"JSON({"id":"unit-readonly","name":"RO","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":["studio_scene_read"]})JSON");
+                write_text(src_ro / "main.luau", R"LUAU(plugin.SetSetting("ro_loaded", true)
+local sel = studio.Selection:Get()
+if sel ~= nil then
+    plugin.SetSetting("ro_name", sel.Name)
+    local ok, e = pcall(function() sel:GetComponent("Name").Value = "Hacked" end)
+    plugin.SetSetting("ro_write_ok", ok)
+    plugin.SetSetting("ro_write_err", tostring(e))
+    local ok2, e2 = pcall(function() studio.Selection:Set(sel) end)
+    plugin.SetSetting("ro_sel_ok", ok2)
+    plugin.SetSetting("ro_sel_err", tostring(e2))
+end
+)LUAU");
+                selected = entt::null;
+                for (auto [entity, n] : reg.view<crumblt::ecs::Name>().each()) {
+                    if (n.value == "ProbeRenamed") { selected = entity; break; }
+                }
+                CHECK(selected != entt::null);
+                sp::PluginManager ro_pm;
+                std::string re;
+                CHECK(ro_pm.configure((base / "ro_cfg").string(), "", re));
+                ro_pm.set_scene(&reg, nullptr, nullptr, &selected, nullptr);
+                CHECK(ro_pm.install_plugin(src_ro, false, re));
+                CHECK(ro_pm.grant_consent("unit-readonly", re));
+                CHECK(ro_pm.enable_plugin("unit-readonly", re));
+                auto* ro = ro_pm.find("unit-readonly");
+                CHECK(ro && ro->enabled && setting_bool(ro, "ro_loaded") &&
+                      setting_str(ro, "ro_name") == "ProbeRenamed" &&
+                      !setting_bool(ro, "ro_write_ok") &&
+                      setting_str(ro, "ro_write_err").find("ERR_CAPABILITY") != std::string::npos &&
+                      !setting_bool(ro, "ro_sel_ok") &&
+                      setting_str(ro, "ro_sel_err").find("ERR_CAPABILITY") != std::string::npos);
+                CHECK(reg.try_get<crumblt::ecs::Name>(selected)->value == "ProbeRenamed");
+                ro_pm.shutdown();
+            }
+
+            // --- budget/timeout: runaway on_tick terminates via limits ---
+            {
+                const fs::path src_lim = base / "src_lim";
+                write_text(src_lim / "plugin.json", R"JSON({"id":"unit-limit","name":"Lim","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[],"limits":{"instruction_budget":1000,"callback_warn_ms":10,"callback_limit_ms":50}})JSON");
+                write_text(src_lim / "main.luau", "function on_tick(dt)\n  local n = 0\n  while true do n = n + 1 end\nend\n");
+                sp::PluginManager lim_pm;
+                std::string le;
+                CHECK(lim_pm.configure((base / "lim_cfg").string(), "", le));
+                CHECK(lim_pm.install_plugin(src_lim, false, le));
+                CHECK(lim_pm.enable_plugin("unit-limit", le));
+                auto* lim = lim_pm.find("unit-limit");
+                CHECK(lim && lim->enabled);
+                const auto t0 = std::chrono::steady_clock::now();
+                lim_pm.tick(0.016);
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                lim = lim_pm.find("unit-limit");
+                CHECK(elapsed_ms < 2000.0);
+                CHECK(lim && !lim->last_error.empty());
+                lim_pm.shutdown();
+            }
+
+            // --- quarantine after 5 errors in the window ---
+            {
+                const fs::path src_q = base / "src_quar";
+                write_text(src_q / "plugin.json", R"JSON({"id":"unit-quar","name":"Quar","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[]})JSON");
+                write_text(src_q / "main.luau", "function on_tick(dt)\n  error(\"quarantine boom\")\nend\n");
+                sp::PluginManager q_pm;
+                std::string qe;
+                CHECK(q_pm.configure((base / "quar_cfg").string(), "", qe));
+                CHECK(q_pm.install_plugin(src_q, false, qe));
+                CHECK(q_pm.enable_plugin("unit-quar", qe));
+                for (int i = 0; i < sp::kQuarantineErrors; ++i) q_pm.tick(0.016);
+                auto* q = q_pm.find("unit-quar");
+                CHECK(q && !q->enabled && q->status == "quarantined" && q->sandbox == nullptr &&
+                      q->error_times.size() >= sp::kQuarantineErrors);
+                q_pm.shutdown();
+            }
+
+            // --- dev hot reload: success, failure keeps last good, re-consent ---
+            {
+                const fs::path src_rel = base / "src_reload";
+                write_text(src_rel / "plugin.json", R"JSON({"id":"unit-reload","name":"Reload","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":["studio_ui"]})JSON");
+                write_text(src_rel / "main.luau", "plugin.SetSetting(\"tag\", \"v1\")\n");
+                sp::PluginManager r_pm;
+                std::string re;
+                CHECK(r_pm.configure((base / "rel_cfg").string(), "", re));
+                CHECK(r_pm.install_plugin(src_rel, false, re));
+                CHECK(r_pm.grant_consent("unit-reload", re));
+                CHECK(r_pm.enable_plugin("unit-reload", re));
+                auto* r = r_pm.find("unit-reload");
+                CHECK(r && r->enabled && setting_str(r, "tag") == "v1");
+                // success
+                write_text(r_pm.find("unit-reload")->package_dir + "/main.luau",
+                           "plugin.SetSetting(\"tag\", \"v2\")\n");
+                CHECK(r_pm.reload_plugin("unit-reload", re));
+                r = r_pm.find("unit-reload");
+                CHECK(r && r->enabled && setting_str(r, "tag") == "v2");
+                // failure keeps previous instance (and its setting)
+                write_text(r->package_dir + "/main.luau", "function broken( end\n");
+                CHECK(!r_pm.reload_plugin("unit-reload", re));
+                r = r_pm.find("unit-reload");
+                CHECK(r && r->enabled && r->sandbox != nullptr &&
+                      setting_str(r, "tag") == "v2" &&
+                      r->last_error.find("reload failed") != std::string::npos);
+                // recover
+                write_text(r->package_dir + "/main.luau", "plugin.SetSetting(\"tag\", \"v3\")\n");
+                CHECK(r_pm.reload_plugin("unit-reload", re));
+                r = r_pm.find("unit-reload");
+                CHECK(r && r->enabled && setting_str(r, "tag") == "v3");
+                // added capability requires re-consent and unloads the old runtime
+                write_text(r->package_dir + "/plugin.json", R"JSON({"id":"unit-reload","name":"Reload","version":"1.0.1","studio_api":"1","entry":"main.luau","capabilities":["studio_ui","studio_clipboard"]})JSON");
+                write_text(r->package_dir + "/main.luau", "plugin.SetSetting(\"tag\", \"v4\")\n");
+                CHECK(!r_pm.reload_plugin("unit-reload", re));
+                r = r_pm.find("unit-reload");
+                CHECK(r && !r->enabled && r->status == "consent_required" &&
+                      r->needs_consent && r->sandbox == nullptr &&
+                      r->declared.size() == 2);
+                CHECK(r_pm.grant_consent("unit-reload", re));
+                CHECK(r_pm.enable_plugin("unit-reload", re));
+                r = r_pm.find("unit-reload");
+                CHECK(r && r->enabled && setting_str(r, "tag") == "v4");
+                r_pm.shutdown();
+            }
+
+            // --- remove plugin removes package and state ---
+            CHECK(pm.remove_plugin("unit-probe", ierr));
+            CHECK(pm.find("unit-probe") == nullptr);
+            CHECK(!fs::exists(cfg_dir / "plugins" / "unit-probe"));
+            CHECK(!pm.remove_plugin("missing-plugin", ierr));
+
+            pm.shutdown();
+            fs::remove_all(base, ec);
+        }
+        // 17b. M8 example plugins: every plugins/examples/<id> validates and
+        // the three shipped examples run end-to-end against a live scene.
+        {
+            namespace sp = crumblt::studio_plugins;
+            namespace fs = std::filesystem;
+            auto find_examples = []() -> fs::path {
+                std::error_code ec;
+                std::vector<fs::path> candidates;
+                fs::path src(__FILE__);
+                if (src.is_absolute()) candidates.push_back(src.parent_path().parent_path() / "plugins" / "examples");
+                candidates.push_back(fs::current_path() / "plugins" / "examples");
+                candidates.push_back(fs::current_path().parent_path().parent_path() / "plugins" / "examples");
+                candidates.push_back(fs::current_path().parent_path() / "plugins" / "examples");
+                for (const auto& c : candidates) {
+                    if (fs::exists(c / "hello-panel" / "plugin.json", ec)) return c;
+                }
+                return {};
+            };
+            const fs::path ex = find_examples();
+            CHECK(!ex.empty());
+            if (!ex.empty()) {
+                const fs::path base = fs::temp_directory_path() /
+                    ("crumblt_example_tests_" + std::to_string(
+                        std::chrono::steady_clock::now().time_since_epoch().count()));
+                std::error_code ec;
+                fs::remove_all(base, ec);
+                fs::create_directories(base, ec);
+                for (const char* id : {"hello-panel", "scene-stats", "batch-rename"}) {
+                    sp::PluginManifest mf;
+                    std::string hash, err;
+                    CHECK(sp::validate_plugin_directory(ex / id, mf, hash, err));
+                    CHECK(mf.valid && mf.id == id && hash.size() == 64);
+                }
+
+                crumblt::Registry reg;
+                crumblt::WorldSnapshot::create_default().apply_to(reg);
+                entt::entity selected = entt::null;
+                for (auto [entity, n] : reg.view<crumblt::ecs::Name>().each()) {
+                    if (n.value == "Baseplate") { selected = entity; break; }
+                }
+                CHECK(selected != entt::null);
+
+                sp::PluginManager pm;
+                std::string err;
+                CHECK(pm.configure((base / "cfg").string(), "", err));
+                pm.set_scene(&reg, nullptr, nullptr, &selected, nullptr);
+
+                // hello-panel: input -> button -> label update, input value kept.
+                CHECK(pm.install_plugin(ex / "hello-panel", false, err));
+                CHECK(pm.grant_consent("hello-panel", err));
+                CHECK(pm.enable_plugin("hello-panel", err));
+                auto* hello = pm.find("hello-panel");
+                CHECK(hello && hello->enabled && hello->panels.size() == 1 && hello->last_error.empty());
+                CHECK(pm.trigger_widget_event("hello-panel", hello->panels[0].handle,
+                                              "name_input", "change", "\"Ada\""));
+                hello = pm.find("hello-panel");
+                CHECK(pm.trigger_widget_event("hello-panel", hello->panels[0].handle,
+                                              "greet_btn", "click", "\"\""));
+                hello = pm.find("hello-panel");
+                CHECK(hello && hello->last_error.empty());
+                CHECK(hello->panels[0].content_json.find("Hello, Ada!") != std::string::npos);
+                CHECK(hello->panels[0].content_json.find("Ada") != std::string::npos);
+
+                // scene-stats: read-only refresh lists the default Baseplate.
+                CHECK(pm.install_plugin(ex / "scene-stats", false, err));
+                CHECK(pm.grant_consent("scene-stats", err));
+                CHECK(pm.enable_plugin("scene-stats", err));
+                auto* stats = pm.find("scene-stats");
+                CHECK(stats && stats->enabled && stats->panels.size() == 1 && stats->last_error.empty());
+                CHECK(pm.trigger_widget_event("scene-stats", stats->panels[0].handle,
+                                              "refresh_btn", "click", "\"\""));
+                stats = pm.find("scene-stats");
+                CHECK(stats && stats->last_error.empty());
+                CHECK(stats->panels[0].content_json.find("Objects in Workspace: 1") != std::string::npos);
+                CHECK(stats->panels[0].content_json.find("- Baseplate") != std::string::npos);
+
+                // batch-rename: prefix every Workspace child, one undo restores all.
+                selected = entt::null;
+                for (auto [entity, n] : reg.view<crumblt::ecs::Name>().each()) {
+                    if (n.value == "Baseplate") { selected = entity; break; }
+                }
+                CHECK(selected != entt::null);
+                CHECK(pm.install_plugin(ex / "batch-rename", false, err));
+                CHECK(pm.grant_consent("batch-rename", err));
+                CHECK(pm.enable_plugin("batch-rename", err));
+                auto* batch = pm.find("batch-rename");
+                CHECK(batch && batch->enabled && batch->panels.size() == 1 && batch->last_error.empty());
+                CHECK(pm.trigger_widget_event("batch-rename", batch->panels[0].handle,
+                                              "prefix_input", "change", "\"Test_\""));
+                batch = pm.find("batch-rename");
+                CHECK(pm.trigger_widget_event("batch-rename", batch->panels[0].handle,
+                                              "rename_btn", "click", "\"\""));
+                batch = pm.find("batch-rename");
+                CHECK(batch && batch->last_error.empty());
+                CHECK(reg.try_get<crumblt::ecs::Name>(selected)->value == "Test_Baseplate");
+                CHECK(batch->panels[0].content_json.find("Renamed 1 object(s)") != std::string::npos);
+                CHECK(pm.undo_depth() == 1);
+                CHECK(pm.undo_last(err));
+                CHECK(reg.try_get<crumblt::ecs::Name>(selected)->value == "Baseplate");
+                CHECK(pm.undo_depth() == 0);
+
+                pm.shutdown();
+                fs::remove_all(base, ec);
             }
         }
 std::cout << "all tests passed\n";

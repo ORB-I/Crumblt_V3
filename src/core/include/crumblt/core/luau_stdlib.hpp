@@ -41,6 +41,13 @@ bool pump_task_scheduler(lua_State* L, LuauSandbox* sb);
 // callback finishes or yields, pumps due coroutines.
 bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has_arg, const char* label);
 
+// M8 plugin callbacks: runs global `name` (or registry ref when ref != 0) on a
+// managed coroutine with one JSON-decoded argument (when has_arg). Return
+// values are ignored. On failure sets sb->last_error to "<label>: <err>",
+// emits it to the sandbox output and returns false.
+bool run_json_callback(LuauSandbox* sb, const char* name, int ref, const std::string& json_arg,
+                       bool has_arg, const char* label);
+
 // Drops all scheduled/suspended coroutines (called from cleanup() before
 // lua_close while the state is still valid). Safe to call with L == nullptr.
 void cancel_task_scheduler(lua_State* L);

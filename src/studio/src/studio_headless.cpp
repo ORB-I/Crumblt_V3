@@ -6,6 +6,7 @@
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/sha256.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -2606,6 +2607,407 @@ call $set_transform))
                       << " | play_started=" << play_started << " play_tree=" << gui_play_tree_ok
                       << " click=" << gui_play_click_ok << " type=" << gui_play_type_ok
                       << " hot=" << gui_play_hot_reload_ok << " stop=" << gui_play_stop_ok << ").\n";
+        }
+
+        // ------------------------------------------------------------------
+        // M8: Studio plugins (manager, consent, sandbox, panels, events,
+        // Play write-blocking, dev hot reload, packaging, removal).
+        // ------------------------------------------------------------------
+        bool plugin_ok = false;
+        {
+            const fs::path plugin_tmp = fs::temp_directory_path() /
+                ("crumblt_plugin_headless_" + std::to_string(
+                    std::chrono::steady_clock::now().time_since_epoch().count()));
+            const fs::path src_hello = plugin_tmp / "src_hello";
+            const fs::path src_reader = plugin_tmp / "src_reader";
+            const fs::path src_hot = plugin_tmp / "src_hot";
+            const fs::path cfg_dir = plugin_tmp / "config";
+            auto write_plugin_file = [](const fs::path& p, const std::string& text) {
+                std::error_code wec;
+                fs::create_directories(p.parent_path(), wec);
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                f.write(text.data(), static_cast<std::streamsize>(text.size()));
+            };
+            write_plugin_file(src_hello / "plugin.json", R"JSON({
+  "id": "headless-hello",
+  "name": "Headless Hello",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_ui", "studio_scene_read", "studio_scene_write", "studio_clipboard", "studio_network"]
+})JSON");
+            write_plugin_file(src_hello / "main.luau", R"LUAU(plugin.SetSetting("loaded", true)
+plugin.SetSetting("has_ui", studio.HasCapability("studio_ui"))
+plugin.SetSetting("has_network", studio.HasCapability("studio_network"))
+plugin.SetSetting("clip_in", studio.GetClipboard() or "nil")
+studio.CopyToClipboard("hello-clip")
+plugin.SetSetting("clip_out", studio.GetClipboard() or "nil")
+plugin.SetSetting("prompt", studio.Prompt({title = "T", message = "M", default = "d"}) or "nil")
+plugin.SetSetting("confirm", studio.Confirm({title = "T", message = "M"}))
+local theme = studio.GetTheme()
+plugin.SetSetting("theme_bg", theme.background or "")
+local http_ok, http_body = pcall(function() return studio.HttpGet("http://example.invalid/hello") end)
+plugin.SetSetting("http_ok", http_ok)
+plugin.SetSetting("http_body", tostring(http_body))
+
+local sel = studio.Selection:Get()
+if sel ~= nil then
+    plugin.SetSetting("read_name", sel.Name)
+    local name_comp = sel:GetComponent("Name")
+    local ok, err = pcall(function() name_comp.Value = "HelloRenamed" end)
+    plugin.SetSetting("rename_ok", ok)
+    plugin.SetSetting("rename_err", tostring(err))
+end
+
+local clicks = 0
+studio.Toolbar:AddButton({text = "Hello", tooltip = "Say hi", on_click = function()
+    clicks = clicks + 1
+    plugin.SetSetting("toolbar_clicks", clicks)
+end})
+studio.Menus:AddItem({menu = "Plugins", label = "Hello Menu", on_click = function()
+    plugin.SetSetting("menu_clicked", true)
+end})
+studio.Menus:AddItem({menu = "Plugins", label = "Try Write", on_click = function()
+    local s = studio.Selection:Get()
+    local ok, err = pcall(function() s:GetComponent("Name").Value = "PlayHacked" end)
+    plugin.SetSetting("play_write_ok", ok)
+    plugin.SetSetting("play_write_err", tostring(err))
+end})
+local panel = studio.CreatePanel({
+    title = "Hello Panel",
+    dock = "right",
+    content = {
+        type = "Column",
+        id = "rootcol",
+        children = {
+            {type = "Label", id = "lbl", text = "Hi"},
+            {type = "Button", id = "btn", text = "Click", on_click = function(ev)
+                plugin.SetSetting("widget_click", tostring(ev.value))
+                plugin.SetSetting("widget_event", tostring(ev.event))
+                plugin.SetSetting("widget_widget", tostring(ev.widget))
+            end},
+            {type = "TextInput", id = "inp", text = "", on_change = function(ev)
+                plugin.SetSetting("input_value", tostring(ev.value))
+            end}
+        }
+    },
+    on_event = function(ev)
+        plugin.SetSetting("panel_event", tostring(ev.event))
+        plugin.SetSetting("panel_value", tostring(ev.value))
+    end
+})
+plugin.SetSetting("panel_handle", panel.Handle)
+
+studio.SelectionChanged:Connect(function(id)
+    plugin.SetSetting("sig_sel", tostring(id or "nil"))
+end)
+studio.PlayModeStarted:Once(function(mode)
+    plugin.SetSetting("sig_play_start", tostring(mode))
+end)
+studio.RoomOpened:Connect(function(room)
+    plugin.SetSetting("sig_room", type(room))
+end)
+studio.Notify("hello ready", "info")
+studio.Log("hello log line")
+
+function on_play_start(mode)
+    plugin.SetSetting("hook_play_start", tostring(mode))
+end
+function on_play_stop()
+    plugin.SetSetting("hook_play_stop", true)
+end
+function on_room_open(room)
+    plugin.SetSetting("hook_room", type(room))
+end
+function on_room_close()
+    plugin.SetSetting("hook_room_close", true)
+end
+
+task.spawn(function()
+    task.wait(0.05)
+    plugin.SetSetting("wait_finished", true)
+end)
+)LUAU");
+            write_plugin_file(src_reader / "plugin.json", R"JSON({
+  "id": "headless-reader",
+  "name": "Headless Reader",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_scene_read"]
+})JSON");
+            write_plugin_file(src_reader / "main.luau", R"LUAU(plugin.SetSetting("reader_loaded", true)
+local sel = studio.Selection:Get()
+if sel ~= nil then
+    plugin.SetSetting("reader_sel_name", sel.Name)
+    local ok, err = pcall(function() sel:GetComponent("Name").Value = "Hacked" end)
+    plugin.SetSetting("reader_write_ok", ok)
+    plugin.SetSetting("reader_write_err", tostring(err))
+    local ok2, err2 = pcall(function() studio.Selection:Set(sel) end)
+    plugin.SetSetting("reader_sel_ok", ok2)
+    plugin.SetSetting("reader_sel_err", tostring(err2))
+else
+    plugin.SetSetting("reader_no_sel", true)
+end
+)LUAU");
+            write_plugin_file(src_hot / "plugin.json", R"JSON({
+  "id": "headless-hot",
+  "name": "Headless Hot",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": []
+})JSON");
+            write_plugin_file(src_hot / "main.luau", "plugin.SetSetting(\"hot_tag\", \"v1\")\n");
+
+            auto get_str = [](const crumblt::studio_plugins::PluginInstance* inst, const char* key) -> std::string {
+                if (!inst) return {};
+                auto it = inst->settings.find(key);
+                if (it == inst->settings.end()) return {};
+                return it->second.is_string() ? it->second.as_string() : it->second.dump();
+            };
+            auto get_bool = [](const crumblt::studio_plugins::PluginInstance* inst, const char* key) -> bool {
+                if (!inst) return false;
+                auto it = inst->settings.find(key);
+                return it != inst->settings.end() && it->second.is_bool() && it->second.as_bool();
+            };
+            auto has_text = [](const std::string& hay, const char* needle) {
+                return hay.find(needle) != std::string::npos;
+            };
+
+            crumblt::studio_plugins::PluginManager pm;
+            std::string perr;
+            bool cfg_ok = pm.configure(cfg_dir.string(), "", perr);
+            // Invalid package placed directly in the user scope: scan must
+            // report it as an error and refuse to enable it.
+            write_plugin_file(cfg_dir / "plugins" / "broken" / "plugin.json", R"JSON({"id": "Broken"})JSON");
+
+            // Host hooks (headless stand-ins for Qt dialogs/clipboard/net).
+            std::string clip_text = "seed-clip";
+            pm.clipboard_set_hook = [&](const std::string& text) { clip_text = text; };
+            pm.clipboard_get_hook = [&](std::string& out) { out = clip_text; return true; };
+            pm.prompt_hook = [](const std::string&, const std::string&, std::string& out) {
+                out = "prompt-answer";
+                return true;
+            };
+            pm.confirm_hook = [](const std::string&, const std::string&) { return 1; };
+            pm.network_hook = [](const std::string& url, std::string& body, std::string& err) {
+                if (url.find("example.invalid") != std::string::npos) {
+                    body = "net-ok";
+                    return true;
+                }
+                err = "network stub refused";
+                return false;
+            };
+
+            con_selected = entt::null;
+            for (auto [entity, n] : con_reg.view<crumblt::ecs::Name>().each()) {
+                if (n.value == "Baseplate") { con_selected = entity; break; }
+            }
+            if (con_selected == entt::null) {
+                for (auto [entity, n] : con_reg.view<crumblt::ecs::Name>().each()) {
+                    (void)n;
+                    con_selected = entity;
+                    break;
+                }
+            }
+            std::string expected_sel_name;
+            if (con_selected != entt::null) {
+                if (auto* sel_nm = con_reg.try_get<crumblt::ecs::Name>(con_selected)) {
+                    expected_sel_name = sel_nm->value;
+                }
+            }
+            pm.set_scene(&con_reg, nullptr, nullptr, &con_selected, nullptr);
+            con.plugins = &pm;
+
+            std::string ierr;
+            bool install_hello = pm.install_plugin(src_hello, false, ierr);
+            bool install_reader = pm.install_plugin(src_reader, false, ierr);
+            auto* broken = pm.find("broken");
+            auto* hello = pm.find("headless-hello");
+            auto* reader = pm.find("headless-reader");
+            bool scan_ok = cfg_ok && install_hello && install_reader && broken && !broken->package_ok &&
+                broken->status == "error" && hello && hello->status == "consent_required" &&
+                hello->needs_consent && !hello->enabled && hello->declared.size() == 5 &&
+                reader && reader->status == "consent_required" && reader->needs_consent;
+
+            console_clear();
+            con.execute("plugins list");
+            bool console_list_ok = console_has("headless-hello") && console_has("consent_required") &&
+                console_has("broken");
+            console_clear();
+            con.execute("plugins enable headless-hello");
+            bool enable_blocked = console_has("consent required");
+            console_clear();
+            con.execute("plugins consent headless-hello");
+            bool consent_ok = console_has("consent granted for headless-hello");
+            console_clear();
+            con.execute("plugins enable headless-hello");
+            bool enable_ok = console_has("enabled headless-hello");
+            hello = pm.find("headless-hello");
+            bool hello_running = hello && hello->enabled && hello->status == "enabled" &&
+                hello->sandbox != nullptr && hello->panels.size() == 1 && hello->toolbar.size() == 1 &&
+                hello->menus.size() == 2 && hello->panels[0].content_json.find("\"btn\"") != std::string::npos;
+
+            bool entry_ok = hello_running && get_bool(hello, "loaded") && get_bool(hello, "has_ui") &&
+                get_bool(hello, "has_network") && get_str(hello, "clip_in") == "seed-clip" &&
+                clip_text == "hello-clip" && get_str(hello, "clip_out") == "hello-clip" &&
+                get_str(hello, "prompt") == "prompt-answer" && get_bool(hello, "confirm") &&
+                get_str(hello, "theme_bg") == "#1e1f22" && get_bool(hello, "http_ok") &&
+                get_str(hello, "http_body") == "net-ok" && !expected_sel_name.empty() &&
+                get_str(hello, "read_name") == expected_sel_name && get_bool(hello, "rename_ok");
+            bool rename_ok = false;
+            if (con_selected != entt::null) {
+                if (auto* nm = con_reg.try_get<crumblt::ecs::Name>(con_selected)) {
+                    rename_ok = nm->value == "HelloRenamed";
+                }
+            }
+            const std::string notifications = pm.handle_command("plugins notifications");
+            const std::string logs_out = pm.handle_command("plugins logs headless-hello");
+            bool notify_log_ok = has_text(notifications, "headless-hello: hello ready") &&
+                has_text(logs_out, "hello log line");
+
+            bool ui_events_ok = false;
+            {
+                bool tb_ok = pm.trigger_ui_click("headless-hello", hello->toolbar[0].handle);
+                bool menu_ok = pm.trigger_ui_click("headless-hello", hello->menus[0].handle);
+                bool btn_ok = pm.trigger_widget_event("headless-hello", hello->panels[0].handle, "btn",
+                                                      "click", "\"clicked!\"");
+                bool inp_ok = pm.trigger_widget_event("headless-hello", hello->panels[0].handle, "inp",
+                                                      "change", "\"typed\"");
+                bool panel_ok = pm.trigger_panel_event("headless-hello", hello->panels[0].handle,
+                                                       "custom", "42");
+                hello = pm.find("headless-hello");
+                ui_events_ok = tb_ok && menu_ok && btn_ok && inp_ok && panel_ok &&
+                    get_str(hello, "toolbar_clicks") == "1" && get_bool(hello, "menu_clicked") &&
+                    get_str(hello, "widget_click") == "clicked!" &&
+                    get_str(hello, "widget_event") == "click" &&
+                    get_str(hello, "widget_widget") == "btn" &&
+                    get_str(hello, "input_value") == "typed" &&
+                    get_str(hello, "panel_event") == "custom" &&
+                    get_str(hello, "panel_value") == "42";
+            }
+
+            // Read-only plugin: scene reads work, writes/selection are denied
+            // with ERR_CAPABILITY and never mutate the scene.
+            console_clear();
+            con.execute("plugins consent headless-reader");
+            console_clear();
+            con.execute("plugins enable headless-reader");
+            reader = pm.find("headless-reader");
+            std::string sel_name_after;
+            if (con_selected != entt::null) {
+                if (auto* nm = con_reg.try_get<crumblt::ecs::Name>(con_selected)) sel_name_after = nm->value;
+            }
+            bool reader_ok = reader && reader->enabled && get_bool(reader, "reader_loaded") &&
+                get_str(reader, "reader_sel_name") == "HelloRenamed" &&
+                !get_bool(reader, "reader_write_ok") &&
+                has_text(get_str(reader, "reader_write_err"), "ERR_CAPABILITY") &&
+                !get_bool(reader, "reader_sel_ok") &&
+                has_text(get_str(reader, "reader_sel_err"), "ERR_CAPABILITY") &&
+                sel_name_after == "HelloRenamed";
+
+            // Play Mode: hooks/signals fire and scene writes are blocked.
+            pm.notify_play_started("play");
+            hello = pm.find("headless-hello");
+            bool play_start_ok = get_str(hello, "hook_play_start") == "play" &&
+                get_str(hello, "sig_play_start") == "play";
+            bool try_write_cb = pm.trigger_ui_click("headless-hello", hello->menus[1].handle);
+            hello = pm.find("headless-hello");
+            bool play_block_ok = try_write_cb && !get_bool(hello, "play_write_ok") &&
+                has_text(get_str(hello, "play_write_err"), "ERR_CAPABILITY");
+            pm.notify_play_stopped();
+            hello = pm.find("headless-hello");
+            bool play_stop_ok = get_bool(hello, "hook_play_stop");
+
+            con_selected = entt::null;
+            pm.notify_selection_changed();
+            hello = pm.find("headless-hello");
+            bool sig_sel_ok = get_str(hello, "sig_sel") == "nil";
+            pm.notify_room_opened("{\"name\":\"HeadlessRoom\"}");
+            hello = pm.find("headless-hello");
+            bool room_open_ok = get_str(hello, "hook_room") == "table" &&
+                get_str(hello, "sig_room") == "table";
+            pm.notify_room_closed();
+            hello = pm.find("headless-hello");
+            bool room_close_ok = get_bool(hello, "hook_room_close");
+
+            // Disabling unloads the sandbox and cancels pending task.wait.
+            std::string derr;
+            bool disable_ok = pm.disable_plugin("headless-hello", derr);
+            pm.tick(0.25);
+            pm.tick(0.25);
+            hello = pm.find("headless-hello");
+            bool unload_ok = disable_ok && hello && !hello->enabled && hello->sandbox == nullptr &&
+                hello->status == "disabled" && !get_bool(hello, "wait_finished");
+
+            // Dev hot reload: directory installs are dev packages; editing the
+            // installed entry triggers one debounced reload keeping the last
+            // good instance on failure (success path checked here).
+            bool dev_install_ok = pm.install_plugin(src_hot, false, ierr);
+            auto* hot = pm.find("headless-hot");
+            bool hot_enabled = hot && hot->enabled && hot->status == "enabled" && hot->dev &&
+                get_str(hot, "hot_tag") == "v1";
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            pm.tick(0.016);
+            write_plugin_file(cfg_dir / "plugins" / "headless-hot" / "main.luau",
+                              "plugin.SetSetting(\"hot_tag\", \"v2\")\n");
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            pm.tick(0.016);
+            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            pm.tick(0.016);
+            hot = pm.find("headless-hot");
+            bool hot_reload_ok = hot && hot->enabled && hot->status == "enabled" &&
+                get_str(hot, "hot_tag") == "v2";
+
+            // Deterministic packaging + zip install (non-dev, hash verified).
+            const fs::path zip_path = plugin_tmp / "reader.crumblt-plugin";
+            const std::string pkg_out = pm.handle_command(
+                "plugins package \"" + src_reader.string() + "\" \"" + zip_path.string() + "\"");
+            bool package_ok = pkg_out.rfind("packaged ", 0) == 0 && fs::exists(zip_path);
+            bool zip_install_ok = pm.install_plugin(zip_path, false, ierr);
+            auto* reader2 = pm.find("headless-reader");
+            bool zip_record_ok = reader2 && !reader2->dev && reader2->package_ok &&
+                reader2->enabled && reader2->status == "enabled";
+
+            // Modified non-dev package must be refused on rescan.
+            write_plugin_file(cfg_dir / "plugins" / "headless-reader" / "main.luau",
+                              "plugin.SetSetting(\"tamper\", true)\n");
+            pm.scan();
+            auto* reader3 = pm.find("headless-reader");
+            bool tamper_ok = reader3 && !reader3->package_ok && reader3->status == "error" &&
+                has_text(reader3->last_error, "hash mismatch");
+
+            std::string rerr;
+            bool remove_ok = pm.remove_plugin("headless-hot", rerr) &&
+                pm.find("headless-hot") == nullptr &&
+                !fs::exists(cfg_dir / "plugins" / "headless-hot");
+
+            pm.shutdown();
+            con.plugins = nullptr;
+            std::error_code cleanup_ec;
+            fs::remove_all(plugin_tmp, cleanup_ec);
+
+            plugin_ok = scan_ok && console_list_ok && enable_blocked && consent_ok && enable_ok &&
+                hello_running && entry_ok && rename_ok && notify_log_ok && ui_events_ok &&
+                reader_ok && play_start_ok && play_block_ok && play_stop_ok && sig_sel_ok &&
+                room_open_ok && room_close_ok && unload_ok && dev_install_ok && hot_enabled &&
+                hot_reload_ok && package_ok && zip_install_ok && zip_record_ok && tamper_ok &&
+                remove_ok;
+            std::cout << "[Studio] Plugins: " << (plugin_ok ? "ok" : "FAIL")
+                      << " (scan=" << scan_ok << " list=" << console_list_ok
+                      << " enable_blocked=" << enable_blocked << " consent=" << consent_ok
+                      << " enable=" << enable_ok << " running=" << hello_running
+                      << " entry=" << entry_ok << " rename=" << rename_ok
+                      << " notify_log=" << notify_log_ok << " ui=" << ui_events_ok
+                      << " reader=" << reader_ok << " play_start=" << play_start_ok
+                      << " play_block=" << play_block_ok << " play_stop=" << play_stop_ok
+                      << " sig_sel=" << sig_sel_ok << " room_open=" << room_open_ok
+                      << " room_close=" << room_close_ok << " unload=" << unload_ok
+                      << " dev_install=" << dev_install_ok << " hot=" << hot_enabled
+                      << " hot_reload=" << hot_reload_ok << " package=" << package_ok
+                      << " zip_install=" << zip_install_ok << " zip_record=" << zip_record_ok
+                      << " tamper=" << tamper_ok << " remove=" << remove_ok << ").\n";
         }
 
         const bool inspection_ok = space_ok && entities_ok && inspect_ok && select_ok && focus_ok && gizmo_ok;

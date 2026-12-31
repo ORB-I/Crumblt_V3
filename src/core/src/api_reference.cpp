@@ -20,6 +20,7 @@ std::string contexts_text(const capabilities::CapabilityInfo& info) {
     if (allowed_in(info, capabilities::kCtxReplicated)) names.push_back("Replicated");
     if (allowed_in(info, capabilities::kCtxEditor)) names.push_back("Editor");
     if (allowed_in(info, capabilities::kCtxModule)) names.push_back("Module");
+    if (allowed_in(info, capabilities::kCtxStudio)) names.push_back("Studio");
     std::string out;
     for (size_t i = 0; i < names.size(); ++i) {
         if (i) out += ", ";

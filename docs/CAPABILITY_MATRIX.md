@@ -15,7 +15,7 @@ Capabilities are the only way a script reaches host surfaces. Unknown capability
 - Deny lists win over grants (manifest `deny` and per-script `deny`). Per-script `capabilities` replaces the manifest defaults; `untrusted: true` uses the restrictive baseline.
 - Legacy manifests (no `version`, including v1.5.0) keep lenient parsing and the seven legacy defaults; version 1 manifests are strict and reject unknown keys or capabilities.
 
-## Capability matrix (32 capabilities)
+## Capability matrix (40 capabilities)
 
 | Capability | Allowed contexts | Machine scope | Purpose |
 |---|---|---|---|
@@ -51,6 +51,14 @@ Capabilities are the only way a script reaches host surfaces. Unknown capability
 | `input` | Client, Replicated, Editor, Module | client machine only | Read user input state (client-only) |
 | `camera` | Client, Replicated, Editor, Module | client machine only | Read/control the local camera (client-only) |
 | `datastore` | Server, Replicated, Editor, Module | server machine only | Use room-scoped persistent key-value storage (server-only) |
+| `studio_ui` | Studio | any machine | Add plugin panels, toolbar buttons and menu items |
+| `studio_scene_read` | Studio | any machine | Read the Studio hierarchy, selection, properties and assets |
+| `studio_scene_write` | Studio | any machine | Create/destroy/edit Studio instances (undo-grouped) |
+| `studio_project_write` | Studio | any machine | Import project assets and project settings through the host |
+| `studio_files_read` | Studio | any machine | Read files explicitly picked through host file dialogs |
+| `studio_files_write` | Studio | any machine | Write files explicitly picked through host file dialogs |
+| `studio_network` | Studio | any machine | Host-mediated http/https requests with size and timeout caps |
+| `studio_clipboard` | Studio | any machine | Read/write the system clipboard through the host |
 
 ## Defaults
 

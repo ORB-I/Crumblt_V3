@@ -4,6 +4,7 @@
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/aa_gl.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
 #include "imgui_internal.h"
@@ -395,6 +396,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
     static char rename_buffer[128] = {};
     static bool rename_focus_requested = false;
     static bool show_controls_window = false;
+    static bool show_plugins_window = false;
     // Script Editor pane (basic IDE): which entity's Script is open, and the
     // open/ lifetime head. Double-clicking a script object or choosing it
     // from the hierarchy context menu opens it here.
@@ -568,6 +570,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
         }
         if (ImGui::BeginMenu("Help")) {
             ImGui::MenuItem("Controls", nullptr, &show_controls_window);
+            ImGui::MenuItem("Plugins", nullptr, &show_plugins_window);
             ImGui::Separator();
             ImGui::MenuItem("Version 3.1.3192", nullptr, false, false);
             ImGui::EndMenu();
@@ -2132,6 +2135,84 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 ImGui::BulletText("Ctrl+O: open project");
                 ImGui::BulletText("Ctrl+S: save project");
                 ImGui::BulletText("~: toggle Developer Console");
+            }
+        }
+        ImGui::End();
+    }
+
+    if (show_plugins_window) {
+        ImGui::SetNextWindowSize(ImVec2(620.0f, 320.0f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Plugins", &show_plugins_window)) {
+            ImGui::TextDisabled("This legacy ImGui editor lists and manages plugins only. Plugin panels, menus and toolbar buttons render in Qt Studio.");
+            ImGui::Separator();
+            if (console.plugins) {
+                static std::string plugin_feedback;
+                const auto& instances = console.plugins->instances();
+                if (instances.empty()) {
+                    ImGui::TextDisabled("No plugins installed. Use the console: plugins install <path>");
+                } else if (ImGui::BeginTable("##legacy_plugins", 5, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Name");
+                    ImGui::TableSetupColumn("Version");
+                    ImGui::TableSetupColumn("Scope");
+                    ImGui::TableSetupColumn("Status");
+                    ImGui::TableSetupColumn("Actions");
+                    ImGui::TableHeadersRow();
+                    for (const auto& inst : instances) {
+                        if (!inst) continue;
+                        const std::string pid = inst->manifest.id;
+                        ImGui::PushID(pid.c_str());
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(inst->manifest.name.empty() ? pid.c_str() : inst->manifest.name.c_str());
+                        if (!inst->last_error.empty()) {
+                            ImGui::TextDisabled("%s", inst->last_error.c_str());
+                        }
+                        if (!inst->declared.empty()) {
+                            std::string caps;
+                            for (const auto& cap : inst->declared) {
+                                if (!caps.empty()) caps += ", ";
+                                caps += cap;
+                            }
+                            ImGui::TextDisabled("%s", caps.c_str());
+                        }
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(inst->manifest.version.c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(inst->scope.c_str());
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(inst->status.c_str());
+                        ImGui::TableNextColumn();
+                        const bool running = inst->enabled;
+                        if (running) {
+                            if (ImGui::SmallButton("Disable")) {
+                                std::string err;
+                                plugin_feedback = console.plugins->disable_plugin(pid, err) ? ("Disabled " + pid) : ("Disable failed: " + err);
+                            }
+                        } else {
+                            if (ImGui::SmallButton("Enable")) {
+                                std::string err;
+                                if (inst->needs_consent) {
+                                    plugin_feedback = "Consent required: run 'plugins consent " + pid + "'";
+                                } else {
+                                    plugin_feedback = console.plugins->enable_plugin(pid, err) ? ("Enabled " + pid) : ("Enable failed: " + err);
+                                }
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Reload")) {
+                            std::string err;
+                            plugin_feedback = console.plugins->reload_plugin(pid, err) ? ("Reloaded " + pid) : ("Reload failed: " + err);
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                if (!plugin_feedback.empty()) {
+                    ImGui::Separator();
+                    ImGui::TextWrapped("%s", plugin_feedback.c_str());
+                }
+            } else {
+                ImGui::TextDisabled("Plugin manager is not available in this Studio build.");
             }
         }
         ImGui::End();

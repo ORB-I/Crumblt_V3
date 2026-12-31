@@ -30,6 +30,12 @@ namespace {
 // ===========================================================================
 
 constexpr int kMaxScheduledCoroutines = 128;
+inline int sched_limit_for(const LuauSandbox* sb) {
+    if (sb && sb->host_ctx.max_coroutines > 0) {
+        return static_cast<int>(sb->host_ctx.max_coroutines);
+    }
+    return kMaxScheduledCoroutines;
+}
 constexpr int kMaxResumesPerPump = 64;
 constexpr size_t kMaxJsonBytes = 64u * 1024u;
 constexpr int kMaxJsonDepth = 32;
@@ -2739,8 +2745,8 @@ bool spawn_new_thread(lua_State* L, LuauSandbox* sb, int first_arg, const char* 
 int fn_task_spawn(lua_State* L) {
     auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
     if (!sb) { luaL_error(L, "task.spawn: scheduler is not available"); return 0; }
-    if (sched_list_count(L) >= kMaxScheduledCoroutines) {
-        luaL_error(L, "ERR_LIMIT_SPAWN task scheduler limit reached (%d suspended or scheduled coroutines)", kMaxScheduledCoroutines);
+    if (sched_list_count(L) >= sched_limit_for(sb)) {
+        luaL_error(L, "ERR_LIMIT_SPAWN task scheduler limit reached (%d suspended or scheduled coroutines)", sched_limit_for(sb));
         return 0;
     }
     lua_State* co = nullptr;
@@ -2789,8 +2795,8 @@ int fn_task_spawn(lua_State* L) {
 int schedule_deferred(lua_State* L, LuauSandbox* sb, int first_arg, double delay, const char* api_name) {
     if (!finite_num(delay)) { luaL_error(L, "%s: duration must be finite", api_name); return 0; }
     if (delay < 0.0) delay = 0.0;
-    if (sched_list_count(L) >= kMaxScheduledCoroutines) {
-        luaL_error(L, "ERR_LIMIT_SPAWN task scheduler limit reached (%d suspended or scheduled coroutines)", kMaxScheduledCoroutines);
+    if (sched_list_count(L) >= sched_limit_for(sb)) {
+        luaL_error(L, "ERR_LIMIT_SPAWN task scheduler limit reached (%d suspended or scheduled coroutines)", sched_limit_for(sb));
         return 0;
     }
     lua_State* co = nullptr;
@@ -3054,9 +3060,9 @@ bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has
             (void)pump_task_scheduler(L, sb);
             return false;
         }
-        if (sched_list_count(L) >= kMaxScheduledCoroutines) {
+        if (sched_list_count(L) >= sched_limit_for(sb)) {
             lua_settop(L, base);
-            sb->last_error = std::string(lbl) + ": ERR_LIMIT_SPAWN task scheduler limit reached (128 suspended or scheduled coroutines)";
+            sb->last_error = std::string(lbl) + ": ERR_LIMIT_SPAWN task scheduler limit reached (" + std::to_string(sched_limit_for(sb)) + " suspended or scheduled coroutines)";
             emit_sandbox_output(sb, 2, sb->last_error);
             (void)pump_task_scheduler(L, sb);
             return false;
@@ -3140,6 +3146,132 @@ bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has
     return ok;
 }
 
+bool run_json_callback(LuauSandbox* sb, const char* name, int ref, const std::string& json_arg,
+                       bool has_arg, const char* label) {
+    if (!sb) return false;
+    lua_State* L = sb->L;
+    const char* lbl = label ? label : (name ? name : "callback");
+    if (!L) { sb->last_error = std::string(lbl) + ": no Luau state"; return false; }
+    const int base = lua_gettop(L);
+    bool ok = true;
+    try {
+        if (ref != 0) {
+            lua_getref(L, ref);
+            if (!lua_isfunction(L, -1)) {
+                lua_pop(L, 1);
+                sb->last_error = std::string(lbl) + ": invalid callback";
+                (void)pump_task_scheduler(L, sb);
+                return false;
+            }
+        } else if (name) {
+            lua_getglobal(L, name);
+            if (!lua_isfunction(L, -1)) {
+                lua_pop(L, 1);
+                sb->last_error = std::string(lbl) + ": missing export";
+                (void)pump_task_scheduler(L, sb);
+                return false;
+            }
+        } else {
+            sb->last_error = std::string(lbl) + ": missing callback";
+            return false;
+        }
+        if (sched_list_count(L) >= sched_limit_for(sb)) {
+            lua_settop(L, base);
+            sb->last_error = std::string(lbl) + ": ERR_LIMIT_SPAWN task scheduler limit reached (" + std::to_string(sched_limit_for(sb)) + " suspended or scheduled coroutines)";
+            emit_sandbox_output(sb, 2, sb->last_error);
+            (void)pump_task_scheduler(L, sb);
+            return false;
+        }
+        lua_State* co = lua_newthread(L);
+        lua_setthreaddata(co, sb);
+        if (!lua_checkstack(co, 8)) {
+            lua_settop(L, base);
+            sb->last_error = std::string(lbl) + ": coroutine stack overflow";
+            emit_sandbox_output(sb, 2, sb->last_error);
+            (void)pump_task_scheduler(L, sb);
+            return false;
+        }
+        lua_pushvalue(L, -2); // copy fn
+        lua_xmove(L, co, 1);
+        int nargs = 0;
+        if (has_arg) {
+            crumblt::json::Value parsed;
+            std::string perr;
+            bool parsed_ok = true;
+            if (json_arg.empty()) {
+                parsed = crumblt::json::Value{};
+            } else {
+                parsed_ok = crumblt::json::Value::parse(json_arg, parsed, perr);
+            }
+            if (!parsed_ok) {
+                lua_settop(L, base);
+                sb->last_error = std::string(lbl) + ": invalid JSON argument: " + perr;
+                emit_sandbox_output(sb, 2, sb->last_error);
+                return false;
+            }
+            push_json_value(L, parsed);
+            lua_xmove(L, co, 1);
+            nargs = 1;
+        }
+        const int epoch = sched_current_epoch(L);
+        const double now = sb->host_ctx.clock_seconds;
+        const int id = sched_add(L, nargs, now, epoch + 1, lbl);
+        lua_settop(L, base);
+
+        ResumeResult res = ResumeResult::Finished;
+        if (push_sched(L)) {
+            const int sched = lua_gettop(L);
+            lua_getfield(L, sched, "list");
+            const int list = lua_gettop(L);
+            const int len = lua_objlen(L, list);
+            int found = 0;
+            for (int i = 1; i <= len; ++i) {
+                lua_rawgeti(L, list, i);
+                lua_getfield(L, -1, "id");
+                const int eid = lua_tointeger(L, -1);
+                lua_pop(L, 2);
+                if (eid == id) { found = i; break; }
+            }
+            if (found > 0) {
+                try {
+                    res = resume_entry(L, sb, list, found, epoch, now);
+                } catch (const std::exception& e) {
+                    lua_settop(L, base);
+                    sb->last_error = std::string(lbl) + ": " + e.what();
+                    emit_sandbox_output(sb, 2, sb->last_error);
+                    ok = false;
+                    res = ResumeResult::Errored;
+                } catch (...) {
+                    lua_settop(L, base);
+                    sb->last_error = std::string(lbl) + ": unknown Luau exception";
+                    emit_sandbox_output(sb, 2, sb->last_error);
+                    ok = false;
+                    res = ResumeResult::Errored;
+                }
+            }
+            lua_settop(L, base);
+        }
+        if (res == ResumeResult::Errored) ok = false;
+    } catch (const std::exception& e) {
+        try { lua_settop(L, base); } catch (...) {}
+        sb->last_error = std::string(lbl) + ": " + e.what();
+        emit_sandbox_output(sb, 2, sb->last_error);
+        ok = false;
+    } catch (...) {
+        try { lua_settop(L, base); } catch (...) {}
+        sb->last_error = std::string(lbl) + ": unknown Luau exception";
+        emit_sandbox_output(sb, 2, sb->last_error);
+        ok = false;
+    }
+    const std::string saved_error = sb->last_error;
+    const bool pumped = pump_task_scheduler(L, sb);
+    if (ok) {
+        if (!pumped) ok = false;
+    } else {
+        sb->last_error = saved_error;
+    }
+    return ok;
+}
 void cancel_task_scheduler(lua_State* L) {
     if (!L) return;
     try {

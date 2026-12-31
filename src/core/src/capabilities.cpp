@@ -51,6 +51,16 @@ const std::vector<CapabilityInfo>& table() {
         {"input", "Read user input state (client-only)", kClientCtx, Scope::ClientMachine},
         {"camera", "Read/control the local camera (client-only)", kClientCtx, Scope::ClientMachine},
         {"datastore", "Use room-scoped persistent key-value storage (server-only)", kServerCtx, Scope::ServerMachine},
+        // M8 Studio plugin capabilities: Studio host context only, never
+        // granted to room/server/client scripts.
+        {"studio_ui", "Add plugin panels, toolbar buttons and menu items", kCtxStudio, Scope::Any},
+        {"studio_scene_read", "Read the Studio hierarchy, selection, properties and assets", kCtxStudio, Scope::Any},
+        {"studio_scene_write", "Create/destroy/edit Studio instances (undo-grouped)", kCtxStudio, Scope::Any},
+        {"studio_project_write", "Import project assets and project settings through the host", kCtxStudio, Scope::Any},
+        {"studio_files_read", "Read files explicitly picked through host file dialogs", kCtxStudio, Scope::Any},
+        {"studio_files_write", "Write files explicitly picked through host file dialogs", kCtxStudio, Scope::Any},
+        {"studio_network", "Host-mediated http/https requests with size and timeout caps", kCtxStudio, Scope::Any},
+        {"studio_clipboard", "Read/write the system clipboard through the host", kCtxStudio, Scope::Any},
     };
     return entries;
 }
@@ -221,6 +231,7 @@ std::string canonical_context_name(const std::string& context) {
     if (context == "Replicated") return "Replicated";
     if (context == "Editor") return "Editor";
     if (context == "Module") return "Module";
+    if (context == "Studio") return "Studio";
     return "Server";
 }
 
@@ -230,6 +241,7 @@ uint32_t context_mask_from_name(const std::string& context) {
     if (context == "Replicated") return kCtxReplicated;
     if (context == "Editor") return kCtxEditor;
     if (context == "Module") return kCtxModule;
+    if (context == "Studio") return kCtxStudio;
     return 0;
 }
 

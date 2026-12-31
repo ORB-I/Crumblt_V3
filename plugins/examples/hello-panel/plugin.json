@@ -1,0 +1,10 @@
+{
+  "id": "hello-panel",
+  "name": "Hello Panel",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_ui"],
+  "description": "A small greeting panel that shows how to build a widget tree and update it from a button callback.",
+  "author": "Crumblt"
+}

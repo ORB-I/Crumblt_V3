@@ -1,4 +1,5 @@
 #include "studio_all.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #ifdef _WIN32
@@ -87,7 +88,9 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"gui dump", "Dump the 2D GUI display list as JSON with draw stats."},
         {"gui click <player> <path>", "Send a left click to a GUI node (Play Mode pumps script events)."},
         {"gui type <player> <path> <text>", "Focus a TextBox and type/replace its text."},
-        {"gui validate", "Validate the StarterGui/PlayerGui document and image asset paths."}
+        {"gui validate", "Validate the StarterGui/PlayerGui document and image asset paths."},
+        {"plugins list|enable <id>|disable <id>|reload <id>|consent <id>|install <path>|package <dir>|remove <id>|undo|notifications|logs",
+         "Manage Studio plugins (user/project scope, consent, packaging)."}
     };
     std::string key = lower_copy(trim_copy(topic));
     if (key.empty()) {
@@ -1099,6 +1102,10 @@ void DeveloperConsole::execute(const std::string& raw_line) {
         cmd_gui(tokens, trimmed);
         return;
     }
+    if (cmd == "plugins" || cmd == "plugin") {
+        cmd_plugins(trimmed);
+        return;
+    }
 
     auto custom = custom_commands.find(cmd);
     if (custom != custom_commands.end()) {
@@ -2100,5 +2107,25 @@ void DeveloperConsole::render() {
 #endif // !CRUMBLT_UI_QT
 
 
+
+void DeveloperConsole::cmd_plugins(const std::string& raw_line) {
+    if (!plugins) {
+        error("Plugin manager is not available in this Studio build.");
+        return;
+    }
+    const std::string out = plugins->handle_command(raw_line);
+    if (out.empty()) return;
+    size_t start = 0;
+    while (start <= out.size()) {
+        const size_t nl = out.find('\n', start);
+        const std::string line = out.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+        if (!line.empty()) {
+            if (line.rfind("error:", 0) == 0) error(line);
+            else info(line);
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+}
 
 } // namespace crumblt::studio_types

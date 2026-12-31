@@ -39,6 +39,7 @@
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 #include "crumblt/core/imgui_style.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/physics.hpp"
@@ -247,6 +248,33 @@ entt::entity hovered_entity = entt::null;
 ViewportRect viewport_rect;
 DeveloperConsole console(registry, asset_cache, selected_entity, session, camera, viewport_rect,
                          project, gizmo, hovered_entity);
+// M8 Studio plugins: the legacy ImGui editor manages plugin lifecycle through
+// the Plugins window and the console; plugin panels, menus and toolbar items
+// render in Qt Studio only.
+crumblt::studio_plugins::PluginManager legacy_plugins;
+bool legacy_plugins_ready = false;
+{
+    const char* cfg_env = std::getenv("CRUMBLT_STUDIO_CONFIG_DIR");
+    std::filesystem::path config_dir;
+    if (cfg_env && *cfg_env) {
+        config_dir = cfg_env;
+    } else {
+        const char* appdata = std::getenv("APPDATA");
+        config_dir = (appdata && *appdata) ? (std::filesystem::path(appdata) / "Crumblt" / "Studio")
+                                           : std::filesystem::path("crumblt-studio-config");
+    }
+    std::string plugin_config_error;
+    if (legacy_plugins.configure(config_dir.string(), "", plugin_config_error)) {
+        legacy_plugins.set_ui_available(false);
+        legacy_plugins.set_scene(&registry, nullptr, nullptr, &selected_entity, nullptr);
+        console.plugins = &legacy_plugins;
+        legacy_plugins.scan();
+        legacy_plugins.startup();
+        legacy_plugins_ready = true;
+    } else {
+        std::cerr << "[Studio] Plugin manager unavailable: " << plugin_config_error << "\n";
+    }
+}
 // --capture-quality: Studio edit-viewport shadow proof (mirrors the client
 // harness). Renders the real render_scene_3d scene (default snapshot + one
 // floating cube) in Primitive and Standard, stitches side by side, and
@@ -446,6 +474,17 @@ while (g_running) {
     last_frame_time = now;
     if (dt > 0.1f) dt = 0.1f;
 
+    if (legacy_plugins_ready) {
+        static bool legacy_play_active = false;
+        const bool playing_now = session.is_playing.load();
+        if (playing_now != legacy_play_active) {
+            legacy_play_active = playing_now;
+            if (playing_now) legacy_plugins.notify_play_started("play");
+            else legacy_plugins.notify_play_stopped();
+        }
+        legacy_plugins.tick(dt);
+    }
+
     if (duration_seconds > 0) {
         auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - start_time).count();
         if (elapsed >= duration_seconds) {
@@ -621,6 +660,10 @@ while (g_running) {
 
 std::cout << "[Studio] Rendered " << frame_count << " frames. Shutting down...\n";
 
+if (legacy_plugins_ready) {
+    legacy_plugins.shutdown();
+    console.plugins = nullptr;
+}
 stop_play_mode(session, &registry);
 
 // Cleanup

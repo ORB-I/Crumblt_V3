@@ -17,8 +17,11 @@
 #include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
+#include "crumblt/core/studio_plugins.hpp"
 
 class QAction;
+class QDragEnterEvent;
+class QDropEvent;
 class QCheckBox;
 class QComboBox;
 class QDockWidget;
@@ -164,6 +167,8 @@ public:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 private slots:
     void tick();
@@ -257,6 +262,23 @@ private:
     bool handleScriptAction(const QString& action, entt::entity entity, QString& feedback);
     QString readScriptFile(const std::string& modulePath, bool& ok);
     bool writeScriptFile(const std::string& modulePath, const std::string& source, QString& error);
+
+    // M8 Studio plugins (studio_qt_plugins.cpp).
+    struct PluginUiState;
+    void initPlugins();
+    void shutdownPlugins();
+    void tickPlugins(float dt);
+    void refreshPluginUi();
+    void reconfigurePluginsForProject(bool notify_room);
+    void installPluginFromDialog(bool project_scope);
+    void showPluginConsent(const std::string& id);
+    std::unique_ptr<crumblt::studio_plugins::PluginManager> plugins_;
+    PluginUiState* plugin_ui_{nullptr};
+    uint64_t plugin_ui_revision_{0};
+    entt::entity plugin_last_selected_{entt::null};
+    bool plugin_selection_synced_{false};
+    bool plugin_play_active_{false};
+    std::string plugin_project_root_;
 
     // Play/runtime.
     void servicePlayNetwork(float dt);

@@ -1,0 +1,10 @@
+{
+  "id": "batch-rename",
+  "name": "Batch Rename",
+  "version": "1.0.0",
+  "studio_api": "1",
+  "entry": "main.luau",
+  "capabilities": ["studio_ui", "studio_scene_read", "studio_scene_write"],
+  "description": "Prefixes the name of every Workspace child in a single undo step.",
+  "author": "Crumblt"
+}
