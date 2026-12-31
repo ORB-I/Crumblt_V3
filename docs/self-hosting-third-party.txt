@@ -1,0 +1,17 @@
+Crumblt self-hosted server bundle - third-party notices
+
+This bundle includes the following third-party components:
+
+- Luau (https://github.com/luau-lang/luau) - MIT License. See LICENSE.Luau.txt.
+- Lua (https://www.lua.org/) - MIT License (portions derived from Lua). See LICENSE.Lua.txt.
+- EnTT (https://github.com/skypjack/entt) - MIT License.
+- ENet (https://github.com/lsalzman/enet) - MIT License.
+- Jolt Physics (https://github.com/jrouwe/JoltPhysics) - MIT License.
+- Wasmtime (https://github.com/bytecodealliance/wasmtime), wasmtime.dll -
+  Apache License 2.0 with LLVM Exception.
+- MinGW-w64 runtime DLLs (libgcc_s_seh-1.dll, libstdc++-6.dll,
+  libwinpthread-1.dll) - GPLv3 with the GCC Runtime Library Exception;
+  see LICENSE.GPLv3.txt.
+
+Crumblt itself is licensed under the PolyForm Noncommercial License 1.0.0;
+see LICENSE.

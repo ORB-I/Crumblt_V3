@@ -140,6 +140,16 @@ host-local `--owner-allowlist` (`--supabase-url` / `--supabase-anon-key`
 configure verification). The legacy `/auth/register|login|refresh` supervisor
 routes were removed; account login lives in Supabase, not the supervisor.
 
+## Self-hosted server
+
+Prebuilt Windows bundles of the supervisor and room server are attached to
+GitHub releases as `crumblt-selfhost-v<version>-win64.zip`. The bundle holds
+`crumblt-supervisor.exe`, `crumblt-server.exe`, `wasmtime.dll`, the MinGW
+runtime DLLs, licenses, and `README.txt` with setup steps (local quick start,
+HTTPS reverse-proxy hosting, optional Supabase account login). Build it from
+the repo with `package_selfhost.ps1`; full instructions live in
+`docs/self-hosting.md`.
+
 ## Logging
 
 Set `CRUMBLT_LOG_LEVEL=debug|info|warn|error` to filter core structured logs

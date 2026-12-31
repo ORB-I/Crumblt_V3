@@ -19,6 +19,7 @@ $clientZip = Join-Path $relDir "crumblt-client-v$Version-win64.zip"
 $studioZip = Join-Path $relDir "crumblt-studio-v$Version-win64.zip"
 $setupZip  = Join-Path $relDir 'crumblt-launcher-setup.zip'
 $manifest  = Join-Path $relDir 'latest.json'
+$selfhostZip = Join-Path $relDir "crumblt-selfhost-v$Version-win64.zip"
 foreach ($f in @($clientZip,$studioZip)) { if (-not (Test-Path $f)) { throw "missing $f - package it first (see package_release.ps1)" } }
 if (-not (Test-Path $setupZip)) {
   # Build the stable setup zip from the two launcher exes if present.
@@ -58,12 +59,14 @@ $ErrorActionPreference = 'Continue'
 gh release view "v$Version" --repo $Repo 2>$null | Out-Null
 $releaseExists = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = $prevEap
+$assets = @($clientZip, $studioZip, $setupZip, $manifest)
+if (Test-Path $selfhostZip) { $assets += $selfhostZip } else { echo "note: $selfhostZip not found - packaging selfhost bundle is optional (see package_selfhost.ps1)" }
 if ($releaseExists) {
   echo "Release v$Version exists - uploading assets (clobber)"
-  gh release upload "v$Version" $clientZip $studioZip $setupZip $manifest --repo $Repo --clobber
+  gh release upload "v$Version" @assets --repo $Repo --clobber
 } else {
   echo "Creating release v$Version"
-  gh release create "v$Version" $clientZip $studioZip $setupZip $manifest --repo $Repo --title "Crumblt v$Version" --notes $Notes
+  gh release create "v$Version" @assets --repo $Repo --title "Crumblt v$Version" --notes $Notes
 }
 echo "Done. Verify: https://github.com/$Repo/releases/tag/v$Version"
 echo "Then copy latest.json to the website (crumblt.com/latest.json) so the launcher finds it without a rebuild:"
