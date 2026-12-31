@@ -78,10 +78,23 @@ void ViewportWidget::paintGL() {
     const int fw = std::max(1, static_cast<int>(std::lround(width() * dpr)));
     const int fh = std::max(1, static_cast<int>(std::lround(height() * dpr)));
     const bool playing = owner_->session.is_playing.load();
+    // Play Mode uses third-person orbit like the standalone client:
+    // camera.pos stays the player capsule center (physics/network pivot) and
+    // camera.target - camera.pos is the view look direction. Draw from a
+    // derived camera placed behind the player and keep the player visible.
+    Camera view_camera = owner_->camera;
+    if (playing) {
+        crumblt::math::Vec3 look = owner_->camera.target - owner_->camera.pos;
+        if (look.length() > 1e-5f) look = look * (1.0f / look.length());
+        else look = crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
+        constexpr float kPlayOrbitDistance = 10.0f;
+        view_camera.target = owner_->camera.pos;
+        view_camera.pos = owner_->camera.pos - look * kPlayOrbitDistance;
+    }
     crumblt::studio_play::render_scene_3d(
-        owner_->registry, owner_->assets, owner_->camera,
+        owner_->registry, owner_->assets, view_camera,
         fw, fh, 0, 0, fw, fh,
-        playing, owner_->session.my_avatar_id,
+        false, owner_->session.my_avatar_id,
         owner_->selected_entity, owner_->hovered_entity,
         &owner_->session, &owner_->project);
     drawGizmo();
@@ -373,6 +386,16 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
         else if (event->button() == Qt::MiddleButton) button = 3;
         crumblt::studio_play::play_gui_pointer_down(
             owner_->session, button, static_cast<float>(pos.x() * dpr), static_cast<float>(pos.y() * dpr));
+        // Right-drag also orbits the Play camera (third person), while the
+        // pointer event is still forwarded to PlayerGui above.
+        if (event->button() == Qt::RightButton) {
+            drag_ = DragMode::FreeLook;
+            last_mouse_ = pos;
+            mouse_tracking_valid_ = true;
+            grabMouse();
+            setCursor(Qt::BlankCursor);
+            update();
+        }
         event->accept();
         return;
     }
@@ -405,11 +428,23 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
     if (!owner_) return;
     const QPointF pos = event->position();
     if (owner_->session.is_playing.load()) {
+        const bool looking = drag_ == DragMode::FreeLook;
+        if (looking && mouse_tracking_valid_) {
+            const QPointF delta = pos - last_mouse_;
+            last_mouse_ = pos;
+            crumblt::studio_scene::camera_free_look(
+                owner_->camera, static_cast<float>(delta.x()), static_cast<float>(delta.y()));
+            update();
+        } else {
+            last_mouse_ = pos;
+            mouse_tracking_valid_ = true;
+        }
         const qreal dpr = devicePixelRatioF();
         const float gx = static_cast<float>(pos.x() * dpr);
         const float gy = static_cast<float>(pos.y() * dpr);
         const bool over = crumblt::studio_play::play_gui_pointer_move(owner_->session, gx, gy);
-        if (over) setCursor(Qt::PointingHandCursor);
+        if (looking) setCursor(Qt::BlankCursor);
+        else if (over) setCursor(Qt::PointingHandCursor);
         else unsetCursor();
         event->accept();
         return;
@@ -459,6 +494,10 @@ void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
         else if (event->button() == Qt::MiddleButton) button = 3;
         crumblt::studio_play::play_gui_pointer_up(
             owner_->session, button, static_cast<float>(pos.x() * dpr), static_cast<float>(pos.y() * dpr));
+        if (event->button() == Qt::RightButton && drag_ == DragMode::FreeLook) {
+            endCameraDrag();
+            update();
+        }
         event->accept();
         return;
     }

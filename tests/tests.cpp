@@ -6342,6 +6342,10 @@ end
     {
         using namespace crumblt::avatar;
         auto nearf = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
+        // Legacy animated rig used explicitly by the clip/state-machine tests.
+        // The shipped default player model (blocky_avatar.glb) has no clips.
+        const std::string legacy_avatar_asset = "assets/models/avatar/avatar_animated_v3.glb";
+        const std::string legacy_avatar_hash = "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
         // 10a. State machine: thresholds, rate scaling, crossfades, one-shots, overrides.
         {
             StateMachineConfig cfg;
@@ -6368,10 +6372,33 @@ end
             const auto def_ap = default_animated_appearance();
             CHECK(def_ap.model_asset == kDefaultAvatarModelAsset && def_ap.model_hash == kDefaultAvatarModelHash);
             CHECK(def_ap.scale == 1.0f && def_ap.tint.x == 1.0f && def_ap.body_color.z == 1.0f);
+            CHECK(std::string(kDefaultAvatarModelAsset) == "assets/models/avatar/blocky_avatar.glb");
 
-            SkinnedModelData rig;
+            // Shipped default player model: skinned, 0 clips, 6 joints, rest pose.
+            SkinnedModelData default_rig;
             std::string load_err;
-            CHECK(load_skinned_model(kDefaultAvatarModelAsset, rig, load_err));
+            CHECK(load_skinned_model(kDefaultAvatarModelAsset, default_rig, load_err));
+            CHECK(default_rig.primary_skeleton() != nullptr);
+            CHECK(default_rig.clips.empty() && default_rig.skeletons.size() == 1);
+            CHECK(default_rig.primary_skeleton()->joints.size() == 6);
+            {
+                AvatarAnimationRuntime default_rt;
+                default_rt.set_model(&default_rig);
+                default_rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                CHECK(default_rt.active_clip_index() == -1 && default_rt.active_clip_name().empty());
+                CHECK(!default_rt.play_clip("Idle"));
+                Pose default_pose;
+                CHECK(default_rt.evaluate(default_pose));
+                CHECK(default_pose.joint_count == 6);
+                std::vector<SkinnedMeshOutput> default_skinned;
+                Pose default_pose2;
+                CHECK(skin_runtime_avatar(default_rig, default_rt, default_skinned, default_pose2, nullptr, nullptr));
+                CHECK(default_pose2.joint_count == 6);
+            }
+
+            // Legacy animated rig keeps the 5-clip state machine coverage.
+            SkinnedModelData rig;
+            CHECK(load_skinned_model(legacy_avatar_asset, rig, load_err));
             CHECK(rig.clips.size() == 5 && rig.primary_skeleton() != nullptr);
 
             AvatarAnimationRuntime rt;
@@ -6769,6 +6796,16 @@ end
             for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             return s;
         };
+        // Legacy animated rig used explicitly by the scripting tests that
+        // exercise clips/joints; the default player model has 0 clips/6 joints.
+        const std::string legacy_avatar_asset = "assets/models/avatar/avatar_animated_v3.glb";
+        const std::string legacy_avatar_hash = "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
+        auto legacy_avatar_appearance = [&]() {
+            auto ap = default_animated_appearance();
+            ap.model_asset = legacy_avatar_asset;
+            ap.model_hash = legacy_avatar_hash;
+            return ap;
+        };
 
         // 11a. Luau avatar scripting: methods, components, rate limit, events, caps, ownership.
         using namespace crumblt::ecs;
@@ -6781,7 +6818,7 @@ end
             reg.emplace<Name>(e, name);
             reg.emplace<Placement>(e, Placement{0, false, "Workspace"});
             reg.emplace<Transform>(e, math::Vec3{0, 0, 0}, math::Quat::identity(), math::Vec3{1, 1, 1});
-            reg.emplace<AvatarAppearance>(e, default_animated_appearance());
+            reg.emplace<AvatarAppearance>(e, legacy_avatar_appearance());
             reg.emplace<AvatarAnimator>(e, default_avatar_animator());
             return e;
         };
@@ -6857,8 +6894,8 @@ end
                 CHECK(nearf(hap->scale, 1.2f, 1e-4f));
                 CHECK(nearf(hap->height, 1.75f, 1e-4f));
                 CHECK(nearf(hap->body_color.y, 0.3f, 1e-4f));
-                CHECK(hap->model_asset == kDefaultAvatarModelAsset);
-                CHECK(lower_str(hap->model_hash) == lower_str(kDefaultAvatarModelHash));
+                CHECK(hap->model_asset == legacy_avatar_asset);
+                CHECK(lower_str(hap->model_hash) == lower_str(legacy_avatar_hash));
                 CHECK(han->current_clip == "Run");
                 CHECK(han->loop == false);
                 CHECK(nearf(han->speed, 1.25f, 1e-4f));
@@ -6960,7 +6997,7 @@ print('CE2:' .. tostring(err2))
             wreg.emplace<Name>(we, "WasmAvatar");
             wreg.emplace<Placement>(we, Placement{0, false, "Workspace"});
             wreg.emplace<Transform>(we, math::Vec3{0, 0, 0}, math::Quat::identity(), math::Vec3{1, 1, 1});
-            wreg.emplace<AvatarAppearance>(we, default_animated_appearance());
+            wreg.emplace<AvatarAppearance>(we, legacy_avatar_appearance());
             wreg.emplace<AvatarAnimator>(we, default_avatar_animator());
             std::unordered_set<std::string> wcaps{"avatar_read", "avatar_write", "avatar_animate"};
             std::vector<uint32_t> wusers;
@@ -7086,7 +7123,8 @@ print('CE2:' .. tostring(err2))
             CHECK(animation_event_payload_json(42, rec) == R"({"entity_id":42,"clip":"Jump"})");
             SkinnedModelData rig;
             std::string lerr;
-            CHECK(load_skinned_model(kDefaultAvatarModelAsset, rig, lerr));
+            CHECK(load_skinned_model(legacy_avatar_asset, rig, lerr));
+            CHECK(rig.clips.size() == 5);
             if (rig.clips.size() == 5) {
                 AvatarAnimationRuntime rt;
                 rt.set_model(&rig);
@@ -7119,12 +7157,19 @@ print('CE2:' .. tostring(err2))
             std::string err;
             std::vector<std::string> clips_out;
             CHECK(AvatarRenderer::model_available(kDefaultAvatarModelAsset, kDefaultAvatarModelHash, &err, &clips_out));
-            CHECK(clips_out.size() == 5 && err.empty());
-            CHECK(AvatarRenderer::model_clip_names(kDefaultAvatarModelAsset).size() == 5);
-            CHECK(AvatarRenderer::model_joint_names(kDefaultAvatarModelAsset).size() == 12);
+            CHECK(clips_out.empty() && err.empty());
+            CHECK(AvatarRenderer::model_clip_names(kDefaultAvatarModelAsset).empty());
+            CHECK(AvatarRenderer::model_joint_names(kDefaultAvatarModelAsset).size() == 6);
             const std::string resolved_hash = AvatarRenderer::model_resolved_hash(kDefaultAvatarModelAsset);
             CHECK(!resolved_hash.empty());
             CHECK(lower_str(resolved_hash) == lower_str(kDefaultAvatarModelHash));
+            // Legacy rig stays loadable for older rooms: 5 clips / 12 joints.
+            std::vector<std::string> legacy_clips_out;
+            std::string legacy_err;
+            CHECK(AvatarRenderer::model_available(legacy_avatar_asset, legacy_avatar_hash, &legacy_err, &legacy_clips_out));
+            CHECK(legacy_clips_out.size() == 5 && legacy_err.empty());
+            CHECK(AvatarRenderer::model_clip_names(legacy_avatar_asset).size() == 5);
+            CHECK(AvatarRenderer::model_joint_names(legacy_avatar_asset).size() == 12);
             std::string herr;
             CHECK(!AvatarRenderer::model_available(kDefaultAvatarModelAsset, "deadbeef", &herr));
             CHECK(herr.find("hash mismatch") != std::string::npos);

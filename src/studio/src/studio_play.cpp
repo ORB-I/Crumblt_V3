@@ -844,6 +844,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 crumblt::avatar::AvatarDrawInput in = make_avatar_draw_input(
                     entity_id, *appearance, animator, mesh, render_tf, render_velocity, render_grounded);
                 glPushMatrix();
+                // Capsule-center transform -> feet-at-origin rig.
+                glTranslatef(0.0f, -crumblt::physics::kCapsuleHalfHeight, 0.0f);
                 glScalef(in.appearance_scale, in.appearance_scale, in.appearance_scale);
                 const bool drew_shadow = crumblt::avatar::shared_renderer().draw(
                     in, crumblt::avatar::AvatarDrawPass::Shadow);
@@ -882,6 +884,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 crumblt::avatar::AvatarDrawInput in = make_avatar_draw_input(
                     entity_id, *appearance, animator, mesh, render_tf, render_velocity, render_grounded);
                 glPushMatrix();
+                glTranslatef(0.0f, -crumblt::physics::kCapsuleHalfHeight, 0.0f);
                 glScalef(in.appearance_scale, in.appearance_scale, in.appearance_scale);
                 drew_avatar_model = crumblt::avatar::shared_renderer().draw(
                     in, crumblt::avatar::AvatarDrawPass::Color);

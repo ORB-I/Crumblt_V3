@@ -1263,6 +1263,10 @@ void WorldRuntime::Impl::render(int width, int height) {
                         in.dt = avatar_dt;
                         in.visible = true;
                         in.cast_shadows = entity.has_mesh ? entity.mesh.cast_shadows : true;
+                        // Entity transforms are capsule-center pivots; the rig's
+                        // feet sit at model y=0, so drop the model by the capsule
+                        // half-height to stand it on the ground.
+                        glTranslatef(0.0f, -crumblt::physics::kCapsuleHalfHeight, 0.0f);
                         glScalef(app_scale, app_scale, app_scale);
                         drew_avatar_model = crumblt::avatar::shared_renderer().draw(
                             in, depth_only ? crumblt::avatar::AvatarDrawPass::Shadow

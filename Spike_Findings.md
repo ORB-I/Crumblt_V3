@@ -1605,3 +1605,36 @@ existing `load_runtime`/tick loop.
   GUI preview reuses `crumblt::gui::compute_layout`; plugin export reuses
   `validate_plugin_directory` / `package_plugin` so the UI checklist and
   packager always agree.
+
+## 35. Blocky player model + Studio Play Mode third-person camera
+
+- **Player model:** `kDefaultAvatarModelAsset/Hash` now point at
+  `assets/models/avatar/blocky_avatar.glb` (SHA-256
+  `9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e`, 6 joints,
+  0 clips, 6 skinned meshes, 648 triangles, 0 images). `AvatarRenderer` accepts
+  it (skeleton + geometry present); `AvatarAnimationRuntime::update` early-outs
+  with no active clip and `evaluate` returns the rest pose, which
+  `skin_runtime_avatar` skins. No missing-clip warning is emitted for a
+  zero-clip model because update returns before state resolution.
+- **Backwards compatibility:** `avatar_animated_v3.glb` is untouched, still
+  packaged, and remains the explicit rig in legacy/room/state-machine tests;
+  `package_release.ps1` hashes both GLBs. Snapshot/room/package schemas are
+  unchanged (still 12 component schemas).
+- **No insertable avatar:** removed the hierarchy `+ Avatar` button, the
+  `addAvatar` scene command, and the context-menu `Add Avatar` / `Add Dummy`
+  actions. `create_avatar_entity` remains for Play Mode/headless/tests only.
+- **Grounding:** entity transforms are capsule centers (ground + 1.0) while
+  skinned rigs have feet at model y=0, so client/Studio avatar model draws add
+  `glTranslatef(0, -kCapsuleHalfHeight, 0)` before the appearance scale in both
+  color and shadow passes. Capsule fallback geometry is unchanged.
+- **Play camera:** `startPlay` seeds third-person look dir from editor yaw and
+  pitch -0.45 rad; `paintGL` derives a view camera at
+  `camera.pos - look_dir * 10` targeting `camera.pos` and passes
+  `hide_local_avatar=false`; physics/network/reconcile still use `camera.pos`.
+  RMB press still forwards `play_gui_pointer_down` but also starts FreeLook;
+  move forwards PlayerGui and calls `camera_free_look`; release forwards
+  pointer-up and ends the drag.
+- **Remaining:** optional Ray Traced preview tier still proxies avatars as
+  capsules (unchanged); windowed visual verification of the new model/orbit
+  pending a desktop session. Rig license/provenance still needs confirmation
+  (see NOTICE files).

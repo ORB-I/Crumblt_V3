@@ -571,3 +571,33 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
   `all tests passed` (0 `FAIL line`); `ctest` 1/1; Studio `--headless` exit 0
   with all expected verification lines; Client `--self-test-gravity` all ok and
   `--help` exit 0. Windowed visual inspection still pending a desktop session.
+
+## 2026-12-31 - Blocky player model, Play Mode third-person camera, no insertable avatars
+
+- Default player model switched to `assets/models/avatar/blocky_avatar.glb`
+  (75,892 bytes, SHA-256 `9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e`,
+  skinned 6 joints, 0 clips, rest pose) via `kDefaultAvatarModelAsset/Hash`;
+  added `blocky_avatar.NOTICE.txt`. The legacy animated rig
+  (`avatar_animated_v3.glb`) stays packaged and loadable for older rooms and
+  explicit clip tests. `package_release.ps1` stages both rigs + notices and
+  verifies both SHA-256 hashes.
+- Removed the insertable-avatar UI: hierarchy `+ Avatar` button and context
+  menu `Add Avatar` / `Add Dummy` are gone; the model is only the player avatar.
+  Existing old-room avatar inspector/component support is unchanged.
+- Avatar model draws in the standalone client and Studio (lit + shadow passes)
+  are translated down by `kCapsuleHalfHeight` so feet-at-origin rigs stand on
+  the ground under the capsule-center entity transform.
+- Studio Play Mode now uses standalone-style third-person orbit: `camera.pos`
+  remains the player capsule center and look direction, a derived view camera
+  orbits 10 units behind the player, the local avatar is visible, Play starts
+  with downward pitch (-0.45 rad) and editor yaw, and right-drag orbits while
+  Play pointer events still reach PlayerGui.
+- Tests/headless updated: default model loads 0 clips / 6 joints / rest pose and
+  packages as blocky_avatar; clip/state-machine/scripting tests explicitly use
+  the legacy rig. Headless package/hash/manifest checks now expect blocky.
+- **Verification (Qt-only `build/qt`)**: `crumblt-studio`, `crumblt-client`,
+  `crumblt-tests` build exit 0; `crumblt-tests` exit 0 `all tests passed`;
+  `ctest` 1/1; Studio `--headless` exit 0 with `Linked player avatar: ok` and
+  `Avatar console/packaging: commands=ok, package/upload=ok`; Client
+  `--self-test-gravity` all ok and `--help` exit 0. Windowed visual
+  inspection still needs a desktop session. Releases were not published.

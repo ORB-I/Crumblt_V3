@@ -11,13 +11,15 @@
 
 namespace crumblt::avatar {
 
-// Default animated rig shipped with the client/Studio packages (see
-// assets/models/avatar/avatar_animated_v3.NOTICE.txt). Logical asset path
-// relative to the repository/runtime working directory plus content hash.
+// Default player model shipped with the client/Studio packages (see
+// assets/models/avatar/blocky_avatar.NOTICE.txt). Logical asset path relative
+// to the repository/runtime working directory plus content hash. This is the
+// visible player avatar only, never an insertable scene avatar. The legacy
+// animated rig (avatar_animated_v3.glb) stays packaged for older rooms.
 inline constexpr const char* kDefaultAvatarModelAsset =
-    "assets/models/avatar/avatar_animated_v3.glb";
+    "assets/models/avatar/blocky_avatar.glb";
 inline constexpr const char* kDefaultAvatarModelHash =
-    "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
+    "9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e";
 
 // Server replication tick rate is 20 Hz; used only to align one-shot start
 // ticks when a client joins or receives a request late.

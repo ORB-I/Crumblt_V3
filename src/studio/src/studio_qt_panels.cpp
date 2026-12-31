@@ -1210,16 +1210,6 @@ QMenu* StudioWindow::buildHierarchyContextMenu(QTreeWidgetItem* item) {
     connect(addSunAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
         addSun(svc, parentId, parentLabel);
     });
-    QAction* addAvatarAct = menu->addAction(QStringLiteral("Add Avatar"));
-    addAvatarAct->setEnabled(!playing && canParentChildren);
-    connect(addAvatarAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
-        addAvatar(svc, parentId, parentLabel, false);
-    });
-    QAction* addDummyAct = menu->addAction(QStringLiteral("Add Dummy"));
-    addDummyAct->setEnabled(!playing && canParentChildren);
-    connect(addDummyAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
-        addAvatar(svc, parentId, parentLabel, true);
-    });
 
     QMenu* fxMenu = menu->addMenu(QStringLiteral("Add Post FX"));
     fxMenu->setEnabled(!playing && canAddEffects);

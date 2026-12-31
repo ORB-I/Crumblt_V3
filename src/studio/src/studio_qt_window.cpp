@@ -740,7 +740,6 @@ void StudioWindow::buildDocks() {
     };
     auto* addPartBtn = mkBtn(QStringLiteral("+ Part"), QStringLiteral("Add a Part to Workspace"), QStringLiteral("hierarchyAddPart"), "");
     auto* addLightBtn = mkBtn(QStringLiteral("+ Light"), QStringLiteral("Add a Light to Workspace"), QStringLiteral("hierarchyAddLight"), "");
-    auto* addAvatarBtn = mkBtn(QStringLiteral("+ Avatar"), QStringLiteral("Add an animated Avatar to Workspace"), QStringLiteral("hierarchyAddAvatar"), "");
     auto* addSunBtn = mkBtn(QStringLiteral("+ Sun"), QStringLiteral("Add a Sun to Atmosphere"), QStringLiteral("hierarchyAddSun"), "");
     auto* dupBtn = mkBtn(QStringLiteral("Dup"), QStringLiteral("Duplicate selection (Ctrl+D)"), QStringLiteral("hierarchyDup"), "");
     auto* delBtn = mkBtn(QStringLiteral("Del"), QStringLiteral("Delete selection"), QStringLiteral("hierarchyDel"), "");
@@ -752,9 +751,6 @@ void StudioWindow::buildDocks() {
     });
     connect(addLightBtn, &QPushButton::clicked, this, [this]() {
         addLight(QStringLiteral("Workspace").toStdString(), 0, std::string());
-    });
-    connect(addAvatarBtn, &QPushButton::clicked, this, [this]() {
-        addAvatar(QStringLiteral("Workspace").toStdString(), 0, std::string(), false);
     });
     connect(addSunBtn, &QPushButton::clicked, this, [this]() {
         addSun(QStringLiteral("Lighting").toStdString(), 0, std::string());
@@ -1685,34 +1681,6 @@ entt::entity StudioWindow::addLight(const std::string& service, uint32_t parentI
     return created;
 }
 
-entt::entity StudioWindow::addAvatar(const std::string& service, uint32_t parentId, const std::string& parentLabel, bool dummy) {
-    if (session.is_playing.load()) return entt::null;
-    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string("Workspace") : service);
-    const float sx = std::round(camera.target.x);
-    const float sz = std::round(camera.target.z);
-    const std::string base = dummy ? "Dummy" : "Avatar";
-    entt::entity created = create_avatar_entity(
-        registry, next_unique_entity_name(registry, base),
-        crumblt::math::Vec3{sx, crumblt::physics::kPlayerGroundY, sz}, svc);
-    if (!parentLabel.empty()) {
-        std::string err;
-        if (!set_entity_parent(registry, created, parentId, err)) {
-            delete_entity(registry, created);
-            setStatus("Add " + base + " rejected: " + err);
-            return entt::null;
-        }
-    }
-    const std::string disp = crumblt::ecs::service_display_name(svc);
-    project.selected_service.clear();
-    project.atmosphere_selected = false;
-    markDirty(parentLabel.empty() ? ("Added " + base + " to " + disp + " (" + svc + ")")
-                                  : ("Added " + base + " under " + parentLabel));
-    selectEntity(created, true);
-    afterSceneChanged(true, false);
-    setStatus(project.status_message);
-    return created;
-}
-
 entt::entity StudioWindow::addSun(const std::string& service, uint32_t parentId, const std::string& parentLabel) {
     if (session.is_playing.load()) return entt::null;
     const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string("Lighting") : service);
@@ -1858,11 +1826,19 @@ void StudioWindow::startPlay() {
     }
 
     // Shared spawn: the embedded server seeds the Play avatar at
-    // (0, kPlayerGroundY, 4). Put the camera/player there too, keeping the
-    // current look direction so Play starts facing where the editor looked.
+    // (0, kPlayerGroundY, 4). camera.pos is the player capsule center and
+    // camera.target - camera.pos is the third-person look direction; keep the
+    // editor yaw but start with a downward pitch so the player is in view.
     const crumblt::math::Vec3 spawn(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
     const crumblt::math::Vec3 look = camera.target - camera.pos;
-    const crumblt::math::Vec3 dir = look.length() > 1e-4f ? look.normalized() : crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
+    crumblt::math::Vec3 flat_look(look.x, 0.0f, look.z);
+    if (flat_look.length() <= 1e-4f) flat_look = crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
+    flat_look = flat_look.normalized();
+    const float yaw = std::atan2(-flat_look.x, -flat_look.z);
+    constexpr float kStartPitch = -0.45f;
+    const float cos_pitch = std::cos(kStartPitch);
+    const crumblt::math::Vec3 dir(-cos_pitch * std::sin(yaw), std::sin(kStartPitch),
+                                  -cos_pitch * std::cos(yaw));
     camera.pos = spawn;
     camera.target = spawn + dir * 4.0f;
     prev_jump_down_ = false;

@@ -2270,11 +2270,24 @@ call $set_transform))
         const bool avatar_unique_ok = avatar_e2 != entt::null &&
             entity_display_name(con_reg, avatar_e2) == "Avatar 2";
 
+        auto& ap_ref = con_reg.get<crumblt::ecs::AvatarAppearance>(avatar_e);
+        const std::string default_asset = ap_ref.model_asset;
+        const std::string saved_hash = ap_ref.model_hash;
+        const bool default_asset_is_blocky =
+            default_asset == "assets/models/avatar/blocky_avatar.glb" &&
+            saved_hash == "9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e";
+
         console_clear();
         con.execute("avatar info \"" + avatar_name + "\"");
-        const bool avatar_info_ok = console_has("Avatar #") &&
-            console_has("model_asset: assets/models/avatar/avatar_animated_v3.glb") &&
-            console_has("asset: ok") && console_has("clips (5)");
+        const bool avatar_info_ok = console_has("Avatar #") && default_asset_is_blocky &&
+            console_has("model_asset: assets/models/avatar/blocky_avatar.glb") &&
+            console_has("asset: ok") && !console_has("clips (");
+
+        // The clip/preview console commands need a rig with clips: point this
+        // test avatar at the legacy animated rig explicitly, then restore the
+        // default blocky player model before packaging.
+        ap_ref.model_asset = "assets/models/avatar/avatar_animated_v3.glb";
+        ap_ref.model_hash = "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
 
         con_project.avatar_preview = AvatarPreviewState{};
         con_project.dirty = false;
@@ -2309,6 +2322,9 @@ call $set_transform))
             con_reg.get<crumblt::ecs::AvatarAnimator>(avatar_e).current_clip.empty() &&
             con_project.avatar_preview.clip == "Idle";
 
+        ap_ref.model_asset = default_asset;
+        ap_ref.model_hash = saved_hash;
+
         const std::string pkg_room = "Headless Package Test";
         const fs::path pkg_dir = fs::path("rooms") / "packages" / pkg_room;
         fs::remove_all(pkg_dir, ec);
@@ -2316,24 +2332,22 @@ call $set_transform))
         con.execute("room package \"" + pkg_room + "\"");
         const fs::path pkg_json = pkg_dir / (pkg_room + ".json");
         const fs::path pkg_manifest = pkg_dir / "package_manifest.json";
-        const fs::path pkg_glb = pkg_dir / "assets" / "models" / "avatar" / "avatar_animated_v3.glb";
+        const fs::path pkg_glb = pkg_dir / "assets" / "models" / "avatar" / "blocky_avatar.glb";
         bool pkg_sha_ok = false;
         std::string manifest_text;
         if (fs::exists(pkg_json, ec) && fs::exists(pkg_glb, ec)) {
             std::ifstream gf(pkg_glb, std::ios::binary);
             const std::string gbytes((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
             pkg_sha_ok = crumblt::crypto::sha256_hex(gbytes) ==
-                "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
+                "9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e";
             std::ifstream mf(pkg_manifest);
             manifest_text.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
         }
         const bool pkg_ok = console_has("Packaged room") && console_has("sha256=") &&
             fs::exists(pkg_json, ec) && fs::exists(pkg_manifest, ec) && pkg_sha_ok &&
-            manifest_text.find("avatar_animated_v3.glb") != std::string::npos &&
-            manifest_text.find("5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f") != std::string::npos;
+            manifest_text.find("blocky_avatar.glb") != std::string::npos &&
+            manifest_text.find("9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e") != std::string::npos;
 
-        auto& ap_ref = con_reg.get<crumblt::ecs::AvatarAppearance>(avatar_e);
-        const std::string saved_hash = ap_ref.model_hash;
         ap_ref.model_hash = "deadbeef";
         console_clear();
         con.execute("room package \"" + pkg_room + "\"");

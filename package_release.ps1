@@ -18,8 +18,9 @@
 #                               --self-test-gravity/--play-local entry points
 #   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
-## Avatar rig (M4): both zips include assets\models\avatar\avatar_animated_v3.glb
-# plus its NOTICE file; the SHA-256 is verified before staging.
+## Avatar rigs (M4): both zips include the default blocky player model plus the
+# legacy animated rig (for older rooms) and both NOTICE files; SHA-256 values
+# are verified before staging.
 #
 # Launcher setup zip: both launcher exes plus the MinGW runtime DLLs they
 # import (libgcc_s_seh-1, libstdc++-6, libwinpthread-1) from
@@ -126,13 +127,18 @@ Set-Content (Join-Path $clientStage 'README.txt') ("Crumblt Client`r`nRun crumbl
 # "assets/models/avatar/..." from the package root without the repo or
 # third_party/. The hash check keeps a stale/modified rig out of releases.
 $avatarSrc = Join-Path $root 'assets\models\avatar'
-$avatarFiles = @('avatar_animated_v3.glb','avatar_animated_v3.NOTICE.txt')
+$avatarFiles = @('avatar_animated_v3.glb','avatar_animated_v3.NOTICE.txt','blocky_avatar.glb','blocky_avatar.NOTICE.txt')
 foreach ($f in $avatarFiles) {
   if (-not (Test-Path (Join-Path $avatarSrc $f))) { throw "missing avatar asset assets\models\avatar\$f" }
 }
-$expectedAvatarHash = '5EF075108BE3E425ABA0EBE6DCBAD3239CA37912C5343605D701DDBDC3E68E9F'
-$actualAvatarHash = (Get-FileHash (Join-Path $avatarSrc 'avatar_animated_v3.glb') -Algorithm SHA256).Hash
-if ($actualAvatarHash -ne $expectedAvatarHash) { throw "avatar rig hash mismatch: expected $expectedAvatarHash got $actualAvatarHash" }
+$avatarHashes = @{
+  'avatar_animated_v3.glb' = '5EF075108BE3E425ABA0EBE6DCBAD3239CA37912C5343605D701DDBDC3E68E9F'
+  'blocky_avatar.glb' = '9DDB4406135374B90974B3FBE7389D6BC1E570482FFB7E8B80128563C948E77E'
+}
+foreach ($h in $avatarHashes.GetEnumerator()) {
+  $actualAvatarHash = (Get-FileHash (Join-Path $avatarSrc $h.Key) -Algorithm SHA256).Hash
+  if ($actualAvatarHash -ne $h.Value) { throw "avatar rig hash mismatch for $($h.Key): expected $($h.Value) got $actualAvatarHash" }
+}
 foreach ($stageDir in @($clientStage, $studioStage)) {
   $dst = Join-Path $stageDir 'assets\models\avatar'
   if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
