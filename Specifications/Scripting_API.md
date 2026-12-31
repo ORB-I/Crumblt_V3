@@ -825,3 +825,213 @@ exceed the dimension cap are skipped with a warning.
 Provenance/license is recorded in `assets/models/avatar/avatar_animated_v3.NOTICE.txt`
 and `docs/self-hosting-third-party.txt`; the source file carried no license
 metadata, so confirm terms before public release.
+
+---
+
+## 11. Animated avatars in scripts, rooms and Studio (M4)
+
+M4 adds appearance/animator replication, the client-side animation state
+machine, Luau/WASM avatar APIs with events, the Studio avatar inspector and
+room packaging. Older v1.5.0 rooms and snapshots keep loading (capsule
+fallback), and old clients never receive the new avatar data.
+
+### 11.1 Components and replication
+
+`AvatarAppearance` (snapshot JSON `avatar_appearance`) is the cosmetic
+appearance, owned by the server for remote avatars:
+
+| Field | Default | Notes |
+|---|---|---|
+| `ModelAsset` | `assets/models/avatar/avatar_animated_v3.glb` | Empty string = legacy capsule fallback. Logical asset path, validated on write. |
+| `ModelHash` | SHA-256 of the rig | Optional when empty; when set it must match the asset's content hash or the write is rejected. |
+| `Scale` | `1.0` | `0.01..100` |
+| `Height` | `1.9` | `0.05..100` |
+| `Tint`, `BodyColor`, `ShirtColor`, `PantsColor` | `{1,1,1}` | `{r,g,b}` multipliers, clamped `-8..8`. Body = Face material, Shirt = Torso/Arm, Pants = Leg materials. |
+
+`AvatarAnimator` (snapshot JSON `avatar_animator`) is high-level animation
+intent; per-bone transforms are never replicated:
+
+| Field | Access | Notes |
+|---|---|---|
+| `CurrentClip` | r/w | Script override clip. Empty = built-in locomotion (Idle/Walk/Run/Jump/Fall). Non-empty locks locomotion until cleared. |
+| `QueuedOneShot` / `OneShotClip` | r/w | Queues a one-shot; setting bumps `OneShotSeq` so late/remote receivers align playback. |
+| `ClipTime`, `Speed`, `Loop`, `Paused`, `CrossfadeTime` | r/w | `Speed` `0..100`, `CrossfadeTime` `0..10` s, `ClipTime` `0..1e9` s. |
+| `OneShotSpeed` | r/w | `0..100` |
+| `PlaybackAuthority` | r/w | `0` = server authoritative, `1` = owning client cosmetic override (set automatically by client-context scripts). |
+| `LocomotionState` | r | `0..4` = Idle/Walk/Run/Jump/Fall. |
+| `ClipStartTick`, `OneShotStartTick`, `OneShotSeq` | r | Replication alignment values. |
+| `LocomotionClips` | r/w | 5-entry array `{Idle, Walk, Run, Jump, Fall}` of clip-name overrides (case-insensitive). |
+
+Replication rules:
+
+- Snapshot field bits `kEntityFieldAppearance` (bit 14) and
+  `kEntityFieldAnimator` (bit 15); binary snapshot kinds 1-3 are unchanged,
+  kinds 4/5/6 carry the avatar extension (kinds 5/6 add
+  `locomotion_clips`). Deltas capture/merge/remove both components and never
+  touch legacy snapshots.
+- Capability gate: the server only sends avatar fields to sessions that sent
+  `avatar_anim_v1` in the join handshake (`filtered_for` strips them
+  otherwise); `gui_v1` is required for GUI data. Old clients therefore never
+  see new binary bits or JSON keys. Fresh rooms/Play Mode enable
+  `room_avatar_anim_enabled` so spawned players get the default animated rig
+  (the legacy capsule Mesh stays as fallback); rooms whose entities have no
+  `model_asset` keep rendering the capsule.
+- Appearance and authoritative intent replicate; each client derives
+  locomotion from velocity + grounded state.
+
+### 11.2 State machine (client-side, deterministic)
+
+- Grounded horizontal speed: `< 0.15 m/s` → Idle, `< 4.0 m/s` → Walk,
+  `>= 4.0 m/s` → Run. Airborne: upward velocity `> 0.5 m/s` → Jump, else
+  Fall.
+- Playback rate: Walk `speed / 2.0`, Run `speed / 6.0`, clamped to
+  `0.5..1.5`; Idle/Jump/Fall at 1.0 unless overridden.
+- Crossfades: 0.15 s locomotion↔locomotion, 0.10 s anything touching
+  Jump/Fall, 0.10 s one-shots.
+- Clip lookup is case-insensitive (`"run"` resolves to `"Run"`). A missing
+  clip logs one warning per clip
+  (`avatar animation: missing clip '<name>' (keeping current animation)`)
+  and keeps the current animation; `PlayAnimation`/`QueueAnimation` return
+  `false`.
+- Precedence: replicated `CurrentClip` override > Luau/WASM API override >
+  derived locomotion; one-shots sit on top (queue cap 8, overflow drops with
+  `avatar animation: one-shot queue full`) and return to the underlying clip
+  when finished.
+- Events: kind 0 `animation_started`, kind 1 `animation_finished`, kind 2
+  `animation_looped` (unknown kind → `animation_event`).
+
+### 11.3 Luau API
+
+Node methods on any entity with `AvatarAppearance` (read methods need
+`avatar_read`, animation methods need `avatar_animate`):
+
+| Call | Result |
+|---|---|
+| `avatar:GetClips()` | string array of clip names |
+| `avatar:HasClip(name)` | boolean (case-insensitive) |
+| `avatar:GetJointNames()` | string array of skeleton joint names |
+| `avatar:GetJointPosition(name)` | world-space `Vector3` or `nil` |
+| `avatar:PlayAnimation(clip, {speed?, loop?, fade?})` | `true` if accepted. Locks locomotion until `StopAnimation`/clearing `CurrentClip`. Defaults speed 1, loop true, fade 0.15. |
+| `avatar:StopAnimation(fade?)` | `true`; clears the override and returns to locomotion. |
+| `avatar:QueueAnimation(clip, {speed?, loop?, fade?})` | `true`; queues a one-shot. |
+| `avatar:SetLocomotionClip(state, clip)` | `true`; state is `Idle/Walk/Run/Jump/Fall` (case-insensitive), clip empty clears the override. |
+
+Options ranges: `speed` `0..100`, `fade`/`crossfade` `0..10` s, `loop` boolean;
+out-of-range options raise an error. Clip names are 1..128 bytes; a non-empty
+clip resolves against the model (case-insensitive) and returns `false` with a
+warning log when missing.
+
+Component access: `entity:GetComponent("AvatarAppearance")` and
+`entity:GetComponent("AvatarAnimator")` return component proxies. Reads need
+`hierarchy_read` + `avatar_read`; `AvatarAppearance` writes need
+`avatar_write`; `AvatarAnimator` writes need `avatar_animate`. Writes to
+`ModelAsset` validate that the rig loads (non-empty logical path, skinned
+skeleton) and raise `invalid avatar model asset: <reason>` otherwise; an
+empty `ModelAsset` clears the model and hash back to capsule fallback.
+Setting `ModelHash` must match the loaded model or raises
+`AvatarAppearance.ModelHash does not match the model asset`. Unknown fields
+raise an error. Every avatar method call and component write consumes a
+per-entity rate limit of **10 calls per 1 s window**: over-limit animation
+methods return `false` and log `avatar animation rate limited (10 calls/s)`;
+over-limit component/component writes raise `ERR_RATE_LIMIT avatar update
+rate limited (10/s)`.
+
+Ownership / authority: in server context any avatar can be changed (authority
+stays `0`). In client context a script may only animate/modify the local
+player's avatar (`local_user_entity_id`) or entities it owns via `UgcOwner`
+(same script id + generation, or `persist_across_reload`); plain/remote
+avatars are server-authoritative. Violations raise `ERR_OWNERSHIP <method>:
+client scripts may only animate the local avatar or owned entities` (or
+`ERR_OWNERSHIP: client scripts may only change the local avatar or owned
+entities` for component writes). Client-context writes set
+`PlaybackAuthority = 1` (cosmetic local override); server writes set `0`.
+
+### 11.4 WASM ABI (`env` imports)
+
+All imports are flat integer/float calls; strings are passed as
+`(ptr, len)` into linear memory and written back as a byte count (`0` =
+failure/empty).
+
+| Import | Signature | Capability |
+|---|---|---|
+| `avatar_exists` | `(entity) -> i32` | `avatar_read` |
+| `avatar_get_model`, `avatar_get_model_hash` | `(entity, out_ptr, out_cap) -> i32` | `avatar_read` |
+| `avatar_get_scale`, `avatar_get_height`, `avatar_get_clip_time`, `avatar_get_speed` | `(entity) -> f32` | `avatar_read` |
+| `avatar_get_color` | `(entity, color_index, out_ptr) -> i32` (writes 3 floats) | `avatar_read` |
+| `avatar_get_clip`, `avatar_get_queued_clip` | `(entity, out_ptr, out_cap) -> i32` | `avatar_read` |
+| `avatar_get_loop`, `avatar_get_paused`, `avatar_get_state`, `avatar_get_authority` | `(entity) -> i32` | `avatar_read` |
+| `avatar_get_clip_count`, `avatar_get_joint_count` | `(entity) -> i32` | `avatar_read` |
+| `avatar_get_clip_name`, `avatar_get_joint_name` | `(entity, index, out_ptr, out_cap) -> i32` | `avatar_read` |
+| `avatar_has_clip` | `(entity, ptr, len) -> i32` | `avatar_read` |
+| `avatar_get_joint_pos` | `(entity, name_ptr, name_len, out_ptr) -> i32` (writes 3 floats) | `avatar_read` |
+| `avatar_set_model`, `avatar_set_model_hash` | `(entity, ptr, len) -> i32` | `avatar_write` |
+| `avatar_set_scale`, `avatar_set_height` | `(entity, f32) -> i32` | `avatar_write` |
+| `avatar_set_color` | `(entity, color_index, f32 r, f32 g, f32 b) -> i32` | `avatar_write` |
+| `avatar_play_clip`, `avatar_queue_clip` | `(entity, clip_ptr, clip_len, f32 speed, i32 loop, f32 fade) -> i32` | `avatar_animate` |
+| `avatar_stop_clip` | `(entity, f32 fade) -> i32` | `avatar_animate` |
+| `avatar_set_locomotion_clip` | `(entity, state_ptr, state_len, clip_ptr, clip_len) -> i32` | `avatar_animate` |
+| `avatar_set_clip_time`, `avatar_set_speed`, `avatar_set_crossfade` | `(entity, f32) -> i32` | `avatar_animate` |
+| `avatar_set_paused`, `avatar_set_loop`, `avatar_set_authority` | `(entity, i32) -> i32` | `avatar_animate` |
+
+WASM follows the same rate limit (10 calls/s per entity), ownership rules
+(client scripts trap with `ERR_OWNERSHIP client scripts may only modify the
+local avatar or owned entities`) and authority flag behaviour as Luau. Missing
+capabilities trap with `ERR_CAPABILITY capability denied: <cap>`. WASM does
+not receive animation events directly; it can poll `avatar_get_clip`/
+`avatar_get_queued_clip`/`avatar_get_state` on tick (remote APIs follow `9.2`).
+
+### 11.5 Animation events (Luau)
+
+`services.Shared.Events.animation_started`, `animation_finished` and
+`animation_looped` are shared signals (capability `avatar_events` to read,
+`call_scripts` to `:Connect`). Payload is a table:
+
+```lua
+{ entity_id = <number>, clip = "Jump" }
+```
+
+Started fires on the first update of a clip, looped on each wrap, finished
+when a non-looping clip (or one-shot) ends. Unknown event names map to
+`animation_event`. Events are cleared every frame after dispatch.
+
+### 11.6 Model safety and authoring guide
+
+`AvatarRenderer::model_available(asset, expected_hash, &err, &clips)` resolves
+the logical asset (absolute paths, cwd, then up to 8 parent folders of the
+executable), loads/verifies the rig and reports clear errors:
+`asset not found: <path>`, `hash mismatch for <path>`, loader errors for
+malformed/missing-skeleton files. Failure in the renderer falls back to the
+capsule with a single stderr warning per asset. Hostile or malformed GLB/glTF
+is rejected by the M3 loader limits (`10.1-`10.2); the renderer caps live
+skinned avatars at 64 (with a 4 ms Color-pass skinning budget) and reuses the
+last pose for shadows.
+
+Authoring an avatar rig: export a skinned `.glb`/`.gltf` with at most 4
+influences per vertex, at most 64 joints, and clips named (case-insensitively)
+`Idle`, `Walk`, `Run`, `Jump`, `Fall` (or supply `LocomotionClips` overrides).
+Place it under `assets/models/...`, record its SHA-256 as `ModelHash`, and
+package it with `room package` or `upload_room_json` so every referenced rig
+ships with the room. Missing clips warn once and keep the previous animation.
+
+### 11.7 Studio (M4)
+
+- Inspector shows an Avatar card (appearance fields + animator state) for
+  entities with `Avatar`/`AvatarAppearance`/`AvatarAnimator`; "Add Avatar"
+  and "Add Dummy" create animated avatar entities
+  (`create_avatar_entity` adds default appearance/animator, the legacy
+  capsule Mesh fallback, and a unique name). Preview-only toggles do not
+  modify the room; editing fields does.
+- Console: `avatar info <name|id>`, `avatar clips <asset>`,
+  `avatar play <name|id> <clip> [speed]`, `avatar stop <name|id>`,
+  `avatar bones <name|id>` (skeleton overlay toggle), and
+  `room package [name]` which writes `rooms/packages/<stem>/<stem>.json`,
+  copied avatar assets under their logical paths (plus sibling files for
+  `.gltf`) and `package_manifest.json` with per-asset `sha256`/`bytes`.
+- Packaging and `upload_room_json` validate every referenced rig locally
+  before any network work: missing/unsafe paths, non-skinned files and
+  hash mismatches fail with `avatar asset validation failed for <asset>:
+  <reason>`; each recorded (asset, hash) pair is checked, even when several
+  avatars share the same rig.
+- Release packaging verifies the bundled rig's SHA-256
+  (`5ef07510...3e68e9f`) and ships it with its NOTICE in client/Studio
+  stages; the self-host server bundle does not include the client-only rig.

@@ -177,18 +177,64 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Task.md B11 clip-duration discrepancy documented above.
 - Rendering, replication, state machine wiring and Studio inspector remain M4.
 
+## M4 Avatar rendering, replication, state machine, Studio inspector (done)
+### Shipped
+- ECS + wire: `AvatarAppearance` (model_asset/model_hash/scale/height/tint/body/shirt/pants, defaults from the M3 rig) and `AvatarAnimator` (clip override, one-shot queue/seq, speed, loop, paused, crossfade, playback_authority, locomotion_state, per-state clip overrides). Snapshot JSON keys `avatar_appearance`/`avatar_animator`; binary field bits 14/15; binary snapshot kinds 1-3 unchanged, kinds 4/5/6 carry the avatar extension (kinds 5/6 add `locomotion_clips`). Deltas capture/merge/remove both components.
+- Compatibility gates: server enables `room_avatar_anim_enabled` for fresh rooms/Play Mode and for loaded rooms that contain an avatar `model_asset`; join handshake echoes `avatar_anim_v1`/`gui_v1` only when sent; `filtered_for` strips avatar fields from non-opted-in sessions. v1.5.0 snapshots/rooms load as capsule fallback (Avatar without appearance/animator).
+- State machine (`avatar_animation.hpp/.cpp`): Idle/Walk/Run/Jump/Fall from grounded speed (0.15 / 4.0 m/s) and upward velocity (0.5 m/s); playback scaling Walk speed/2.0, Run speed/6.0 clamped 0.5-1.5x; crossfades 0.15 s locomotion, 0.10 s air/one-shot; case-insensitive clip lookup; one-shot queue cap 8; precedence replicated intent > API override > locomotion with one-shots layered; one-shot alignment via `one_shot_seq`/ticks; events started/finished/looped; missing clips warn once and keep current animation.
+- Renderer (`avatar_render.hpp/.cpp`): fixed-function GL skinned avatar renderer with per-entity runtime cache, model hash verify/load failure/unskinned fallback to capsule (single stderr warning), 64 live skinned cap with 4 ms Color-pass budget, shadow pass reuses last pose, part color mapping, bone overlay; static model helpers; CPU benchmark.
+- Client/Studio/Play rendering: client world + Studio viewport/Play draw avatars with shadows, hide first-person local avatar, RT-tier raster overlay for avatars; Studio seeds default appearance/animator in Play Mode; client and Studio Play dispatch animation events from `animation_event_name`/`animation_event_payload_json`.
+- Scripting: Luau node methods PlayAnimation/StopAnimation/QueueAnimation/SetLocomotionClip/GetClips/HasClip/GetJointNames/GetJointPosition; component proxies for AvatarAppearance/AvatarAnimator (appearance writes validate rig load/hash); WASM `env.avatar_*` imports (read/write/animate); capabilities `avatar_read`/`avatar_write`/`avatar_animate`/`avatar_events`; per-entity rate limit 10 calls/s; events via `services.Shared.Events.animation_started|finished|looped` payload `{entity_id, clip}`.
+- Authority/ownership: server writes authority 0, client-context writes authority 1; client scripts may only animate/modify the local avatar or entities they own via `UgcOwner` (same script + generation or persist_across_reload). Plain/remote avatars are server-authoritative (ERR_OWNERSHIP).
+- Studio: Avatar inspector card in ImGui and Qt Studio, Add Avatar / Add Dummy (`create_avatar_entity`, unique names), avatar preview state (runtime-only toggles do not dirty the room), console commands `avatar info|clips|play|stop|bones` and `room package [name]` (room JSON + copied rigs + `package_manifest.json` with sha256/bytes), `upload_room_json` validates every recorded (asset, hash) pair locally before network work with `avatar asset validation failed for <asset>: <reason>`.
+- Packaging: `package_release.ps1` verifies the rig SHA-256 (`5ef07510...3e68e9f`) and stages `avatar_animated_v3.glb` + NOTICE into client/studio; `package_selfhost.ps1` documents the rig as client-only (not in selfhost zip).
+- Docs: `Specifications/Scripting_API.md` `11 (M4 avatars: components, replication, state machine, Luau/WASM API, events, safety/authoring, Studio).
+
+### Decisions
+- Qt build fix: `LuauSandbox` member `signals` collided with Qt's `signals` macro; renamed to `signal_states` (both legacy and Qt builds green).
+- `crumblt-core` links `OpenGL::GL` PUBLIC so the renderer and tests resolve GL entry points.
+- Asset validation keys by (asset, recorded hash) so every avatar's hash is checked; package copying dedupes by logical asset path. Upload rejects missing/unsafe paths, non-skinned rigs and hash mismatches before any network call.
+- Avatar preview pins in Studio use runtime-only `AvatarPreviewState`; `avatar play` sets the animator override + preview pin and dirties the project; `avatar stop` clears the override and resets preview to Idle; `avatar bones` toggles the overlay without dirtying.
+- No backups were needed in M4 (no destructive/irreversible actions).
+
+### Files
+- New: `src/core/include/crumblt/core/avatar_animation.hpp`, `avatar_render.hpp`; `src/core/src/avatar_animation.cpp`, `avatar_render.cpp`.
+- Modified: `src/core/CMakeLists.txt`; core ECS/snapshot (`ecs/components.hpp`, `ecs/snapshot.hpp`, `snapshot.cpp`, `snapshot_binary.cpp`, `snapshot_parse.cpp`, `snapshot_write.*`, `room_schema.cpp`); scripting (`luau_sandbox.*`, `wasm_host_abi.*`, `wasm_sandbox.*`, `client_script_runtime.hpp`); `src/server/src/main.cpp`, `server_peer.hpp`; `src/client/src/client_session.cpp`, `client_world.cpp`; Studio (`studio_types.hpp`, `studio_scene.*`, `studio_play.*`, `studio_play.cpp`, `studio_ui.cpp`, `studio_qt_panels.cpp`, `studio_qt_viewport.cpp`, `studio_qt_window.*`, `studio_console.cpp`, `studio_publish.*`, `studio_headless.cpp`, `main.cpp`); `package_release.ps1`, `package_selfhost.ps1`; `tests/tests.cpp`; docs.
+
+### Tests run / results
+- Legacy build (MinGW/Ninja Release, `build/`): all targets (core, tests, server, client, studio-legacy, supervisor, launchers) build and link cleanly (only pre-existing shader_gl/shadow_gl cast warnings).
+- Qt build (`build/qt/`): `crumblt-studio` and `crumblt-client` build and link cleanly.
+- `build\tests\crumblt-tests.exe` from repo root: `all tests passed`, 0 FAIL in stdout and 0 FAIL in stderr. New blocks: 10a state machine (thresholds, rate scaling, fades, one-shots, override precedence), 10b snapshot JSON+binary round-trip/legacy strip/room schema, 10c delta capture/merge/remove; 11a Luau avatar scripting (methods, component fields, rate limit, missing-clip warnings, events, capability denial, client ownership), 11b WASM avatar ABI + capability trap, 11c event names/payload/runtime events, 11d model safety (hash/asset errors, malformed GLB corpus, vertex-limit rejection, legacy snapshot capsule fallback, defaults), 11e skinning benchmark.
+- `ctest --test-dir build`: 1/1 passed.
+- Studio `crumblt-studio.exe --headless`: full run completes with `[Studio] Headless verification complete.`; `[Studio] Avatar console/packaging: commands=ok, package/upload=ok (pkg=1 mismatch=1 upload=1)` (avatar clips/info/play/stop/bones, unique names, room package files + manifest sha256, mismatched-hash rejection, `upload_room_json` local rejection). `scripts/script_manifest.json` unchanged (SHA-256 `291493DA...F76700`).
+- Not rerun: client gravity self-test, tunnel/handshake/limits scripts (no transport/auth changes in M4; M7 regression).
+
+### Metrics (M4)
+- CPU skinning benchmark: 16 avatars x 60 frames, avg ~4.4 ms/frame, max ~5.2-8.7 ms/frame, 9,457 vertices/avatar (headless reference; Color pass has a 4 ms budget and falls back/stops updating beyond 64 live skinned avatars).
+- Avatar script rate limit: 10 calls/s per entity (fixed 1 s window). One-shot queue cap 8. Event/log limits unchanged (64 log lines/s).
+- Snapshot wire: JSON + binary kinds 4/5/6 (legacy 1-3 read unchanged); avatar fields gated by `avatar_anim_v1`.
+
+### Open issues
+- Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
+- Rig license/provenance unverified - confirm before public release or replace the rig.
+- Avatar rendering/interaction visuals were verified by build + headless self-tests and the CPU skin benchmark; interactive GL frames (client/Studio window) were not manually inspected in this run - verify visually when launching client/Studio.
+- Task.md B11 clip-duration claim still inaccurate (actual durations from M3 docs).
+
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
 - M1: lead implemented stage 1 (clock, WASM parity, raycast, stdlib/JSON/RNG/task scheduler) + all tests; stage-2 sub-agent (implement signals/bindables/TweenService/services/WaitForChild/child events on the 4 Luau files) completed; lead integrated, built, tested and documented. M2 scout report already completed (server/client/studio transport touchpoints).
 - M2: lead implemented core remotes runtime, snapshot ClassTag replication, Luau/WASM remote APIs, host transport wiring (server, client, Studio Play) and tests 8a–8i using the earlier M2 scout report; no new sub-agents spawned (≤4 concurrent rule respected).
 - M3: lead implemented the loader, skinning/animation math, asset import/hash/cache, rig copy, notices and tests 9a–9i; no new sub-agents spawned (≤4 concurrent rule respected).
-- M4+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
+- M4: lead implemented ECS/snapshot/replication, state machine, renderer, Luau+WASM avatar APIs, client/Studio/Play integration, Studio inspector/console/package helpers, packaging scripts and tests 10-11; no new sub-agents spawned (<=4 concurrent rule respected).
+- M5+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
 
 ## Commits
 - M0: 7672c1d Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
 - M1: 4502326 deterministic script clock, shared-world raycast, WASM parity imports; da08907 tests for shared-world raycast and WASM clock/JSON/raycast imports; 53f9a59 Luau stdlib (Vector/CFrame/Color3/UDim/Enum/JSON/RNG), task scheduler, clock, raycast; 059c37a M1 stage 2: signals, bindables, TweenService, services, WaitForChild/child events, rate limit, tests and docs.
 - M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs; c6e3fd2 docs: Task_Progress M2 section + Spike_Findings §23.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
+
+- M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).

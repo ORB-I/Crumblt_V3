@@ -1374,3 +1374,82 @@ existing `load_runtime`/tick loop.
   9a–9i); `ctest` 1/1 passed; Studio `--headless` 8 s smoke ok with manifest
   restored (hash 291493DA...F76700). Rendering/replication deferred to M4.
 
+---
+
+## 25. M4 - Avatar rendering, replication, state machine, Studio inspector
+
+- **Snapshot/wire extension:** `AvatarAppearance` + `AvatarAnimator` are
+  serialized as JSON `avatar_appearance`/`avatar_animator` and binary field
+  mask bits 14/15. Binary snapshot kinds 1-3 are byte-compatible; kinds 4-6
+  carry the avatar extension (`locomotion_clips` only in 5/6). Legacy
+  v1.5.0 snapshots parse without the new fields and render the capsule
+  fallback; `filtered_for` strips avatar fields for sessions that did not
+  send `avatar_anim_v1`/`gui_v1` in the handshake, so old clients never see
+  new bits or keys. Fresh rooms/Play Mode use `room_avatar_anim_enabled` and
+  seed default animated avatars for spawned players; loaded rooms keep the
+  capsule unless an avatar already has a `model_asset`.
+- **State machine:** `AvatarAnimationRuntime` resolves per-state clip
+  overrides from the replicated intent first, then one-shots (aligned via
+  `one_shot_seq` + server ticks, queue cap 8), then the replicated
+  `current_clip` override, then the API override, then derived locomotion
+  (Idle <0.15 m/s, Walk <4.0 m/s, Run >=4.0 m/s, Jump when airborne and
+  upward velocity >0.5 m/s, else Fall). Walk playback rate = speed/2.0,
+  Run = speed/6.0, clamped 0.5-1.5. Crossfades 0.15 s locomotion, 0.10 s
+  air/one-shot. Clip lookup is case-insensitive; missing clips log a
+  one-time warning and keep the current animation. `frame_events()` is
+  cleared each update and emits kind 0 started / 1 finished / 2 looped.
+- **Renderer:** fixed-function GL 1.1 path with a per-entity runtime cache
+  keyed by entity id; hash mismatch / load failure / unskinned models fall
+  back to the capsule with one stderr warning per asset. 64 live skinned
+  avatars max; Color pass has a 4 ms skinning budget; shadow pass reuses the
+  last skinned pose. CPU benchmark 16 avatars x 60 frames: avg ~4.4 ms/max
+  ~5.2-8.7 ms per frame for 9,457 verts/avatar. `resolve_avatar_asset_path`
+  accepts absolute paths, cwd, then walks up 8 parent folders of the exe.
+- **Scripting:** Luau exposes node methods (`PlayAnimation`,
+  `StopAnimation`, `QueueAnimation`, `SetLocomotionClip`, `GetClips`,
+  `HasClip`, `GetJointNames`, `GetJointPosition`) and `AvatarAppearance`/
+  `AvatarAnimator` component proxies. Reads need `avatar_read`, appearance
+  writes `avatar_write`, animator writes/animation `avatar_animate`, event
+  hubs `avatar_events`. A per-entity rate limit of 10 calls per fixed 1 s
+  window uses `host_ctx.clock_seconds` (tests drive it explicitly; ticks do
+  not auto-advance it). Over-limit animation calls return false + log
+  `avatar animation rate limited (10 calls/s)`; component writes raise
+  `ERR_RATE_LIMIT`. WASM exposes the equivalent `env.avatar_*` imports
+  (read / set appearance / play-queue-stop-set locomotion / set animator
+  fields); missing capabilities trap at import/init with `ERR_CAPABILITY`.
+- **Authority bug found & fixed:** the first client ownership
+  implementation reused `entity_owned_for_write`, which allows unowned
+  entities, so a client script could animate any plain remote avatar.
+  Both Luau (`luau_avatar_can_control`) and WASM (`avatar_control_trap`)
+  now allow client context only on the local user's avatar
+  (`local_user_entity_id`) or an entity owned via `UgcOwner` (same script
+  id + generation, or persist_across_reload); plain/remote avatars are
+  denied with `ERR_OWNERSHIP`. Server context keeps full access and writes
+  `playback_authority = 0`; client writes set `1`.
+- **Package/upload validation bug found & fixed (headless test):**
+  `validate_room_avatar_assets` deduplicated by asset path only, so when
+  two avatars referenced the same rig and the second carried a bad hash the
+  mismatch went unnoticed. Validation now keys by (asset, lowered hash) and
+  `write_room_package` dedupes copying/manifest entries by logical path.
+- **Build fixes:** Qt's `signals` macro collided with the
+  `LuauSandbox::signals` member (renamed `signal_states`);
+  `crumblt-core` now links `OpenGL::GL` PUBLIC for the renderer.
+- **Studio:** `AvatarPreviewState` is runtime-only (preview toggles don't
+  dirty the room). Console: `avatar info|clips|play|stop|bones` and
+  `room package [name]` (writes `rooms/packages/<stem>/<stem>.json` +
+  hidden logical asset copies + `package_manifest.json` with
+  sha256/bytes). `avatar play` validates clips case-insensitively, pins the
+  preview and dirties the project; `avatar stop` clears override/preview to
+  Idle; `avatar bones` toggles overlay without dirtying. Headless checks
+  cover command success, manifest sha256 (`5ef07510...`), mismatched-hash
+  rejection, and `upload_room_json` rejecting before any network work.
+- **Packaging:** `package_release.ps1` verifies the rig SHA-256 and copies
+  the GLB + NOTICE into client/studio stages; the self-host zip intentionally
+  omits the client-only rig.
+- **Verification:** full legacy + Qt builds clean; `crumblt-tests.exe`
+  `all tests passed` with 0 FAIL (stdout/stderr), including blocks 10a-c and
+  11a-e; `ctest` 1/1; Studio `--headless` completes with
+  `Avatar console/packaging: commands=ok, package/upload=ok`; manifest
+  hash unchanged (`291493DA...F76700`). Interactive GL rendering was not
+  visually inspected in this run.
+
