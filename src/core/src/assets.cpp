@@ -1,5 +1,7 @@
 ﻿#include "crumblt/core/assets.hpp"
+#include "crumblt/core/avatar_model.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/sha256.hpp"
 
 #include <algorithm>
 #include <array>
@@ -258,6 +260,38 @@ bool load_texture_from_memory(const unsigned char* data, size_t size,
     return true;
 }
 
+bool load_texture_from_memory_limited(const unsigned char* data, size_t size, int max_dimension,
+                                      TextureData& out_texture, std::string& out_error) {
+    if (!data || size == 0 || size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        out_error = "Texture data is empty or too large";
+        return false;
+    }
+    if (max_dimension <= 0) {
+        out_error = "Texture dimension cap must be positive";
+        return false;
+    }
+    int width = 0, height = 0, channels = 0;
+    if (!stbi_info_from_memory(data, static_cast<int>(size), &width, &height, &channels)) {
+        out_error = "Could not read texture image header";
+        return false;
+    }
+    if (width <= 0 || height <= 0) {
+        out_error = "Texture image has invalid dimensions";
+        return false;
+    }
+    if (width > max_dimension || height > max_dimension) {
+        out_error = "Texture dimensions " + std::to_string(width) + "x" + std::to_string(height) +
+                    " exceed cap " + std::to_string(max_dimension);
+        return false;
+    }
+    if (static_cast<long long>(width) * static_cast<long long>(height) >
+        static_cast<long long>(std::numeric_limits<int>::max() / 4)) {
+        out_error = "Texture image pixel count is too large";
+        return false;
+    }
+    return load_texture_from_memory(data, size, out_texture, out_error);
+}
+
 bool load_texture(const std::string& path, TextureData& out_texture, std::string& out_error) {
     std::vector<uint8_t> bytes;
     if (!read_file_bytes(fs::path(path), bytes, out_error)) return false;
@@ -367,12 +401,107 @@ bool relative_inside_assets(const fs::path& view_path, const fs::path& assets_ro
     return true;
 }
 
+bool external_uri_relative_path(const std::string& uri, fs::path& out_rel, std::string& out_error) {
+    if (uri.empty()) {
+        out_error = "Empty external URI in glTF";
+        return false;
+    }
+    if (uri.find("://") != std::string::npos || uri.rfind("//", 0) == 0 ||
+        uri.find(':') != std::string::npos || uri.find('?') != std::string::npos ||
+        uri.find('#') != std::string::npos) {
+        out_error = "External URI is not a local relative path: " + uri;
+        return false;
+    }
+    fs::path rel = uri_to_relative_path(uri);
+    if (!is_safe_relative_path(rel)) {
+        out_error = "Unsafe external URI in glTF: " + uri;
+        return false;
+    }
+    out_rel = rel;
+    return true;
+}
+
+void hash_frame(std::string& out, const char* tag, const std::string& data) {
+    out += tag;
+    out += ':';
+    out += std::to_string(data.size());
+    out += ':';
+    out.append(data);
+    out += '\n';
+}
+
 } // namespace
 
+bool compute_model_asset_hash(const std::string& path, std::string& out_sha256,
+                              std::string& out_error) {
+    out_sha256.clear();
+    out_error.clear();
+    const fs::path source(path);
+    const std::string ext = lowercase_extension(source);
+    if (ext != ".glb" && ext != ".gltf") {
+        out_error = "Unsupported model format (expected .gltf or .glb): " + path;
+        return false;
+    }
+    std::vector<uint8_t> main_bytes;
+    if (!read_file_bytes(source, main_bytes, out_error)) return false;
+    if (ext == ".glb") {
+        out_sha256 = crumblt::crypto::sha256_hex(
+            std::string(reinterpret_cast<const char*>(main_bytes.data()), main_bytes.size()));
+        return true;
+    }
+    const std::string main_text(reinterpret_cast<const char*>(main_bytes.data()), main_bytes.size());
+    Json doc;
+    if (!gltf_json::parse_doc(main_text, doc)) {
+        out_error = "Invalid glTF JSON: " + path;
+        return false;
+    }
+    const fs::path base = source.has_parent_path() ? source.parent_path() : fs::path(".");
+    std::string framed;
+    hash_frame(framed, "gltf", main_text);
+    auto append_dependencies = [&](const char* key, bool required) -> bool {
+        const Json* arr = doc.find(key);
+        if (!arr || !arr->is_array()) return true;
+        std::vector<std::string> uris;
+        for (const Json& item : arr->as_array()) {
+            const std::string uri = gltf_json::string_or(item, "uri");
+            if (uri.empty() || uri.rfind("data:", 0) == 0) continue;
+            uris.push_back(uri);
+        }
+        std::sort(uris.begin(), uris.end());
+        for (const std::string& uri : uris) {
+            fs::path rel;
+            if (!external_uri_relative_path(uri, rel, out_error)) return false;
+            std::error_code ec;
+            const fs::path dep = base / rel;
+            if (!fs::is_regular_file(dep, ec)) {
+                if (required) {
+                    out_error = "Missing glTF dependency: " + dep.generic_string();
+                    return false;
+                }
+                hash_frame(framed, key, "missing:" + uri);
+                continue;
+            }
+            std::vector<uint8_t> bytes;
+            if (!read_file_bytes(dep, bytes, out_error)) return false;
+            std::string framed_dep = uri;
+            framed_dep.push_back('\0');
+            framed_dep.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            hash_frame(framed, key, framed_dep);
+        }
+        return true;
+    };
+    if (!append_dependencies("buffers", true)) return false;
+    if (!append_dependencies("images", false)) return false;
+    out_sha256 = crumblt::crypto::sha256_hex(framed);
+    return true;
+}
+
 bool import_model_to_assets(const std::string& source_path, const std::string& assets_root,
-                            std::string& out_asset_path, std::string& out_error) {
+                            std::string& out_asset_path, std::string& out_error,
+                            AssetImportInfo* out_info) {
     out_asset_path.clear();
     out_error.clear();
+    if (out_info) *out_info = AssetImportInfo{};
     const fs::path source(source_path);
     if (!is_model_path(source_path)) {
         out_error = "Unsupported model format (expected .gltf or .glb): " + source_path;
@@ -384,29 +513,108 @@ bool import_model_to_assets(const std::string& source_path, const std::string& a
         return false;
     }
 
-    // Validate before touching assets/.
-    ModelData probe;
-    std::string load_error;
-    if (!load_gltf(source.string(), probe, load_error)) {
-        out_error = load_error;
+    // Validate before touching assets/. Skinned documents go through the
+    // skinned loader; static documents keep the existing flattened loader.
+    bool has_skins = false;
+    std::string inspect_error;
+    if (!avatar::gltf_document_has_skins(source.string(), has_skins, inspect_error)) {
+        out_error = inspect_error;
         return false;
     }
+    std::string load_error;
+    if (has_skins) {
+        avatar::SkinnedModelData probe;
+        if (!avatar::load_skinned_model(source.string(), probe, load_error)) {
+            out_error = load_error;
+            return false;
+        }
+    } else {
+        ModelData probe;
+        if (!load_gltf(source.string(), probe, load_error)) {
+            out_error = load_error;
+            return false;
+        }
+    }
+
+    std::string source_hash;
+    std::string hash_error;
+    if (!compute_model_asset_hash(source.string(), source_hash, hash_error)) {
+        out_error = hash_error;
+        return false;
+    }
+    auto fill_info = [&](bool copied, bool deduplicated) {
+        if (!out_info) return;
+        out_info->skinned = has_skins;
+        out_info->copied = copied;
+        out_info->deduplicated = deduplicated;
+        out_info->format_version = has_skins ? avatar::kSkinnedModelFormatVersion : 0u;
+        out_info->sha256 = source_hash;
+    };
 
     const fs::path root(assets_root.empty() ? "assets" : assets_root);
     fs::path rel_inside;
     if (relative_inside_assets(source, root, rel_inside)) {
         out_asset_path = (root / rel_inside).generic_string();
+        fill_info(false, false);
         return true;
     }
 
-    const std::string stem = sanitize_asset_stem(source.stem().string());
-    const fs::path dest_dir = root / "models" / stem;
+    // Deduplicate identical content already imported under <root>/models.
+    {
+        std::error_code scan_ec;
+        const fs::path models_dir = root / "models";
+        if (fs::is_directory(models_dir, scan_ec)) {
+            const fs::recursive_directory_iterator end;
+            for (fs::recursive_directory_iterator it(models_dir, fs::directory_options::skip_permission_denied, scan_ec);
+                 !scan_ec && it != end; it.increment(scan_ec)) {
+                if (scan_ec) break;
+                std::error_code file_ec;
+                if (!it->is_regular_file(file_ec)) continue;
+                const fs::path candidate = it->path();
+                if (!is_model_path(candidate.string())) continue;
+                std::string candidate_hash;
+                std::string candidate_error;
+                if (!compute_model_asset_hash(candidate.string(), candidate_hash, candidate_error)) continue;
+                if (candidate_hash == source_hash) {
+                    out_asset_path = candidate.generic_string();
+                    fill_info(false, true);
+                    return true;
+                }
+            }
+        }
+    }
+
+    std::string stem = sanitize_asset_stem(source.stem().string());
+    fs::path dest_dir = root / "models" / stem;
+    fs::path dest_file = dest_dir / source.filename();
+    {
+        // Never clobber a different asset that happens to share the same stem:
+        // give it a deterministic content-derived folder instead.
+        std::error_code exists_ec;
+        if (fs::exists(dest_file, exists_ec)) {
+            std::string existing_hash;
+            std::string existing_error;
+            const bool same = compute_model_asset_hash(dest_file.string(), existing_hash, existing_error) &&
+                              existing_hash == source_hash;
+            if (!same) {
+                const std::string unique = stem + "_" + source_hash.substr(0, 12);
+                stem = unique;
+                dest_dir = root / "models" / stem;
+                dest_file = dest_dir / source.filename();
+                int suffix = 1;
+                while (fs::exists(dest_file, exists_ec)) {
+                    stem = unique + "_" + std::to_string(suffix++);
+                    dest_dir = root / "models" / stem;
+                    dest_file = dest_dir / source.filename();
+                }
+            }
+        }
+    }
     fs::create_directories(dest_dir, ec);
     if (ec) {
         out_error = "Could not create asset directory: " + dest_dir.generic_string();
         return false;
     }
-    const fs::path dest_file = dest_dir / source.filename();
 
     const std::string ext = lowercase_extension(source);
     if (ext == ".glb") {
@@ -463,15 +671,35 @@ bool import_model_to_assets(const std::string& source_path, const std::string& a
         if (!copy_dependencies("images", false)) return false;
     }
 
-    // Verify the copied asset still loads from its new location.
-    ModelData verify;
-    std::string verify_error;
-    if (!load_gltf(dest_file.string(), verify, verify_error)) {
-        out_error = "Imported model failed verification: " + verify_error;
+    // Verify the copied asset content hash matches the source, then verify it
+    // still loads from its new location.
+    std::string copied_hash;
+    std::string copied_hash_error;
+    if (!compute_model_asset_hash(dest_file.string(), copied_hash, copied_hash_error)) {
+        out_error = "Imported model hash verification failed: " + copied_hash_error;
         return false;
+    }
+    if (copied_hash != source_hash) {
+        out_error = "Imported model content hash mismatch after copy";
+        return false;
+    }
+    std::string verify_error;
+    if (has_skins) {
+        avatar::SkinnedModelData verify;
+        if (!avatar::load_skinned_model(dest_file.string(), verify, verify_error)) {
+            out_error = "Imported skinned model failed verification: " + verify_error;
+            return false;
+        }
+    } else {
+        ModelData verify;
+        if (!load_gltf(dest_file.string(), verify, verify_error)) {
+            out_error = "Imported model failed verification: " + verify_error;
+            return false;
+        }
     }
 
     out_asset_path = (root / "models" / stem / source.filename()).generic_string();
+    fill_info(true, false);
     return true;
 }
 

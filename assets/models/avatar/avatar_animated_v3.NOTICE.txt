@@ -1,0 +1,17 @@
+Animated avatar rig - avatar_animated_v3.glb
+
+File: assets/models/avatar/avatar_animated_v3.glb
+Size: 745,192 bytes
+SHA-256: 5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f
+Source at import: third_party/assets/avatar_animated_v3.glb (same bytes)
+Format: glTF 2.0 binary (single embedded buffer, 4 embedded PNG textures,
+        4 materials Face/ClothingTorso/ClothingArm/ClothingLeg, 18 nodes,
+        6 meshes, 1 skin with 12 joints, 5 animation clips).
+
+Provenance/license status: the source glTF "asset" block carried no copyright,
+generator or license metadata, and no accompanying license or provenance file
+was present in third_party/assets/. Treat this file as supplied project work
+with unverified redistribution terms: confirm its provenance and license before
+publishing a public release, or replace it with an original/redistributable
+rig. This notice is recorded here (and in docs/self-hosting-third-party.txt)
+so the gap is visible until verified.

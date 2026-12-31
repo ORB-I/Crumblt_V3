@@ -22,8 +22,14 @@
 #include "crumblt/core/native_plugin.hpp"
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/avatar_model.hpp"
 #include "crumblt/core/raytrace_gl.hpp"
 #include <filesystem>
+#include <fstream>
+#include <thread>
+#include <sstream>
+#include <cstring>
+#include <limits>
 
 #include <cmath>
 #include <optional>
@@ -33,6 +39,145 @@
 
 static int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { ++failures; std::cerr << "FAIL line " << __LINE__ << ": " #cond "\n"; } } while (0)
+
+namespace m3test {
+
+std::string base64(const std::vector<uint8_t>& in) {
+    static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    size_t i = 0;
+    while (i + 2 < in.size()) {
+        const uint32_t v = (uint32_t(in[i]) << 16) | (uint32_t(in[i + 1]) << 8) | uint32_t(in[i + 2]);
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += table[(v >> 6) & 63];
+        out += table[v & 63];
+        i += 3;
+    }
+    if (i + 1 == in.size()) {
+        const uint32_t v = uint32_t(in[i]) << 16;
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += "==";
+    } else if (i + 2 == in.size()) {
+        const uint32_t v = (uint32_t(in[i]) << 16) | (uint32_t(in[i + 1]) << 8);
+        out += table[(v >> 18) & 63];
+        out += table[(v >> 12) & 63];
+        out += table[(v >> 6) & 63];
+        out += '=';
+    }
+    return out;
+}
+
+bool write_bytes(const std::string& path, const std::vector<uint8_t>& data) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    if (!data.empty()) f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(f);
+}
+
+bool write_text(const std::string& path, const std::string& text) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(f);
+}
+
+struct MiniOptions {
+    int time_mode{0};     // 0 = [0,1], 1 = [1,0], 2 = [0,0], 3 = [-1,0]
+    int weight_mode{0};   // 0 = unit, 1 = sum 2 (renormalize), 2 = negative
+    bool nan_value{false};
+    bool external_buffer{false};
+};
+
+// Builds a minimal valid skinned glTF with one joint, one triangle and one
+// translation clip. The resulting buffer bytes are written to out_bin when
+// provided (also for data-URI mode, so callers can alter and rewrite).
+std::string make_mini_gltf(const MiniOptions& opt, std::vector<uint8_t>* out_bin = nullptr) {
+    std::vector<uint8_t> bin;
+    auto u16 = [&](uint16_t v) { bin.push_back(uint8_t(v & 0xff)); bin.push_back(uint8_t(v >> 8)); };
+    auto f32 = [&](float v) { uint8_t b[4]; std::memcpy(b, &v, 4); bin.insert(bin.end(), b, b + 4); };
+    auto pad4 = [&]() { while (bin.size() % 4 != 0) bin.push_back(0); };
+
+    // bufferView 0: indices (3 * u16)
+    u16(0); u16(1); u16(2); pad4();
+    // bufferView 1: positions (3 * vec3)
+    f32(0); f32(0); f32(0);
+    f32(1); f32(0); f32(0);
+    f32(0); f32(1); f32(0);
+    // bufferView 2: JOINTS_0 (3 * 4 u8)
+    for (int i = 0; i < 12; ++i) bin.push_back(0);
+    // bufferView 3: WEIGHTS_0 (3 * vec4)
+    for (int i = 0; i < 3; ++i) {
+        if (opt.weight_mode == 1) { f32(2.0f); f32(0.0f); f32(0.0f); f32(0.0f); }
+        else if (opt.weight_mode == 2) { f32(-1.0f); f32(2.0f); f32(0.0f); f32(0.0f); }
+        else { f32(1.0f); f32(0.0f); f32(0.0f); f32(0.0f); }
+    }
+    // bufferView 4: two identity inverse bind matrices
+    for (int i = 0; i < 2; ++i) {
+        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) f32(r == c ? 1.0f : 0.0f);
+    }
+    // bufferView 5: times
+    float t0 = 0.0f, t1 = 1.0f;
+    if (opt.time_mode == 1) { t0 = 1.0f; t1 = 0.0f; }
+    else if (opt.time_mode == 2) { t0 = 0.0f; t1 = 0.0f; }
+    else if (opt.time_mode == 3) { t0 = -1.0f; t1 = 0.0f; }
+    f32(t0); f32(t1);
+    // bufferView 6: translation values (key0 x=0, key1 x=10)
+    f32(opt.nan_value ? std::numeric_limits<float>::quiet_NaN() : 0.0f); f32(0); f32(0);
+    f32(10.0f); f32(0); f32(0);
+
+    if (out_bin) *out_bin = bin;
+    const std::string uri = opt.external_buffer
+        ? std::string("mini.bin")
+        : (std::string("data:application/octet-stream;base64,") + base64(bin));
+    std::ostringstream j;
+    j << "{";
+    j << "\"asset\":{\"version\":\"2.0\"},";
+    j << "\"scene\":0,\"scenes\":[{\"nodes\":[0,1,2]}],";
+    j << "\"nodes\":[{\"name\":\"Joint\"},{\"name\":\"Mesh\",\"mesh\":0,\"skin\":0},{\"name\":\"Joint1\",\"translation\":[0,0,0]}],";
+    j << "\"skins\":[{\"joints\":[0],\"inverseBindMatrices\":4}],";
+    j << "\"meshes\":[{\"name\":\"Tri\",\"primitives\":[{\"attributes\":{\"POSITION\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3},\"indices\":0,\"material\":0}]}],";
+    j << "\"materials\":[{\"name\":\"Mat\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0,1],\"metallicFactor\":0,\"roughnessFactor\":1}}],";
+    j << "\"buffers\":[{\"byteLength\":" << bin.size() << ",\"uri\":\"" << uri << "\"}],";
+    j << "\"bufferViews\":[";
+    j << "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":6},";
+    j << "{\"buffer\":0,\"byteOffset\":8,\"byteLength\":36},";
+    j << "{\"buffer\":0,\"byteOffset\":44,\"byteLength\":12},";
+    j << "{\"buffer\":0,\"byteOffset\":56,\"byteLength\":48},";
+    j << "{\"buffer\":0,\"byteOffset\":104,\"byteLength\":128},";
+    j << "{\"buffer\":0,\"byteOffset\":232,\"byteLength\":8},";
+    j << "{\"buffer\":0,\"byteOffset\":240,\"byteLength\":24}],";
+    j << "\"accessors\":[";
+    j << "{\"bufferView\":0,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},";
+    j << "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},";
+    j << "{\"bufferView\":2,\"componentType\":5121,\"count\":3,\"type\":\"VEC4\"},";
+    j << "{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},";
+    j << "{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"},";
+    j << "{\"bufferView\":5,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},";
+    j << "{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}],";
+    j << "\"animations\":[{\"name\":\"TestClip\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}],\"samplers\":[{\"input\":5,\"output\":6,\"interpolation\":\"LINEAR\"}]}]";
+    j << "}";
+    return j.str();
+}
+
+std::string replace_first(std::string text, const std::string& from, const std::string& to) {
+    const size_t pos = text.find(from);
+    if (pos != std::string::npos) text.replace(pos, from.size(), to);
+    return text;
+}
+
+std::string temp_root() {
+    std::error_code ec;
+    const std::filesystem::path dir = "C:/Users/User/AppData/Local/Temp/opencode/m3_tests";
+    std::filesystem::remove_all(dir, ec);
+    ec.clear();
+    std::filesystem::create_directories(dir, ec);
+    return dir.generic_string();
+}
+
+} // namespace m3test
 
 int main() {
     using namespace crumblt;
@@ -5362,6 +5507,825 @@ end
             CHECK(rt.remotes().pending_invoke_count() == 0);
         }
     }
+
+    // ===== M3: skinned avatar loader, animation math, asset import =====
+    {
+        using namespace crumblt::avatar;
+        using crumblt::math::Vec3;
+        using crumblt::math::Quat;
+        namespace fs = std::filesystem;
+        auto near_f = [](float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; };
+        auto near_v = [&](const Vec3& a, const Vec3& b, float eps = 1e-3f) {
+            return near_f(a.x, b.x, eps) && near_f(a.y, b.y, eps) && near_f(a.z, b.z, eps);
+        };
+
+        // 9a. Provided rig loads with expected structure.
+        const std::string rig_path = "assets/models/avatar/avatar_animated_v3.glb";
+        SkinnedModelData rig;
+        std::string rig_err;
+        const bool rig_ok = load_skinned_model(rig_path, rig, rig_err);
+        if (!rig_ok) std::cerr << "[test] rig load failed: " << rig_err << "\n";
+        CHECK(rig_ok);
+        CHECK(rig.format_version == kSkinnedModelFormatVersion);
+        CHECK(rig.source_hash == "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f");
+        CHECK(rig.nodes.size() == 18);
+        CHECK(rig.skeletons.size() == 1);
+        CHECK(rig.meshes.size() == 6);
+        CHECK(rig.triangle_count() == 9528);
+        CHECK(rig.vertex_count() == 9457);
+        CHECK(rig.textures.size() == 4);
+        CHECK(rig.materials.size() == 4);
+        CHECK(rig.clips.size() == 5);
+        CHECK(rig.has_geometry);
+        CHECK(std::isfinite(rig.bounds_min.x) && std::isfinite(rig.bounds_max.y));
+        const Skeleton* sk = rig.primary_skeleton();
+        CHECK(sk != nullptr);
+        if (sk) {
+            CHECK(sk->joints.size() == 12);
+            CHECK(sk->root_joint == sk->find_joint("Root"));
+            CHECK(sk->root_motion_joint == sk->find_joint("Hips"));
+            struct ParentPair { const char* child; const char* parent; };
+            const ParentPair expected[] = {
+                {"Root", nullptr}, {"Hips", "Root"}, {"Torso", "Hips"}, {"Head", "Torso"},
+                {"LeftUpperArm", "Torso"}, {"LeftLowerArm", "LeftUpperArm"},
+                {"LeftUpperLeg", "Hips"}, {"LeftLowerLeg", "LeftUpperLeg"},
+                {"RightUpperArm", "Torso"}, {"RightLowerArm", "RightUpperArm"},
+                {"RightUpperLeg", "Hips"}, {"RightLowerLeg", "RightUpperLeg"},
+            };
+            for (const auto& pair : expected) {
+                const int ci = sk->find_joint(pair.child);
+                CHECK(ci >= 0);
+                if (ci < 0) continue;
+                const int pi = pair.parent ? sk->find_joint(pair.parent) : -1;
+                if (pair.parent) CHECK(pi >= 0);
+                CHECK(sk->joints[static_cast<size_t>(ci)].parent == pi);
+            }
+        }
+        const char* clip_names[] = {"Idle", "Walk", "Run", "Jump", "Fall"};
+        const float clip_durations[] = {4.0f, 0.7f, 0.6f, 0.9f, 0.9f};
+        for (size_t i = 0; i < 5; ++i) {
+            const int ci = rig.find_clip(clip_names[i]);
+            CHECK(ci >= 0);
+            if (ci < 0) continue;
+            const AnimationClip& clip = rig.clips[static_cast<size_t>(ci)];
+            CHECK(near_f(clip.duration, clip_durations[i], 2e-3f));
+            CHECK(clip.channels.size() == 14);
+            CHECK(clip.loop);
+            CHECK(!clip.root_motion);
+            for (const AnimationChannel& ch : clip.channels) CHECK(ch.target_joint >= 0);
+        }
+        CHECK(rig.find_clip("idle") == rig.find_clip("Idle"));
+        CHECK(rig.find_clip("DoesNotExist") == -1);
+        if (sk) {
+            // Weights normalized, joint indices inside the skin.
+            bool weights_ok = true;
+            for (const SkinnedMeshData& mesh : rig.meshes) {
+                const size_t skin_joints = rig.skeletons[static_cast<size_t>(mesh.skin_index)].joints.size();
+                for (const SkinnedPrimitive& prim : mesh.primitives) {
+                    for (const SkinnedVertex& v : prim.vertices) {
+                        float sum = 0.0f;
+                        for (size_t k = 0; k < kMaxInfluences; ++k) {
+                            sum += v.weights[k];
+                            if (v.weights[k] < 0.0f || v.joints[k] >= skin_joints) weights_ok = false;
+                        }
+                        if (!near_f(sum, 1.0f, 1e-4f)) weights_ok = false;
+                    }
+                }
+            }
+            CHECK(weights_ok);
+            // Inverse bind matrices invert the rest pose.
+            Pose rest_pose;
+            rest_pose.reset_to_rest(*sk);
+            bool bind_ok = true;
+            for (size_t j = 0; j < sk->joints.size(); ++j) {
+                Mat4 g;
+                if (!joint_global_transform(*sk, rest_pose, static_cast<int>(j), g)) { bind_ok = false; continue; }
+                const Mat4 prod = mat4_multiply(g, sk->joints[j].inverse_bind);
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        const float want = (r == c) ? 1.0f : 0.0f;
+                        if (!near_f(prod.m[c * 4 + r], want, 3e-3f)) bind_ok = false;
+                    }
+                }
+            }
+            CHECK(bind_ok);
+            // Skinning at rest equals the bind pose.
+            SkinningPalette rest_palette;
+            CHECK(compose_palette(*sk, rest_pose, rest_palette));
+            bool rest_skin_ok = true;
+            for (const SkinnedMeshData& mesh : rig.meshes) {
+                for (const SkinnedPrimitive& prim : mesh.primitives) {
+                    for (const SkinnedVertex& v : prim.vertices) {
+                        Vec3 p, n;
+                        skin_vertex(v, rest_palette, p, n);
+                        if (!near_v(p, v.position, 5e-3f)) rest_skin_ok = false;
+                        if (!(n.length() > 0.25f)) rest_skin_ok = false;
+                    }
+                }
+            }
+            CHECK(rest_skin_ok);
+            Vec3 bmin, bmax;
+            CHECK(compute_posed_bounds(rig, rest_palette, bmin, bmax));
+            CHECK(near_v(bmin, rig.bounds_min, 5e-2f));
+            CHECK(near_v(bmax, rig.bounds_max, 5e-2f));
+            std::vector<SkinnedMeshOutput> outs;
+            CHECK(skin_model(rig, rest_palette, outs));
+            CHECK(outs.size() == rig.meshes.size());
+            size_t skinned_vertices = 0;
+            for (const auto& o : outs) skinned_vertices += o.positions.size();
+            CHECK(skinned_vertices == rig.vertex_count());
+
+            // Root motion policy on the real rig: horizontal Hips translation is
+            // ignored by default (kept in Y), allowed explicitly.
+            const int hips = sk->find_joint("Hips");
+            bool saw_horizontal_difference = false;
+            for (const AnimationClip& clip : rig.clips) {
+                for (float t = 0.05f; t < clip.duration; t += 0.1f) {
+                    Pose pi, pa;
+                    CHECK(evaluate_pose(*sk, clip, t, true, pi, RootMotionPolicy::IgnoreHorizontal));
+                    CHECK(evaluate_pose(*sk, clip, t, true, pa, RootMotionPolicy::Allow));
+                    const Vec3 rest_h = sk->joints[static_cast<size_t>(hips)].rest_local.position;
+                    if (!near_f(pi.local[static_cast<size_t>(hips)].position.x, rest_h.x, 1e-5f) ||
+                        !near_f(pi.local[static_cast<size_t>(hips)].position.z, rest_h.z, 1e-5f)) {
+                        CHECK(false);
+                    }
+                    if (!near_f(pa.local[static_cast<size_t>(hips)].position.y,
+                                pi.local[static_cast<size_t>(hips)].position.y, 1e-5f)) CHECK(false);
+                    if (std::fabs(pa.local[static_cast<size_t>(hips)].position.x - rest_h.x) > 1e-4f ||
+                        std::fabs(pa.local[static_cast<size_t>(hips)].position.z - rest_h.z) > 1e-4f) {
+                        saw_horizontal_difference = true;
+                    }
+                }
+            }
+            CHECK(saw_horizontal_difference);
+            // Animated pose composes into a finite palette and joint query works.
+            Pose anim_pose;
+            CHECK(evaluate_pose(*sk, rig.clips[static_cast<size_t>(rig.find_clip("Walk"))], 0.2f, true, anim_pose));
+            SkinningPalette anim_palette;
+            CHECK(compose_palette(*sk, anim_pose, anim_palette));
+            bool finite_palette = true;
+            for (size_t j = 0; j < anim_palette.count; ++j) {
+                for (int k = 0; k < 16; ++k) if (!std::isfinite(anim_palette.matrices[j].m[k])) finite_palette = false;
+            }
+            CHECK(finite_palette);
+            Vec3 head_pos;
+            CHECK(joint_world_position(*sk, anim_pose, "Head", head_pos));
+            CHECK(std::isfinite(head_pos.x) && std::isfinite(head_pos.y) && std::isfinite(head_pos.z));
+            CHECK(joint_world_position(*sk, rest_pose, "Hips", head_pos));
+            CHECK(near_v(head_pos, sk->joints[static_cast<size_t>(hips)].rest_local.position, 1e-3f));
+            Vec3 missing_pos;
+            CHECK(!joint_world_position(*sk, rest_pose, "NoSuchJoint", missing_pos));
+        }
+
+        // 9b. Synthetic skinning: rotating one joint moves only weighted vertices.
+        Skeleton s2;
+        s2.joints.resize(3);
+        s2.joints[0].name = "Root";  s2.joints[0].parent = -1; s2.joints[0].node_index = 0;
+        s2.joints[1].name = "Arm";   s2.joints[1].parent = 0;  s2.joints[1].node_index = 1;
+        s2.joints[1].rest_local = math::Transform(Vec3(1, 0, 0), Quat::identity(), Vec3(1, 1, 1));
+        s2.joints[2].name = "Other"; s2.joints[2].parent = 0;  s2.joints[2].node_index = 2;
+        s2.joints[2].rest_local = math::Transform(Vec3(-1, 0, 0), Quat::identity(), Vec3(1, 1, 1));
+        s2.rebuild_lookup();
+        Pose rest2;
+        rest2.reset_to_rest(s2);
+        for (int j = 0; j < 3; ++j) {
+            Mat4 g, inv;
+            CHECK(joint_global_transform(s2, rest2, j, g));
+            CHECK(mat4_inverse(g, inv));
+            s2.joints[static_cast<size_t>(j)].inverse_bind = inv;
+        }
+        SkinningPalette rest_pal2;
+        CHECK(compose_palette(s2, rest2, rest_pal2));
+        for (int j = 0; j < 3; ++j) {
+            const Mat4& m = rest_pal2.matrices[static_cast<size_t>(j)];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    CHECK(near_f(m.m[c * 4 + r], r == c ? 1.0f : 0.0f, 1e-4f));
+        }
+        auto make_vert = [](const Vec3& pos, int joint, float weight) {
+            SkinnedVertex v;
+            v.position = pos;
+            v.normal = Vec3(0, 1, 0);
+            v.joints = {static_cast<uint8_t>(joint), 0, 0, 0};
+            v.weights = {weight, 0.0f, 0.0f, 0.0f};
+            return v;
+        };
+        const float s45 = 0.70710678f;
+        Pose posed2 = rest2;
+        posed2.local[1].rotation = Quat(0, 0, s45, s45);
+        SkinningPalette arm_pal;
+        CHECK(compose_palette(s2, posed2, arm_pal));
+        Vec3 out_p, out_n;
+        skin_vertex(make_vert(Vec3(1.5f, 0.5f, 0.0f), 1, 1.0f), arm_pal, out_p, out_n);
+        CHECK(near_v(out_p, Vec3(0.5f, 0.5f, 0.0f), 1e-4f));
+        CHECK(near_v(out_n, Vec3(-1, 0, 0), 1e-4f));
+        skin_vertex(make_vert(Vec3(-1.5f, 0.0f, 0.0f), 2, 1.0f), arm_pal, out_p, out_n);
+        CHECK(near_v(out_p, Vec3(-1.5f, 0.0f, 0.0f), 1e-4f));
+        CHECK(near_v(out_n, Vec3(0, 1, 0), 1e-4f));
+        // Blend 50/50 between the rotated Arm and the static Other.
+        SkinnedVertex blend = make_vert(Vec3(0.5f, 0.5f, 0.0f), 1, 0.5f);
+        blend.joints = {1, 2, 0, 0};
+        blend.weights = {0.5f, 0.5f, 0.0f, 0.0f};
+        skin_vertex(blend, arm_pal, out_p, out_n);
+        CHECK(near_v(out_p, Vec3(0.5f, 0.0f, 0.0f), 1e-4f));
+        // Joint world position query by name/index.
+        Vec3 jp;
+        CHECK(joint_world_position(s2, rest2, "Arm", jp));
+        CHECK(near_v(jp, Vec3(1, 0, 0), 1e-4f));
+        CHECK(joint_world_position(s2, posed2, 1, jp));
+        CHECK(near_v(jp, Vec3(1, 0, 0), 1e-4f));
+
+        // 9c. Sampling: LINEAR, STEP, CUBICSPLINE, rotation slerp, scale.
+        AnimationChannel lin;
+        lin.path = AnimationChannel::Path::Translation;
+        lin.interpolation = AnimationChannel::Interpolation::Linear;
+        lin.components = 3;
+        lin.times = {0.0f, 1.0f};
+        lin.values = {0, 0, 0, 10, 0, 0};
+        float outv[4]{};
+        CHECK(sample_channel(lin, 0.25f, outv));
+        CHECK(near_f(outv[0], 2.5f, 1e-4f));
+        AnimationChannel step = lin;
+        step.interpolation = AnimationChannel::Interpolation::Step;
+        CHECK(sample_channel(step, 0.25f, outv));
+        CHECK(near_f(outv[0], 0.0f, 1e-4f));
+        CHECK(sample_channel(step, 0.999f, outv));
+        CHECK(near_f(outv[0], 0.0f, 1e-4f));
+        CHECK(sample_channel(step, 1.0f, outv));
+        CHECK(near_f(outv[0], 10.0f, 1e-4f));
+        AnimationChannel cubic;
+        cubic.path = AnimationChannel::Path::Translation;
+        cubic.interpolation = AnimationChannel::Interpolation::CubicSpline;
+        cubic.components = 3;
+        cubic.times = {0.0f, 1.0f};
+        cubic.values = {
+            0, 0, 0,  0, 0, 0,  1, 0, 0,
+            0, 0, 0,  2, 0, 0,  0, 0, 0
+        };
+        CHECK(sample_channel(cubic, 0.5f, outv));
+        CHECK(near_f(outv[0], 1.125f, 1e-4f));
+        CHECK(sample_channel(cubic, 0.0f, outv));
+        CHECK(near_f(outv[0], 0.0f, 1e-4f));
+        CHECK(sample_channel(cubic, 1.0f, outv));
+        CHECK(near_f(outv[0], 2.0f, 1e-4f));
+        AnimationChannel rot;
+        rot.path = AnimationChannel::Path::Rotation;
+        rot.interpolation = AnimationChannel::Interpolation::Linear;
+        rot.components = 4;
+        rot.times = {0.0f, 1.0f};
+        rot.values = {0, 0, 0, 1, 0, 0, s45, s45};
+        CHECK(sample_channel(rot, 0.5f, outv));
+        CHECK(near_f(outv[2] * outv[2] + outv[3] * outv[3], 1.0f, 1e-4f));
+        CHECK(near_f(outv[2], std::sin(0.39269908f), 1e-3f));
+        CHECK(near_f(outv[3], std::cos(0.39269908f), 1e-3f));
+
+        // 9d. Clip evaluation: loop wrap boundary vs clamp, root motion policy, scale.
+        auto make_translation_clip = [](const char* name, int joint, bool loop) {
+            AnimationClip c;
+            c.name = name;
+            c.duration = 1.0f;
+            c.loop = loop;
+            AnimationChannel ch;
+            ch.target_joint = joint;
+            ch.path = AnimationChannel::Path::Translation;
+            ch.interpolation = AnimationChannel::Interpolation::Linear;
+            ch.components = 3;
+            ch.times = {0.0f, 1.0f};
+            ch.values = {0, 1, 0, 5, 2, 3};
+            c.channels.push_back(ch);
+            return c;
+        };
+        const AnimationClip move_clip = make_translation_clip("Move", 1, true);
+        Pose mp;
+        CHECK(evaluate_pose(s2, move_clip, 0.5f, true, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(2.5f, 1.5f, 1.5f), 1e-4f));
+        CHECK(evaluate_pose(s2, move_clip, 0.5f, true, mp, RootMotionPolicy::IgnoreHorizontal));
+        CHECK(near_v(mp.local[1].position, Vec3(1.0f, 1.5f, 0.0f), 1e-4f));
+        // loop wrap: t=1.0 wraps to 0; t=1.25 wraps to 0.25; negative wraps.
+        CHECK(evaluate_pose(s2, move_clip, 1.0f, true, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(0.0f, 1.0f, 0.0f), 1e-4f));
+        CHECK(evaluate_pose(s2, move_clip, 1.25f, true, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(1.25f, 1.25f, 0.75f), 1e-4f));
+        CHECK(evaluate_pose(s2, move_clip, -0.25f, true, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(3.75f, 1.75f, 2.25f), 1e-4f));
+        // non-loop clamps to end and start.
+        CHECK(evaluate_pose(s2, move_clip, 2.0f, false, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(5.0f, 2.0f, 3.0f), 1e-4f));
+        CHECK(evaluate_pose(s2, move_clip, -2.0f, false, mp, RootMotionPolicy::Allow));
+        CHECK(near_v(mp.local[1].position, Vec3(0.0f, 1.0f, 0.0f), 1e-4f));
+        // scale channel scales child joint offsets through the palette.
+        AnimationClip scale_clip;
+        scale_clip.name = "Scale";
+        scale_clip.duration = 1.0f;
+        AnimationChannel sch;
+        sch.target_joint = 0;
+        sch.path = AnimationChannel::Path::Scale;
+        sch.interpolation = AnimationChannel::Interpolation::Linear;
+        sch.components = 3;
+        sch.times = {0.0f, 1.0f};
+        sch.values = {1, 1, 1, 2, 2, 2};
+        scale_clip.channels.push_back(sch);
+        Pose scaled_pose;
+        CHECK(evaluate_pose(s2, scale_clip, 0.5f, true, scaled_pose));
+        CHECK(near_v(scaled_pose.local[0].scale, Vec3(1.5f, 1.5f, 1.5f), 1e-4f));
+        SkinningPalette scaled_pal;
+        CHECK(compose_palette(s2, scaled_pose, scaled_pal));
+        CHECK(joint_world_position(s2, scaled_pose, 1, jp));
+        CHECK(near_v(jp, Vec3(1.5f, 0.0f, 0.0f), 1e-4f));
+        // channels targeting non-joints are ignored.
+        AnimationClip nonjoint = scale_clip;
+        nonjoint.channels[0].target_joint = -1;
+        Pose njp;
+        CHECK(evaluate_pose(s2, nonjoint, 0.5f, true, njp));
+        CHECK(near_v(njp.local[0].scale, Vec3(1, 1, 1), 1e-5f));
+
+        // 9e. Non-humanoid rig: no Hips; first child of root is the motion joint.
+        Skeleton nonhuman;
+        nonhuman.joints.resize(2);
+        nonhuman.joints[0].name = "Pelvis"; nonhuman.joints[0].parent = -1; nonhuman.joints[0].rest_local.position = Vec3(0, 0.5f, 0);
+        nonhuman.joints[1].name = "Spine"; nonhuman.joints[1].parent = 0; nonhuman.joints[1].rest_local.position = Vec3(0, 1, 0);
+        nonhuman.rebuild_lookup();
+        CHECK(nonhuman.root_joint == 0);
+        CHECK(nonhuman.root_motion_joint == 1);
+        AnimationClip spine_clip = make_translation_clip("SpineMove", 1, true);
+        Pose np_ignore, np_allow;
+        CHECK(evaluate_pose(nonhuman, spine_clip, 0.5f, true, np_ignore, RootMotionPolicy::IgnoreHorizontal));
+        CHECK(evaluate_pose(nonhuman, spine_clip, 0.5f, true, np_allow, RootMotionPolicy::Allow));
+        CHECK(near_v(np_ignore.local[1].position, Vec3(0, 1.5f, 0), 1e-4f));
+        CHECK(near_v(np_allow.local[1].position, Vec3(2.5f, 1.5f, 1.5f), 1e-4f));
+        CHECK(nonhuman.find_joint("Spine") == 1);
+        CHECK(nonhuman.find_joint("Hips") == -1);
+
+        // 9f. Animator: play/missing clip, loop/finish events, crossfade, pause.
+        std::vector<AnimationClip> clips;
+        clips.push_back(make_translation_clip("LoopMe", 1, true));
+        clips.push_back(make_translation_clip("Once", 1, false));
+        {
+            Animator anim;
+            anim.skeleton = &s2;
+            CHECK(!anim.play(clips, "Missing"));
+            CHECK(!anim.play(clips, 99));
+            CHECK(anim.play(clips, "LoopMe", 0.0f, true, 1.0f));
+            int ev_clip = -1, ev_kind = -1;
+            CHECK(anim.consume_event(ev_clip, ev_kind) && ev_clip == 0 && ev_kind == 0);
+            CHECK(!anim.consume_event(ev_clip, ev_kind));
+            Pose ap;
+            CHECK(anim.evaluate(clips, ap));
+            CHECK(near_v(ap.local[1].position, Vec3(1, 1, 0), 1e-4f));
+            anim.update(0.5f, clips);
+            CHECK(!anim.consume_event(ev_clip, ev_kind));
+            CHECK(anim.evaluate(clips, ap));
+            CHECK(near_v(ap.local[1].position, Vec3(1, 1.5f, 0), 1e-4f));
+            anim.update(0.6f, clips);
+            CHECK(anim.consume_event(ev_clip, ev_kind) && ev_clip == 0 && ev_kind == 2);
+            CHECK(anim.evaluate(clips, ap));
+            CHECK(near_v(ap.local[1].position, Vec3(1, 1.1f, 0), 1e-4f));
+            CHECK(!anim.finished(clips));
+            CHECK(anim.current_clip() == 0);
+
+            CHECK(anim.play(clips, "Once", 0.0f, false, 1.0f, 0.9f));
+            CHECK(anim.consume_event(ev_clip, ev_kind) && ev_clip == 1 && ev_kind == 0);
+            CHECK(anim.state_count == 1);
+            anim.update(0.05f, clips);
+            CHECK(!anim.finished(clips));
+            anim.update(0.1f, clips);
+            CHECK(anim.finished(clips));
+            CHECK(anim.consume_event(ev_clip, ev_kind) && ev_clip == 1 && ev_kind == 1);
+            CHECK(anim.evaluate(clips, ap));
+            CHECK(near_v(ap.local[1].position, Vec3(1, 2, 0), 1e-4f));
+            anim.stop(0.0f);
+            CHECK(anim.state_count == 0);
+            CHECK(anim.finished(clips));
+            CHECK(!anim.evaluate(clips, ap));
+            CHECK(near_v(ap.local[1].position, Vec3(1, 0, 0), 1e-4f));
+
+            // Pause halts time and blend weight updates.
+            CHECK(anim.play(clips, 0, 0.0f, true, 1.0f));
+            anim.update(0.25f, clips);
+            anim.paused = true;
+            anim.update(1.0f, clips);
+            CHECK(near_f(anim.states[0].time, 0.25f, 1e-4f));
+            anim.paused = false;
+
+            // Crossfade: both weights move; old state removed after fade.
+            Animator fade;
+            fade.skeleton = &s2;
+            CHECK(fade.play(clips, 0, 0.0f, true, 1.0f));
+            CHECK(fade.play(clips, 1, 0.5f, true, 1.0f));
+            fade.update(0.25f, clips);
+            CHECK(fade.state_count == 2);
+            if (fade.state_count == 2) {
+                CHECK(near_f(fade.states[0].weight, 0.5f, 1e-3f));
+                CHECK(near_f(fade.states[1].weight, 0.5f, 1e-3f));
+            }
+            Pose blended;
+            CHECK(fade.evaluate(clips, blended));
+            CHECK(near_v(blended.local[1].position, Vec3(1, 1.25f, 0), 1e-3f));
+            fade.update(0.25f, clips);
+            CHECK(fade.state_count == 1);
+            CHECK(fade.current_clip() == 1);
+            CHECK(near_f(fade.states[0].weight, 1.0f, 1e-3f));
+        }
+
+        // 9g. Mini synthetic glTF: valid, non-monotonic sorting, weight fix, and
+        // hostile/malformed rejection paths.
+        const std::string troot = m3test::temp_root();
+        const std::string mini_path = troot + "/mini_data.gltf";
+        {
+            m3test::MiniOptions mo;
+            CHECK(m3test::write_text(mini_path, m3test::make_mini_gltf(mo)));
+            SkinnedModelData mini;
+            std::string me;
+            const bool ok = load_skinned_model(mini_path, mini, me);
+            if (!ok) std::cerr << "[test] mini gltf failed: " << me << "\n";
+            CHECK(ok);
+            CHECK(mini.skeletons.size() == 1 && mini.skeletons[0].joints.size() == 1);
+            CHECK(mini.skeletons[0].joints[0].name == "Joint");
+            CHECK(mini.meshes.size() == 1 && mini.triangle_count() == 1 && mini.vertex_count() == 3);
+            CHECK(mini.materials.size() == 1 && mini.meshes[0].primitives[0].material_index == 0);
+            CHECK(mini.clips.size() == 1 && mini.clips[0].name == "TestClip");
+            CHECK(near_f(mini.clips[0].duration, 1.0f, 1e-5f));
+            CHECK(mini.clips[0].channels.size() == 1);
+            if (!mini.clips.empty() && !mini.clips[0].channels.empty()) {
+                const AnimationChannel& mc = mini.clips[0].channels[0];
+                CHECK(mc.target_joint == 0 && mc.path == AnimationChannel::Path::Translation);
+                CHECK(mc.interpolation == AnimationChannel::Interpolation::Linear);
+                CHECK(near_f(mc.times[0], 0.0f, 1e-6f) && near_f(mc.times[1], 1.0f, 1e-6f));
+            }
+            Pose mp_i, mp_a;
+            CHECK(evaluate_pose(mini.skeletons[0], mini.clips[0], 0.5f, true, mp_i, RootMotionPolicy::IgnoreHorizontal));
+            CHECK(evaluate_pose(mini.skeletons[0], mini.clips[0], 0.5f, true, mp_a, RootMotionPolicy::Allow));
+            CHECK(near_f(mp_i.local[0].position.x, 0.0f, 1e-4f));
+            CHECK(near_f(mp_a.local[0].position.x, 5.0f, 1e-4f));
+            Pose mini_rest;
+            mini_rest.reset_to_rest(mini.skeletons[0]);
+            SkinningPalette mini_pal;
+            CHECK(compose_palette(mini.skeletons[0], mini_rest, mini_pal));
+            const SkinnedVertex& mv = mini.meshes[0].primitives[0].vertices[1];
+            Vec3 sp, sn;
+            skin_vertex(mv, mini_pal, sp, sn);
+            CHECK(near_v(sp, mv.position, 1e-4f));
+            CHECK(near_v(sn, Vec3(0, 0, 1), 2e-3f)); // generated normal for XY triangle
+        }
+        // Non-monotonic keyframe times are sorted with values kept paired.
+        {
+            m3test::MiniOptions mo;
+            mo.time_mode = 1;
+            const std::string p = troot + "/mini_reversed.gltf";
+            CHECK(m3test::write_text(p, m3test::make_mini_gltf(mo)));
+            SkinnedModelData m;
+            std::string e;
+            CHECK(load_skinned_model(p, m, e));
+            CHECK(m.clips.size() == 1 && !m.clips[0].channels.empty());
+            if (!m.clips.empty() && !m.clips[0].channels.empty()) {
+                const AnimationChannel& ch = m.clips[0].channels[0];
+                CHECK(near_f(ch.times[0], 0.0f, 1e-6f) && near_f(ch.times[1], 1.0f, 1e-6f));
+                CHECK(near_f(ch.values[0], 10.0f, 1e-6f)); // time 0 keeps the value authored at t=0
+                CHECK(near_f(ch.values[3], 0.0f, 1e-6f));
+            }
+        }
+        // Off-sum weights are renormalized with a warning.
+        {
+            m3test::MiniOptions mo;
+            mo.weight_mode = 1;
+            const std::string p = troot + "/mini_weights_off.gltf";
+            CHECK(m3test::write_text(p, m3test::make_mini_gltf(mo)));
+            SkinnedModelData m;
+            std::string e;
+            CHECK(load_skinned_model(p, m, e));
+            CHECK(!m.warnings.empty());
+            const SkinnedVertex& v = m.meshes[0].primitives[0].vertices[0];
+            CHECK(near_f(v.weights[0], 1.0f, 1e-5f) && near_f(v.weights[1], 0.0f, 1e-5f));
+        }
+        {
+            std::vector<uint8_t> base_bin;
+            m3test::MiniOptions mo;
+            const std::string base_json = m3test::make_mini_gltf(mo, &base_bin);
+            const std::string base_b64 = m3test::base64(base_bin);
+            const std::string base_uri = "\"uri\":\"data:application/octet-stream;base64," + base_b64 + "\"";
+            auto expect_fail = [&](const std::string& name, const std::string& json,
+                                   const std::string& needle, const SkinnedLoadLimits& lim = SkinnedLoadLimits{}) {
+                const std::string p = troot + "/" + name;
+                CHECK(m3test::write_text(p, json));
+                SkinnedModelData m;
+                std::string e;
+                const bool ok = load_skinned_model(p, m, e, lim);
+                if (ok) std::cerr << "[test] " << name << " unexpectedly loaded\n";
+                CHECK(!ok);
+                if (e.find(needle) == std::string::npos) {
+                    std::cerr << "[test] " << name << " error mismatch: " << e << "\n";
+                }
+                CHECK(e.find(needle) != std::string::npos);
+            };
+            // Missing skin.
+            expect_fail("bad_no_skin.gltf",
+                m3test::replace_first(base_json, "\"skins\":[{\"joints\":[0],\"inverseBindMatrices\":4}],", ""),
+                "skin");
+            // Zero joints and duplicate joint names.
+            expect_fail("bad_zero_joints.gltf",
+                m3test::replace_first(base_json, "\"joints\":[0]", "\"joints\":[]"), "zero joints");
+            // Node 2 is named Joint1 in the base; rename it to duplicate Joint.
+            {
+                std::string dup = m3test::replace_first(base_json, "\"name\":\"Joint1\"", "\"name\":\"Joint\"");
+                dup = m3test::replace_first(dup, "\"joints\":[0]", "\"joints\":[0,2]");
+                expect_fail("bad_dup_joints.gltf", dup, "duplicate joint name");
+            }
+            // Missing animation input accessor.
+            expect_fail("bad_missing_input.gltf",
+                m3test::replace_first(base_json, "\"input\":5", "\"input\":99"), "input");
+            // Zero-length and negative-time clips.
+            {
+                m3test::MiniOptions z;
+                z.time_mode = 2;
+                expect_fail("bad_zero_len.gltf", m3test::make_mini_gltf(z), "zero length");
+                z.time_mode = 3;
+                expect_fail("bad_neg_time.gltf", m3test::make_mini_gltf(z), "negative keyframe time");
+            }
+            // NaN in keyframe values.
+            {
+                m3test::MiniOptions z;
+                z.nan_value = true;
+                expect_fail("bad_nan.gltf", m3test::make_mini_gltf(z), "non-finite");
+            }
+            // Negative skin weight.
+            {
+                m3test::MiniOptions z;
+                z.weight_mode = 2;
+                expect_fail("bad_neg_weight.gltf", m3test::make_mini_gltf(z), "negative weight");
+            }
+            // More than 4 influences.
+            expect_fail("bad_joints1.gltf",
+                m3test::replace_first(base_json, "\"JOINTS_0\":2,", "\"JOINTS_0\":2,\"JOINTS_1\":2,"),
+                "JOINTS_1/WEIGHTS_1");
+            // External URL and parent-directory escape.
+            expect_fail("bad_http.gltf",
+                m3test::replace_first(base_json, base_uri, "\"uri\":\"http://example.com/mini.bin\""),
+                "scheme");
+            expect_fail("bad_escape.gltf",
+                m3test::replace_first(base_json, base_uri, "\"uri\":\"../escape.bin\""),
+                "escapes the asset root");
+            // Data-URI bomb rejected by the cap.
+            {
+                SkinnedLoadLimits lim;
+                lim.max_data_uri_bytes = 16;
+                expect_fail("bad_data_uri_cap.gltf", base_json, "exceeds cap", lim);
+            }
+            // Resource caps.
+            {
+                SkinnedLoadLimits lim;
+                lim.max_file_size = 10;
+                expect_fail("bad_file_cap.gltf", base_json, "size cap", lim);
+                lim = SkinnedLoadLimits{};
+                lim.max_joints = 0;
+                expect_fail("bad_joint_cap.gltf", base_json, "exceeds cap", lim);
+                lim = SkinnedLoadLimits{};
+                lim.max_vertices = 2;
+                expect_fail("bad_vertex_cap.gltf", base_json, "exceeds cap", lim);
+                lim = SkinnedLoadLimits{};
+                lim.max_triangles = 0;
+                expect_fail("bad_tri_cap.gltf", base_json, "exceeds cap", lim);
+                lim = SkinnedLoadLimits{};
+                lim.max_clips = 0;
+                expect_fail("bad_clip_cap.gltf", base_json, "exceeds cap", lim);
+            }
+            // Skinned loader rejects non-skinned/static documents and missing files.
+            {
+                SkinnedModelData m; std::string e;
+                CHECK(!load_skinned_model("assets/models/sample_crate/sample_crate.gltf", m, e));
+                CHECK(!load_skinned_model(troot + "/does_not_exist.glb", m, e));
+                bool has = true;
+                CHECK(gltf_document_has_skins(mini_path, has, e) && has);
+                CHECK(gltf_document_has_skins("assets/models/sample_crate/sample_crate.gltf", has, e) && !has);
+                CHECK(!gltf_document_has_skins(troot + "/does_not_exist.glb", has, e));
+            }
+        }
+        // Texture dimension cap and invalid image data.
+        {
+            std::vector<uint8_t> bmp(70, 0);
+            bmp[0] = 'B'; bmp[1] = 'M';
+            const uint32_t file_size = 70, off = 54, dib = 40;
+            std::memcpy(&bmp[2], &file_size, 4);
+            std::memcpy(&bmp[10], &off, 4);
+            std::memcpy(&bmp[14], &dib, 4);
+            const int32_t w = 2, h = 2;
+            std::memcpy(&bmp[18], &w, 4);
+            std::memcpy(&bmp[22], &h, 4);
+            const uint16_t planes = 1, bpp = 24;
+            std::memcpy(&bmp[26], &planes, 2);
+            std::memcpy(&bmp[28], &bpp, 2);
+            for (size_t i = 54; i < bmp.size(); ++i) bmp[i] = static_cast<uint8_t>(i);
+            crumblt::assets::TextureData tex;
+            std::string te;
+            CHECK(crumblt::assets::load_texture_from_memory_limited(bmp.data(), bmp.size(), 2, tex, te));
+            CHECK(tex.width == 2 && tex.height == 2 && tex.rgba.size() == 16);
+            CHECK(!crumblt::assets::load_texture_from_memory_limited(bmp.data(), bmp.size(), 1, tex, te));
+            CHECK(te.find("exceed") != std::string::npos);
+            CHECK(!crumblt::assets::load_texture_from_memory_limited(bmp.data(), bmp.size(), 0, tex, te));
+            const unsigned char junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            CHECK(!crumblt::assets::load_texture_from_memory_limited(junk, sizeof(junk), 64, tex, te));
+            // Rig loaded with a tiny dimension cap skips oversized textures with warnings.
+            SkinnedLoadLimits lim;
+            lim.max_texture_dimension = 64;
+            SkinnedModelData small_tex;
+            std::string ste;
+            const bool small_ok = load_skinned_model(rig_path, small_tex, ste, lim);
+            CHECK(small_ok);
+            CHECK(small_tex.textures.size() < 4);
+            CHECK(!small_tex.warnings.empty());
+        }
+
+        // 9h. Content hash, import copy/verification/dedupe for .gltf and .glb.
+        {
+            const std::string ext_dir = troot + "/ext_src";
+            fs::create_directories(ext_dir);
+            m3test::MiniOptions eo;
+            eo.external_buffer = true;
+            std::vector<uint8_t> ebin;
+            const std::string ejson = m3test::make_mini_gltf(eo, &ebin);
+            const std::string ext_bin_path = ext_dir + "/mini.bin";
+            const std::string ext_gltf_path = ext_dir + "/mini.gltf";
+            CHECK(m3test::write_bytes(ext_bin_path, ebin));
+            CHECK(m3test::write_text(ext_gltf_path, ejson));
+            SkinnedModelData ext_model;
+            std::string ee;
+            CHECK(load_skinned_model(ext_gltf_path, ext_model, ee));
+            CHECK(ext_model.meshes.size() == 1 && ext_model.clips.size() == 1);
+
+            std::string h1, h2, herr;
+            CHECK(crumblt::assets::compute_model_asset_hash(ext_gltf_path, h2, herr));
+            CHECK(h2.size() == 64);
+            // GLB hash equals raw file SHA-256 (and rig loader source_hash).
+            std::string glb_hash;
+            CHECK(crumblt::assets::compute_model_asset_hash(rig_path, glb_hash, herr));
+            CHECK(glb_hash == "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f");
+            CHECK(glb_hash == rig.source_hash);
+            // Composite glTF hash changes when an external dependency changes.
+            CHECK(crumblt::assets::compute_model_asset_hash(ext_gltf_path, h1, herr));
+            {
+                std::vector<uint8_t> changed = ebin;
+                changed[0] ^= 0xFF;
+                CHECK(m3test::write_bytes(ext_bin_path, changed));
+                CHECK(crumblt::assets::compute_model_asset_hash(ext_gltf_path, h2, herr));
+                CHECK(h1 != h2);
+                CHECK(m3test::write_bytes(ext_bin_path, ebin));
+                CHECK(crumblt::assets::compute_model_asset_hash(ext_gltf_path, h2, herr));
+                CHECK(h1 == h2);
+            }
+            // Unsafe external URI rejected by the hasher.
+            {
+                const std::string bad_path = troot + "/hash_bad.gltf";
+                CHECK(m3test::write_text(bad_path, m3test::replace_first(ejson, "\"uri\":\"mini.bin\"", "\"uri\":\"../mini.bin\"")));
+                std::string bh, be;
+                CHECK(!crumblt::assets::compute_model_asset_hash(bad_path, bh, be));
+                CHECK(!be.empty());
+            }
+
+            // Import (copy) the external .gltf, then dedupe a second copy.
+            const std::string root_a = troot + "/assets_import_a";
+            std::string out_path, imp_err;
+            crumblt::assets::AssetImportInfo info;
+            CHECK(crumblt::assets::import_model_to_assets(ext_gltf_path, root_a, out_path, imp_err, &info));
+            CHECK(info.skinned && info.copied && !info.deduplicated && info.format_version == kSkinnedModelFormatVersion);
+            CHECK(info.sha256 == h1);
+            CHECK(out_path.find("/models/mini/mini.gltf") != std::string::npos);
+            CHECK(fs::is_regular_file(out_path));
+            CHECK(fs::is_regular_file(root_a + "/models/mini/mini.bin"));
+            // Hash of the copied asset matches the source.
+            std::string copied_hash;
+            CHECK(crumblt::assets::compute_model_asset_hash(out_path, copied_hash, herr) && copied_hash == h1);
+            SkinnedModelData copied_model; std::string cme;
+            CHECK(load_skinned_model(out_path, copied_model, cme));
+            // A second identical source file dedupes to the existing asset.
+            const std::string ext_dir2 = troot + "/ext_src2";
+            fs::create_directories(ext_dir2);
+            CHECK(m3test::write_bytes(ext_dir2 + "/mini.bin", ebin));
+            CHECK(m3test::write_text(ext_dir2 + "/mini.gltf", ejson));
+            std::string out_path2;
+            CHECK(crumblt::assets::import_model_to_assets(ext_dir2 + "/mini.gltf", root_a, out_path2, imp_err, &info));
+            CHECK(info.skinned && !info.copied && info.deduplicated && info.sha256 == h1);
+            CHECK(out_path2 == out_path);
+            CHECK(fs::exists(root_a + "/models/mini") && !fs::exists(root_a + "/models/ext_src2"));
+            // Modified content is not deduped and gets its own asset folder.
+            m3test::MiniOptions m2o; m2o.time_mode = 1; m2o.external_buffer = true;
+            std::vector<uint8_t> m2bin;
+            const std::string m2json = m3test::make_mini_gltf(m2o, &m2bin);
+            const std::string mod_dir = troot + "/ext_mod";
+            fs::create_directories(mod_dir);
+            CHECK(m3test::write_bytes(mod_dir + "/mini.bin", m2bin));
+            CHECK(m3test::write_text(mod_dir + "/mini.gltf", m2json));
+            std::string out_mod;
+            CHECK(crumblt::assets::import_model_to_assets(mod_dir + "/mini.gltf", root_a, out_mod, imp_err, &info));
+            CHECK(info.copied && !info.deduplicated && info.skinned);
+            CHECK(out_mod != out_path);
+            CHECK(info.sha256 != h1);
+
+            // GLB import copies, records format marker/hash, verifies, then dedupes.
+            const std::string root_glb = troot + "/assets_import_glb";
+            std::string glb_out, glb_err;
+            CHECK(crumblt::assets::import_model_to_assets(rig_path, root_glb, glb_out, glb_err, &info));
+            CHECK(info.skinned && info.copied && !info.deduplicated);
+            CHECK(info.format_version == kSkinnedModelFormatVersion);
+            CHECK(info.sha256 == "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f");
+            CHECK(glb_out.find("/models/avatar_animated_v3/avatar_animated_v3.glb") != std::string::npos);
+            CHECK(fs::is_regular_file(glb_out) && fs::file_size(glb_out) == 745192);
+            std::string glb_out2;
+            CHECK(crumblt::assets::import_model_to_assets(rig_path, root_glb, glb_out2, glb_err, &info));
+            CHECK(info.skinned && !info.copied && info.deduplicated && glb_out2 == glb_out);
+            // Source already under assets_root is returned in place, not copied.
+            std::string inplace;
+            CHECK(crumblt::assets::import_model_to_assets(rig_path, "assets", inplace, glb_err, &info));
+            CHECK(!info.copied && !info.deduplicated && info.skinned);
+            CHECK(inplace == "assets/models/avatar/avatar_animated_v3.glb");
+            CHECK(info.sha256 == "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f");
+            // Static model path still validated/imported as before.
+            const std::string root_static = troot + "/assets_import_static";
+            std::string static_out;
+            CHECK(crumblt::assets::import_model_to_assets("assets/models/sample_crate/sample_crate.gltf",
+                                                         root_static, static_out, glb_err, &info));
+            CHECK(!info.skinned && info.copied && !info.deduplicated && info.format_version == 0);
+            CHECK(info.sha256.size() == 64);
+            CHECK(static_out.find("/models/sample_crate/sample_crate.gltf") != std::string::npos);
+            CHECK(fs::is_regular_file(root_static + "/models/sample_crate/sample_crate.bin"));
+            // Invalid model import fails without creating assets.
+            const std::string root_bad = troot + "/assets_import_bad";
+            std::string bad_out;
+            CHECK(!crumblt::assets::import_model_to_assets(troot + "/bad_nan.gltf", root_bad, bad_out, glb_err, &info));
+            CHECK(!fs::exists(root_bad + "/models"));
+
+            // 9i. Bounded thread-safe model cache keyed by path + content hash.
+            const std::string cache_dir = troot + "/cache_src";
+            fs::create_directories(cache_dir);
+            CHECK(m3test::write_bytes(cache_dir + "/mini.bin", ebin));
+            CHECK(m3test::write_text(cache_dir + "/mini.gltf", ejson));
+            const std::string cache_gltf = cache_dir + "/mini.gltf";
+            ModelCache cache;
+            std::string ce;
+            bool from_cache = true;
+            auto model_a = cache.load(cache_gltf, &ce, &from_cache);
+            CHECK(model_a != nullptr);
+            CHECK(!from_cache);
+            CHECK(cache.miss_count() == 1 && cache.hit_count() == 0 && cache.entry_count() == 1);
+            auto model_b = cache.load(cache_gltf, &ce, &from_cache);
+            CHECK(model_b != nullptr && from_cache && model_a.get() == model_b.get());
+            CHECK(cache.hit_count() == 1 && cache.miss_count() == 1);
+            std::string cache_hash;
+            CHECK(crumblt::assets::compute_model_asset_hash(cache_gltf, cache_hash, ce));
+            CHECK(cache.find(cache_gltf, cache_hash) != nullptr);
+            CHECK(cache.find(cache_gltf, "not-a-hash") == nullptr);
+            // Changing the dependency content invalidates the cache key (new miss).
+            CHECK(m3test::write_bytes(cache_dir + "/mini.bin", m2bin));
+            auto model_c = cache.load(cache_gltf, &ce, &from_cache);
+            CHECK(model_c != nullptr && !from_cache && model_c.get() != model_a.get());
+            CHECK(cache.miss_count() == 2 && cache.entry_count() == 2);
+            if (!model_c->clips.empty() && !model_c->clips[0].channels.empty()) {
+                CHECK(near_f(model_c->clips[0].channels[0].values[0], 10.0f, 1e-6f));
+            }
+            cache.set_max_bytes(1);
+            CHECK(cache.entry_count() == 0 && cache.byte_count() == 0);
+            // Evict by path / clear.
+            CHECK(m3test::write_bytes(cache_dir + "/mini.bin", ebin));
+            cache.set_max_bytes(ModelCache::kDefaultMaxBytes);
+            auto model_d = cache.load(cache_gltf, &ce, &from_cache);
+            CHECK(model_d != nullptr && !from_cache);
+            CHECK(cache.entry_count() == 1);
+            cache.evict_path(cache_gltf);
+            CHECK(cache.entry_count() == 0 && cache.byte_count() == 0);
+            auto model_e = cache.load(cache_gltf, &ce, &from_cache);
+            CHECK(model_e != nullptr && !from_cache && cache.entry_count() == 1);
+            cache.clear();
+            CHECK(cache.entry_count() == 0 && cache.byte_count() == 0);
+            // Concurrent loads converge on one cached instance.
+            ModelCache shared_cache;
+            std::vector<std::shared_ptr<const SkinnedModelData>> loaded(4);
+            std::vector<std::string> terrs(4);
+            std::vector<std::thread> threads;
+            for (int i = 0; i < 4; ++i) {
+                threads.emplace_back([&, i]() {
+                    bool fc = false;
+                    loaded[static_cast<size_t>(i)] = shared_cache.load(cache_gltf, &terrs[static_cast<size_t>(i)], &fc);
+                });
+            }
+            for (auto& t : threads) t.join();
+            for (int i = 0; i < 4; ++i) CHECK(loaded[static_cast<size_t>(i)] != nullptr);
+            CHECK(loaded[0].get() == loaded[1].get() && loaded[1].get() == loaded[2].get() &&
+                  loaded[2].get() == loaded[3].get());
+            CHECK(shared_cache.entry_count() == 1);
+            // Direct loader is also safe to call concurrently.
+            std::vector<bool> direct_ok(4, false);
+            std::vector<std::thread> dthreads;
+            for (int i = 0; i < 4; ++i) {
+                dthreads.emplace_back([&, i]() {
+                    SkinnedModelData local;
+                    std::string local_err;
+                    direct_ok[static_cast<size_t>(i)] = load_skinned_model(cache_gltf, local, local_err) &&
+                                                        local.meshes.size() == 1;
+                });
+            }
+            for (auto& t : dthreads) t.join();
+            for (int i = 0; i < 4; ++i) CHECK(direct_ok[static_cast<size_t>(i)]);
+        }
+    }
+
 
 std::cout << "all tests passed\n";
     return 0;

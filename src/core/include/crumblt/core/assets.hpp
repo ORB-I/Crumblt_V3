@@ -118,6 +118,12 @@ bool load_texture(const std::string& path, TextureData& out_texture, std::string
 bool load_texture_from_memory(const unsigned char* data, size_t size,
                               TextureData& out_texture, std::string& out_error);
 
+// Same as load_texture_from_memory, but checks the declared image dimensions
+// against max_dimension before decoding so hostile embedded images cannot
+// force huge allocations. max_dimension <= 0 is rejected.
+bool load_texture_from_memory_limited(const unsigned char* data, size_t size, int max_dimension,
+                                      TextureData& out_texture, std::string& out_error);
+
 // True when the path has a texture extension.
 bool is_texture_path(const std::string& path);
 // True when the path has a .gltf/.glb extension.
@@ -126,12 +132,30 @@ bool is_model_path(const std::string& path);
 // Sanitizes a file stem so it can be used as an asset folder/file name.
 std::string sanitize_asset_stem(const std::string& raw);
 
+// Result metadata for an asset import.
+struct AssetImportInfo {
+    bool skinned{false};            // true when imported through the skinned loader
+    bool deduplicated{false};       // true when an identical asset already existed
+    bool copied{false};             // false when the source was already under assets_root
+    uint32_t format_version{1};     // skinned model format marker (0 for static models)
+    std::string sha256;             // content hash (GLB bytes or composite glTF hash)
+};
+
+// Content hash for a model: SHA-256 of the .glb bytes, or a framed composite of
+// the .gltf JSON plus its local external buffer/image files in sorted order.
+// Unsafe external URIs (URLs, absolute paths, '..') are rejected.
+bool compute_model_asset_hash(const std::string& path, std::string& out_sha256,
+                              std::string& out_error);
+
 // Copies a model (plus its external buffers/images for .gltf) into
 // <assets_root>/models/<stem>/ and returns the asset-relative path
 // (e.g. "assets/models/duck/duck.gltf"). Files already inside assets_root are
-// returned in place without copying.
+// returned in place without copying. Identical content already present under
+// <assets_root>/models is deduplicated and its existing path is returned.
+// When provided, out_info receives the hash and import outcome.
 bool import_model_to_assets(const std::string& source_path, const std::string& assets_root,
-                            std::string& out_asset_path, std::string& out_error);
+                            std::string& out_asset_path, std::string& out_error,
+                            AssetImportInfo* out_info = nullptr);
 
 // Copies a texture into <assets_root>/textures/<stem>.<ext> and returns the
 // asset-relative path (e.g. "assets/textures/brick.png").
