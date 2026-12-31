@@ -15,6 +15,7 @@ add_library(crumblt-core STATIC
     src/avatar_animation.cpp
     src/avatar_render.cpp
     src/datastore.cpp
+    src/api_reference.cpp
     src/gui.cpp
     src/gui_script.cpp
     src/gui_render.cpp
@@ -54,6 +55,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/avatar_animation.hpp
     include/crumblt/core/avatar_render.hpp
     include/crumblt/core/datastore.hpp
+    include/crumblt/core/api_reference.hpp
     include/crumblt/core/gui.hpp
     include/crumblt/core/gui_render.hpp
     include/crumblt/core/gui_script.hpp

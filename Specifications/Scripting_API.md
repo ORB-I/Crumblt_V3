@@ -17,11 +17,11 @@ the same capabilities (§5) and the same ownership rules (§6), because the
 Luau runtime is bound 1:1 to the WASM host ABI. A script is selected by
 its `Script.runtime` component (`"wasm"` or `"luau"`; default `"wasm"`),
 or — for files dropped into `scripts/` — by extension. On the standalone
-`crumblt-server`, files in `scripts/` are autoloaded. In **Studio Play
-Mode**, entity `Script` components are the source of truth (file-backed
-or inline): loose files in `scripts/` are only module storage and are
-**not** autoloaded as runnable scripts. An inline entity copy that matches
-its saved file runs only once.
+`crumblt-server`, files in `scripts/` are module storage only; they are
+never autoloaded unless referenced by a room `Script` entity (or passed
+explicitly with `--script`). In **Studio Play Mode**, entity `Script`
+components are likewise the source of truth (file-backed or inline); an
+inline entity copy that matches its saved file runs only once.
 
 ---
 
@@ -381,9 +381,10 @@ generation). The rules are identical in both runtimes:
 - **Studio Play Mode:** the embedded server runs your scripts; Luau
   `print`/`warn` show in the Developer Console live. Script entities live
   under `ServerModules (ServerScriptStorage)` in the hierarchy.
-- **Standalone server:** `crumblt-server --script <path>` or files in
-  `scripts/` (`.wat`/`.wasm`/`.luau` autoload). Output goes to the server
-  log.
+- **Standalone server:** `crumblt-server --script <path>` runs one script
+  override; otherwise runnable scripts come from room `Script` entities.
+  Files in `scripts/` are module storage only and never autoload. Output
+  goes to the server log.
 - **Clients:** `ClientScriptRuntime` runs `Client` and `Replicated`
   scripts (Luau and WASM) locally on the client machine in Studio Play
   and the real client, with local entity ids and client-only capabilities
@@ -1506,4 +1507,54 @@ Example room authoring: insert a `SurfaceGui` into StarterGui, add a
 `TextLabel` child, set `Adornee` to the sign part's name, choose `Face` and
 canvas sizing, then validate with `gui validate` and publish the room; the
 room package embeds the world GUI automatically.
+
+---
+
+## 14. DataStore (M7)
+
+`datastore` is a room-scoped, persistent key-value store available to
+server-machine contexts only (Server, or Replicated/Module executed by the
+server, or Editor on the server). It is **opt-in**: legacy v1.5.0 manifests
+and untrusted scripts do not receive it, and a client-machine script can
+never use it (the capability is dropped by the context filter).
+
+### 14.1 Luau API
+
+```luau
+assert(datastore.set("room", "profile", { name = "Ada", level = 3 }))
+local profile = datastore.get("room", "profile")       -- table or nil
+local score = datastore.increment("room", "score", 5)  -- number (missing starts at 0)
+local keys = datastore.list("room")                    -- sorted string array
+local removed = datastore.remove("room", "score")      -- boolean
+local bytes = datastore.bytes_used()                   -- number
+```
+
+| Call | Returns | Notes |
+|---|---|---|
+| `datastore.get(ns, key)` | decoded JSON value, or `nil` | Objects become string-keyed tables, arrays `1..n`; corrupt stored values raise `ERR_SERIALIZE` |
+| `datastore.set(ns, key, value)` | `true` | `nil` is rejected; value is encoded as JSON and saved atomically |
+| `datastore.remove(ns, key)` | `true` if the key existed | Saves only when something was removed |
+| `datastore.increment(ns, key, delta)` | new number | Atomic; missing key starts at 0; a non-number existing value raises `ERR_INVALID_ARG` |
+| `datastore.list(ns)` | sorted key array | An unknown namespace returns `{}` |
+| `datastore.bytes_used()` | approximate room bytes | Includes keys, values and namespace names |
+
+Limits: namespace 1..64 bytes, key 1..128 bytes, serialized value 64 KiB,
+1 MiB per room, 1024 keys per namespace and 64 namespaces per room. Violations
+raise `ERR_INVALID_ARG` (bad name/argument) or `ERR_LIMIT` (size/count caps);
+unencodable values raise `ERR_SERIALIZE`. A host without an attached store
+raises `ERR_INVALID_STATE`. Missing capability raises
+`ERR_CAPABILITY capability denied: datastore`.
+
+### 14.2 Persistence and wiring
+
+- **Standalone server:** the store is a JSON file (`room_datastore.json`,
+  format `{"version":1,"namespaces":{...}}`) next to the room state file.
+  It is loaded at startup (a corrupt file logs a warning and starts empty)
+  and saved atomically on every successful mutation.
+- **Studio Play Mode:** an in-memory store is attached; Play sessions never
+  write persistent room data.
+- **Clients:** no DataStore is available (capability filtered, and no store
+  pointer is attached).
+- No room/snapshot/room-package schema changes are required: the DataStore
+  lives beside the room state file and is not replicated.
 

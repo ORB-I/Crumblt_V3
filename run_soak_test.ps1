@@ -9,7 +9,9 @@ param (
     [int]$ClientCount = 8,               # bumped to 8 per spec
     [string]$LogPath = "soak_test.log",
     [string]$ServerBinary = ".\build\src\server\crumblt-server.exe",
-    [string]$ClientBinary = ".\build\src\client\crumblt-client.exe"
+    [string]$ClientBinary = ".\build\src\client\crumblt-client.exe",
+    [string]$RoomPath = "",               # optional scripted room (active scripts/GUI avatar soak)
+    [string]$ManifestPath = ""            # optional capability manifest for that room
 )
 
 $ErrorActionPreference = "Continue"   # don't die on transient errors
@@ -25,13 +27,20 @@ $header = "=====================================================================
           " Cycle Duration: $CycleDurationSeconds s`n" +
           " Client Active Duration: $ClientActiveSeconds s`n" +
           " Client Count per Cycle: $ClientCount (Headless)`n" +
+          " Room Path: $(if ($RoomPath) { $RoomPath } else { '(default sample room)' })`n" +
+          " Manifest: $(if ($ManifestPath) { $ManifestPath } else { '(default manifest lookup)' })`n" +
           "========================================================================"
 
 Write-Host $header
 Set-Content -Path $LogPath -Value $header
 
 Write-Host "[SoakTest] Launching crumblt-server in background..."
-$serverProc = Start-Process -FilePath $ServerBinary -ArgumentList "--skip-spike-a" -PassThru -NoNewWindow `
+# Optional scripted room: scripts, room GUI and avatar animation stay active
+# for the whole soak when a fixture room + manifest are supplied.
+$serverArgs = "--skip-spike-a"
+if ($RoomPath) { $serverArgs += " --room `"$RoomPath`"" }
+if ($ManifestPath) { $serverArgs += " --manifest `"$ManifestPath`"" }
+$serverProc = Start-Process -FilePath $ServerBinary -ArgumentList $serverArgs -PassThru -NoNewWindow `
     -RedirectStandardOutput "$env:TEMP\crumblt_server_soak.log" `
     -RedirectStandardError  "$env:TEMP\crumblt_server_err.log"
 Start-Sleep -Seconds 2

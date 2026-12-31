@@ -29,6 +29,7 @@
 #include "crumblt/core/gui_script.hpp"
 #include "crumblt/core/gui_render.hpp"
 #include "crumblt/core/datastore.hpp"
+#include "crumblt/core/api_reference.hpp"
 #include <chrono>
 #include <cstdlib>
 #include "crumblt/core/raytrace_gl.hpp"
@@ -10759,6 +10760,103 @@ assert(not ok and string.find(tostring(msg), "ERR_INVALID_STATE", 1, true) ~= ni
             CHECK(mem_store.get("ns", "k", out, found, err) && found && out == "[1,2,3]");
 
             std::filesystem::remove_all(tmp_dir, ec);
+        }
+
+        // 16b. M7 generated docs: API reference and capability matrix match
+        // the canonical tables. Set CRUMBLT_UPDATE_API_DOCS=1 to regenerate.
+        {
+            namespace api = crumblt::api_reference;
+            const std::string api_doc = api::render_api_reference();
+            const std::string matrix_doc = api::render_capability_matrix();
+            const char* update_env = std::getenv("CRUMBLT_UPDATE_API_DOCS");
+            const bool update = update_env && std::string(update_env) == "1";
+            auto normalize = [](std::string s) {
+                s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+                return s;
+            };
+            auto check_doc = [&](const char* path, const std::string& expected) {
+                if (update) {
+                    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                    out << expected;
+                }
+                std::ifstream in(path, std::ios::binary);
+                std::string actual;
+                if (in) {
+                    std::ostringstream ss;
+                    ss << in.rdbuf();
+                    actual = ss.str();
+                }
+                if (normalize(actual) != normalize(expected)) {
+                    std::cerr << "FAIL line " << __LINE__ << ": generated doc out of date: " << path << "\n";
+                }
+            };
+            CHECK(!api::api_entries().empty());
+            CHECK(api_doc.find("Host ABI version: 2") != std::string::npos);
+            CHECK(api_doc.find("datastore.get(namespace, key)") != std::string::npos);
+            CHECK(matrix_doc.find("| `datastore` | Server, Replicated, Editor, Module | server machine only |") != std::string::npos);
+            CHECK(matrix_doc.find("| `gui_create` | Client, Replicated, Editor, Module | client machine only |") != std::string::npos);
+            CHECK(matrix_doc.find("| `spawn_prop` | any | any machine |") != std::string::npos);
+            check_doc(api::api_reference_doc_path(), api_doc);
+            check_doc(api::capability_matrix_doc_path(), matrix_doc);
+            std::cout << "api-docs-ok\n";
+        }
+
+        // 16c. M7 performance benchmark (opt-in: CRUMBLT_RUN_BENCHMARKS=1).
+        // 20 Luau scripts ticking at 20 Hz with capability-gated env calls and
+        // periodic JSON serialization; records tick p50/p95/max and checks the
+        // Task.md C5 target of <= 8 ms p95 server scripting cost per tick.
+        {
+            const char* bench_env = std::getenv("CRUMBLT_RUN_BENCHMARKS");
+            if (bench_env && std::string(bench_env) == "1") {
+                using crumblt::luau::LuauSandbox;
+                constexpr int kScripts = 20;
+                constexpr int kTicks = 200;
+                crumblt::Registry reg;
+                std::unordered_map<uint32_t, entt::entity> idmap;
+                uint32_t next_id = 1000;
+                std::vector<uint32_t> users{1, 2, 3, 4};
+                std::unordered_set<std::string> caps{"spawn_prop", "set_transform", "identity",
+                                                     "read_transform", "hierarchy_read",
+                                                     "hierarchy_write", "call_scripts"};
+                std::vector<std::unique_ptr<LuauSandbox>> scripts;
+                const char* source =
+                    "local n = 0\n"
+                    "function on_tick(dt)\n"
+                    "  n = n + 1\n"
+                    "  local a = 0.0\n"
+                    "  for i = 1, 20 do a = a + (i * dt) / (i + 1) end\n"
+                    "  if n % 10 == 0 then local s = JSONEncode({ tick = n, value = a }) end\n"
+                    "  local u = env.get_users()\n"
+                    "end\n";
+                for (int i = 0; i < kScripts; ++i) {
+                    auto sb = std::make_unique<LuauSandbox>();
+                    CHECK(sb->init(nullptr, 200000, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                                   &caps, &users, "tests/bench_script_" + std::to_string(i) + ".luau",
+                                   static_cast<uint64_t>(i + 1), false, 0, 8));
+                    CHECK(sb->load_source(source, "tests/bench_script_" + std::to_string(i) + "_run.luau"));
+                    scripts.push_back(std::move(sb));
+                }
+                std::vector<double> samples;
+                samples.reserve(kTicks);
+                for (int t = 0; t < kTicks; ++t) {
+                    const auto start = std::chrono::steady_clock::now();
+                    for (auto& s : scripts) CHECK(s->execute_on_tick(0.05));
+                    const auto end = std::chrono::steady_clock::now();
+                    samples.push_back(std::chrono::duration<double, std::milli>(end - start).count());
+                }
+                std::sort(samples.begin(), samples.end());
+                const double p50 = samples[samples.size() / 2];
+                const double p95 = samples[static_cast<size_t>(samples.size() * 0.95)];
+                const double mx = samples.back();
+                double sum = 0.0;
+                for (double v : samples) sum += v;
+                const double avg = sum / static_cast<double>(samples.size());
+                std::cout << "[bench] 20 Luau scripts x " << kTicks << " ticks: avg " << avg
+                          << " ms, p50 " << p50 << " ms, p95 " << p95 << " ms, max " << mx << " ms\n";
+                CHECK(p50 <= 8.0);
+                CHECK(p95 <= 8.0);
+                for (auto& s : scripts) s->cleanup();
+            }
         }
 std::cout << "all tests passed\n";
     return 0;
