@@ -1598,3 +1598,10 @@ existing `load_runtime`/tick loop.
 - Capture paths (`--capture-quality`, `--capture-rt`) keep the hidden SDL
   640x480 GL context and `std::_Exit` behavior; they run headlessly with no Qt
   window shown.
+
+- Beginner UX pass (2026-12-31): Help lives in one non-modal topic window; the
+  scripting editor is a plain QPlainTextEdit subclass so line numbers, error
+  highlight and Luau/WAT highlighting stay independent of the main workspace.
+  GUI preview reuses `crumblt::gui::compute_layout`; plugin export reuses
+  `validate_plugin_directory` / `package_plugin` so the UI checklist and
+  packager always agree.

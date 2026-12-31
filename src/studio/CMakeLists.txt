@@ -34,6 +34,9 @@ add_executable(crumblt-studio
     src/studio_qt_viewport.cpp
     src/studio_qt_panels.cpp
     src/studio_qt_plugins.cpp
+    src/studio_qt_help.cpp
+    src/studio_qt_code_editor.cpp
+    src/studio_qt_gui_preview.cpp
     src/studio_headless.cpp
     ${STUDIO_CORE_SOURCES}
 )

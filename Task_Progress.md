@@ -537,3 +537,37 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - **Open / manual**: windowed visual inspection of the Qt Studio/Client (GL
   viewport, panels, plugin docks/dialogs) still needs a desktop GPU session;
   packaging script not executed (as requested, repo-only change).
+
+
+## 2026-12-31 — Beginner-friendly Help, Scripting IDE, GUI wizard and plugin workflow
+
+- Added non-modal `StudioHelpWindow` (`studio_qt_help.*`) reachable from the
+  menu bar, F1 and every `?` button: topic sidebar, search, scrollable content,
+  copyable snippets, `topic:` links and `action:` buttons that jump to panels.
+  Topics cover getting started, scripting basics, capabilities, GUI creation and
+  hierarchy, plugin creation/export/install, troubleshooting and shortcuts.
+- Scripting IDE now uses `ScriptCodeEditor` (line numbers, Luau/WAT highlighting,
+  auto-indent, bracket matching, error line highlight). Empty state offers
+  New Script + Open Help; new scripts default to minimal Luau; Run / Reload and
+  Stop are always visible; friendly feedback with line number and a
+  "What does this mean?" link into the matching Help topic; pre-run checks block
+  syntax errors and disallowed capabilities with a Help link.
+- GUI dock: Create GUI 3-step wizard (Button/Label/Panel/HUD presets) builds a
+  working hierarchy with friendly auto-names (`Button1`, `Panel1`), parent
+  indicator, live software preview, "Test in Play Mode" button, empty state,
+  and a friendly issue card for missing images / invalid parents with Fix and
+  Open Help.
+- Plugins dock: Create Plugin dialog (id/version validation, plain-language
+  permission checkboxes, no-overwrite scaffold), live export checklist with
+  plain-language items and "Show me" Help links, Validate and Export Plugin
+  (writes `<dir>.crumblt-plugin`), non-modal export success screen with
+  "Where do I install this?", plain-language consent and capability tooltips,
+  and Plugins menu management actions.
+- General UX: inspector empty state adds "Add Part" + Help; default Luau template
+  is stubbed with short comments only; friendly error helper strips codes unless
+  "Show developer details" is on.
+- **Verification (Qt-only `build/qt`)**: build of `crumblt-studio`,
+  `crumblt-client`, `crumblt-tests` exit 0; `crumblt-tests` exit 0
+  `all tests passed` (0 `FAIL line`); `ctest` 1/1; Studio `--headless` exit 0
+  with all expected verification lines; Client `--self-test-gravity` all ok and
+  `--help` exit 0. Windowed visual inspection still pending a desktop session.

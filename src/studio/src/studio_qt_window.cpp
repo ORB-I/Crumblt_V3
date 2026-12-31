@@ -1,4 +1,5 @@
 #include "studio_qt_window.hpp"
+#include "studio_qt_help.hpp"
 #include "crumblt_qt_theme.hpp"
 
 #include <QAction>
@@ -33,6 +34,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShortcut>
@@ -368,7 +370,29 @@ void StudioWindow::buildActions() {
     act_auto_save_->setCheckable(true);
     connect(act_auto_save_, &QAction::triggered, this, [this](bool on) { console.autosave_enabled = on; });
 
+    // Script / GUI / Plugins creation actions.
+    act_new_script_ = make(QStringLiteral("New Script..."), QKeySequence(QStringLiteral("Ctrl+Shift+N")));
+    connect(act_new_script_, &QAction::triggered, this, &StudioWindow::actionNewScript);
+    auto* aScriptingIde = make(QStringLiteral("Open Scripting IDE"));
+    connect(aScriptingIde, &QAction::triggered, this, &StudioWindow::openScriptingIde);
+    auto* aCreateGui = make(QStringLiteral("Create GUI..."));
+    connect(aCreateGui, &QAction::triggered, this, &StudioWindow::actionCreateGuiWizard);
+    auto* aCreatePlugin = make(QStringLiteral("Create Plugin..."));
+    connect(aCreatePlugin, &QAction::triggered, this, &StudioWindow::actionCreatePlugin);
+    auto* aInstallPlugin = make(QStringLiteral("Install Plugin..."));
+    connect(aInstallPlugin, &QAction::triggered, this, &StudioWindow::actionInstallPlugin);
+    act_script_run_ = make(QStringLiteral("Run / Reload Script"));
+    connect(act_script_run_, &QAction::triggered, this, &StudioWindow::runActiveScript);
+    act_script_stop_ = make(QStringLiteral("Stop"));
+    connect(act_script_stop_, &QAction::triggered, this, [this]() { if (session.is_playing.load()) stopPlay(); });
+    act_script_run_->setEnabled(false);
+    act_script_stop_->setEnabled(false);
+
     // Help
+    act_help_topics_ = make(QStringLiteral("Help Topics"), QKeySequence(Qt::Key_F1));
+    connect(act_help_topics_, &QAction::triggered, this, [this]() { openHelp(); });
+    act_help_scripting_ = make(QStringLiteral("Scripting Help"));
+    connect(act_help_scripting_, &QAction::triggered, this, [this]() { openHelp(QStringLiteral("scripting-basics")); });
     auto* aControls = make(QStringLiteral("Controls"));
     auto* aAbout = make(QStringLiteral("About Crumblt Studio"));
     connect(aControls, &QAction::triggered, this, &StudioWindow::actionControls);
@@ -384,6 +408,10 @@ void StudioWindow::buildActions() {
     setProperty("actPublish", QVariant::fromValue<QObject*>(aPublish));
     setProperty("actQuit", QVariant::fromValue<QObject*>(aQuit));
     setProperty("actFocus", QVariant::fromValue<QObject*>(aFocus));
+    setProperty("actScriptingIde", QVariant::fromValue<QObject*>(aScriptingIde));
+    setProperty("actCreateGui", QVariant::fromValue<QObject*>(aCreateGui));
+    setProperty("actCreatePlugin", QVariant::fromValue<QObject*>(aCreatePlugin));
+    setProperty("actInstallPlugin", QVariant::fromValue<QObject*>(aInstallPlugin));
     setProperty("actControls", QVariant::fromValue<QObject*>(aControls));
     setProperty("actAbout", QVariant::fromValue<QObject*>(aAbout));
     tierGroup->setObjectName(QStringLiteral("tierGroup"));
@@ -432,11 +460,32 @@ void StudioWindow::buildMenus() {
     QMenu* edit = mb->addMenu(QStringLiteral("&Edit"));
     edit->addAction(act_console_);
 
+    QMenu* create = mb->addMenu(QStringLiteral("&Create"));
+    create->addAction(act_new_script_);
+    create->addAction(actionProp("actScriptingIde"));
+    create->addSeparator();
+    create->addAction(actionProp("actCreateGui"));
+    create->addSeparator();
+    create->addAction(actionProp("actCreatePlugin"));
+    create->addAction(actionProp("actInstallPlugin"));
+
     QMenu* view = mb->addMenu(QStringLiteral("&View"));
     view->addAction(hierarchy_dock_->toggleViewAction());
     view->addAction(assets_dock_->toggleViewAction());
     view->addAction(inspector_dock_->toggleViewAction());
     view->addAction(console_dock_->toggleViewAction());
+    if (gui_dock_) view->addAction(gui_dock_->toggleViewAction());
+    view->addSeparator();
+    act_dev_details_ = view->addAction(QStringLiteral("Show developer details"));
+    act_dev_details_->setObjectName(QStringLiteral("actDevDetails"));
+    act_dev_details_->setCheckable(true);
+    act_dev_details_->setChecked(show_developer_details_);
+    connect(act_dev_details_, &QAction::toggled, this, [this](bool on) {
+        show_developer_details_ = on;
+        refreshScriptEditor();
+        refreshGuiIssue();
+        refreshPluginUi();
+    });
     view->addSeparator();
     view->addAction(act_gizmo_move_);
     view->addAction(act_gizmo_rotate_);
@@ -460,8 +509,10 @@ void StudioWindow::buildMenus() {
     play->addAction(act_reload_scripts_);
 
     QMenu* help = mb->addMenu(QStringLiteral("&Help"));
-    help->addAction(actionProp("actControls"));
+    help->addAction(act_help_topics_);
+    help->addAction(act_help_scripting_);
     help->addSeparator();
+    help->addAction(actionProp("actControls"));
     help->addAction(actionProp("actAbout"));
 }
 
@@ -494,11 +545,14 @@ void StudioWindow::buildToolbar() {
     toolbar_->addAction(act_gizmo_snap_);
     toolbar_->addSeparator();
     toolbar_->addAction(act_console_);
+    toolbar_->addSeparator();
+    toolbar_->addAction(actionProp("actScriptingIde"));
 
     auto* spacer = new QWidget(toolbar_);
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     toolbar_->addWidget(spacer);
 
+    toolbar_->addAction(act_help_topics_);
     toolbar_->addAction(act_account_label_);
     toolbar_->addAction(act_login_);
     toolbar_->addAction(act_logout_);
@@ -1502,6 +1556,67 @@ void StudioWindow::actionAbout() {
             .arg(QString::fromLatin1(crumblt::studio_project::kStudioVersion), QString::fromLatin1(qVersion())));
 }
 
+void StudioWindow::openHelp(const QString& topic) {
+    if (!help_window_) {
+        help_window_ = new StudioHelpWindow(this, [this](const QString& action) {
+            dispatchHelpAction(action);
+        });
+        help_window_->setAttribute(Qt::WA_DeleteOnClose, false);
+    }
+    const QString wanted = topic.trimmed().isEmpty()
+        ? (last_open_help_topic_.isEmpty() ? QStringLiteral("getting-started") : last_open_help_topic_)
+        : topic.trimmed();
+    help_window_->showTopic(wanted);
+    last_open_help_topic_ = help_window_->currentTopicId();
+    help_window_->show();
+    help_window_->raise();
+    help_window_->activateWindow();
+}
+
+void StudioWindow::dispatchHelpAction(const QString& action) {
+    if (action == QLatin1String("open-scripting-ide")) openScriptingIde();
+    else if (action == QLatin1String("new-script")) actionNewScript();
+    else if (action == QLatin1String("create-gui")) actionCreateGuiWizard();
+    else if (action == QLatin1String("open-gui-editor")) {
+        if (gui_dock_) {
+            gui_dock_->show();
+            gui_dock_->raise();
+        }
+    } else if (action == QLatin1String("create-plugin")) actionCreatePlugin();
+    else if (action == QLatin1String("validate-plugin")) actionValidatePlugin();
+    else if (action == QLatin1String("export-plugin")) actionExportPlugin();
+    else if (action == QLatin1String("install-plugin")) actionInstallPlugin();
+    else if (action == QLatin1String("open-plugins-panel")) showPluginsPanel();
+}
+
+QString StudioWindow::friendlyError(const QString& raw, const QString& helpTopic) const {
+    Q_UNUSED(helpTopic);
+    QString text = raw.trimmed();
+    if (text.isEmpty()) return text;
+    static const QRegularExpression err_code(QStringLiteral("^ERR_[A-Z0-9_]+\\s*[:|-]?\\s*"));
+    text.remove(err_code);
+    static const QRegularExpression line_re(QStringLiteral("(?:line|stdin:)\\s*(\\d+)"), QRegularExpression::CaseInsensitiveOption);
+    const auto line_match = line_re.match(raw);
+    QString prefix;
+    if (line_match.hasMatch()) prefix = QStringLiteral("Line %1: ").arg(line_match.captured(1));
+    const QString lower = text.toLower();
+    if (lower.contains(QStringLiteral("capabilit")) || lower.contains(QStringLiteral("not allowed")) ||
+        lower.contains(QStringLiteral("denied")) || lower.contains(QStringLiteral("unknown import"))) {
+        text = QStringLiteral("This script uses a feature that is not allowed in this project.");
+    } else if (lower.contains(QStringLiteral("syntax")) || lower.contains(QStringLiteral("expected")) ||
+               lower.contains(QStringLiteral("unexpected"))) {
+        if (prefix.isEmpty()) text = QStringLiteral("The script has a spelling or syntax problem: ") + text;
+    } else if (lower.contains(QStringLiteral("not found")) || lower.contains(QStringLiteral("cannot open"))) {
+        text = QStringLiteral("The script file could not be found. Press Save to Module, then try again.");
+    }
+    QString out = prefix + text;
+    if (show_developer_details_) out += QStringLiteral("\nDetails: ") + raw.trimmed();
+    return out;
+}
+
+void StudioWindow::actionNewScriptDialog() {
+    actionNewScript();
+}
 void StudioWindow::actionQuit() {
     close();
 }

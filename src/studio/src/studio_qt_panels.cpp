@@ -1,4 +1,6 @@
 #include "studio_qt_window.hpp"
+#include "studio_qt_code_editor.hpp"
+#include "studio_qt_gui_preview.hpp"
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -8,10 +10,13 @@
 #include <QComboBox>
 #include <QDockWidget>
 #include <QDir>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
 #include <QFontMetricsF>
@@ -25,7 +30,9 @@
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -44,6 +51,7 @@
 #include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
+#include "crumblt/core/capabilities.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -60,6 +68,33 @@ const char* const kServiceList[5] = {
 };
 
 QString qs(const std::string& s) { return QString::fromStdString(s); }
+
+int lineNumberFromMessage(const QString& raw) {
+    static const QRegularExpression re(QStringLiteral("(?:line\\s*|stdin:)(\\d+)"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    const auto m = re.match(raw);
+    return m.hasMatch() ? m.captured(1).toInt() : 0;
+}
+
+QString blockedScriptCapability(const std::string& source, const std::string& runtime,
+                                const std::unordered_set<std::string>& allowed) {
+    std::vector<std::string> used;
+    if (runtime == "luau") {
+        static const QRegularExpression re(QStringLiteral("env\\.([A-Za-z_][A-Za-z0-9_]*)"));
+        auto it = re.globalMatch(QString::fromStdString(source));
+        while (it.hasNext()) used.push_back(it.next().captured(1).toStdString());
+    } else {
+        static const QRegularExpression re(QStringLiteral("\\(import\\s+\"env\"\\s+\"([^\"]+)\""));
+        auto it = re.globalMatch(QString::fromStdString(source));
+        while (it.hasNext()) used.push_back(it.next().captured(1).toStdString());
+    }
+    for (const std::string& name : used) {
+        if (!crumblt::capabilities::find_capability(name)) continue;
+        if (name.rfind("gui_", 0) == 0 || name == "api_version") continue;
+        if (allowed.count(name) == 0) return qs(name);
+    }
+    return QString();
+}
 std::string ss(const QString& s) { return s.toStdString(); }
 
 QString scriptTabTitle(const crumblt::Registry& registry, entt::entity entity) {
@@ -470,12 +505,8 @@ void StudioWindow::openScriptEditor(entt::entity entity) {
         return;
     }
 
-    // One page per script: header, warning, source editor and action row.
-    const QString monoFamily = QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
-    QFont monoFont(monoFamily.isEmpty() ? QStringLiteral("Consolas") : monoFamily);
-    monoFont.setStyleHint(QFont::Monospace);
-    monoFont.setPointSize(9);
-
+    // One page per script: header with Help, warning, code editor, action row
+    // and a friendly feedback area with a matching Help link.
     ScriptTab tab;
     tab.entity = entity;
     tab.page = new QWidget(tabs_);
@@ -484,11 +515,22 @@ void StudioWindow::openScriptEditor(entt::entity entity) {
     lay->setContentsMargins(8, 8, 8, 8);
     lay->setSpacing(6);
 
+    auto* header_row = new QHBoxLayout();
+    header_row->setSpacing(6);
     tab.header = new QLabel(tab.page);
     tab.header->setObjectName(QStringLiteral("entityMeta"));
     tab.header->setWordWrap(true);
     tab.header->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    lay->addWidget(tab.header);
+    header_row->addWidget(tab.header, 1);
+    tab.header_help_btn = new QPushButton(QStringLiteral("?"), tab.page);
+    tab.header_help_btn->setObjectName(QStringLiteral("scriptHelpButton"));
+    tab.header_help_btn->setFixedWidth(26);
+    tab.header_help_btn->setToolTip(QStringLiteral("Open Help: Scripting basics"));
+    header_row->addWidget(tab.header_help_btn, 0, Qt::AlignTop);
+    lay->addLayout(header_row);
+    connect(tab.header_help_btn, &QPushButton::clicked, this, [this]() {
+        openHelp(QStringLiteral("scripting-basics"));
+    });
 
     tab.warning = new QLabel(tab.page);
     tab.warning->setObjectName(QStringLiteral("warningText"));
@@ -496,36 +538,60 @@ void StudioWindow::openScriptEditor(entt::entity entity) {
     tab.warning->hide();
     lay->addWidget(tab.warning);
 
-    tab.edit = new QPlainTextEdit(tab.page);
-    tab.edit->setObjectName(QStringLiteral("scriptEdit"));
-    tab.edit->setFont(monoFont);
-    tab.edit->setLineWrapMode(QPlainTextEdit::NoWrap);
-    tab.edit->setTabStopDistance(QFontMetricsF(monoFont).horizontalAdvance(QLatin1Char(' ')) * 4.0);
-    lay->addWidget(tab.edit, 1);
+    auto* code = new ScriptCodeEditor(tab.page);
+    code->setObjectName(QStringLiteral("scriptEdit"));
+    tab.edit = code;
+    lay->addWidget(code, 1);
 
     auto* btns = new QHBoxLayout();
     btns->setSpacing(6);
+    tab.run_btn = new QPushButton(QStringLiteral("Run / Reload"), tab.page);
+    tab.run_btn->setObjectName(QStringLiteral("scriptRunButton"));
+    tab.run_btn->setToolTip(QStringLiteral("Save, check, and run this script in Play Mode"));
+    tab.run_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #B82630; border: 1px solid #E63946; border-radius: 2px; "
+        "padding: 5px 12px; color: #FFFFFF; font-weight: 600; } "
+        "QPushButton:hover { background: #D32F3B; } QPushButton:disabled { background: #2A1A1C; color: #6A5558; }"));
+    tab.stop_btn = new QPushButton(QStringLiteral("Stop"), tab.page);
+    tab.stop_btn->setObjectName(QStringLiteral("scriptStopButton"));
+    tab.stop_btn->setToolTip(QStringLiteral("Stop Play Mode"));
     tab.save_btn = new QPushButton(QStringLiteral("Save to Module"), tab.page);
     tab.save_btn->setObjectName(QStringLiteral("scriptSaveButton"));
     tab.validate_btn = new QPushButton(QStringLiteral("Validate"), tab.page);
     tab.validate_btn->setObjectName(QStringLiteral("scriptValidateButton"));
     tab.reload_btn = new QPushButton(QStringLiteral("Reload from Module"), tab.page);
     tab.reload_btn->setObjectName(QStringLiteral("scriptReloadButton"));
+    btns->addWidget(tab.run_btn);
+    btns->addWidget(tab.stop_btn);
+    btns->addStretch(1);
     btns->addWidget(tab.save_btn);
     btns->addWidget(tab.validate_btn);
     btns->addWidget(tab.reload_btn);
-    btns->addStretch(1);
     lay->addLayout(btns);
 
+    auto* feedback_row = new QHBoxLayout();
+    feedback_row->setSpacing(6);
     tab.feedback_label = new QLabel(tab.page);
     tab.feedback_label->setWordWrap(true);
     tab.feedback_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    lay->addWidget(tab.feedback_label);
+    feedback_row->addWidget(tab.feedback_label, 1);
+    tab.feedback_help_btn = new QPushButton(QStringLiteral("What does this mean?"), tab.page);
+    tab.feedback_help_btn->setObjectName(QStringLiteral("scriptErrorHelpButton"));
+    tab.feedback_help_btn->hide();
+    feedback_row->addWidget(tab.feedback_help_btn, 0, Qt::AlignTop);
+    lay->addLayout(feedback_row);
 
     QWidget* page = tab.page;
-    QPlainTextEdit* editor = tab.edit;
     script_tabs_.push_back(tab);
 
+    connect(tab.run_btn, &QPushButton::clicked, this, [this, page]() {
+        tabs_->setCurrentWidget(page);
+        runActiveScript();
+    });
+    connect(tab.stop_btn, &QPushButton::clicked, this, [this, page]() {
+        tabs_->setCurrentWidget(page);
+        if (session.is_playing.load()) stopPlay();
+    });
     connect(tab.save_btn, &QPushButton::clicked, this, [this, page]() {
         tabs_->setCurrentWidget(page);
         applyScriptAction(QStringLiteral("save"));
@@ -538,28 +604,275 @@ void StudioWindow::openScriptEditor(entt::entity entity) {
         tabs_->setCurrentWidget(page);
         applyScriptAction(QStringLiteral("reload"));
     });
-    connect(editor, &QPlainTextEdit::textChanged, this, [this, editor, entity]() {
+    connect(tab.feedback_help_btn, &QPushButton::clicked, this, [this, entity]() {
+        const int idx = findScriptTab(entity);
+        QString topic = QStringLiteral("scripting-basics");
+        if (idx >= 0 && !script_tabs_[static_cast<size_t>(idx)].feedback_topic.isEmpty())
+            topic = script_tabs_[static_cast<size_t>(idx)].feedback_topic;
+        openHelp(topic);
+    });
+    connect(code, &QPlainTextEdit::textChanged, this, [this, code, entity]() {
         if (script_updating_ || session.is_playing.load()) return;
         if (!registry.valid(entity)) return;
         auto* script = registry.try_get<crumblt::ecs::Script>(entity);
         if (!script) return;
-        const std::string text = ss(editor->toPlainText());
+        const std::string text = ss(code->toPlainText());
         if (script->script_source == text) return;
         script->script_source = text;
         markDirty();
         updateWindowTitle();
     });
 
+    // Remove the empty-state page once a real script editor opens.
+    if (script_home_page_) {
+        const int home_idx = tabs_->indexOf(script_home_page_);
+        if (home_idx >= 0) {
+            QWidget* old = script_home_page_;
+            { const QSignalBlocker blocker(tabs_); tabs_->removeTab(home_idx); }
+            script_home_page_ = nullptr;
+            old->deleteLater();
+        }
+    }
     const int index = tabs_->addTab(page, scriptTabTitle(registry, entity));
     tabs_->setCurrentIndex(index);
     refreshScriptEditor();
-    if (editor && !session.is_playing.load()) editor->setFocus();
+    if (code && !session.is_playing.load()) code->setFocus();
 }
 
+void StudioWindow::showScriptHome() {
+    if (!tabs_) return;
+    if (script_home_page_) {
+        tabs_->setCurrentWidget(script_home_page_);
+        return;
+    }
+    auto* page = new QWidget(tabs_);
+    page->setObjectName(QStringLiteral("scriptHomePage"));
+    auto* lay = new QVBoxLayout(page);
+    lay->setContentsMargins(12, 12, 12, 12);
+    lay->setSpacing(8);
+
+    auto* top = new QHBoxLayout();
+    auto* title = new QLabel(QStringLiteral("SCRIPTING IDE"), page);
+    title->setObjectName(QStringLiteral("viewportTitle"));
+    top->addWidget(title);
+    top->addStretch(1);
+    auto* help_btn = new QPushButton(QStringLiteral("?"), page);
+    help_btn->setObjectName(QStringLiteral("scriptHomeHelpButton"));
+    help_btn->setFixedWidth(26);
+    help_btn->setToolTip(QStringLiteral("Open Help: Scripting basics"));
+    top->addWidget(help_btn);
+    lay->addLayout(top);
+    connect(help_btn, &QPushButton::clicked, this, [this]() { openHelp(QStringLiteral("scripting-basics")); });
+
+    lay->addStretch(1);
+    auto* empty_title = new QLabel(QStringLiteral("No scripts yet"), page);
+    empty_title->setAlignment(Qt::AlignCenter);
+    empty_title->setStyleSheet(QStringLiteral("font-size: 18px; font-weight: 700; color: #F2F2F4;"));
+    lay->addWidget(empty_title);
+    auto* hint = new QLabel(QStringLiteral("Create your first script to run code in Play Mode. Press Open Help if you get stuck."), page);
+    hint->setObjectName(QStringLiteral("cardHint"));
+    hint->setAlignment(Qt::AlignCenter);
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+    auto* row = new QHBoxLayout();
+    row->addStretch(1);
+    auto* new_btn = new QPushButton(QStringLiteral("New Script"), page);
+    new_btn->setObjectName(QStringLiteral("scriptHomeNewButton"));
+    new_btn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #B82630; border: 1px solid #E63946; border-radius: 2px; "
+        "padding: 6px 14px; color: #FFFFFF; font-weight: 600; } QPushButton:hover { background: #D32F3B; }"));
+    auto* open_help = new QPushButton(QStringLiteral("Open Help"), page);
+    open_help->setObjectName(QStringLiteral("scriptHomeHelpButton2"));
+    row->addWidget(new_btn);
+    row->addWidget(open_help);
+    row->addStretch(1);
+    lay->addLayout(row);
+    lay->addStretch(1);
+
+    connect(new_btn, &QPushButton::clicked, this, &StudioWindow::actionNewScript);
+    connect(open_help, &QPushButton::clicked, this, [this]() { openHelp(QStringLiteral("scripting-basics")); });
+
+    script_home_page_ = page;
+    const int idx = tabs_->addTab(page, QStringLiteral("Scripting IDE"));
+    tabs_->setCurrentIndex(idx);
+}
+
+void StudioWindow::openScriptingIde() {
+    if (!tabs_) return;
+    for (ScriptTab& tab : script_tabs_) {
+        if (tab.page && tabs_->indexOf(tab.page) >= 0) {
+            tabs_->setCurrentWidget(tab.page);
+            if (tab.edit && !session.is_playing.load()) tab.edit->setFocus();
+            return;
+        }
+    }
+    for (auto entity : registry.view<const crumblt::ecs::Script>()) {
+        if (registry.valid(entity)) {
+            openScriptEditor(entity);
+            return;
+        }
+    }
+    showScriptHome();
+}
+
+void StudioWindow::actionNewScript() {
+    if (session.is_playing.load()) {
+        setStatus("Stop Play Mode before adding a script.");
+        return;
+    }
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("newScriptDialog"));
+    dlg.setWindowTitle(QStringLiteral("New Script"));
+    dlg.setMinimumWidth(420);
+    auto* lay = new QVBoxLayout(&dlg);
+    auto* intro = new QLabel(QStringLiteral("Pick a language and where the script should run. Luau is recommended."), &dlg);
+    intro->setWordWrap(true);
+    lay->addWidget(intro);
+    auto* form = new QFormLayout();
+    form->setSpacing(8);
+
+    auto* runtime = new QComboBox(&dlg);
+    runtime->setObjectName(QStringLiteral("newScriptRuntime"));
+    runtime->addItem(QStringLiteral("Luau (recommended)"), QStringLiteral("luau"));
+    runtime->addItem(QStringLiteral("WASM (WAT text)"), QStringLiteral("wasm"));
+    form->addRow(QStringLiteral("Language:"), runtime);
+
+    auto* kind = new QComboBox(&dlg);
+    kind->setObjectName(QStringLiteral("newScriptKind"));
+    kind->addItem(QStringLiteral("Script (runs automatically)"), false);
+    kind->addItem(QStringLiteral("ModuleScript (required by other scripts)"), true);
+    form->addRow(QStringLiteral("Type:"), kind);
+
+    auto* context = new QComboBox(&dlg);
+    context->setObjectName(QStringLiteral("newScriptContext"));
+    context->addItem(QStringLiteral("Server"), QStringLiteral("Server"));
+    context->addItem(QStringLiteral("Client"), QStringLiteral("Client"));
+    context->addItem(QStringLiteral("Replicated"), QStringLiteral("Replicated"));
+    form->addRow(QStringLiteral("Runs on:"), context);
+
+    auto* service = new QComboBox(&dlg);
+    service->setObjectName(QStringLiteral("newScriptService"));
+    const char* services[] = {"Workspace", "ServerScriptStorage", "ReplicatedStorage", "ServerStorage"};
+    for (const char* svc : services) {
+        service->addItem(qs(crumblt::ecs::service_display_name(svc)), qs(svc));
+    }
+
+    const bool valid_selection = selected_entity != entt::null && registry.valid(selected_entity);
+    std::string sel_service;
+    std::string parentLabel;
+    if (valid_selection) {
+        sel_service = entity_service(registry, selected_entity);
+        parentLabel = crumblt::studio_scene::entity_display_name(registry, selected_entity);
+        const int idx = service->findData(qs(sel_service));
+        if (idx >= 0) service->setCurrentIndex(idx);
+    }
+    form->addRow(QStringLiteral("In service:"), service);
+
+    auto* attach = new QCheckBox(QStringLiteral("Attach to selected entity: %1").arg(qs(parentLabel)), &dlg);
+    attach->setObjectName(QStringLiteral("newScriptAttach"));
+    attach->setEnabled(valid_selection);
+    attach->setChecked(valid_selection);
+    form->addRow(QString(), attach);
+    lay->addLayout(form);
+
+    auto* hint = new QLabel(QStringLiteral("You can move the script later by dragging it in the Hierarchy."), &dlg);
+    hint->setObjectName(QStringLiteral("cardHint"));
+    hint->setWordWrap(true);
+    lay->addWidget(hint);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dlg);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("Create Script"));
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(buttons);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const std::string rt = ss(runtime->currentData().toString());
+    const bool is_module = kind->currentData().toBool();
+    const std::string ctx = is_module ? std::string("Server") : ss(context->currentData().toString());
+    const std::string svc = ss(service->currentData().toString());
+    const bool do_attach = attach->isChecked() && valid_selection;
+    const uint32_t parentId = do_attach ? static_cast<uint32_t>(selected_entity) : 0;
+    const std::string pLabel = do_attach ? parentLabel : std::string();
+    entt::entity created = addScript(svc, rt, ctx, is_module, parentId, pLabel);
+    if (created == entt::null) {
+        QMessageBox::warning(this, QStringLiteral("New Script"),
+                             QStringLiteral("The script could not be created. Try a different service or turn off Attach to selected entity."));
+    }
+}
+
+void StudioWindow::runActiveScript() {
+    if (edit_script_entity_ == entt::null || !registry.valid(edit_script_entity_) ||
+        !registry.try_get<crumblt::ecs::Script>(edit_script_entity_)) {
+        setStatus("No script tab is active.");
+        return;
+    }
+    const int idx = findScriptTab(edit_script_entity_);
+    if (idx < 0) return;
+    ScriptTab& tab = script_tabs_[static_cast<size_t>(idx)];
+    if (session.is_playing.load()) {
+        crumblt::studio_play::queue_play_script_reload(session, registry);
+        tab.feedback = QStringLiteral("Reloaded scripts in Play Mode.");
+        tab.feedback_error = false;
+        tab.feedback_topic.clear();
+        if (auto* code = qobject_cast<ScriptCodeEditor*>(tab.edit)) code->clearErrorLine();
+        refreshScriptEditor();
+        return;
+    }
+    auto* script = registry.try_get<crumblt::ecs::Script>(edit_script_entity_);
+    if (!script) return;
+    const std::string modulePath = script->module_path;
+    // 1) Save the current editor text so validation checks what is on screen.
+    QString err;
+    if (!writeScriptFile(modulePath, script->script_source, err)) {
+        tab.feedback = friendlyError(err, QStringLiteral("scripting-basics"));
+        tab.feedback_error = true;
+        tab.feedback_topic = QStringLiteral("scripting-basics");
+        refreshScriptEditor();
+        return;
+    }
+    // 2) Block features the project does not allow before Play Mode starts.
+    const QString blocked = blockedScriptCapability(script->script_source, script->runtime, console.script_capabilities);
+    if (!blocked.isEmpty()) {
+        tab.feedback = QStringLiteral("Run blocked: this script uses '%1', which is not allowed in this project.").arg(blocked);
+        if (show_developer_details_) tab.feedback += QStringLiteral("\nDetails: capability '%1' is missing from scripts/script_manifest.json.").arg(blocked);
+        tab.feedback_error = true;
+        tab.feedback_topic = QStringLiteral("capabilities-limits");
+        refreshScriptEditor();
+        return;
+    }
+    // 3) Syntax / load check.
+    ScriptModuleInfo info;
+    if (!console.validate_script_file(modulePath, info, false, script->runtime)) {
+        if (!info.luau_output.empty()) { console.drain_luau_output(info); syncConsole(); }
+        const QString raw = qs(info.error);
+        tab.feedback = friendlyError(raw, QStringLiteral("scripting-basics"));
+        const bool cap = raw.contains(QStringLiteral("capabilit"), Qt::CaseInsensitive) ||
+                         raw.contains(QStringLiteral("not allowed"), Qt::CaseInsensitive) ||
+                         raw.contains(QStringLiteral("denied"), Qt::CaseInsensitive) ||
+                         raw.contains(QStringLiteral("import"), Qt::CaseInsensitive);
+        tab.feedback_topic = cap ? QStringLiteral("capabilities-limits") : QStringLiteral("scripting-basics");
+        tab.feedback_error = true;
+        if (auto* code = qobject_cast<ScriptCodeEditor*>(tab.edit)) {
+            code->setErrorLine(lineNumberFromMessage(raw));
+        }
+        refreshScriptEditor();
+        return;
+    }
+    console.script_modules[info.name] = info;
+    if (!info.luau_output.empty()) { console.drain_luau_output(info); syncConsole(); }
+    tab.feedback = QStringLiteral("Checked. Starting Play Mode...");
+    tab.feedback_error = false;
+    tab.feedback_topic.clear();
+    if (auto* code = qobject_cast<ScriptCodeEditor*>(tab.edit)) code->clearErrorLine();
+    refreshScriptEditor();
+    startPlay();
+}
 void StudioWindow::closeScriptTab(int tabIndex) {
     if (!tabs_ || tabIndex <= 0 || tabIndex >= tabs_->count()) return; // Viewport tab is permanent.
     QWidget* page = tabs_->widget(tabIndex);
     if (!page) return;
+    if (page == script_home_page_) script_home_page_ = nullptr;
     {
         const QSignalBlocker blocker(tabs_);
         tabs_->removeTab(tabIndex);
@@ -587,6 +900,7 @@ void StudioWindow::closeAllScriptTabs() {
         if (tabs_->count() > 0) tabs_->setCurrentIndex(0);
     }
     script_tabs_.clear();
+    script_home_page_ = nullptr;
     for (QWidget* page : pages) page->deleteLater();
     edit_script_entity_ = entt::null;
     if (act_script_save_) act_script_save_->setEnabled(false);
@@ -645,15 +959,87 @@ void StudioWindow::applyScriptAction(const QString& action) {
     }
     const int idx = findScriptTab(edit_script_entity_);
     if (idx < 0) return;
-    QString& tabFeedback = script_tabs_[static_cast<size_t>(idx)].feedback;
+    ScriptTab& tab = script_tabs_[static_cast<size_t>(idx)];
+    auto* code = qobject_cast<ScriptCodeEditor*>(tab.edit);
     if (session.is_playing.load()) {
-        tabFeedback = QStringLiteral("Stop Play Mode before changing script files.");
+        tab.feedback = QStringLiteral("Stop Play Mode before changing script files.");
+        tab.feedback_error = true;
+        tab.feedback_topic = QStringLiteral("scripting-basics");
         refreshScriptEditor();
         return;
     }
+    auto* script = registry.try_get<crumblt::ecs::Script>(edit_script_entity_);
+    if (!script) return;
+
+    if (action == QLatin1String("validate")) {
+        const std::string modulePath = script->module_path;
+        if (modulePath.empty()) {
+            tab.feedback = QStringLiteral("This script has no module file yet. Save the project, then try again.");
+            tab.feedback_error = true;
+            tab.feedback_topic = QStringLiteral("scripting-basics");
+            refreshScriptEditor();
+            return;
+        }
+        // Save first so validation checks exactly what is on screen.
+        QString err;
+        if (!writeScriptFile(modulePath, script->script_source, err)) {
+            tab.feedback = friendlyError(err, QStringLiteral("scripting-basics"));
+            tab.feedback_error = true;
+            tab.feedback_topic = QStringLiteral("scripting-basics");
+            refreshScriptEditor();
+            return;
+        }
+        const QString blocked = blockedScriptCapability(script->script_source, script->runtime,
+                                                        console.script_capabilities);
+        if (!blocked.isEmpty()) {
+            tab.feedback = QStringLiteral("This script uses '%1', which is not allowed in this project.").arg(blocked);
+            if (show_developer_details_)
+                tab.feedback += QStringLiteral("\nDetails: capability '%1' is missing from scripts/script_manifest.json.").arg(blocked);
+            tab.feedback_error = true;
+            tab.feedback_topic = QStringLiteral("capabilities-limits");
+            refreshScriptEditor();
+            return;
+        }
+        ScriptModuleInfo info;
+        if (console.validate_script_file(modulePath, info, false, script->runtime)) {
+            console.script_modules[info.name] = info;
+            if (!info.luau_output.empty()) { console.drain_luau_output(info); syncConsole(); }
+            tab.feedback = QStringLiteral("Looks good: %1 (%2)").arg(qs(info.name), qs(info.runtime));
+            tab.feedback_error = false;
+            tab.feedback_topic.clear();
+            if (code) code->clearErrorLine();
+            project.status_message = "Validated script " + modulePath;
+        } else {
+            if (!info.luau_output.empty()) { console.drain_luau_output(info); syncConsole(); }
+            const QString raw = qs(info.error);
+            tab.feedback = friendlyError(raw, QStringLiteral("scripting-basics"));
+            const bool cap = raw.contains(QStringLiteral("capabilit"), Qt::CaseInsensitive) ||
+                             raw.contains(QStringLiteral("not allowed"), Qt::CaseInsensitive) ||
+                             raw.contains(QStringLiteral("denied"), Qt::CaseInsensitive) ||
+                             raw.contains(QStringLiteral("import"), Qt::CaseInsensitive);
+            tab.feedback_topic = cap ? QStringLiteral("capabilities-limits") : QStringLiteral("scripting-basics");
+            tab.feedback_error = true;
+            if (code) code->setErrorLine(lineNumberFromMessage(raw));
+        }
+        refreshScriptEditor();
+        if (!project.status_message.empty()) setStatus(project.status_message);
+        return;
+    }
+
     QString feedback;
-    handleScriptAction(action, edit_script_entity_, feedback);
-    tabFeedback = feedback;
+    const bool ok = handleScriptAction(action, edit_script_entity_, feedback);
+    tab.feedback = ok ? feedback : friendlyError(feedback, QStringLiteral("scripting-basics"));
+    tab.feedback_error = !ok;
+    if (ok) {
+        tab.feedback_topic.clear();
+        if (code) code->clearErrorLine();
+    } else {
+        const bool cap = feedback.contains(QStringLiteral("capabilit"), Qt::CaseInsensitive) ||
+                         feedback.contains(QStringLiteral("not allowed"), Qt::CaseInsensitive) ||
+                         feedback.contains(QStringLiteral("denied"), Qt::CaseInsensitive) ||
+                         feedback.contains(QStringLiteral("import"), Qt::CaseInsensitive);
+        tab.feedback_topic = cap ? QStringLiteral("capabilities-limits") : QStringLiteral("scripting-basics");
+    }
     refreshScriptEditor();
     if (!project.status_message.empty()) setStatus(project.status_message);
 }
@@ -951,6 +1337,28 @@ void StudioWindow::refreshInspector() {
             hint->setAlignment(Qt::AlignCenter);
             hint->setWordWrap(true);
             inspector_layout_->addWidget(hint);
+            auto* actions = new QHBoxLayout();
+            actions->setSpacing(6);
+            auto* addPartBtn = new QPushButton(QStringLiteral("Add Part"), inspector_body_);
+            addPartBtn->setObjectName(QStringLiteral("inspectorAddPartButton"));
+            addPartBtn->setToolTip(QStringLiteral("Add a simple block to Workspace"));
+            addPartBtn->setEnabled(!playing);
+            auto* emptyHelpBtn = new QPushButton(QStringLiteral("?"), inspector_body_);
+            emptyHelpBtn->setObjectName(QStringLiteral("inspectorEmptyHelpButton"));
+            emptyHelpBtn->setFixedWidth(26);
+            emptyHelpBtn->setToolTip(QStringLiteral("Open Help: Getting started"));
+            actions->addStretch(1);
+            actions->addWidget(addPartBtn);
+            actions->addWidget(emptyHelpBtn);
+            actions->addStretch(1);
+            inspector_layout_->addLayout(actions);
+            connect(addPartBtn, &QPushButton::clicked, this, [this]() {
+                if (session.is_playing.load()) return;
+                addPart("Workspace", 0, std::string(), false);
+            });
+            connect(emptyHelpBtn, &QPushButton::clicked, this, [this]() {
+                openHelp(QStringLiteral("getting-started"));
+            });
             inspector_layout_->addStretch(1);
         } else {
             buildServiceInspector(svc, inspector_layout_);
@@ -2209,12 +2617,32 @@ void StudioWindow::refreshScriptEditor() {
             tab.edit->setReadOnly(playing);
             tab.edit->setPlaceholderText(playing
                 ? QStringLiteral("Script source is read-only while Play Mode is active.")
-                : QStringLiteral("Write script source here, then Save to Module."));
+                : QStringLiteral("Write script source here, then press Run / Reload."));
+            if (auto* code = qobject_cast<ScriptCodeEditor*>(tab.edit))
+                code->setLanguage(script->runtime == "luau" ? QStringLiteral("luau") : QStringLiteral("wasm"));
         }
         if (tab.save_btn) tab.save_btn->setEnabled(!playing);
         if (tab.validate_btn) tab.validate_btn->setEnabled(!playing);
         if (tab.reload_btn) tab.reload_btn->setEnabled(!playing);
-        styleFeedback(tab.feedback_label, tab.feedback);
+        if (tab.run_btn) tab.run_btn->setEnabled(true);
+        if (tab.stop_btn) tab.stop_btn->setEnabled(playing);
+        if (tab.feedback_label) {
+            if (tab.feedback.isEmpty()) {
+                tab.feedback_label->clear();
+                tab.feedback_label->hide();
+            } else {
+                tab.feedback_label->setText(tab.feedback);
+                tab.feedback_label->setStyleSheet(tab.feedback_error || feedbackIsBad(tab.feedback)
+                    ? QStringLiteral("color: #FF6B72; font-size: 11px;")
+                    : QStringLiteral("color: #64E08A; font-size: 11px;"));
+                tab.feedback_label->show();
+            }
+        }
+        if (tab.feedback_help_btn) {
+            const bool show_help = !tab.feedback.isEmpty() && (tab.feedback_error || !tab.feedback_topic.isEmpty());
+            tab.feedback_help_btn->setVisible(show_help);
+            if (show_help) tab.feedback_help_btn->setText(QStringLiteral("What does this mean?"));
+        }
         const int widgetIndex = tabs_->indexOf(tab.page);
         if (widgetIndex >= 0) tabs_->setTabText(widgetIndex, scriptTabTitle(registry, tab.entity));
     }
@@ -2225,6 +2653,8 @@ void StudioWindow::refreshScriptEditor() {
     if (act_script_save_) act_script_save_->setEnabled(!playing && activeScript);
     if (act_script_validate_) act_script_validate_->setEnabled(!playing && activeScript);
     if (act_script_reload_) act_script_reload_->setEnabled(!playing && activeScript);
+    if (act_script_run_) act_script_run_->setEnabled(activeScript);
+    if (act_script_stop_) act_script_stop_->setEnabled(playing);
     script_updating_ = false;
     syncActionStates();
 }
@@ -2331,12 +2761,16 @@ void StudioWindow::syncActionStates() {
         if (tab.save_btn) tab.save_btn->setEnabled(!playing);
         if (tab.validate_btn) tab.validate_btn->setEnabled(!playing);
         if (tab.reload_btn) tab.reload_btn->setEnabled(!playing);
+        if (tab.run_btn) tab.run_btn->setEnabled(true);
+        if (tab.stop_btn) tab.stop_btn->setEnabled(playing);
     }
     const bool hasScript = edit_script_entity_ != entt::null && registry.valid(edit_script_entity_) &&
                            registry.try_get<crumblt::ecs::Script>(edit_script_entity_) != nullptr;
     for (QAction* a : {act_script_save_, act_script_validate_, act_script_reload_}) {
         if (a) a->setEnabled(!playing && hasScript);
     }
+    if (act_script_run_) act_script_run_->setEnabled(hasScript);
+    if (act_script_stop_) act_script_stop_->setEnabled(playing);
 
     updateWindowTitle();
 }
@@ -2477,6 +2911,33 @@ void StudioWindow::buildGuiDock() {
     root->setContentsMargins(8, 8, 8, 8);
     root->setSpacing(6);
 
+    // Primary creation entry + Help.
+    QHBoxLayout* topRow = new QHBoxLayout();
+    topRow->setSpacing(6);
+    QPushButton* createGuiBtn = new QPushButton(QStringLiteral("Create GUI..."), panel);
+    createGuiBtn->setObjectName(QStringLiteral("guiCreateButton"));
+    createGuiBtn->setToolTip(QStringLiteral("Open the guided Create GUI wizard"));
+    createGuiBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #B82630; border: 1px solid #E63946; border-radius: 2px; "
+        "padding: 5px 10px; color: #FFFFFF; font-weight: 600; } QPushButton:hover { background: #D32F3B; }"));
+    QPushButton* guiHelpBtn = new QPushButton(QStringLiteral("?"), panel);
+    guiHelpBtn->setObjectName(QStringLiteral("guiHelpButton"));
+    guiHelpBtn->setFixedWidth(26);
+    guiHelpBtn->setToolTip(QStringLiteral("Open Help: Building your first GUI"));
+    topRow->addWidget(createGuiBtn, 1);
+    topRow->addWidget(guiHelpBtn);
+    root->addLayout(topRow);
+    connect(createGuiBtn, &QPushButton::clicked, this, &StudioWindow::actionCreateGuiWizard);
+    connect(guiHelpBtn, &QPushButton::clicked, this, [this]() {
+        openHelp(QStringLiteral("building-first-gui"));
+    });
+
+    gui_empty_label_ = new QLabel(panel);
+    gui_empty_label_->setObjectName(QStringLiteral("cardHint"));
+    gui_empty_label_->setWordWrap(true);
+    gui_empty_label_->setText(QStringLiteral("No GUI yet. Press Create GUI to add your first screen, or insert a ScreenGui below."));
+    root->addWidget(gui_empty_label_);
+
     // Insert palette.
     QHBoxLayout* addRow = new QHBoxLayout();
     addRow->setSpacing(4);
@@ -2500,6 +2961,11 @@ void StudioWindow::buildGuiDock() {
         if (!gui_palette_combo_) return;
         guiAddElement(ss(gui_palette_combo_->currentText()));
     });
+
+    gui_parent_label_ = new QLabel(QStringLiteral("Select parent: StarterGui (top level)"), panel);
+    gui_parent_label_->setObjectName(QStringLiteral("cardHint"));
+    gui_parent_label_->setWordWrap(true);
+    root->addWidget(gui_parent_label_);
 
     // Edit buttons.
     QHBoxLayout* btnRow1 = new QHBoxLayout();
@@ -2559,6 +3025,29 @@ void StudioWindow::buildGuiDock() {
         if (viewport_) viewport_->update();
     });
 
+    // Live player-view preview + quick launch into Play Mode.
+    auto* previewHead = new QHBoxLayout();
+    previewHead->setSpacing(6);
+    QLabel* previewTitle = new QLabel(QStringLiteral("Player view"), panel);
+    previewTitle->setStyleSheet(QStringLiteral("color: #9A9AA5; font-size: 11px; font-weight: 600;"));
+    previewHead->addWidget(previewTitle);
+    previewHead->addStretch(1);
+    gui_test_btn_ = new QPushButton(QStringLiteral("Test in Play Mode"), panel);
+    gui_test_btn_->setObjectName(QStringLiteral("guiTestButton"));
+    gui_test_btn_->setToolTip(QStringLiteral("Start Play Mode to try the GUI with the real client runtime"));
+    previewHead->addWidget(gui_test_btn_);
+    root->addLayout(previewHead);
+    connect(gui_test_btn_, &QPushButton::clicked, this, [this]() {
+        if (!session.is_playing.load()) startPlay();
+    });
+    gui_preview_ = new GuiPreviewWidget(panel);
+    gui_preview_->setEmptyMessage(QStringLiteral("Create a ScreenGui to see a preview here."));
+    gui_preview_->setMinimumHeight(130);
+    gui_preview_->setMaximumHeight(200);
+    gui_preview_->setDeviceSize(project.gui_device_w, project.gui_device_h);
+    gui_preview_->setDocument(project.starter_gui, project.gui_selected_node);
+    root->addWidget(gui_preview_);
+
     // StarterGui explorer.
     gui_tree_ = new GuiTreeWidget(panel);
     gui_tree_->setHeaderHidden(true);
@@ -2578,6 +3067,12 @@ void StudioWindow::buildGuiDock() {
         const uint32_t id = item->data(0, Qt::UserRole).toUInt();
         project.gui_selected_node = id;
         refreshGuiInspector();
+        if (gui_preview_) gui_preview_->setDocument(project.starter_gui, project.gui_selected_node);
+        if (gui_parent_label_) {
+            gui_parent_label_->setText(QStringLiteral("Select parent: %1")
+                .arg(qs(crumblt::studio_play::gui_node_path(project.starter_gui, id))));
+        }
+        refreshGuiIssue();
         if (viewport_) viewport_->update();
     });
 
@@ -2595,10 +3090,78 @@ void StudioWindow::buildGuiDock() {
     gui_status_ = new QLabel(panel);
     gui_status_->setObjectName(QStringLiteral("cardHint"));
     gui_status_->setWordWrap(true);
-    gui_status_->setText(QStringLiteral(
-        "Insert a ScreenGui and click Add, select it, then insert a Frame or TextLabel. "
-        "Edit Size and Position under Properties (Size X s/o, Y s/o)."));
+    gui_status_->hide();
     root->addWidget(gui_status_);
+
+    // Friendly issue card: missing image / invalid parent with Fix + Help.
+    gui_issue_card_ = new QFrame(panel);
+    gui_issue_card_->setObjectName(QStringLiteral("guiIssueCard"));
+    gui_issue_card_->setStyleSheet(QStringLiteral(
+        "QFrame#guiIssueCard { background: #2A1A1C; border: 1px solid #B82630; border-radius: 3px; }"));
+    auto* issueLay = new QVBoxLayout(gui_issue_card_);
+    issueLay->setContentsMargins(8, 6, 8, 6);
+    issueLay->setSpacing(4);
+    gui_issue_label_ = new QLabel(gui_issue_card_);
+    gui_issue_label_->setWordWrap(true);
+    gui_issue_label_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    issueLay->addWidget(gui_issue_label_);
+    auto* issueRow = new QHBoxLayout();
+    issueRow->setSpacing(6);
+    gui_issue_fix_btn_ = new QPushButton(QStringLiteral("Fix"), gui_issue_card_);
+    gui_issue_help_btn_ = new QPushButton(QStringLiteral("Open Help"), gui_issue_card_);
+    issueRow->addWidget(gui_issue_fix_btn_);
+    issueRow->addWidget(gui_issue_help_btn_);
+    issueRow->addStretch(1);
+    issueLay->addLayout(issueRow);
+    root->addWidget(gui_issue_card_);
+    gui_issue_card_->hide();
+    connect(gui_issue_help_btn_, &QPushButton::clicked, this, [this]() {
+        openHelp(QStringLiteral("building-first-gui"));
+    });
+    connect(gui_issue_fix_btn_, &QPushButton::clicked, this, [this]() {
+        using namespace crumblt::gui;
+        GuiDocument& doc = project.starter_gui;
+        const uint32_t node = gui_issue_node_;
+        if (node == 0 || !doc.has(node)) { refreshGuiIssue(); return; }
+        if (gui_issue_kind_ == QLatin1String("missing-image")) {
+            const QString file = QFileDialog::getOpenFileName(
+                this, QStringLiteral("Pick image asset"), QStringLiteral("assets"),
+                QStringLiteral("Images (*.png *.jpg *.jpeg *.bmp)"));
+            if (file.isEmpty()) return;
+            QString rel = QDir(QDir::currentPath()).relativeFilePath(file);
+            rel.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            guiPushUndo();
+            std::string err;
+            if (!doc.set_property(node, "Image", GuiValue::make_string(ss(rel)), &err)) {
+                gui_undo_stack_.pop_back();
+                if (gui_status_) { gui_status_->setText(QStringLiteral("Could not set the image: %1").arg(qs(err))); gui_status_->show(); }
+                return;
+            }
+            guiCommitChange("Image updated", false);
+            refreshGuiInspector();
+            refreshGuiIssue();
+        } else if (gui_issue_kind_ == QLatin1String("invalid-parent")) {
+            uint32_t target = 0;
+            for (uint32_t id : doc.preorder()) {
+                const GuiNode* n = doc.find(id);
+                if (n && n->cls == GuiClass::ScreenGui) { target = id; break; }
+            }
+            guiPushUndo();
+            std::string err;
+            if (target == 0) {
+                target = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+            }
+            if (target == 0 || !doc.set_parent(node, target, &err)) {
+                gui_undo_stack_.pop_back();
+                if (gui_status_) { gui_status_->setText(QStringLiteral("Could not move this element: %1").arg(qs(err))); gui_status_->show(); }
+                return;
+            }
+            project.gui_selected_node = node;
+            guiCommitChange("Moved element under a ScreenGui", true);
+            refreshGuiInspector();
+            refreshGuiIssue();
+        }
+    });
 
     gui_dock_->setWidget(panel);
     gui_dock_->setMinimumWidth(300);
@@ -2615,12 +3178,13 @@ void StudioWindow::refreshGuiTree() {
         if (!n) return;
         std::string name = doc.get_string(id, "Name");
         if (name.empty()) name = gui_class_name(n->cls);
-        const QString text = QStringLiteral("%1 [%2 #%3]%4")
+        const QString text = QStringLiteral("%1  ·  %2%3")
             .arg(qs(name), qs(gui_class_name(n->cls)))
-            .arg(id)
-            .arg(n->owner_script != 0 ? QStringLiteral(" (script)") : QString());
+            .arg(n->owner_script != 0 ? QStringLiteral("  (from script)") : QString());
         QTreeWidgetItem* item = new QTreeWidgetItem();
         item->setText(0, text);
+        item->setToolTip(0, QStringLiteral("%1  ·  %2  ·  node #%3")
+            .arg(qs(name), qs(gui_class_name(n->cls))).arg(id));
         item->setData(0, Qt::UserRole, static_cast<uint>(id));
         if (parentItem) parentItem->addChild(item);
         else gui_tree_->addTopLevelItem(item);
@@ -2636,6 +3200,19 @@ void StudioWindow::refreshGuiTree() {
     }
     if (selected) gui_tree_->setCurrentItem(selected);
     gui_tree_updating_ = false;
+
+    if (gui_preview_) {
+        gui_preview_->setDeviceSize(project.gui_device_w, project.gui_device_h);
+        gui_preview_->setDocument(project.starter_gui, project.gui_selected_node);
+    }
+    if (gui_empty_label_) gui_empty_label_->setVisible(doc.children_of(doc.root()).empty());
+    if (gui_parent_label_) {
+        uint32_t sel = project.gui_selected_node;
+        if (sel == 0 || !doc.has(sel)) sel = doc.root();
+        gui_parent_label_->setText(QStringLiteral("Select parent: %1")
+            .arg(qs(crumblt::studio_play::gui_node_path(doc, sel))));
+    }
+    refreshGuiIssue();
 }
 
 void StudioWindow::guiPushUndo() {
@@ -2649,8 +3226,13 @@ void StudioWindow::guiPushUndo() {
 void StudioWindow::guiCommitChange(const std::string& status, bool rebuild_tree) {
     crumblt::studio_play::invalidate_gui_preview(project);
     markDirty(status);
-    if (gui_status_ && !status.empty()) gui_status_->setText(qs(status));
+    if (gui_status_ && !status.empty()) { gui_status_->setText(qs(status)); gui_status_->show(); }
+    if (gui_preview_) {
+        gui_preview_->setDeviceSize(project.gui_device_w, project.gui_device_h);
+        gui_preview_->setDocument(project.starter_gui, project.gui_selected_node);
+    }
     if (rebuild_tree) refreshGuiTree();
+    refreshGuiIssue();
     if (viewport_) viewport_->update();
 }
 
@@ -2662,6 +3244,8 @@ void StudioWindow::guiRestoreDoc(const std::string& json) {
     }
     refreshGuiTree();
     refreshGuiInspector();
+    if (gui_preview_) gui_preview_->setDocument(project.starter_gui, project.gui_selected_node);
+    refreshGuiIssue();
     if (viewport_) viewport_->update();
 }
 
@@ -2731,7 +3315,34 @@ void StudioWindow::guiAddElement(const std::string& cls_name) {
     gui_undo_stack_.push_back(snap);
     if (gui_undo_stack_.size() > 50) gui_undo_stack_.erase(gui_undo_stack_.begin());
     gui_redo_stack_.clear();
-    doc.set_string(id, "Name", cls_name);
+    // Auto-name using friendly numbered names (Button1, Panel1, ...).
+    auto friendlyBase = [&](GuiClass c) -> std::string {
+        switch (c) {
+            case GuiClass::TextButton: return "Button";
+            case GuiClass::ImageButton: return "ImageButton";
+            case GuiClass::TextLabel: return "Label";
+            case GuiClass::TextBox: return "TextBox";
+            case GuiClass::ImageLabel: return "Image";
+            case GuiClass::Frame: return "Panel";
+            case GuiClass::ScrollingFrame: return "ScrollingFrame";
+            case GuiClass::CanvasGroup: return "CanvasGroup";
+            case GuiClass::ViewportFrame: return "ViewportFrame";
+            case GuiClass::ScreenGui: return "Screen";
+            default: return gui_class_name(c);
+        }
+    };
+    const std::string base = friendlyBase(cls);
+    std::string auto_name;
+    for (int n = 1; n < 10000; ++n) {
+        const std::string candidate = base + std::to_string(n);
+        bool used = false;
+        for (uint32_t existing : doc.preorder()) {
+            if (existing != id && doc.get_string(existing, "Name") == candidate) { used = true; break; }
+        }
+        if (!used) { auto_name = candidate; break; }
+    }
+    if (auto_name.empty()) auto_name = base;
+    doc.set_string(id, "Name", auto_name);
     // Seed visible defaults: the GUI model leaves element Size at 0, so an
     // inserted Frame/TextLabel would otherwise be invisible until sized.
     std::string next_hint;
@@ -2775,7 +3386,7 @@ void StudioWindow::guiAddElement(const std::string& cls_name) {
         next_hint = " - select it, then insert a Frame or TextLabel";
     }
     project.gui_selected_node = id;
-    guiCommitChange("Added " + cls_name + next_hint);
+    guiCommitChange("Added " + auto_name + next_hint);
     refreshGuiTree();
     refreshGuiInspector();
 }
@@ -3234,3 +3845,212 @@ void StudioWindow::refreshGuiInspector() {
     }
     gui_inspector_updating_ = false;
 }
+// ---------------------------------------------------------------------------
+// GUI issue card + Create GUI wizard
+// ---------------------------------------------------------------------------
+void StudioWindow::refreshGuiIssue() {
+    if (!gui_issue_card_) return;
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    QString message;
+    QString kind;
+    QString fixText;
+    uint32_t node = 0;
+
+    auto checkNode = [&](uint32_t id) -> bool {
+        const GuiNode* n = doc.find(id);
+        if (!n || id == doc.root() || n->owner_script != 0) return false;
+        if (n->cls == GuiClass::ImageLabel || n->cls == GuiClass::ImageButton) {
+            const std::string image = doc.get_string(id, "Image");
+            if (!image.empty()) {
+                const QString qimage = qs(image);
+                const bool remote = qimage.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive) ||
+                                    qimage.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive) ||
+                                    qimage.startsWith(QStringLiteral("rbxasset:"), Qt::CaseInsensitive);
+                if (remote || !QFileInfo::exists(qimage)) {
+                    node = id;
+                    kind = QStringLiteral("missing-image");
+                    fixText = QStringLiteral("Pick image...");
+                    const QString nodeName = qs(doc.get_string(id, "Name"));
+                    message = remote
+                        ? QStringLiteral("The image on %1 uses a web address. GUI images must be local project files. Pick an image from assets/ instead.").arg(nodeName)
+                        : QStringLiteral("The image file %1 on %2 was not found. Pick an existing image, or clear Image under Properties.").arg(qimage, nodeName);
+                    if (show_developer_details_)
+                        message += QStringLiteral("\nDetails: missing asset '%1' on node #%2").arg(qimage).arg(id);
+                    return true;
+                }
+            }
+        }
+        if (gui_class_is_element(n->cls)) {
+            const GuiNode* parent = n->parent ? doc.find(n->parent) : nullptr;
+            const bool valid_parent = parent && (parent->cls == GuiClass::ScreenGui ||
+                                                  gui_class_is_world(parent->cls) ||
+                                                  gui_class_is_element(parent->cls));
+            if (!valid_parent) {
+                node = id;
+                kind = QStringLiteral("invalid-parent");
+                fixText = QStringLiteral("Move to screen");
+                message = QStringLiteral("%1 (%2) needs a ScreenGui or Frame as its parent. Press Fix to move it under a screen.")
+                    .arg(qs(doc.get_string(id, "Name")), qs(gui_class_name(n->cls)));
+                if (show_developer_details_)
+                    message += QStringLiteral("\nDetails: node #%1 parent #%2").arg(id).arg(n->parent);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool found = false;
+    const uint32_t sel = project.gui_selected_node;
+    if (sel != 0 && doc.has(sel)) found = checkNode(sel);
+    if (!found) {
+        for (uint32_t id : doc.preorder()) {
+            if (id == sel) continue;
+            if (checkNode(id)) { found = true; break; }
+        }
+    }
+    if (!found) {
+        gui_issue_kind_.clear();
+        gui_issue_node_ = 0;
+        gui_issue_card_->hide();
+        return;
+    }
+    gui_issue_kind_ = kind;
+    gui_issue_node_ = node;
+    gui_issue_label_->setText(message);
+    gui_issue_fix_btn_->setText(fixText);
+    gui_issue_help_btn_->setText(QStringLiteral("Open Help"));
+    gui_issue_card_->show();
+}
+
+void StudioWindow::actionCreateGuiWizard() {
+    if (session.is_playing.load()) {
+        setStatus("Stop Play Mode before creating GUI.");
+        return;
+    }
+    GuiWizardResult result;
+    if (!runCreateGuiWizard(this, result)) return;
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    const std::string snap = doc.to_json();
+    std::string err;
+
+    auto addNode = [&](GuiClass cls, uint32_t parent, const std::string& name) -> uint32_t {
+        const uint32_t id = doc.create(cls, parent, 0, &err);
+        if (id == 0) return 0;
+        doc.set_string(id, "Name", name);
+        return id;
+    };
+    auto setSize = [&](uint32_t id, GuiUDim2 v) {
+        std::string e; doc.set_property(id, "Size", GuiValue::make_udim2(v), &e);
+    };
+    auto setPos = [&](uint32_t id, GuiUDim2 v) {
+        std::string e; doc.set_property(id, "Position", GuiValue::make_udim2(v), &e);
+    };
+    auto setAnchor = [&](uint32_t id, float ax, float ay) {
+        std::string e; doc.set_property(id, "AnchorPoint", GuiValue::make_vec2(GuiVec2{ax, ay}), &e);
+    };
+    auto setText = [&](uint32_t id, const std::string& text) {
+        std::string e; doc.set_property(id, "Text", GuiValue::make_string(text), &e);
+    };
+
+    const std::string screenName = result.screen_name.trimmed().isEmpty()
+        ? std::string("MainScreen") : ss(result.screen_name.trimmed());
+    const uint32_t screen = addNode(GuiClass::ScreenGui, doc.root(), screenName);
+    uint32_t selected = screen;
+    bool built = screen != 0;
+    const QString preset = result.preset;
+    if (built && preset == QLatin1String("Button")) {
+        const uint32_t b = addNode(GuiClass::TextButton, screen, "Button1");
+        built = b != 0;
+        if (built) {
+            setSize(b, GuiUDim2{GuiUDim{0.0f, 180.0f}, GuiUDim{0.0f, 48.0f}});
+            setPos(b, GuiUDim2{GuiUDim{0.5f, -90.0f}, GuiUDim{0.5f, -24.0f}});
+            setAnchor(b, 0.5f, 0.5f);
+            setText(b, "Click me");
+            selected = b;
+        }
+    } else if (built && preset == QLatin1String("Label")) {
+        const uint32_t l = addNode(GuiClass::TextLabel, screen, "Label1");
+        built = l != 0;
+        if (built) {
+            setSize(l, GuiUDim2{GuiUDim{0.0f, 320.0f}, GuiUDim{0.0f, 48.0f}});
+            setPos(l, GuiUDim2{GuiUDim{0.5f, -160.0f}, GuiUDim{0.15f, 0.0f}});
+            setAnchor(l, 0.5f, 0.0f);
+            setText(l, "Hello!");
+            selected = l;
+        }
+    } else if (built && preset == QLatin1String("Panel")) {
+        const uint32_t f = addNode(GuiClass::Frame, screen, "Panel1");
+        built = f != 0;
+        if (built) {
+            setSize(f, GuiUDim2{GuiUDim{0.0f, 440.0f}, GuiUDim{0.0f, 280.0f}});
+            setPos(f, GuiUDim2{GuiUDim{0.5f, -220.0f}, GuiUDim{0.5f, -140.0f}});
+            setAnchor(f, 0.5f, 0.5f);
+            selected = f;
+        }
+    } else if (built) {
+        const uint32_t top = addNode(GuiClass::Frame, screen, "TopBar");
+        const uint32_t bottom = addNode(GuiClass::Frame, screen, "BottomBar");
+        built = top != 0 && bottom != 0;
+        if (built) {
+            setSize(top, GuiUDim2{GuiUDim{1.0f, 0.0f}, GuiUDim{0.0f, 56.0f}});
+            setPos(top, GuiUDim2{GuiUDim{0.0f, 0.0f}, GuiUDim{0.0f, 0.0f}});
+            const uint32_t title = addNode(GuiClass::TextLabel, top, "TitleLabel");
+            if (title) {
+                setSize(title, GuiUDim2{GuiUDim{0.0f, 240.0f}, GuiUDim{0.0f, 32.0f}});
+                setPos(title, GuiUDim2{GuiUDim{0.5f, -120.0f}, GuiUDim{0.5f, -16.0f}});
+                setAnchor(title, 0.5f, 0.5f);
+                setText(title, "HUD");
+            }
+            setSize(bottom, GuiUDim2{GuiUDim{1.0f, 0.0f}, GuiUDim{0.0f, 72.0f}});
+            setPos(bottom, GuiUDim2{GuiUDim{0.0f, 0.0f}, GuiUDim{1.0f, -72.0f}});
+            const uint32_t b1 = addNode(GuiClass::TextButton, bottom, "Button1");
+            const uint32_t b2 = addNode(GuiClass::TextButton, bottom, "Button2");
+            if (b1) {
+                setSize(b1, GuiUDim2{GuiUDim{0.0f, 150.0f}, GuiUDim{0.0f, 44.0f}});
+                setPos(b1, GuiUDim2{GuiUDim{0.5f, -160.0f}, GuiUDim{0.5f, -22.0f}});
+                setAnchor(b1, 0.5f, 0.5f);
+                setText(b1, "Play");
+            }
+            if (b2) {
+                setSize(b2, GuiUDim2{GuiUDim{0.0f, 150.0f}, GuiUDim{0.0f, 44.0f}});
+                setPos(b2, GuiUDim2{GuiUDim{0.5f, 10.0f}, GuiUDim{0.5f, -22.0f}});
+                setAnchor(b2, 0.5f, 0.5f);
+                setText(b2, "Settings");
+            }
+            selected = b1 ? b1 : (b2 ? b2 : bottom);
+        }
+    }
+    if (built && result.add_title && preset != QLatin1String("HUD layout") &&
+        preset != QLatin1String("Label")) {
+        const uint32_t t = addNode(GuiClass::TextLabel, screen, "TitleLabel");
+        if (t) {
+            setSize(t, GuiUDim2{GuiUDim{0.0f, 240.0f}, GuiUDim{0.0f, 36.0f}});
+            setPos(t, GuiUDim2{GuiUDim{0.5f, -120.0f}, GuiUDim{0.0f, 12.0f}});
+            setAnchor(t, 0.5f, 0.0f);
+            setText(t, "Title");
+        }
+    }
+    if (!built) {
+        std::string restore_err;
+        GuiDocument restored;
+        if (GuiDocument::from_json(snap, restored, &restore_err)) doc = std::move(restored);
+        if (gui_status_) {
+            gui_status_->setText(QStringLiteral("Could not create the GUI: %1").arg(
+                qs(err.empty() ? "the screen limit was reached" : err)));
+            gui_status_->show();
+        }
+        refreshGuiIssue();
+        return;
+    }
+    gui_undo_stack_.push_back(snap);
+    if (gui_undo_stack_.size() > 50) gui_undo_stack_.erase(gui_undo_stack_.begin());
+    gui_redo_stack_.clear();
+    project.gui_selected_node = selected;
+    guiCommitChange("Created " + result.preset.toStdString() + " screen '" + screenName + "'", true);
+    refreshGuiTree();
+    refreshGuiInspector();
+    if (gui_dock_) { gui_dock_->show(); gui_dock_->raise(); }
+}
+

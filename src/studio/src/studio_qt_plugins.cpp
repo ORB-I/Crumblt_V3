@@ -11,13 +11,17 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -32,6 +36,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QRegularExpression>
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStyle>
@@ -58,8 +63,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
+#include <sstream>
 #include <set>
 #include <unordered_map>
 
@@ -70,6 +77,26 @@ namespace fs = std::filesystem;
 
 QString qs(const std::string& s) { return QString::fromStdString(s); }
 std::string ss(const QString& s) { return s.toStdString(); }
+
+QString pluginCapabilityLabel(const std::string& cap) {
+    if (cap == "studio_ui") return QStringLiteral("Show its own panel and messages in Studio");
+    if (cap == "studio_scene_read") return QStringLiteral("Read the scene tree, objects and current selection");
+    if (cap == "studio_scene_write") return QStringLiteral("Change the scene (add, move or delete objects)");
+    if (cap == "studio_project_write") return QStringLiteral("Import assets into the project folder");
+    if (cap == "studio_files_read") return QStringLiteral("Read files you pick in a file dialog");
+    if (cap == "studio_files_write") return QStringLiteral("Write files you pick in a file dialog");
+    if (cap == "studio_network") return QStringLiteral("Make web requests to addresses the plugin uses");
+    if (cap == "studio_clipboard") return QStringLiteral("Read and write the clipboard");
+    return qs(cap);
+}
+
+QString friendlyPluginError(const QString& raw) {
+    QString text = raw.trimmed();
+    static const QRegularExpression code(QStringLiteral("^ERR_[A-Z0-9_]+\\s*[:|-]?\\s*"));
+    text.remove(code);
+    if (text.isEmpty()) text = QStringLiteral("Something went wrong. Check the folder and try again.");
+    return text;
+}
 
 std::string json_string(const std::string& v) {
     return Value::make_string(v).dump();
@@ -289,6 +316,11 @@ struct StudioWindow::PluginUiState {
     QDockWidget* dock{nullptr};
     QTreeWidget* tree{nullptr};
     QLabel* hint{nullptr};
+    QLabel* empty{nullptr};
+    QLabel* checklist{nullptr};
+    QLabel* draft_label{nullptr};
+    QString draft_dir;
+    std::string checklist_sig;
     QMenu* menu{nullptr};
     QToolBar* toolbar{nullptr};
     std::vector<QAction*> contributed;
@@ -621,6 +653,27 @@ void StudioWindow::initPlugins() {
     dlay->setContentsMargins(8, 8, 8, 8);
     dlay->setSpacing(6);
 
+    // Primary creation entry + Help.
+    auto* topRow = new QHBoxLayout();
+    topRow->setSpacing(6);
+    auto* createBtn = new QPushButton(QStringLiteral("Create Plugin..."), dw);
+    createBtn->setObjectName(QStringLiteral("pluginCreateButton"));
+    createBtn->setToolTip(QStringLiteral("Scaffold a new plugin folder with plugin.json and a starter script"));
+    createBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #B82630; border: 1px solid #E63946; border-radius: 2px; "
+        "padding: 5px 10px; color: #FFFFFF; font-weight: 600; } QPushButton:hover { background: #D32F2F; }"));
+    auto* helpBtn = new QPushButton(QStringLiteral("?"), dw);
+    helpBtn->setObjectName(QStringLiteral("pluginHelpButton"));
+    helpBtn->setFixedWidth(26);
+    helpBtn->setToolTip(QStringLiteral("Open Help: Plugins: creating, exporting, installing"));
+    topRow->addWidget(createBtn, 1);
+    topRow->addWidget(helpBtn);
+    dlay->addLayout(topRow);
+    connect(createBtn, &QPushButton::clicked, this, &StudioWindow::actionCreatePlugin);
+    connect(helpBtn, &QPushButton::clicked, this, [this]() {
+        openHelp(QStringLiteral("creating-plugin"));
+    });
+
     plugin_ui_->tree = new QTreeWidget(dw);
     plugin_ui_->tree->setObjectName(QStringLiteral("pluginsTree"));
     plugin_ui_->tree->setColumnCount(5);
@@ -632,6 +685,34 @@ void StudioWindow::initPlugins() {
     plugin_ui_->tree->setSelectionMode(QAbstractItemView::SingleSelection);
     plugin_ui_->tree->setMinimumHeight(120);
     dlay->addWidget(plugin_ui_->tree, 1);
+
+    plugin_ui_->empty = new QLabel(
+        QStringLiteral("No plugins installed yet. Press Create Plugin to build one, or Install to add a .crumblt-plugin file."),
+        dw);
+    plugin_ui_->empty->setObjectName(QStringLiteral("pluginsEmptyLabel"));
+    plugin_ui_->empty->setWordWrap(true);
+    plugin_ui_->empty->setStyleSheet(QStringLiteral("color: #9A9AA5; font-size: 12px;"));
+    dlay->addWidget(plugin_ui_->empty);
+
+    plugin_ui_->draft_label = new QLabel(dw);
+    plugin_ui_->draft_label->setObjectName(QStringLiteral("pluginDraftLabel"));
+    plugin_ui_->draft_label->setWordWrap(true);
+    plugin_ui_->draft_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    plugin_ui_->draft_label->setStyleSheet(QStringLiteral("color: #9A9AA5; font-size: 11px;"));
+    plugin_ui_->draft_label->hide();
+    dlay->addWidget(plugin_ui_->draft_label);
+
+    plugin_ui_->checklist = new QLabel(dw);
+    plugin_ui_->checklist->setObjectName(QStringLiteral("pluginChecklistLabel"));
+    plugin_ui_->checklist->setWordWrap(true);
+    plugin_ui_->checklist->setTextFormat(Qt::RichText);
+    plugin_ui_->checklist->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    connect(plugin_ui_->checklist, &QLabel::linkActivated, this, [this](const QString& link) {
+        if (link.startsWith(QStringLiteral("help:"))) openHelp(link.mid(5));
+        else if (link.startsWith(QStringLiteral("topic:"))) openHelp(link.mid(6));
+    });
+    plugin_ui_->checklist->hide();
+    dlay->addWidget(plugin_ui_->checklist);
 
     plugin_ui_->hint = new QLabel(QStringLiteral("Plugins are editor tooling only; they never ship in rooms. "
                                                  "Use the console (plugins ...) for logs and undo."), dw);
@@ -652,14 +733,22 @@ void StudioWindow::initPlugins() {
     auto* reloadBtn = mkBtn(QStringLiteral("Reload"), QStringLiteral("Reload the selected plugin"));
     auto* removeBtn = mkBtn(QStringLiteral("Remove"), QStringLiteral("Uninstall the selected plugin"));
     auto* installBtn = mkBtn(QStringLiteral("Install..."), QStringLiteral("Install a .crumblt-plugin package or folder"));
-    auto* packageBtn = mkBtn(QStringLiteral("Package..."), QStringLiteral("Package a plugin folder into a .crumblt-plugin zip"));
+    auto* validateBtn = mkBtn(QStringLiteral("Validate"), QStringLiteral("Check the draft plugin before exporting"));
+    auto* exportBtn = mkBtn(QStringLiteral("Export Plugin"), QStringLiteral("Validate and write a .crumblt-plugin package"));
+    exportBtn->setObjectName(QStringLiteral("pluginExportButton"));
+    exportBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background: #1F3A2A; border: 1px solid #2F6B4A; border-radius: 2px; "
+        "padding: 5px 10px; color: #DDF5E5; font-weight: 600; } QPushButton:hover { background: #28523A; }"));
     grid->addWidget(enableBtn, 0, 0);
     grid->addWidget(disableBtn, 0, 1);
     grid->addWidget(reloadBtn, 0, 2);
     grid->addWidget(removeBtn, 0, 3);
     grid->addWidget(installBtn, 1, 0, 1, 2);
-    grid->addWidget(packageBtn, 1, 2, 1, 2);
+    grid->addWidget(validateBtn, 1, 2, 1, 2);
+    grid->addWidget(exportBtn, 2, 0, 1, 4);
     dlay->addLayout(grid);
+    connect(validateBtn, &QPushButton::clicked, this, &StudioWindow::actionValidatePlugin);
+    connect(exportBtn, &QPushButton::clicked, this, &StudioWindow::actionExportPlugin);
     plugin_ui_->dock->setWidget(dw);
 
     connect(enableBtn, &QPushButton::clicked, this, [this]() {
@@ -717,38 +806,7 @@ void StudioWindow::initPlugins() {
         }
         refreshPluginUi();
     });
-    connect(installBtn, &QPushButton::clicked, this, [this]() {
-        bool project_scope = false;
-        if (!plugin_project_root_.empty()) {
-            QMessageBox ask(this);
-            ask.setWindowTitle(QStringLiteral("Install Plugin"));
-            ask.setText(QStringLiteral("Where should this plugin be installed?"));
-            QPushButton* userBtn = ask.addButton(QStringLiteral("User"), QMessageBox::AcceptRole);
-            QPushButton* projBtn = ask.addButton(QStringLiteral("This Project"), QMessageBox::AcceptRole);
-            ask.addButton(QMessageBox::Cancel);
-            ask.exec();
-            if (ask.clickedButton() == userBtn) project_scope = false;
-            else if (ask.clickedButton() == projBtn) project_scope = true;
-            else return;
-        }
-        installPluginFromDialog(project_scope);
-    });
-    connect(packageBtn, &QPushButton::clicked, this, [this]() {
-        if (!plugins_) return;
-        const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Package Plugin Folder"));
-        if (dir.isEmpty()) return;
-        const QString out = QFileDialog::getSaveFileName(
-            this, QStringLiteral("Save Plugin Package"),
-            dir + QStringLiteral(".crumblt-plugin"), QStringLiteral("Crumblt Plugin (*.crumblt-plugin)"));
-        if (out.isEmpty()) return;
-        std::string err;
-        if (!plugins_->package_plugin(ss(QDir::toNativeSeparators(dir)), ss(QDir::toNativeSeparators(out)), err)) {
-            QMessageBox::warning(this, QStringLiteral("Package Plugin"), qs(err));
-        } else {
-            console.info("Plugin package written: " + ss(out));
-            setStatus("Plugin package written.");
-        }
-    });
+    connect(installBtn, &QPushButton::clicked, this, &StudioWindow::actionInstallPlugin);
     connect(plugin_ui_->tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* item) {
         if (!item || !plugins_) return;
         const std::string id = ss(item->data(0, Qt::UserRole).toString());
@@ -773,7 +831,11 @@ void StudioWindow::initPlugins() {
     // Initial discovery + startup (sorted by id; broken plugins stay isolated).
     plugins_->scan();
     plugins_->startup();
+    // Force the first menu rebuild so the management actions are present even
+    // when no plugin contributes items.
+    plugin_ui_->actions_sig = std::string("<initial>");
     refreshPluginUi();
+    refreshPluginChecklist();
 }
 
 void StudioWindow::shutdownPlugins() {
@@ -844,17 +906,28 @@ void StudioWindow::showPluginConsent(const std::string& id) {
     if (!plugins_) return;
     auto* inst = plugins_->find(id);
     if (!inst) return;
-    std::string caps;
+    QStringList caps;
     for (const auto& cap : inst->declared) {
-        caps += (caps.empty() ? "" : "\n  - ") + cap;
+        caps << QStringLiteral("  - %1: %2").arg(pluginCapabilityLabel(cap), qs(cap));
     }
-    if (caps.empty()) caps = "(no capabilities declared)";
-    const std::string message =
-        "Plugin '" + id + "' (" + inst->manifest.name + " v" + inst->manifest.version + ") requests:\n  - " + caps +
-        "\n\nGrant these capabilities? You can disable the plugin at any time.";
-    const auto answer = QMessageBox::question(this, QStringLiteral("Plugin Permissions"),
-                                              qs(message), QMessageBox::Yes | QMessageBox::No,
-                                              QMessageBox::No);
+    const QString capText = caps.isEmpty()
+        ? QStringLiteral("  (no capabilities requested)")
+        : caps.join(QStringLiteral("\n"));
+    const QString message =
+        QStringLiteral("Plugin '%1' (%2 v%3) is asking for permission to:\n%4\n\n"
+                       "Only allow this if you trust where the plugin came from. A plugin with these permissions "
+                       "can change your project files or scene. You can disable it at any time from the Plugins panel.\n\n"
+                       "Allow these permissions?")
+            .arg(qs(id), qs(inst->manifest.name), qs(inst->manifest.version), capText);
+    QMessageBox consentBox(this);
+    consentBox.setIcon(QMessageBox::Question);
+    consentBox.setWindowTitle(QStringLiteral("Plugin Permissions"));
+    consentBox.setText(message);
+    QPushButton* allowBtn = consentBox.addButton(QStringLiteral("Allow"), QMessageBox::YesRole);
+    consentBox.addButton(QMessageBox::No);
+    consentBox.setDefaultButton(QMessageBox::No);
+    consentBox.exec();
+    const auto answer = consentBox.clickedButton() == allowBtn ? QMessageBox::Yes : QMessageBox::No;
     if (answer != QMessageBox::Yes) return;
     std::string err;
     if (!plugins_->grant_consent(id, err)) {
@@ -874,7 +947,15 @@ void StudioWindow::installPluginFromDialog(bool project_scope) {
     const std::string path = ss(QDir::toNativeSeparators(selected));
     std::string err;
     if (!plugins_->install_plugin(path, project_scope, err)) {
-        QMessageBox::warning(this, QStringLiteral("Install Plugin"), qs(err));
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Install Plugin"));
+        box.setText(QStringLiteral("This plugin could not be installed."));
+        box.setInformativeText(friendlyPluginError(qs(err)) + QStringLiteral("\n\nThe file should be a .crumblt-plugin zip made by Export Plugin."));
+        QPushButton* helpBtn = box.addButton(QStringLiteral("Where do I install this?"), QMessageBox::HelpRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+        if (box.clickedButton() == helpBtn) openHelp(QStringLiteral("installing-plugins"));
         console.error("Plugin install failed: " + err);
         return;
     }
@@ -983,10 +1064,12 @@ void StudioWindow::refreshPluginUi() {
             std::string status = inst->status;
             if (!inst->last_error.empty() && status == "error") status += " (see logs)";
             std::string caps;
+            QStringList capTips;
             for (const auto& cap : inst->declared) {
                 if (!caps.empty()) caps += ", ";
                 caps += cap;
                 if (inst->granted.count(cap)) caps += "*";
+                capTips << QStringLiteral("%1: %2").arg(qs(cap), pluginCapabilityLabel(cap));
             }
             auto* item = new QTreeWidgetItem(plugin_ui_->tree);
             item->setText(0, qs(inst->manifest.name.empty() ? inst->manifest.id : inst->manifest.name));
@@ -995,11 +1078,16 @@ void StudioWindow::refreshPluginUi() {
             item->setText(3, qs(status));
             item->setText(4, qs(caps));
             item->setData(0, Qt::UserRole, qs(inst->manifest.id));
+            item->setToolTip(4, capTips.isEmpty() ? QStringLiteral("No capabilities requested")
+                                                  : capTips.join(QStringLiteral("\n")) + QStringLiteral("\n(* = granted)"));
             if (!inst->last_error.empty()) item->setToolTip(3, qs(inst->last_error));
             if (!selected_id.isEmpty() && selected_id == qs(inst->manifest.id)) {
                 plugin_ui_->tree->setCurrentItem(item);
             }
         }
+    }
+    if (plugin_ui_->empty) {
+        plugin_ui_->empty->setVisible(plugin_ui_->tree && plugin_ui_->tree->topLevelItemCount() == 0);
     }
 
     // ---- Declarative plugin panels as dock widgets -------------------------
@@ -1178,6 +1266,18 @@ void StudioWindow::refreshPluginUi() {
                     QDesktopServices::openUrl(QUrl::fromLocalFile(qs(plugin_ui_->config_dir + "/plugins")));
                 }
             });
+            QAction* createAct = plugin_ui_->menu->addAction(QStringLiteral("Create Plugin..."));
+            connect(createAct, &QAction::triggered, this, &StudioWindow::actionCreatePlugin);
+            QAction* validateAct = plugin_ui_->menu->addAction(QStringLiteral("Validate Plugin"));
+            connect(validateAct, &QAction::triggered, this, &StudioWindow::actionValidatePlugin);
+            QAction* exportAct = plugin_ui_->menu->addAction(QStringLiteral("Export Plugin..."));
+            connect(exportAct, &QAction::triggered, this, &StudioWindow::actionExportPlugin);
+            QAction* installAct = plugin_ui_->menu->addAction(QStringLiteral("Install Plugin..."));
+            connect(installAct, &QAction::triggered, this, &StudioWindow::actionInstallPlugin);
+            QAction* helpAct = plugin_ui_->menu->addAction(QStringLiteral("Plugin Help"));
+            connect(helpAct, &QAction::triggered, this, [this]() {
+                openHelp(QStringLiteral("creating-plugin"));
+            });
             plugin_ui_->menu->addSeparator();
         }
         for (const auto& inst : instances) {
@@ -1212,4 +1312,507 @@ void StudioWindow::refreshPluginUi() {
             }
         }
     }
+
+    refreshPluginChecklist();
+}
+
+
+namespace {
+
+QString pluginJsonString(const QString& text) {
+    QString out;
+    out.reserve(text.size() + 8);
+    for (const QChar c : text) {
+        switch (c.unicode()) {
+            case '"': out += QStringLiteral("\\\""); break;
+            case '\\': out += QStringLiteral("\\\\"); break;
+            case '\n': out += QStringLiteral("\\n"); break;
+            case '\r': out += QStringLiteral("\\r"); break;
+            case '\t': out += QStringLiteral("\\t"); break;
+            default:
+                if (c.unicode() < 0x20) out += QStringLiteral("\\u%1").arg(static_cast<uint>(c.unicode()), 4, 16, QLatin1Char('0'));
+                else out += c;
+        }
+    }
+    return out;
+}
+
+QString pluginIdFromName(const QString& name) {
+    QString id;
+    bool lastDash = false;
+    for (const QChar c : name.trimmed().toLower()) {
+        const bool ok = (c >= QLatin1Char('a') && c <= QLatin1Char('z')) ||
+                        (c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+                        c == QLatin1Char('_') || c == QLatin1Char('-');
+        if (ok) { id += c; lastDash = (c == QLatin1Char('-')); }
+        else if (!lastDash && !id.isEmpty()) { id += QLatin1Char('-'); lastDash = true; }
+    }
+    while (id.endsWith(QLatin1Char('-')) || id.endsWith(QLatin1Char('_'))) id.chop(1);
+    if (id.size() > 64) id.truncate(64);
+    return id;
+}
+
+bool readTextFile(const QString& path, std::string& out) {
+    std::ifstream in(ss(QDir::toNativeSeparators(path)), std::ios::binary);
+    if (!in) return false;
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    out = buf.str();
+    return true;
+}
+
+bool writeTextFile(const QString& path, const std::string& data) {
+    std::ofstream out(ss(QDir::toNativeSeparators(path)), std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(out);
+}
+
+} // namespace
+
+void StudioWindow::refreshPluginChecklist() {
+    if (!plugin_ui_ || !plugin_ui_->checklist) return;
+    const QString dir = plugin_ui_->draft_dir;
+    if (dir.isEmpty() || !QFileInfo(dir).isDir()) {
+        if (!plugin_ui_->checklist_sig.empty()) {
+            plugin_ui_->checklist_sig.clear();
+            plugin_ui_->checklist->hide();
+            if (plugin_ui_->draft_label) plugin_ui_->draft_label->hide();
+        }
+        return;
+    }
+
+    // Cheap signature so per-frame UI refreshes do not re-read the draft.
+    QStringList entries;
+    QDirIterator it(dir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    const QDir base(dir);
+    while (it.hasNext()) {
+        it.next();
+        const QFileInfo fi = it.fileInfo();
+        entries << QStringLiteral("%1|%2|%3").arg(base.relativeFilePath(fi.absoluteFilePath()))
+                       .arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch());
+    }
+    entries.sort();
+    const QString sig = dir + QStringLiteral("::") + entries.join(QStringLiteral(";"));
+    if (sig == qs(plugin_ui_->checklist_sig)) return;
+    plugin_ui_->checklist_sig = ss(sig);
+
+    if (plugin_ui_->draft_label) {
+        plugin_ui_->draft_label->setText(QStringLiteral("Draft plugin: %1").arg(QDir::toNativeSeparators(dir)));
+        plugin_ui_->draft_label->show();
+    }
+
+    using crumblt::studio_plugins::PluginManifest;
+    using crumblt::studio_plugins::parse_plugin_manifest;
+    using crumblt::studio_plugins::validate_plugin_directory;
+
+    QStringList lines;
+    lines << QStringLiteral("<b>Ready to export?</b>");
+
+    std::string manifest_text;
+    PluginManifest manifest;
+    std::string manifest_err;
+    bool manifest_ok = false;
+    if (!readTextFile(dir + QStringLiteral("/plugin.json"), manifest_text)) {
+        lines << QStringLiteral("<span style='color:#FF6B72;'>\u2717 plugin.json is missing.</span> "
+                                "<a href='help:creating-plugin' style='color:#7FB3FF;'>Show me</a>");
+    } else if (!parse_plugin_manifest(manifest_text, manifest, manifest_err)) {
+        manifest_ok = false;
+        lines << QStringLiteral("<span style='color:#FF6B72;'>\u2717 plugin.json has a problem: %1</span> "
+                                "<a href='help:creating-plugin' style='color:#7FB3FF;'>Show me</a>")
+                     .arg(friendlyPluginError(qs(manifest_err)).toHtmlEscaped());
+    } else {
+        manifest_ok = true;
+        lines << QStringLiteral("<span style='color:#64E08A;'>\u2713 plugin.json is valid.</span>");
+    }
+
+    if (manifest_ok) {
+        const QString entry_path = dir + QStringLiteral("/") + qs(manifest.entry);
+        if (QFileInfo::exists(entry_path) && QFileInfo(entry_path).isFile()) {
+            lines << QStringLiteral("<span style='color:#64E08A;'>\u2713 Entry script %1 is present.</span>")
+                         .arg(qs(manifest.entry).toHtmlEscaped());
+        } else {
+            lines << QStringLiteral("<span style='color:#FF6B72;'>\u2717 Entry script %1 is missing from the folder.</span> "
+                                    "<a href='help:creating-plugin' style='color:#7FB3FF;'>Show me</a>")
+                         .arg(qs(manifest.entry).toHtmlEscaped());
+        }
+
+        if (manifest.capabilities.empty()) {
+            lines << QStringLiteral("<span style='color:#64E08A;'>\u2713 No capabilities requested (safest choice).</span>");
+        } else {
+            QStringList caps;
+            for (const auto& cap : manifest.capabilities) {
+                caps << QStringLiteral("%1 (%2)").arg(pluginCapabilityLabel(cap), qs(cap).toHtmlEscaped());
+            }
+            lines << QStringLiteral("<span style='color:#E0C36B;'>\u26A0 Requests: %1</span> "
+                                    "<a href='help:capabilities-limits' style='color:#7FB3FF;'>Show me</a>")
+                         .arg(caps.join(QStringLiteral("; ")));
+        }
+
+        if (manifest.version.empty()) {
+            lines << QStringLiteral("<span style='color:#FF6B72;'>\u2717 Version is not set. Use a number like 1.0.0.</span>");
+        } else {
+            lines << QStringLiteral("<span style='color:#64E08A;'>\u2713 Version %1 is set.</span>")
+                         .arg(qs(manifest.version).toHtmlEscaped());
+        }
+    } else {
+        lines << QStringLiteral("<span style='color:#9A9AA5;'>Entry script, capabilities and version are checked once plugin.json is valid.</span>");
+    }
+
+    // Full directory check (also covers package limits and forbidden files).
+    std::string hash;
+    std::string dir_err;
+    PluginManifest validated;
+    if (!validate_plugin_directory(fs::path(ss(QDir::toNativeSeparators(dir))), validated, hash, dir_err)) {
+        lines << QStringLiteral("<span style='color:#FF6B72;'>\u2717 The folder cannot be exported yet: %1</span> "
+                                "<a href='help:exporting-plugin' style='color:#7FB3FF;'>Show me</a>")
+                     .arg(friendlyPluginError(qs(dir_err)).toHtmlEscaped());
+    } else {
+        lines << QStringLiteral("<span style='color:#64E08A;'>\u2713 All checks passed. Press Export Plugin to create the .crumblt-plugin file.</span>");
+    }
+
+    plugin_ui_->checklist->setText(QStringLiteral("<div style='font-size:11px; line-height:150%;'>") +
+                                   lines.join(QStringLiteral("<br>")) + QStringLiteral("</div>"));
+    plugin_ui_->checklist->show();
+}
+
+void StudioWindow::actionCreatePlugin() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Create Plugin"));
+    dlg.setMinimumWidth(460);
+    auto* layout = new QVBoxLayout(&dlg);
+
+    auto* intro = new QLabel(
+        QStringLiteral("This makes a plugin folder with plugin.json and a small starter script. You can edit both in any editor, then press Validate and Export Plugin."),
+        &dlg);
+    intro->setWordWrap(true);
+    layout->addWidget(intro);
+
+    auto* form = new QFormLayout();
+    auto* nameEdit = new QLineEdit(&dlg);
+    nameEdit->setPlaceholderText(QStringLiteral("My First Plugin"));
+    auto* idEdit = new QLineEdit(&dlg);
+    idEdit->setPlaceholderText(QStringLiteral("my-first-plugin"));
+    idEdit->setToolTip(QStringLiteral("Lowercase letters, numbers, '-' and '_' only"));
+    auto* versionEdit = new QLineEdit(QStringLiteral("1.0.0"), &dlg);
+    auto* descEdit = new QLineEdit(&dlg);
+    descEdit->setPlaceholderText(QStringLiteral("What does this plugin do? (optional)"));
+    auto* folderRow = new QHBoxLayout();
+    const QString defaultBase = plugin_project_root_.empty()
+        ? (QDir::currentPath() + QStringLiteral("/plugins"))
+        : (qs(plugin_project_root_) + QStringLiteral("/plugins"));
+    auto* folderEdit = new QLineEdit(QDir::toNativeSeparators(defaultBase), &dlg);
+    auto* browseBtn = new QPushButton(QStringLiteral("Browse..."), &dlg);
+    folderRow->addWidget(folderEdit, 1);
+    folderRow->addWidget(browseBtn);
+    connect(browseBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString picked = QFileDialog::getExistingDirectory(&dlg, QStringLiteral("Choose Parent Folder"), folderEdit->text());
+        if (!picked.isEmpty()) folderEdit->setText(QDir::toNativeSeparators(picked));
+    });
+
+    form->addRow(QStringLiteral("Display name"), nameEdit);
+    form->addRow(QStringLiteral("Plugin id"), idEdit);
+    form->addRow(QStringLiteral("Version"), versionEdit);
+    form->addRow(QStringLiteral("Description"), descEdit);
+    form->addRow(QStringLiteral("Parent folder"), folderRow);
+    layout->addLayout(form);
+
+    auto idManual = std::make_shared<bool>(false);
+    connect(idEdit, &QLineEdit::textEdited, &dlg, [idManual]() { *idManual = true; });
+    connect(nameEdit, &QLineEdit::textEdited, &dlg, [idEdit, idManual](const QString& text) {
+        if (!*idManual) idEdit->setText(pluginIdFromName(text));
+    });
+
+    auto* capsTitle = new QLabel(QStringLiteral("What should this plugin be allowed to do? (You can change this later in plugin.json.)"), &dlg);
+    capsTitle->setWordWrap(true);
+    capsTitle->setStyleSheet(QStringLiteral("font-weight: 600; margin-top: 6px;"));
+    layout->addWidget(capsTitle);
+
+    std::vector<std::pair<std::string, QCheckBox*>> capBoxes;
+    for (const auto& cap : crumblt::studio_plugins::plugin_capability_names()) {
+        auto* cb = new QCheckBox(QStringLiteral("%1  (%2)").arg(pluginCapabilityLabel(cap), qs(cap)), &dlg);
+        cb->setChecked(cap == "studio_ui");
+        layout->addWidget(cb);
+        capBoxes.emplace_back(cap, cb);
+    }
+
+    auto* warning = new QLabel(
+        QStringLiteral("Only tick what your plugin really needs. A plugin can only do what these permissions allow, and it never ships inside your rooms or games."),
+        &dlg);
+    warning->setWordWrap(true);
+    warning->setStyleSheet(QStringLiteral("color: #E0C36B; font-size: 11px;"));
+    layout->addWidget(warning);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, &dlg);
+    buttons->addButton(QStringLiteral("Create Plugin"), QDialogButtonBox::AcceptRole);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    QString createdDir;
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, [&]() {
+        const QString name = nameEdit->text().trimmed();
+        QString id = idEdit->text().trimmed().toLower();
+        if (name.isEmpty()) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"), QStringLiteral("Give the plugin a display name."));
+            return;
+        }
+        if (id.isEmpty()) id = pluginIdFromName(name);
+        static const QRegularExpression idRe(QStringLiteral("^[a-z0-9][a-z0-9_-]{0,63}$"));
+        if (!idRe.match(id).hasMatch()) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"),
+                                 QStringLiteral("The plugin id must start with a letter or number and use only lowercase letters, numbers, '-' or '_' (max 64 characters)."));
+            return;
+        }
+        const QString version = versionEdit->text().trimmed();
+        static const QRegularExpression verRe(QStringLiteral("^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$"));
+        if (!verRe.match(version).hasMatch()) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"),
+                                 QStringLiteral("Version must look like 1.0.0 (three numbers separated by dots)."));
+            return;
+        }
+        const QString parent = QDir::fromNativeSeparators(folderEdit->text().trimmed());
+        if (parent.isEmpty()) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"), QStringLiteral("Choose a parent folder for the plugin."));
+            return;
+        }
+        const QString target = QDir(parent).filePath(id);
+        if (QFileInfo::exists(target)) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"),
+                                 QStringLiteral("A folder named '%1' already exists here. Pick another name or parent folder so nothing is overwritten.").arg(id));
+            return;
+        }
+        if (!QDir().mkpath(target)) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"),
+                                 QStringLiteral("Could not create the folder %1. Check that you can write there.").arg(QDir::toNativeSeparators(target)));
+            return;
+        }
+        QStringList caps;
+        bool wants_ui = false;
+        for (const auto& [cap, cb] : capBoxes) {
+            if (cb->isChecked()) {
+                caps << qs(cap);
+                if (cap == "studio_ui") wants_ui = true;
+            }
+        }
+        QStringList capJson;
+        for (const QString& c : caps) capJson << QStringLiteral("\"%1\"").arg(c);
+        const QString manifest =
+            QStringLiteral("{\n  \"id\": \"%1\",\n  \"name\": \"%2\",\n  \"version\": \"%3\",\n"
+                           "  \"studio_api\": \"1\",\n  \"entry\": \"main.luau\",\n"
+                           "  \"capabilities\": [%4],\n  \"description\": \"%5\",\n  \"author\": \"\"\n}\n")
+                .arg(id, pluginJsonString(name), version, capJson.join(QStringLiteral(", ")),
+                     pluginJsonString(descEdit->text().trimmed()));
+        QString script = QStringLiteral("-- %1: a minimal Crumblt Studio plugin.\n")
+                             .arg(name)
+                         + QStringLiteral("-- Every studio.* call needs the matching permission in plugin.json.\n\n");
+        if (wants_ui) {
+            script += QStringLiteral(
+                "local panel\n"
+                "panel = studio.CreatePanel({\n"
+                "    title = \"%1\",\n"
+                "    dock = \"right\",\n"
+                "    content = {\n"
+                "        type = \"Column\",\n"
+                "        id = \"root\",\n"
+                "        children = {\n"
+                "            { type = \"Label\", id = \"message\", text = \"Hello from %1!\" },\n"
+                "            {\n"
+                "                type = \"Button\",\n"
+                "                id = \"hello_btn\",\n"
+                "                text = \"Say hello\",\n"
+                "                on_click = function(ev)\n"
+                "                    panel:Update(\"message\", { text = \"Hello again!\" })\n"
+                "                    studio.Log(\"%2: button pressed\")\n"
+                "                end,\n"
+                "            },\n"
+                "        },\n"
+                "    },\n"
+                "})\n\n"
+                "studio.Log(\"%1 ready\")\n")
+                      .arg(name, id);
+        } else {
+            script += QStringLiteral(
+                "studio.Log(\"%1 loaded\")\n"
+                "-- Add studio.CreatePanel(...) after ticking studio_ui in plugin.json.\n")
+                      .arg(name);
+        }
+        if (!writeTextFile(target + QStringLiteral("/plugin.json"), ss(manifest)) ||
+            !writeTextFile(target + QStringLiteral("/main.luau"), ss(script))) {
+            QMessageBox::warning(&dlg, QStringLiteral("Create Plugin"),
+                                 QStringLiteral("The folder was created, but writing the starter files failed. Check that the folder is writable."));
+            return;
+        }
+        createdDir = target;
+        dlg.accept();
+    });
+
+    if (dlg.exec() != QDialog::Accepted || createdDir.isEmpty()) return;
+    plugin_ui_->draft_dir = createdDir;
+    plugin_ui_->checklist_sig.clear();
+    refreshPluginUi();
+    refreshPluginChecklist();
+    setStatus("Plugin scaffold created: " + createdDir.toStdString());
+    console.info("Plugin scaffold created: " + ss(QDir::toNativeSeparators(createdDir)));
+}
+
+void StudioWindow::actionValidatePlugin() {
+    if (!plugin_ui_) return;
+    QString dir = plugin_ui_->draft_dir;
+    if (dir.isEmpty() || !QFileInfo(dir).isDir()) {
+        dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose Plugin Folder to Validate"));
+        if (dir.isEmpty()) return;
+        plugin_ui_->draft_dir = dir;
+        plugin_ui_->checklist_sig.clear();
+        refreshPluginChecklist();
+    }
+    using crumblt::studio_plugins::PluginManifest;
+    PluginManifest manifest;
+    std::string hash;
+    std::string err;
+    if (!crumblt::studio_plugins::validate_plugin_directory(fs::path(ss(QDir::toNativeSeparators(dir))), manifest, hash, err)) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Validate Plugin"));
+        box.setText(QStringLiteral("This plugin is not ready yet."));
+        QString detail = friendlyPluginError(qs(err));
+        if (show_developer_details_) detail += QStringLiteral("\nDetails: ") + qs(err);
+        box.setInformativeText(detail + QStringLiteral("\n\nFix the checklist in the Plugins panel, or open the Help page for a walkthrough."));
+        QPushButton* helpBtn = box.addButton(QStringLiteral("Show me"), QMessageBox::HelpRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+        if (box.clickedButton() == helpBtn) openHelp(QStringLiteral("creating-plugin"));
+        refreshPluginChecklist();
+        return;
+    }
+    QStringList caps;
+    for (const auto& cap : manifest.capabilities) caps << pluginCapabilityLabel(cap);
+    const QString capText = caps.isEmpty() ? QStringLiteral("none") : caps.join(QStringLiteral(", "));
+    QMessageBox::information(
+        this, QStringLiteral("Validate Plugin"),
+        QStringLiteral("Looks good! '%1' v%2 is ready to export.\n\nPermissions: %3\nFolder: %4")
+            .arg(qs(manifest.name), qs(manifest.version), capText, QDir::toNativeSeparators(dir)));
+    refreshPluginChecklist();
+    setStatus("Plugin validated: " + manifest.id);
+}
+
+void StudioWindow::actionExportPlugin() {
+    if (!plugin_ui_ || !plugins_) return;
+    QString dir = plugin_ui_->draft_dir;
+    if (dir.isEmpty() || !QFileInfo(dir).isDir()) {
+        dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Choose Plugin Folder to Export"));
+        if (dir.isEmpty()) return;
+        plugin_ui_->draft_dir = dir;
+        plugin_ui_->checklist_sig.clear();
+        refreshPluginChecklist();
+    }
+    using crumblt::studio_plugins::PluginManifest;
+    PluginManifest manifest;
+    std::string hash;
+    std::string err;
+    if (!crumblt::studio_plugins::validate_plugin_directory(fs::path(ss(QDir::toNativeSeparators(dir))), manifest, hash, err)) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Export Plugin"));
+        box.setText(QStringLiteral("This plugin cannot be exported yet."));
+        QString detail = friendlyPluginError(qs(err));
+        if (show_developer_details_) detail += QStringLiteral("\nDetails: ") + qs(err);
+        box.setInformativeText(detail + QStringLiteral("\n\nFix the checklist in the Plugins panel, then try again."));
+        QPushButton* helpBtn = box.addButton(QStringLiteral("Show me"), QMessageBox::HelpRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+        if (box.clickedButton() == helpBtn) openHelp(QStringLiteral("exporting-plugin"));
+        refreshPluginChecklist();
+        return;
+    }
+    const QString cleanDir = QDir::cleanPath(QDir::fromNativeSeparators(dir));
+    QString suggested = cleanDir + QStringLiteral(".crumblt-plugin");
+    const QString out = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export Plugin"), suggested,
+        QStringLiteral("Crumblt Plugin (*.crumblt-plugin)"));
+    if (out.isEmpty()) return;
+    QString outPath = out;
+    if (!outPath.endsWith(QStringLiteral(".crumblt-plugin"), Qt::CaseInsensitive))
+        outPath += QStringLiteral(".crumblt-plugin");
+    if (!plugins_->package_plugin(fs::path(ss(QDir::toNativeSeparators(cleanDir))),
+                                  fs::path(ss(QDir::toNativeSeparators(outPath))), err)) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("Export Plugin"));
+        box.setText(QStringLiteral("The plugin file could not be written."));
+        QString detail = friendlyPluginError(qs(err));
+        if (show_developer_details_) detail += QStringLiteral("\nDetails: ") + qs(err);
+        box.setInformativeText(detail);
+        QPushButton* helpBtn = box.addButton(QStringLiteral("Show me"), QMessageBox::HelpRole);
+        box.addButton(QMessageBox::Ok);
+        box.exec();
+        if (box.clickedButton() == helpBtn) openHelp(QStringLiteral("exporting-plugin"));
+        return;
+    }
+
+    console.info("Plugin package written: " + ss(outPath));
+    setStatus("Plugin exported: " + outPath.toStdString());
+
+    // Non-modal success screen: the editor stays usable.
+    auto* done = new QDialog(this);
+    done->setAttribute(Qt::WA_DeleteOnClose, true);
+    done->setWindowTitle(QStringLiteral("Plugin exported"));
+    done->setMinimumWidth(440);
+    auto* lay = new QVBoxLayout(done);
+    auto* title = new QLabel(QStringLiteral("<b>Your plugin is ready!</b>"), done);
+    lay->addWidget(title);
+    auto* pathLabel = new QLabel(
+        QStringLiteral("Exported package:\n%1\n\nYou can share this .crumblt-plugin file, or install it in another copy of Crumblt Studio.")
+            .arg(QDir::toNativeSeparators(outPath)), done);
+    pathLabel->setWordWrap(true);
+    pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    lay->addWidget(pathLabel);
+    QStringList capLabels;
+    for (const auto& cap : manifest.capabilities) capLabels << pluginCapabilityLabel(cap);
+    auto* capsLbl = new QLabel(
+        QStringLiteral("Permissions requested: %1").arg(
+            capLabels.isEmpty() ? QStringLiteral("none") : capLabels.join(QStringLiteral(", "))), done);
+    capsLbl->setWordWrap(true);
+    capsLbl->setStyleSheet(QStringLiteral("color: #9A9AA5; font-size: 11px;"));
+    lay->addWidget(capsLbl);
+    auto* row = new QHBoxLayout();
+    auto* installHelpBtn = new QPushButton(QStringLiteral("Where do I install this?"), done);
+    auto* openFolderBtn = new QPushButton(QStringLiteral("Open Folder"), done);
+    auto* closeBtn = new QPushButton(QStringLiteral("Close"), done);
+    closeBtn->setDefault(true);
+    row->addWidget(installHelpBtn);
+    row->addWidget(openFolderBtn);
+    row->addStretch(1);
+    row->addWidget(closeBtn);
+    lay->addLayout(row);
+    connect(installHelpBtn, &QPushButton::clicked, this, [this]() { openHelp(QStringLiteral("installing-plugins")); });
+    connect(openFolderBtn, &QPushButton::clicked, this, [outPath]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(outPath).absolutePath()));
+    });
+    connect(closeBtn, &QPushButton::clicked, done, &QDialog::accept);
+    done->show();
+    done->raise();
+}
+
+void StudioWindow::showPluginsPanel() {
+    if (plugin_ui_ && plugin_ui_->dock) {
+        plugin_ui_->dock->show();
+        plugin_ui_->dock->raise();
+    }
+}
+
+void StudioWindow::actionInstallPlugin() {
+    bool project_scope = false;
+    if (!plugin_project_root_.empty()) {
+        QMessageBox ask(this);
+        ask.setWindowTitle(QStringLiteral("Install Plugin"));
+        ask.setText(QStringLiteral("Where should this plugin be installed?"));
+        QPushButton* userBtn = ask.addButton(QStringLiteral("User"), QMessageBox::AcceptRole);
+        QPushButton* projBtn = ask.addButton(QStringLiteral("This Project"), QMessageBox::AcceptRole);
+        ask.addButton(QMessageBox::Cancel);
+        ask.exec();
+        if (ask.clickedButton() == userBtn) project_scope = false;
+        else if (ask.clickedButton() == projBtn) project_scope = true;
+        else return;
+    }
+    installPluginFromDialog(project_scope);
 }

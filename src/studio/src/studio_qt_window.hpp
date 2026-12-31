@@ -21,6 +21,12 @@
 
 class QAction;
 class QDragEnterEvent;
+class QFrame;
+class QSplitter;
+class StudioHelpWindow;
+class ScriptCodeEditor;
+class GuiPreviewWidget;
+class QStackedWidget;
 class QDropEvent;
 class QCheckBox;
 class QComboBox;
@@ -156,6 +162,18 @@ public:
     void placeModel(const std::string& path);
     void assignTexture(const std::string& path);
     void applyScriptAction(const QString& action);
+    void openScriptingIde();
+    void actionNewScript();
+    void runActiveScript();
+    void openHelp(const QString& topic = QString());
+    void dispatchHelpAction(const QString& action);
+    void actionCreateGuiWizard();
+    void refreshGuiIssue();
+    void actionCreatePlugin();
+    void actionValidatePlugin();
+    void actionExportPlugin();
+    void actionInstallPlugin();
+    QString friendlyError(const QString& raw, const QString& helpTopic = QString()) const;
 
     // Panel rebuilds.
     void refreshHierarchy();
@@ -183,10 +201,17 @@ private:
         QLabel* warning = nullptr;
         QPlainTextEdit* edit = nullptr;
         QLabel* feedback_label = nullptr;
+        QPushButton* feedback_help_btn = nullptr;
         QPushButton* save_btn = nullptr;
         QPushButton* validate_btn = nullptr;
         QPushButton* reload_btn = nullptr;
+        QPushButton* run_btn = nullptr;
+        QPushButton* stop_btn = nullptr;
+        QPushButton* header_help_btn = nullptr;
         QString feedback;
+        QString feedback_topic;
+        bool feedback_error{false};
+        bool started_play{false};
     };
 
     // Construction helpers (studio_qt_window.cpp).
@@ -218,6 +243,8 @@ private:
     void actionControls();
     void actionAbout();
     void actionQuit();
+    void actionNewScriptDialog();
+    void showScriptHome();
     bool confirmDiscardChanges();
 
     // Scene commands (studio_qt_window.cpp).
@@ -272,6 +299,8 @@ private:
     void reconfigurePluginsForProject(bool notify_room);
     void installPluginFromDialog(bool project_scope);
     void showPluginConsent(const std::string& id);
+    void refreshPluginChecklist();
+    void showPluginsPanel();
     std::unique_ptr<crumblt::studio_plugins::PluginManager> plugins_;
     PluginUiState* plugin_ui_{nullptr};
     uint64_t plugin_ui_revision_{0};
@@ -312,6 +341,26 @@ private:
     QWidget* gui_inspector_body_ = nullptr;
     QVBoxLayout* gui_inspector_layout_ = nullptr;
     QLabel* gui_status_ = nullptr;
+    QLabel* gui_parent_label_ = nullptr;
+    QLabel* gui_empty_label_ = nullptr;
+    GuiPreviewWidget* gui_preview_ = nullptr;
+    QFrame* gui_issue_card_ = nullptr;
+    QLabel* gui_issue_label_ = nullptr;
+    QPushButton* gui_issue_fix_btn_ = nullptr;
+    QPushButton* gui_issue_help_btn_ = nullptr;
+    QString gui_issue_kind_;
+    uint32_t gui_issue_node_{0};
+    QPushButton* gui_test_btn_ = nullptr;
+    QWidget* script_home_page_ = nullptr;
+    QWidget* script_empty_page_ = nullptr;
+    QLabel* script_empty_label_ = nullptr;
+    StudioHelpWindow* help_window_{nullptr};
+    bool show_developer_details_{false};
+    QString last_open_help_topic_;
+    QAction* act_dev_details_ = nullptr;
+    QAction* act_help_topics_ = nullptr;
+    QAction* act_help_scripting_ = nullptr;
+    QAction* act_new_script_ = nullptr;
     bool gui_tree_updating_ = false;
     bool gui_inspector_updating_ = false;
     std::vector<std::string> gui_undo_stack_;
@@ -351,6 +400,8 @@ private:
     QAction* act_script_save_ = nullptr;
     QAction* act_script_validate_ = nullptr;
     QAction* act_script_reload_ = nullptr;
+    QAction* act_script_run_ = nullptr;
+    QAction* act_script_stop_ = nullptr;
     QAction* act_auto_save_ = nullptr;
 
     QTimer* timer_ = nullptr;
