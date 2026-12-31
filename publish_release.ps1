@@ -1,15 +1,15 @@
 ﻿# Publish a Crumblt release to GitHub Releases and generate latest.json.
 # Usage (from repo root, after gh auth login):
-#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.4.9
+#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.5.0
 # Creates/updates release v<Version> on ORB-I/Crumblt_V3 with:
 #   crumblt-client-v<Version>-win64.zip, crumblt-studio-v<Version>-win64.zip,
 #   crumblt-launcher-setup.zip (stable name), latest.json
 # The launcher prefers https://crumblt.com/latest.json and falls back to
 # https://github.com/ORB-I/Crumblt_V3/releases/latest/download/latest.json
 param(
-  [string]$Version = '1.4.9',
+  [string]$Version = '1.5.0',
   [string]$Repo = 'ORB-I/Crumblt_V3',
-  [string]$Notes = 'Client: holding a movement key no longer stops after about a second (Qt auto-repeat release is now ignored). Also includes the Tester rank (inspect/stop room servers), supervisor site-role bridge + CORS support, and a refreshed admin panel.',
+  [string]$Notes = 'Studio physics rebuilt on Jolt: Play Mode, room server and client now share one persistent Jolt world, with unanchored BoxCollider parts simulated as dynamic bodies you can shove around. Also includes the unconfirmed-email login message with resend option, plus tightened profile privacy.',
   [string]$LauncherCompilerBin = 'C:\mingw64\bin'
 )
 $ErrorActionPreference = 'Stop'

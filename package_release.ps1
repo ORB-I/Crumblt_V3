@@ -1,5 +1,5 @@
 ﻿# Package client+studio zips (and stable launcher setup zip) for a release.
-# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.4.9
+# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 1.5.0
 # IMPORTANT: version is just a label for the zip names + latest.json.
 # It does NOT rebuild anything - the zips bundle whatever exes already
 # exist in build/ (or build/qt/). Rebuild only when code actually changed, then run
@@ -30,7 +30,7 @@
 # -LauncherCompilerBin (default C:\mingw64\bin, the compiler for build\).
 # Without those DLLs the launcher fails to start on machines without MinGW.
 param(
-  [string]$Version = '1.4.9',
+  [string]$Version = '1.5.0',
   [switch]$LegacyStudio,
   [switch]$LegacyClient,
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
