@@ -15,6 +15,7 @@
 #include <deque>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <filesystem>
 #include <system_error>
 
@@ -42,6 +43,8 @@
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/physics.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/auth.hpp"
@@ -278,6 +281,12 @@ struct WorldRuntime::Impl {
     bool stopped{false};
 
     WorldSnapshot render_snapshot;
+    // M4 avatar rendering state.
+    uint32_t avatar_frame_id{0};
+    crumblt::math::Vec3 local_avatar_vel{0.0f, 0.0f, 0.0f};
+    crumblt::math::Vec3 local_avatar_prev_pos{0.0f, 0.0f, 0.0f};
+    bool local_avatar_prev_pos_valid{false};
+    std::chrono::steady_clock::time_point local_avatar_prev_time{};
     WorldOverlayState overlay;
     std::vector<WorldChatMessage> chat_log;
 
@@ -902,6 +911,7 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
                 crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
                     "ClientNetwork", "Disconnected from server");
                 if (client_scripts) client_scripts->on_disconnect("server disconnected");
+                crumblt::avatar::shared_renderer().clear();
                 session.disconnected = true;
                 leave_to_menu = true;
                 break;
@@ -993,6 +1003,26 @@ void WorldRuntime::Impl::render(int width, int height) {
         camera.target = camera.target + follow_delta;
         camera_follow_anchor = player_render_pos;
     }
+    // M4 avatar frame timing: animation dt + local player velocity estimate
+    // (used by the locomotion state machine's 0.5-1.5x playback rate).
+    ++avatar_frame_id;
+    const auto avatar_now = std::chrono::steady_clock::now();
+    float avatar_dt = 0.016f;
+    if (local_avatar_prev_time.time_since_epoch().count() != 0) {
+        const double sec = std::chrono::duration<double>(avatar_now - local_avatar_prev_time).count();
+        if (sec > 0.0) avatar_dt = static_cast<float>(std::min(0.1, sec));
+    }
+    if (local_avatar_prev_pos_valid && avatar_dt > 1e-5f) {
+        const float inv_dt = 1.0f / avatar_dt;
+        local_avatar_vel = crumblt::math::Vec3(
+            (player_render_pos.x - local_avatar_prev_pos.x) * inv_dt,
+            player_body.vertical_velocity,
+            (player_render_pos.z - local_avatar_prev_pos.z) * inv_dt);
+    }
+    local_avatar_prev_pos = player_render_pos;
+    local_avatar_prev_pos_valid = true;
+    local_avatar_prev_time = avatar_now;
+
     glViewport(0, 0, width, height);
     { const auto& rs = render_snapshot_local.room_settings; glClearColor(rs.lighting_sky.x, rs.lighting_sky.y, rs.lighting_sky.z, 1.0f); }
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1069,18 +1099,33 @@ void WorldRuntime::Impl::render(int width, int height) {
         if (e.has_name && e.name.value == "Baseplate") return false;
         return true;
     };
+    // Animated avatar entities cast skinned shadows even if their legacy
+    // capsule Mesh was omitted; mesh.cast_shadows=false still disables it.
+    auto is_avatar_shadow_caster = [&](const crumblt::ecs::EntitySnapshot& e) {
+        if (!e.has_appearance || e.appearance.model_asset.empty()) return false;
+        if (e.has_mesh && !e.mesh.cast_shadows) return false;
+        if (e.id == 0) return false;
+        if (e.has_name && e.name.value == "Baseplate") return false;
+        return true;
+    };
     const bool shadow_pass =
         crumblt::client_render::quality_is_standard() &&
         crumblt::client_render::shadow_begin_depth_pass(camera.target, camera.pos);
-    auto draw_entities = [&](bool depth_only) {
+    auto draw_entities = [&](bool depth_only, bool avatars_only = false) {
         for (const auto& entity : render_snapshot_local.entities) {
             // Light entities have no physical geometry and no client-side
             // icon (the bulb/cone gizmo is Studio edit-mode only).
             if (entity.has_light) continue;
-            if (depth_only && !is_shadow_caster(entity)) continue;
+            if (depth_only && !is_shadow_caster(entity) && !is_avatar_shadow_caster(entity)) continue;
+            if (avatars_only &&
+                !(entity.has_avatar || entity.id == my_entity_id || entity.has_appearance)) continue;
             if (entity.has_transform) {
                 crumblt::ecs::Transform render_transform = entity.transform;
+                crumblt::math::Vec3 render_velocity(0.0f, 0.0f, 0.0f);
+                bool render_grounded = true;
                 if (entity.id == my_entity_id) {
+                    render_velocity = local_avatar_vel;
+                    render_grounded = player_body.grounded;
                     // Local avatar: smooth local prediction + gentle server correction.
                     render_transform.position = player_render_pos;
                     diag_render_pos = render_transform.position;
@@ -1106,7 +1151,16 @@ void WorldRuntime::Impl::render(int width, int height) {
                             crumblt::physics::nlerp_rotation(state.prev.rotation, state.curr.rotation, alpha);
                         render_transform.scale =
                             state.prev.scale + (state.curr.scale - state.prev.scale) * alpha;
+                        const double span_sec = std::chrono::duration<double>(span).count();
+                        if (span > std::chrono::steady_clock::duration::zero() && span_sec > 1e-6) {
+                            const float inv_span = static_cast<float>(1.0 / span_sec);
+                            render_velocity = crumblt::math::Vec3(
+                                (state.curr.position.x - state.prev.position.x) * inv_span,
+                                (state.curr.position.y - state.prev.position.y) * inv_span,
+                                (state.curr.position.z - state.prev.position.z) * inv_span);
+                        }
                     }
+                    render_grounded = entity.has_avatar ? entity.avatar.is_grounded : true;
                 }
                 glPushMatrix();
                 glTranslatef(render_transform.position.x, render_transform.position.y, render_transform.position.z);
@@ -1137,12 +1191,50 @@ void WorldRuntime::Impl::render(int width, int height) {
                     // Atmosphere sun only: the sky disc (draw_sun_disc)
                     // is the in-client visual; no scene object.
                 } else if (is_avatar) {
-                    if (entity.id == my_entity_id) {
-                        crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
-                                     0.1f, 0.9f, 0.8f);
-                    } else {
-                        crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
-                                     0.2f, 0.85f, 0.4f);
+                    // M4: skinned animated avatar via the shared renderer; the
+                    // capsule remains the fallback for legacy rooms, missing or
+                    // mismatched assets, and capped frame budget.
+                    bool drew_avatar_model = false;
+                    if (entity.has_appearance && !entity.appearance.model_asset.empty()) {
+                        const auto& ap = entity.appearance;
+                        float app_scale = ap.scale;
+                        if (!std::isfinite(app_scale) || app_scale <= 0.0f) app_scale = 1.0f;
+                        app_scale = std::max(0.01f, std::min(100.0f, app_scale));
+                        crumblt::avatar::AvatarDrawInput in;
+                        in.entity_id = entity.id;
+                        in.frame_id = avatar_frame_id;
+                        in.asset_path = ap.model_asset;
+                        in.expected_hash = ap.model_hash;
+                        in.position = render_transform.position;
+                        in.rotation = render_transform.rotation;
+                        in.entity_scale = render_transform.scale;
+                        in.appearance_scale = app_scale;
+                        in.has_appearance = true;
+                        in.has_animator = entity.has_animator;
+                        if (entity.has_animator) in.animator = entity.animator;
+                        in.tint = ap.tint;
+                        in.body_color = ap.body_color;
+                        in.shirt_color = ap.shirt_color;
+                        in.pants_color = ap.pants_color;
+                        in.grounded = render_grounded;
+                        in.velocity = render_velocity;
+                        in.server_tick = render_snapshot_local.tick;
+                        in.dt = avatar_dt;
+                        in.visible = true;
+                        in.cast_shadows = entity.has_mesh ? entity.mesh.cast_shadows : true;
+                        glScalef(app_scale, app_scale, app_scale);
+                        drew_avatar_model = crumblt::avatar::shared_renderer().draw(
+                            in, depth_only ? crumblt::avatar::AvatarDrawPass::Shadow
+                                           : crumblt::avatar::AvatarDrawPass::Color);
+                    }
+                    if (!drew_avatar_model) {
+                        if (entity.id == my_entity_id) {
+                            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                         0.1f, 0.9f, 0.8f);
+                        } else {
+                            crumblt::client_render::draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                         0.2f, 0.85f, 0.4f);
+                        }
                     }
                 } else if (entity.has_mesh && crumblt::assets::is_model_path(entity.mesh.mesh_asset) &&
                            entity.mesh.is_visible) {
@@ -1182,6 +1274,41 @@ void WorldRuntime::Impl::render(int width, int height) {
         draw_entities(false);
         if (lit_ok) crumblt::client_render::lit_end_frame();
         if (shadow_pass) crumblt::client_render::shadow_remove_receiver();
+    } else {
+        // Ray-traced tier: CPU-skinned avatars render through the standard
+        // raster pass on top of the traced scene (documented M4 limitation:
+        // traced geometry does not occlude raster avatars).
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        gluLookAt(camera.pos.x, camera.pos.y, camera.pos.z,
+                  camera.target.x, camera.target.y, camera.target.z,
+                  0.0, 1.0, 0.0);
+        crumblt::client_render::setup_client_lighting(render_snapshot_local.room_settings, &camera.pos, &camera.target);
+        draw_entities(false, true);
+    }
+    // M4: dispatch animation events (animation_started/finished/looped) to
+    // client scripts and drop renderer state for avatars no longer in view.
+    if (client_scripts) {
+        for (const auto& entity : render_snapshot_local.entities) {
+            if (!entity.has_appearance || entity.appearance.model_asset.empty()) continue;
+            auto* rt = crumblt::avatar::shared_renderer().runtime_for(entity.id);
+            if (!rt) continue;
+            for (const auto& ev : rt->frame_events()) {
+                const std::string ev_name = crumblt::avatar::animation_event_name(ev.kind);
+                if (ev_name.empty()) continue;
+                client_scripts->dispatch_event(
+                    ev_name, crumblt::avatar::animation_event_payload_json(entity.id, ev));
+            }
+        }
+    }
+    {
+        std::unordered_set<uint32_t> live_avatars;
+        for (const auto& entity : render_snapshot_local.entities) {
+            if (entity.has_appearance && !entity.appearance.model_asset.empty()) {
+                live_avatars.insert(entity.id);
+            }
+        }
+        crumblt::avatar::shared_renderer().prune(live_avatars);
     }
     crumblt::client_render::draw_post_process(0, 0, width, height, aspect);
 }
@@ -1239,6 +1366,7 @@ WorldExit WorldRuntime::Impl::stop_and_exit() {
             client_scripts->on_disconnect("client stopped");
             client_scripts->stop();
         }
+        crumblt::avatar::shared_renderer().clear();
         std::cout << "========================================\n";
         std::cout << "[" << client_name << "] Summary: Total Packets: " << received_count
                   << ", Processed: " << processed_count

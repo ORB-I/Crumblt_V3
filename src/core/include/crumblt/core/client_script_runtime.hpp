@@ -32,7 +32,8 @@ struct Options {
     bool allow_editor{false};
     std::unordered_set<std::string> capabilities{
         "spawn_prop", "set_transform", "identity", "read_transform",
-        "hierarchy_read", "hierarchy_write", "call_scripts", "remotes"};
+        "hierarchy_read", "hierarchy_write", "call_scripts", "remotes",
+        "avatar_read", "avatar_write", "avatar_animate", "avatar_events"};
     // Runtime limits (manifest "limits"; defaults match v1.5 behavior).
     crumblt::capabilities::ScriptLimits limits{};
     // Optional host relay for script output (print=0, warn=1, error=2).

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string>
 #include <cstdint>
 #include <unordered_map>
@@ -69,6 +70,51 @@ struct Avatar {
     Avatar() = default;
     Avatar(std::string uid, std::string uname, uint32_t peer = 0)
         : user_id(std::move(uid)), username(std::move(uname)), peer_id(peer) {}
+};
+
+// 3b. AvatarAppearance Component: skinned avatar model reference + scale and
+// per-part tints (M4 / Addendum B3). model_asset empty = legacy capsule
+// fallback for v1.5.0 rooms and old snapshots. Optional on the wire; only
+// sent to peers that advertise avatar_anim_v1. Collision stays capsule-driven.
+struct AvatarAppearance {
+    std::string model_asset;
+    std::string model_hash;
+    float scale{1.0f};
+    float height{1.9f};
+    // Multiplicative tint colors (white = keep the authored texture/material).
+    math::Vec3 tint{1.0f, 1.0f, 1.0f};
+    math::Vec3 body_color{1.0f, 1.0f, 1.0f};   // Face material
+    math::Vec3 shirt_color{1.0f, 1.0f, 1.0f};  // Torso/Arm materials
+    math::Vec3 pants_color{1.0f, 1.0f, 1.0f};  // Leg materials
+};
+
+// 3c. AvatarAnimator Component: high-level animation intent (M4 / Addendum B3).
+// Replicates appearance + script-driven clip intent + one-shot requests, never
+// per-bone transforms. Locomotion (Idle/Walk/Run/Jump/Fall) is derived on each
+// client from velocity + grounded. current_clip empty = built-in locomotion;
+// a non-empty current_clip is a script override that locks locomotion until
+// cleared. clip_start_tick lets late joiners/offset receivers align playback.
+struct AvatarAnimator {
+    std::string current_clip;
+    std::string queued_one_shot;
+    float clip_time{0.0f};
+    float speed{1.0f};
+    bool loop{true};
+    bool paused{false};
+    float crossfade_time{0.15f};
+    // 0 = server authoritative, 1 = owning client cosmetic override.
+    uint8_t playback_authority{0};
+    // Last derived locomotion state (0 Idle,1 Walk,2 Run,3 Jump,4 Fall);
+    // informational / fallback when no velocity is available.
+    uint8_t locomotion_state{0};
+    uint64_t clip_start_tick{0};
+    std::string one_shot_clip;
+    uint64_t one_shot_start_tick{0};
+    float one_shot_speed{1.0f};
+    uint32_t one_shot_seq{0};
+    // Optional per-state clip overrides (Idle/Walk/Run/Jump/Fall). Empty string
+    // keeps the built-in clip for that state (B4: scripts can override).
+    std::array<std::string, 5> locomotion_clips{};
 };
 
 // 4. Script Component: WebAssembly / sandboxed logic attached to entities

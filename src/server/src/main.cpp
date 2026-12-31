@@ -71,6 +71,7 @@ namespace {
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/remotes.hpp"
+#include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "server_helpers.hpp"
 #include "server_peer.hpp"
@@ -304,7 +305,9 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================\n";
 
     crumblt::ecs::WorldSnapshot ecs_state;
+    bool room_state_loaded_from_file = false;
     if (crumblt::ecs::WorldSnapshot::load_from_file(room_path, ecs_state)) {
+        room_state_loaded_from_file = true;
         crumblt::log::info(0, -1, -1, "Server", "Existing ECS registry state loaded from " + room_path);
         if (room_paths.room_mode && room_path == room_paths.room_json.generic_string()) {
             std::string write_error;
@@ -357,6 +360,20 @@ int main(int argc, char* argv[]) {
     std::vector<uint32_t> online_user_ids;
 
     ecs_state.apply_to(world_registry);
+
+    // M4/B6: new rooms (no room file yet) and rooms that already reference an
+    // animated avatar use the default animated rig for spawned players.
+    // v1.5.0-era rooms loaded without any avatar model field keep the capsule.
+    bool room_avatar_anim_enabled = true;
+    if (room_state_loaded_from_file) {
+        room_avatar_anim_enabled = false;
+        for (const auto& e : ecs_state.entities) {
+            if (e.has_appearance && !e.appearance.model_asset.empty()) {
+                room_avatar_anim_enabled = true;
+                break;
+            }
+        }
+    }
 
     // Avatars are connection-scoped; never carry stale avatars across a restart.
     {
@@ -1181,10 +1198,25 @@ int main(int argc, char* argv[]) {
     auto filtered_for = [&](const crumblt::ecs::WorldSnapshot& snap, PeerSession* session) {
         const std::string recipient = session ? session->user_id : std::string{};
         const float radius = snap.room_settings.interest_radius;
-        if (radius <= 0.0f || !session) return crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
-        auto pos = interest_pos_for(snap, session);
-        if (!pos) return crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
-        return crumblt::ecs::filter_snapshot_for_recipient_interest(snap, recipient, pos, radius, &session->rep.interest_kept);
+        crumblt::ecs::WorldSnapshot out;
+        if (radius <= 0.0f || !session) out = crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
+        else {
+            auto pos = interest_pos_for(snap, session);
+            if (!pos) out = crumblt::ecs::filter_snapshot_for_recipient(snap, recipient);
+            else out = crumblt::ecs::filter_snapshot_for_recipient_interest(snap, recipient, pos, radius, &session->rep.interest_kept);
+        }
+        // M4: peers that did not advertise avatar_anim_v1 never receive the
+        // avatar extension components; their baseline/deltas stay byte-for-byte
+        // legacy-shaped.
+        if (!session || !session->avatar_anim) {
+            for (auto& e : out.entities) {
+                e.has_appearance = false;
+                e.appearance = crumblt::ecs::AvatarAppearance{};
+                e.has_animator = false;
+                e.animator = crumblt::ecs::AvatarAnimator{};
+            }
+        }
+        return out;
     };
     auto send_full_snapshot_to = [&](ENetPeer* target, PeerSession* session) {
         // Amendment §2: every wire snapshot goes through is_replicated_entity.
@@ -1193,8 +1225,9 @@ int main(int argc, char* argv[]) {
         const std::string recipient = session ? session->user_id : std::string{};
         auto raw_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
         auto snap = filtered_for(raw_snap, session);
-        if (session && session->binary_wire) { const std::string bin = snap.to_binary(session->remotes); ENetPacket* pkt = enet_packet_create(bin.data(), bin.size() + 1, ENET_PACKET_FLAG_RELIABLE); enet_peer_send(target, 0, pkt); }
-        else send_peer_json(target, snap.to_json(), true, 0);
+        const bool send_avatar = session && session->avatar_anim;
+        if (session && session->binary_wire) { const std::string bin = snap.to_binary(session->remotes, send_avatar); ENetPacket* pkt = enet_packet_create(bin.data(), bin.size() + 1, ENET_PACKET_FLAG_RELIABLE); enet_peer_send(target, 0, pkt); }
+        else send_peer_json(target, snap.to_json(send_avatar), true, 0);
         if (session) {
             session->rep.has_baseline = true;
             session->rep.sent_history.clear();
@@ -1248,6 +1281,12 @@ int main(int argc, char* argv[]) {
         world_registry.emplace<crumblt::ecs::Mesh>(pe, "models/avatar_capsule.obj", "materials/player.mat");
         world_registry.emplace<crumblt::ecs::Avatar>(pe, session.user_id, session.username,
                                                      static_cast<uint32_t>(target->incomingPeerID));
+        if (room_avatar_anim_enabled) {
+            // Default animated rig (Addendum B6). Mesh stays as legacy-peer and
+            // missing-asset capsule fallback.
+            world_registry.emplace<crumblt::ecs::AvatarAppearance>(pe, crumblt::avatar::default_animated_appearance());
+            world_registry.emplace<crumblt::ecs::AvatarAnimator>(pe, crumblt::avatar::default_avatar_animator());
+        }
         {
             auto& sim = player_sim[entity_id];
             sim = ServerPlayerSim{};
@@ -1301,6 +1340,8 @@ int main(int argc, char* argv[]) {
             acc["players"] = crumblt::json::Value::make_integer(joined_player_count);
             acc["max_occupants"] = crumblt::json::Value::make_integer(crumblt::server_peer::world_max_occupants(world_registry));
             acc["remotes"] = crumblt::json::Value::make_integer(1);
+            if (session->avatar_anim) acc["avatar_anim_v1"] = crumblt::json::Value::make_integer(1);
+            if (session->gui) acc["gui_v1"] = crumblt::json::Value::make_integer(1);
             send_peer_json(target, acc.dump(), true, 0);
             enet_host_flush(server);
             return;
@@ -1339,6 +1380,9 @@ int main(int argc, char* argv[]) {
         session->binary_wire = root["binary_wire"].as_int64(0) != 0;
         // M2 remotes opt-in (new clients send remotes=1; older clients never do).
         session->remotes = root["remotes"].as_int64(0) != 0;
+        // M4 avatar animation extension opt-in + M5 GUI advertisement.
+        session->avatar_anim = root["avatar_anim_v1"].as_int64(0) != 0;
+        session->gui = root["gui_v1"].as_int64(0) != 0;
         std::string identity_secret = token;
         {
             const std::string bearer = root["bearer_token"].as_string();
@@ -1408,6 +1452,8 @@ int main(int argc, char* argv[]) {
         acc["max_occupants"] = crumblt::json::Value::make_integer(max_occ > 0 ? max_occ : 64);
         acc["tick"] = crumblt::json::Value::make_integer(static_cast<int64_t>(room.tick));
         acc["remotes"] = crumblt::json::Value::make_integer(1);
+        if (session->avatar_anim) acc["avatar_anim_v1"] = crumblt::json::Value::make_integer(1);
+        if (session->gui) acc["gui_v1"] = crumblt::json::Value::make_integer(1);
         send_peer_json(target, acc.dump(), true, 0);
         // Follow the acceptance with a fresh snapshot containing this avatar so
         // the client can leave "waiting for snapshot" with a consistent world.
@@ -1718,7 +1764,7 @@ int main(int argc, char* argv[]) {
                     // replicated services only -- PlayerStorage/server-only never leak here.
                     auto late_join_snap = crumblt::ecs::filter_snapshot_for_recipient(
                         crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name), "");
-                    std::string state_json = late_join_snap.to_json();
+                    std::string state_json = late_join_snap.to_json(false);
                     ENetPacket* packet = enet_packet_create(state_json.data(), state_json.size() + 1, ENET_PACKET_FLAG_RELIABLE);
                     enet_peer_send(event.peer, 0, packet);
                     enet_host_flush(server);
@@ -1775,7 +1821,7 @@ int main(int argc, char* argv[]) {
                                 auto cur_snap = filtered_for(raw_snap, session);
                                 auto resync_delta = crumblt::ecs::WorldDelta::capture_delta(*resync_base, cur_snap);
                                 if (!resync_delta.empty()) {
-                                    const std::string wire = session->binary_wire ? resync_delta.to_binary(session->remotes) : resync_delta.to_json();
+                                    const std::string wire = session->binary_wire ? resync_delta.to_binary(session->remotes, session->avatar_anim) : resync_delta.to_json(session->avatar_anim);
                                     session->rep.sent_packets++;
                                     session->rep.sent_bytes += wire.size() + 1;
                                     ENetPacket* pkt = enet_packet_create(wire.data(), wire.size() + 1, ENET_PACKET_FLAG_RELIABLE);
@@ -2081,6 +2127,12 @@ int main(int argc, char* argv[]) {
                 // Unanchored parts touched by a moving capsule get shoved.
                 physics_world.push_from_capsule(tf.position, delta, 0.05f);
                 avatar.is_grounded = sim.body.grounded;
+                if (auto* animator = world_registry.try_get<crumblt::ecs::AvatarAnimator>(entity)) {
+                    static const crumblt::avatar::StateMachineConfig kAvatarStateCfg;
+                    const crumblt::math::Vec3 vel(delta.x / 0.05f, sim.body.vertical_velocity, delta.z / 0.05f);
+                    animator->locomotion_state = static_cast<uint8_t>(
+                        crumblt::avatar::compute_locomotion_state(avatar.is_grounded, vel, kAvatarStateCfg));
+                }
                 // Phase 2b ack: publish last applied input for reconciliation.
                 // Delta mode acks the newest queued seq; chase mode acks the
                 // latency-carried seq. Idle ticks leave the ack unchanged.
@@ -2136,7 +2188,7 @@ int main(int argc, char* argv[]) {
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
                 if (!rep_state->has_baseline || rep_state->sent_history.empty() || (room.tick % 100 == 0)) {
                     const auto ser_t0 = std::chrono::steady_clock::now();
-                    const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary(session->remotes) : recipient_snap.to_json();
+                    const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary(session->remotes, session->avatar_anim) : recipient_snap.to_json(session->avatar_anim);
                     tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - ser_t0).count();
                     rep_state->sent_packets++; rep_state->sent_bytes += snapshot_wire.size() + 1;
@@ -2154,7 +2206,7 @@ int main(int argc, char* argv[]) {
                 if (delta.empty()) continue;
 
                 const auto ser_t0 = std::chrono::steady_clock::now();
-                const std::string delta_wire = session->binary_wire ? delta.to_binary(session->remotes) : delta.to_json();
+                const std::string delta_wire = session->binary_wire ? delta.to_binary(session->remotes, session->avatar_anim) : delta.to_json(session->avatar_anim);
                 tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - ser_t0).count();
                 rep_state->sent_packets++; rep_state->sent_bytes += delta_wire.size() + 1;

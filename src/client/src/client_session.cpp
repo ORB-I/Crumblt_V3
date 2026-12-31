@@ -127,6 +127,10 @@ void send_join_request(ENetPeer* peer, ENetHost* host,
     req["username"] = Value::make_string(username);
     req["binary_wire"] = Value::make_integer(1);
     req["remotes"] = Value::make_integer(1);
+    // M4/M5 capability advertisement (Addendum B10). Servers that predate
+    // these fields ignore them; older clients never send them.
+    req["avatar_anim_v1"] = Value::make_integer(1);
+    req["gui_v1"] = Value::make_integer(1);
     const std::string out = req.dump();
     ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(peer, 0, packet);

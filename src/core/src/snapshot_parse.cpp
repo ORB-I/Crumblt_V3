@@ -257,6 +257,63 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             e.avatar.acked_tick = ack_tick;
         }
 
+        if (const json::Value* ap = ent.find("avatar_appearance")) {
+            if (!ap->is_object()) return false;
+            e.has_appearance = true;
+            if (!read_string(*ap, "model_asset", e.appearance.model_asset, kMaxAssetBytes, false) ||
+                !read_string(*ap, "model_hash", e.appearance.model_hash, 128, false)) {
+                return false;
+            }
+            { double v = e.appearance.scale; if (!read_number(*ap, "scale", v)) return false; if (v < 0.01 || v > 100.0) return false; e.appearance.scale = static_cast<float>(v); }
+            { double v = e.appearance.height; if (!read_number(*ap, "height", v)) return false; if (v < 0.05 || v > 100.0) return false; e.appearance.height = static_cast<float>(v); }
+            if (!read_float_array(*ap, "tint", 3, &e.appearance.tint.x) ||
+                !read_float_array(*ap, "body_color", 3, &e.appearance.body_color.x) ||
+                !read_float_array(*ap, "shirt_color", 3, &e.appearance.shirt_color.x) ||
+                !read_float_array(*ap, "pants_color", 3, &e.appearance.pants_color.x)) {
+                return false;
+            }
+        }
+
+        if (const json::Value* an = ent.find("avatar_animator")) {
+            if (!an->is_object()) return false;
+            e.has_animator = true;
+            if (!read_string(*an, "current_clip", e.animator.current_clip, 128, false) ||
+                !read_string(*an, "queued_one_shot", e.animator.queued_one_shot, 128, false)) {
+                return false;
+            }
+            { double v = e.animator.clip_time; if (!read_number(*an, "clip_time", v)) return false; if (v < 0.0 || v > 1e9) return false; e.animator.clip_time = static_cast<float>(v); }
+            { double v = e.animator.speed; if (!read_number(*an, "speed", v)) return false; if (v < 0.0 || v > 100.0) return false; e.animator.speed = static_cast<float>(v); }
+            bool present = false;
+            if (!read_bool(*an, "loop", e.animator.loop, present)) return false;
+            if (!read_bool(*an, "paused", e.animator.paused, present)) return false;
+            { double v = e.animator.crossfade_time; if (!read_number(*an, "crossfade_time", v)) return false; if (v < 0.0 || v > 10.0) return false; e.animator.crossfade_time = static_cast<float>(v); }
+            uint64_t auth = e.animator.playback_authority;
+            if (!read_uint(*an, "playback_authority", 255.0, auth, false)) return false;
+            e.animator.playback_authority = static_cast<uint8_t>(auth);
+            uint64_t loco = e.animator.locomotion_state;
+            if (!read_uint(*an, "locomotion_state", 4.0, loco, false)) return false;
+            e.animator.locomotion_state = static_cast<uint8_t>(loco);
+            uint64_t cst = e.animator.clip_start_tick;
+            if (!read_uint(*an, "clip_start_tick", kMaxExactUint, cst, false)) return false;
+            e.animator.clip_start_tick = cst;
+            if (!read_string(*an, "one_shot_clip", e.animator.one_shot_clip, 128, false)) return false;
+            uint64_t ost = e.animator.one_shot_start_tick;
+            if (!read_uint(*an, "one_shot_start_tick", kMaxExactUint, ost, false)) return false;
+            e.animator.one_shot_start_tick = ost;
+            { double v = e.animator.one_shot_speed; if (!read_number(*an, "one_shot_speed", v)) return false; if (v < 0.0 || v > 100.0) return false; e.animator.one_shot_speed = static_cast<float>(v); }
+            uint64_t seq = e.animator.one_shot_seq;
+            if (!read_uint(*an, "one_shot_seq", 4294967295.0, seq, false)) return false;
+            e.animator.one_shot_seq = static_cast<uint32_t>(seq);
+            if (const json::Value* lc = an->find("locomotion_clips")) {
+                if (!lc->is_array() || lc->as_array().size() != 5) return false;
+                for (size_t li = 0; li < 5; ++li) {
+                    const json::Value& item = lc->as_array()[li];
+                    if (!item.is_string() || item.as_string().size() > 128) return false;
+                    e.animator.locomotion_clips[li] = item.as_string();
+                }
+            }
+        }
+
         if (const json::Value* script = ent.find("script")) {
             if (!script->is_object()) return false;
             e.has_script = true;

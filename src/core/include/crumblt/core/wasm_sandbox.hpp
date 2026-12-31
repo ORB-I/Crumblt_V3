@@ -67,6 +67,12 @@ struct HostContext {
     double clock_seconds{0.0};
     crumblt::physics::PhysicsWorld* physics_world{nullptr};
 
+    // M4 avatar scripting: per-entity mutation rate limit (10 calls / second,
+    // fixed 1 s window) keyed by entity id and timed from clock_seconds.
+    struct AvatarRateWindow { double window_start{0.0}; uint32_t count{0}; };
+    mutable std::unordered_map<uint32_t, AvatarRateWindow> avatar_rate_windows;
+    bool avatar_rate_allow(uint32_t entity_id) const;
+
     // M2 remotes: shared remote runtime for this machine plus the set of
     // remote entity handles this guest instance has connected to via
     // env.connect. disconnect() removes the handle here without unregistering

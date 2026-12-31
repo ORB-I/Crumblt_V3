@@ -62,7 +62,7 @@ std::string json_escape(const std::string& in) {
 
 } // namespace
 
-std::string WorldSnapshot::to_json() const {
+std::string WorldSnapshot::to_json(bool include_avatar) const {
     std::ostringstream ss;
     ss << "{\n";
     ss << "  \"type\": \"snapshot\",\n";
@@ -73,7 +73,7 @@ std::string WorldSnapshot::to_json() const {
     ss << "  \"entities\": [\n";
 
     for (size_t i = 0; i < entities.size(); ++i) {
-        snapshot_write::append_entity_json(ss, entities[i]);
+        snapshot_write::append_entity_json(ss, entities[i], include_avatar);
         ss << (i + 1 < entities.size() ? "," : "") << "\n";
     }
 
@@ -141,6 +141,14 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             e_snap.has_avatar = true;
             e_snap.avatar = *avatar;
         }
+        if (auto* appearance = registry.try_get<AvatarAppearance>(entity)) {
+            e_snap.has_appearance = true;
+            e_snap.appearance = *appearance;
+        }
+        if (auto* animator = registry.try_get<AvatarAnimator>(entity)) {
+            e_snap.has_animator = true;
+            e_snap.animator = *animator;
+        }
 
         if (auto* script = registry.try_get<Script>(entity)) {
             e_snap.has_script = true;
@@ -203,6 +211,8 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             if (auto* mesh = registry.try_get<Mesh>(entity)) { e_snap.has_mesh = true; e_snap.mesh = *mesh; }
             if (auto* collider = registry.try_get<BoxCollider>(entity)) { e_snap.has_collider = true; e_snap.collider = *collider; }
             if (auto* avatar = registry.try_get<Avatar>(entity)) { e_snap.has_avatar = true; e_snap.avatar = *avatar; }
+            if (auto* appearance = registry.try_get<AvatarAppearance>(entity)) { e_snap.has_appearance = true; e_snap.appearance = *appearance; }
+            if (auto* animator = registry.try_get<AvatarAnimator>(entity)) { e_snap.has_animator = true; e_snap.animator = *animator; }
             if (auto* space = registry.try_get<Space>(entity)) { e_snap.has_space = true; e_snap.space = *space; }
             if (auto* sun = registry.try_get<SunField>(entity)) { e_snap.has_sun = true; e_snap.sun = *sun; }
             if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; }
@@ -372,6 +382,16 @@ void apply_snapshot_impl(const WorldSnapshot& snap, entt::registry& registry,
         } else {
             registry.remove<Avatar>(entity);
         }
+        if (e_snap.has_appearance) {
+            registry.emplace_or_replace<AvatarAppearance>(entity, e_snap.appearance);
+        } else {
+            registry.remove<AvatarAppearance>(entity);
+        }
+        if (e_snap.has_animator) {
+            registry.emplace_or_replace<AvatarAnimator>(entity, e_snap.animator);
+        } else {
+            registry.remove<AvatarAnimator>(entity);
+        }
         if (e_snap.has_script) {
             registry.emplace_or_replace<Script>(entity, e_snap.script);
         } else {
@@ -425,7 +445,7 @@ void WorldSnapshot::apply_to_preserving_server_only(
     apply_snapshot_impl(*this, registry, &preserved_entity_ids);
 }
 
-std::string WorldDelta::to_json() const {
+std::string WorldDelta::to_json(bool include_avatar) const {
     std::ostringstream ss;
     ss << "{\n";
     ss << "  \"is_delta\": true,\n";
@@ -441,7 +461,7 @@ std::string WorldDelta::to_json() const {
     ss << "],\n";
     ss << "  \"entities\": [\n";
     for (size_t i = 0; i < entities.size(); ++i) {
-        snapshot_write::append_entity_json(ss, entities[i]);
+        snapshot_write::append_entity_json(ss, entities[i], include_avatar);
         ss << (i + 1 < entities.size() ? "," : "") << "\n";
     }
     ss << "  ]\n";
@@ -511,6 +531,8 @@ WorldDelta WorldDelta::capture_delta(const WorldSnapshot& baseline, const WorldS
             if (e.has_mesh) mask |= kEntityFieldMesh;
             if (e.has_collider) mask |= kEntityFieldCollider;
             if (e.has_avatar) mask |= kEntityFieldAvatar;
+            if (e.has_appearance) mask |= kEntityFieldAppearance;
+            if (e.has_animator) mask |= kEntityFieldAnimator;
             if (e.has_script) mask |= kEntityFieldScript;
             if (e.has_space) mask |= kEntityFieldSpace;
             if (e.has_ugc_owner) mask |= kEntityFieldUgcOwner;
@@ -567,6 +589,8 @@ void WorldDelta::apply_to_snapshot(WorldSnapshot& snapshot) const {
         if (mask & kEntityFieldMesh) { dst.has_mesh = update.has_mesh; dst.mesh = update.mesh; }
         if (mask & kEntityFieldCollider) { dst.has_collider = update.has_collider; dst.collider = update.collider; }
         if (mask & kEntityFieldAvatar) { dst.has_avatar = update.has_avatar; dst.avatar = update.avatar; }
+        if (mask & kEntityFieldAppearance) { dst.has_appearance = update.has_appearance; dst.appearance = update.appearance; }
+        if (mask & kEntityFieldAnimator) { dst.has_animator = update.has_animator; dst.animator = update.animator; }
         if (mask & kEntityFieldScript) { dst.has_script = update.has_script; dst.script = update.script; }
         if (mask & kEntityFieldSpace) { dst.has_space = update.has_space; dst.space = update.space; }
         if (mask & kEntityFieldUgcOwner) { dst.has_ugc_owner = update.has_ugc_owner; dst.ugc_owner = update.ugc_owner; }

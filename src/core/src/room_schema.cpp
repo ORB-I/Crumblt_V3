@@ -216,6 +216,59 @@ bool validate_entity(const Value& entity, size_t index, std::string& error,
         }
     }
 
+    // M4 optional avatar appearance/animator components. Absent on legacy
+    // v1.5.0 rooms (capsule fallback); validated when present.
+    if (const Value* ap = entity.find("avatar_appearance")) {
+        const std::string base = path + ".avatar_appearance";
+        if (!ap->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*ap, "model_asset", base, error, 1024) ||
+            !expect_string(*ap, "model_hash", base, error, 128) ||
+            !expect_number(*ap, "scale", base, error, false, true, 100.0) ||
+            !expect_number(*ap, "height", base, error, false, true, 100.0) ||
+            !expect_number_array(*ap, "tint", 3, base, error) ||
+            !expect_number_array(*ap, "body_color", 3, base, error) ||
+            !expect_number_array(*ap, "shirt_color", 3, base, error) ||
+            !expect_number_array(*ap, "pants_color", 3, base, error)) {
+            return false;
+        }
+        const Value* scale = ap->find("scale");
+        if (scale && scale->as_number() < 0.01) return fail(error, base + ".scale", "scale is too small");
+        const Value* height = ap->find("height");
+        if (height && height->as_number() < 0.05) return fail(error, base + ".height", "height is too small");
+    }
+
+    if (const Value* an = entity.find("avatar_animator")) {
+        const std::string base = path + ".avatar_animator";
+        if (!an->is_object()) return fail(error, base, "expected object");
+        if (!expect_string(*an, "current_clip", base, error, 128) ||
+            !expect_string(*an, "queued_one_shot", base, error, 128) ||
+            !expect_string(*an, "one_shot_clip", base, error, 128) ||
+            !expect_number(*an, "clip_time", base, error, false, true, 1e9) ||
+            !expect_number(*an, "speed", base, error, false, true, 100.0) ||
+            !expect_number(*an, "crossfade_time", base, error, false, true, 10.0) ||
+            !expect_number(*an, "playback_authority", base, error, true, true, 255.0) ||
+            !expect_number(*an, "locomotion_state", base, error, true, true, 4.0) ||
+            !expect_number(*an, "clip_start_tick", base, error, true, true, kMaxExactUint) ||
+            !expect_number(*an, "one_shot_start_tick", base, error, true, true, kMaxExactUint) ||
+            !expect_number(*an, "one_shot_speed", base, error, false, true, 100.0) ||
+            !expect_number(*an, "one_shot_seq", base, error, true, true, kMaxUint32) ||
+            !expect_bool(*an, "loop", base, error) ||
+            !expect_bool(*an, "paused", base, error)) {
+            return false;
+        }
+        if (const Value* lc = an->find("locomotion_clips")) {
+            if (!lc->is_array() || lc->as_array().size() != 5) {
+                return fail(error, base + ".locomotion_clips", "expected array of 5 strings");
+            }
+            for (size_t li = 0; li < lc->as_array().size(); ++li) {
+                const Value& item = lc->as_array()[li];
+                if (!item.is_string() || item.as_string().size() > 128) {
+                    return fail(error, base + ".locomotion_clips", "expected 5 strings (<=128 bytes)");
+                }
+            }
+        }
+    }
+
     if (const Value* script = entity.find("script")) {
         const std::string base = path + ".script";
         if (!script->is_object()) return fail(error, base, "expected object");

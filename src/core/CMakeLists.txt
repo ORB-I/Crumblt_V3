@@ -12,6 +12,8 @@ add_library(crumblt-core STATIC
     src/assets.cpp
     src/gltf.cpp
     src/avatar_model.cpp
+    src/avatar_animation.cpp
+    src/avatar_render.cpp
     src/capabilities.cpp
     src/script_errors.cpp
     src/wasm_sandbox.cpp
@@ -45,6 +47,8 @@ add_library(crumblt-core STATIC
     include/crumblt/core/shadow_gl.hpp
     include/crumblt/core/assets.hpp
     include/crumblt/core/avatar_model.hpp
+    include/crumblt/core/avatar_animation.hpp
+    include/crumblt/core/avatar_render.hpp
     include/crumblt/core/capabilities.hpp
     include/crumblt/core/script_errors.hpp
     include/crumblt/core/wasm_sandbox.hpp
@@ -73,6 +77,9 @@ target_link_libraries(crumblt-core
         Jolt::Jolt
         wasmtime
         crumblt-luau
+        # avatar_render.cpp uses fixed-function OpenGL (GL 1.1 compat); every
+        # consumer (client, studio, tests) resolves the same GL symbols.
+        OpenGL::GL
 )
 
 if(WIN32)

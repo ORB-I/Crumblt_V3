@@ -1,5 +1,6 @@
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/luau_stdlib.hpp"
+#include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
@@ -720,6 +721,8 @@ const char* normalize_component_name(const std::string& key) {
     if (key == "Avatar") return "Avatar";
     if (key == "UgcOwner") return "UgcOwner";
     if (key == "BoxCollider" || key == "Collider") return "BoxCollider";
+    if (key == "AvatarAppearance" || key == "Appearance") return "AvatarAppearance";
+    if (key == "AvatarAnimator" || key == "Animator") return "AvatarAnimator";
     return nullptr;
 }
 
@@ -735,6 +738,8 @@ bool entity_has_component(const crumblt::Registry& reg, entt::entity e, const st
     if (comp == "Avatar") return reg.try_get<crumblt::ecs::Avatar>(e) != nullptr;
     if (comp == "UgcOwner") return reg.try_get<crumblt::ecs::UgcOwner>(e) != nullptr;
     if (comp == "BoxCollider") return reg.try_get<crumblt::ecs::BoxCollider>(e) != nullptr;
+    if (comp == "AvatarAppearance") return reg.try_get<crumblt::ecs::AvatarAppearance>(e) != nullptr;
+    if (comp == "AvatarAnimator") return reg.try_get<crumblt::ecs::AvatarAnimator>(e) != nullptr;
     return false;
 }
 
@@ -1099,12 +1104,14 @@ bool component_field_on_entity(lua_State* L, LuauSandbox* sb, uint32_t owner_id,
     else if (std::strcmp(comp, "Space") == 0) has = reg->try_get<crumblt::ecs::Space>(e) != nullptr;
     else if (std::strcmp(comp, "BoxCollider") == 0) has = reg->try_get<crumblt::ecs::BoxCollider>(e) != nullptr;
     else if (std::strcmp(comp, "Name") == 0) has = reg->try_get<crumblt::ecs::Name>(e) != nullptr;
+    else if (std::strcmp(comp, "AvatarAppearance") == 0) has = reg->try_get<crumblt::ecs::AvatarAppearance>(e) != nullptr;
+    else if (std::strcmp(comp, "AvatarAnimator") == 0) has = reg->try_get<crumblt::ecs::AvatarAnimator>(e) != nullptr;
     (void)key;
     return has;
 }
 
 // ============================================================================
-// Signals: event / bindable / tween / node signals, connections, waiters.
+// Signals: event / bindable / tween / node signal_states, connections, waiters.
 // Keys: "evt:<name>", "bind:<id>", "tween:<id>:Completed",
 //       "node:<nodekey>:<Event>", "attr:<nodekey>:<attr>",
 //       "prop:<nodekey>:<prop>", "wfc:<nodekey>:<name>".
@@ -1119,8 +1126,8 @@ std::string node_key(const NodeInfo& node) {
 
 void erase_signal_listener(lua_State* L, LuauSandbox* sb, const std::string& key, int id) {
     if (!sb) return;
-    auto it = sb->signals.find(key);
-    if (it == sb->signals.end()) return;
+    auto it = sb->signal_states.find(key);
+    if (it == sb->signal_states.end()) return;
     auto& ls = it->second.listeners;
     for (auto li = ls.begin(); li != ls.end(); ++li) {
         if (li->id != id) continue;
@@ -1133,23 +1140,23 @@ void erase_signal_listener(lua_State* L, LuauSandbox* sb, const std::string& key
 
 bool signal_listener_exists(const LuauSandbox* sb, const std::string& key, int id) {
     if (!sb) return false;
-    auto it = sb->signals.find(key);
-    if (it == sb->signals.end()) return false;
+    auto it = sb->signal_states.find(key);
+    if (it == sb->signal_states.end()) return false;
     for (const auto& l : it->second.listeners) if (l.id == id) return true;
     return false;
 }
 
 void clear_signal_listeners(lua_State* L, LuauSandbox* sb, const std::string& key) {
     if (!sb) return;
-    auto it = sb->signals.find(key);
-    if (it == sb->signals.end()) return;
+    auto it = sb->signal_states.find(key);
+    if (it == sb->signal_states.end()) return;
     if (L) for (const auto& l : it->second.listeners) if (l.fn_ref != 0) lua_unref(L, l.fn_ref);
     it->second.listeners.clear();
 }
 
 void add_signal_waiter(LuauSandbox* sb, const std::string& key, int entry_id) {
     if (!sb || entry_id == 0) return;
-    auto& w = sb->signals[key].waiters;
+    auto& w = sb->signal_states[key].waiters;
     if (std::find(w.begin(), w.end(), entry_id) == w.end()) w.push_back(entry_id);
 }
 
@@ -1158,8 +1165,8 @@ void add_signal_waiter(LuauSandbox* sb, const std::string& key, int entry_id) {
 // scheduled) are dropped silently.
 void wake_signal_waiters(lua_State* L, LuauSandbox* sb, const std::string& key, int first_arg, int nargs) {
     if (!L || !sb) return;
-    auto it = sb->signals.find(key);
-    if (it == sb->signals.end() || it->second.waiters.empty()) return;
+    auto it = sb->signal_states.find(key);
+    if (it == sb->signal_states.end() || it->second.waiters.empty()) return;
     const std::vector<int> waiters = it->second.waiters;
     it->second.waiters.clear();
     for (int entry_id : waiters) {
@@ -1174,15 +1181,15 @@ void wake_signal_waiters(lua_State* L, LuauSandbox* sb, const std::string& key, 
 void signal_fire(lua_State* L, LuauSandbox* sb, const std::string& key, const std::string& label,
                  int first_arg, int nargs) {
     if (!L || !sb) return;
-    auto it = sb->signals.find(key);
-    if (it == sb->signals.end()) return;
+    auto it = sb->signal_states.find(key);
+    if (it == sb->signal_states.end()) return;
     const int base_top = lua_gettop(L);
     std::vector<int> ids;
     ids.reserve(it->second.listeners.size());
     for (const auto& l : it->second.listeners) ids.push_back(l.id);
     for (int id : ids) {
-        auto cur = sb->signals.find(key);
-        if (cur == sb->signals.end()) break;
+        auto cur = sb->signal_states.find(key);
+        if (cur == sb->signal_states.end()) break;
         LuauSandbox::SignalListener listener{};
         bool found = false;
         for (auto li = cur->second.listeners.begin(); li != cur->second.listeners.end(); ++li) {
@@ -1347,7 +1354,7 @@ int fn_signal_connect(lua_State* L) {
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
     const int id = sb->next_listener_id++;
-    sb->signals[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
+    sb->signal_states[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
     push_connection(L, sb, key, id);
     return 1;
 }
@@ -1542,6 +1549,9 @@ int fn_events_index(lua_State* L) {
     auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
     if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
     const std::string name = lua_tostring(L, 2);
+    if (name == "animation_started" || name == "animation_finished" || name == "animation_looped") {
+        if (!sb->has_object_capability("avatar_events")) return deny_object(L, sb, "avatar_events");
+    }
     push_event_object(L, sb, name);
     return 1;
 }
@@ -2011,7 +2021,7 @@ int fn_bindable_connect(lua_State* L) {
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
     const int id = sb->next_listener_id++;
-    sb->signals[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
+    sb->signal_states[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
     push_connection(L, sb, key, id);
     return 1;
 }
@@ -2460,10 +2470,455 @@ bool is_node_method(const char* key) {
         "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
         "CreateChild", "Destroy", "Fire", "Raycast", "WaitForChild",
         "FireServer", "InvokeServer", "FireClient", "FireAllClients",
-        "FireClientsInRadius", "InvokeClient"
+        "FireClientsInRadius", "InvokeClient",
+        "PlayAnimation", "StopAnimation", "QueueAnimation", "SetLocomotionClip",
+        "GetJointPosition", "GetJointNames", "GetClips", "HasClip"
     };
     for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
     return false;
+}
+
+bool luau_is_client_context(const LuauSandbox* sb) {
+    return sb && ascii_lower(sb->host_ctx.script_context) == "client";
+}
+
+bool luau_avatar_can_control(const LuauSandbox* sb, uint32_t entity_id, entt::entity e) {
+    if (!sb) return false;
+    if (!luau_is_client_context(sb)) return true;
+    if (entity_id == sb->host_ctx.local_user_entity_id) return true;
+    // M4 client authority: only the local avatar or entities owned by this
+    // script instance; plain/remote avatars (no UgcOwner) are server-authoritative.
+    const auto* reg = sb->host_ctx.registry;
+    const auto* owner = reg ? reg->try_get<crumblt::ecs::UgcOwner>(e) : nullptr;
+    if (!owner) return false;
+    if (owner->script_id != sb->host_ctx.script_id) return false;
+    if (owner->instance_generation != sb->host_ctx.instance_generation && !sb->host_ctx.persist_across_reload) return false;
+    return true;
+}
+
+bool luau_table_get_number(lua_State* L, int idx, const char* key, double& out) {
+    lua_getfield(L, idx, key);
+    const bool present = lua_isnumber(L, -1) != 0;
+    if (present) out = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    return present;
+}
+
+bool luau_avatar_opts(lua_State* L, int idx, float& speed, bool& loop, float& fade) {
+    speed = 1.0f; loop = true; fade = 0.15f;
+    if (lua_isnoneornil(L, idx)) return true;
+    if (!lua_istable(L, idx)) return false;
+    double v = 0.0;
+    if (luau_table_get_number(L, idx, "speed", v)) {
+        if (!std::isfinite(v) || v < 0.0 || v > 100.0) return false;
+        speed = static_cast<float>(v);
+    }
+    if (luau_table_get_number(L, idx, "fade", v)) {
+        if (!std::isfinite(v) || v < 0.0 || v > 10.0) return false;
+        fade = static_cast<float>(v);
+    }
+    if (luau_table_get_number(L, idx, "crossfade", v)) {
+        if (!std::isfinite(v) || v < 0.0 || v > 10.0) return false;
+        fade = static_cast<float>(v);
+    }
+    lua_getfield(L, idx, "loop");
+    if (lua_isboolean(L, -1)) loop = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return true;
+}
+
+int luau_avatar_resolve_clip(const crumblt::ecs::AvatarAppearance& ap, const std::string& clip,
+                             std::string& canonical, std::string& err_out) {
+    const crumblt::avatar::SkinnedModelData* model = crumblt::avatar::script_avatar_model(ap.model_asset, ap.model_hash, &err_out);
+    if (!model) return -1;
+    const int idx = crumblt::avatar::script_avatar_resolve_clip(*model, clip);
+    if (idx < 0) {
+        err_out = "missing clip '" + clip + "'";
+        return -1;
+    }
+    if (static_cast<size_t>(idx) < model->clips.size()) canonical = model->clips[static_cast<size_t>(idx)].name;
+    return idx;
+}
+
+void luau_push_string_array(lua_State* L, const std::vector<std::string>& values) {
+    lua_newtable(L);
+    const int out = lua_gettop(L);
+    lua_Integer i = 1;
+    for (const auto& s : values) {
+        lua_pushlstring(L, s.data(), s.size());
+        lua_rawseti(L, out, i++);
+    }
+}
+
+int luau_avatar_node_method(lua_State* L, LuauSandbox* sb, const NodeInfo& node, const std::string& method) {
+    if (node.is_service || node.is_events) {
+        luaL_error(L, "%s: only avatar entities support this method", method.c_str());
+        return 0;
+    }
+    auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, node.id);
+    if (!reg || e == entt::null) {
+        luaL_error(L, "%s: node no longer exists", method.c_str());
+        return 0;
+    }
+    const auto* ap = reg->try_get<crumblt::ecs::AvatarAppearance>(e);
+    if (!ap) {
+        luaL_error(L, "%s: node has no AvatarAppearance (not an animated avatar)", method.c_str());
+        return 0;
+    }
+
+    if (method == "GetClips" || method == "HasClip" || method == "GetJointNames" ||
+        method == "GetJointPosition") {
+        if (!check_object_cap(L, sb, "avatar_read")) return 0;
+        if (method == "GetClips") {
+            luau_push_string_array(L, crumblt::avatar::script_avatar_clips(ap->model_asset, ap->model_hash));
+            return 1;
+        }
+        if (method == "GetJointNames") {
+            luau_push_string_array(L, crumblt::avatar::script_avatar_joint_names(ap->model_asset, ap->model_hash));
+            return 1;
+        }
+        if (method == "HasClip") {
+            bool has = false;
+            if (lua_type(L, 2) == LUA_TSTRING) {
+                const crumblt::avatar::SkinnedModelData* model =
+                    crumblt::avatar::script_avatar_model(ap->model_asset, ap->model_hash, nullptr);
+                if (model) has = crumblt::avatar::script_avatar_resolve_clip(*model, lua_tostring(L, 2)) >= 0;
+            }
+            lua_pushboolean(L, has ? 1 : 0);
+            return 1;
+        }
+        // GetJointPosition(name) -> Vector3 | nil
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        crumblt::math::Vec3 world;
+        if (!crumblt::avatar::script_avatar_joint_position(*reg, e, lua_tostring(L, 2), world)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        push_vec3(L, world);
+        return 1;
+    }
+
+    if (!check_object_cap(L, sb, "avatar_animate")) return 0;
+    if (!luau_avatar_can_control(sb, node.id, e)) {
+        luaL_error(L, "ERR_OWNERSHIP %s: client scripts may only animate the local avatar or owned entities", method.c_str());
+        return 0;
+    }
+    if (!sb->host_ctx.avatar_rate_allow(node.id)) {
+        sb->host_ctx.emit_log(1, "avatar animation rate limited (10 calls/s)");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    if (method == "SetLocomotionClip") {
+        if (lua_type(L, 2) != LUA_TSTRING || (lua_gettop(L) >= 3 && lua_type(L, 3) != LUA_TSTRING)) {
+            luaL_error(L, "SetLocomotionClip(state, clipName): expected strings");
+            return 0;
+        }
+        crumblt::avatar::LocomotionState state;
+        if (!crumblt::avatar::parse_locomotion_state(lua_tostring(L, 2), state)) {
+            luaL_error(L, "SetLocomotionClip: unknown state '%s' (Idle/Walk/Run/Jump/Fall)", lua_tostring(L, 2));
+            return 0;
+        }
+        const std::string clip = lua_gettop(L) >= 3 ? lua_tostring(L, 3) : std::string();
+        std::string canonical;
+        if (!clip.empty()) {
+            std::string err;
+            if (luau_avatar_resolve_clip(*ap, clip, canonical, err) < 0) {
+                sb->host_ctx.emit_log(2, "avatar animation: " + err);
+                lua_pushboolean(L, 0);
+                return 1;
+            }
+        }
+        auto* an = reg->try_get<crumblt::ecs::AvatarAnimator>(e);
+        if (!an) an = &reg->emplace<crumblt::ecs::AvatarAnimator>(e, crumblt::avatar::default_avatar_animator());
+        an->locomotion_clips[static_cast<size_t>(state)] = canonical;
+        an->playback_authority = luau_is_client_context(sb) ? 1 : 0;
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+
+    if (method == "StopAnimation") {
+        float speed = 1.0f, fade = 0.15f;
+        bool loop = true;
+        if (!luau_avatar_opts(L, 2, speed, loop, fade)) {
+            luaL_error(L, "StopAnimation: expected optional number fade");
+            return 0;
+        }
+        if (lua_type(L, 2) == LUA_TNUMBER) {
+            const double d = static_cast<double>(lua_tonumber(L, 2));
+            if (std::isfinite(d) && d >= 0.0 && d <= 10.0) fade = static_cast<float>(d);
+        }
+        auto* an = reg->try_get<crumblt::ecs::AvatarAnimator>(e);
+        if (an) {
+            an->current_clip.clear();
+            an->clip_start_tick = sb->host_ctx.current_tick;
+            an->crossfade_time = fade;
+            an->paused = false;
+            an->playback_authority = luau_is_client_context(sb) ? 1 : 0;
+        }
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+
+    const bool is_queue = (method == "QueueAnimation");
+    if (lua_type(L, 2) != LUA_TSTRING) {
+        luaL_error(L, "%s: clip name must be a string", method.c_str());
+        return 0;
+    }
+    const std::string clip = lua_tostring(L, 2);
+    if (clip.empty() || clip.size() > 128) {
+        luaL_error(L, "%s: clip name must be 1..128 bytes", method.c_str());
+        return 0;
+    }
+    float speed = 1.0f, fade = 0.15f;
+    bool loop = true;
+    if (!luau_avatar_opts(L, 3, speed, loop, fade)) {
+        luaL_error(L, "%s: options must be {speed?, loop?, fade?} within range", method.c_str());
+        return 0;
+    }
+    std::string canonical, err;
+    if (luau_avatar_resolve_clip(*ap, clip, canonical, err) < 0) {
+        sb->host_ctx.emit_log(2, "avatar animation: " + err + " (keeping current animation)");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    auto* an = reg->try_get<crumblt::ecs::AvatarAnimator>(e);
+    if (!an) an = &reg->emplace<crumblt::ecs::AvatarAnimator>(e, crumblt::avatar::default_avatar_animator());
+    if (is_queue) {
+        an->one_shot_clip = canonical;
+        an->one_shot_speed = speed;
+        an->one_shot_start_tick = sb->host_ctx.current_tick;
+        an->one_shot_seq = an->one_shot_seq + 1u;
+        if (an->one_shot_seq == 0) an->one_shot_seq = 1;
+        an->queued_one_shot = canonical;
+    } else {
+        an->current_clip = canonical;
+        an->loop = loop;
+        an->speed = speed;
+        an->paused = false;
+        an->crossfade_time = fade;
+        an->clip_start_tick = sb->host_ctx.current_tick;
+    }
+    an->playback_authority = luau_is_client_context(sb) ? 1 : 0;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int luau_avatar_component_newindex(lua_State* L, LuauSandbox* sb, const CompRef& ref,
+                                   entt::entity e, crumblt::Registry* reg, const std::string& key) {
+    const bool is_appearance = (ref.comp == "AvatarAppearance");
+    if (!check_object_cap(L, sb, is_appearance ? "avatar_write" : "avatar_animate")) return 0;
+    if (!luau_avatar_can_control(sb, ref.owner_id, e)) {
+        luaL_error(L, "ERR_OWNERSHIP: client scripts may only change the local avatar or owned entities");
+        return 0;
+    }
+    const bool client = luau_is_client_context(sb);
+    if (!sb->host_ctx.avatar_rate_allow(ref.owner_id)) {
+        luaL_error(L, "ERR_RATE_LIMIT avatar update rate limited (10/s)");
+        return 0;
+    }
+    if (is_appearance) {
+        auto* ap = reg->try_get<crumblt::ecs::AvatarAppearance>(e);
+        if (!ap) { luaL_error(L, "entity has no AvatarAppearance"); return 0; }
+        if (key == "ModelAsset" || key == "model_asset" || key == "Model") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "AvatarAppearance.ModelAsset must be a string"); return 0; }
+            const std::string path = lua_tostring(L, 3);
+            if (path.size() > 1024) { luaL_error(L, "AvatarAppearance.ModelAsset too long"); return 0; }
+            if (path.empty()) {
+                ap->model_asset.clear();
+                ap->model_hash.clear();
+                return 0;
+            }
+            std::string err;
+            const crumblt::avatar::SkinnedModelData* model = crumblt::avatar::script_avatar_model(path, std::string(), &err);
+            if (!model) {
+                sb->host_ctx.emit_log(2, "avatar appearance: " + err);
+                luaL_error(L, "invalid avatar model asset: %s", err.c_str());
+                return 0;
+            }
+            ap->model_asset = path;
+            ap->model_hash = model->source_hash;
+            return 0;
+        }
+        if (key == "ModelHash" || key == "model_hash") {
+            if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "AvatarAppearance.ModelHash must be a string"); return 0; }
+            const std::string hash = lua_tostring(L, 3);
+            if (hash.size() > 128) { luaL_error(L, "AvatarAppearance.ModelHash too long"); return 0; }
+            if (!hash.empty()) {
+                std::string err;
+                if (!crumblt::avatar::script_avatar_model(ap->model_asset, hash, &err)) {
+                    sb->host_ctx.emit_log(2, "avatar appearance: " + err);
+                    luaL_error(L, "AvatarAppearance.ModelHash does not match the model asset");
+                    return 0;
+                }
+            }
+            ap->model_hash = hash;
+            return 0;
+        }
+        if (key == "Scale" || key == "scale") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "AvatarAppearance.Scale must be a number"); return 0; }
+            const double v = static_cast<double>(lua_tonumber(L, 3));
+            if (!std::isfinite(v) || v < 0.01 || v > 100.0) { luaL_error(L, "AvatarAppearance.Scale out of range (0.01..100)"); return 0; }
+            ap->scale = static_cast<float>(v);
+            return 0;
+        }
+        if (key == "Height" || key == "height") {
+            if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "AvatarAppearance.Height must be a number"); return 0; }
+            const double v = static_cast<double>(lua_tonumber(L, 3));
+            if (!std::isfinite(v) || v < 0.05 || v > 100.0) { luaL_error(L, "AvatarAppearance.Height out of range (0.05..100)"); return 0; }
+            ap->height = static_cast<float>(v);
+            return 0;
+        }
+        auto read_color = [&](crumblt::math::Vec3& out) -> bool {
+            if (!read_color_table(L, 3, out)) return false;
+            auto clampc = [](float c) { return std::max(-8.0f, std::min(8.0f, c)); };
+            out.x = clampc(out.x); out.y = clampc(out.y); out.z = clampc(out.z);
+            return true;
+        };
+        if (key == "Tint" || key == "tint") {
+            if (!read_color(ap->tint)) { luaL_error(L, "AvatarAppearance.Tint must be {r,g,b}"); return 0; }
+            return 0;
+        }
+        if (key == "BodyColor" || key == "body_color") {
+            if (!read_color(ap->body_color)) { luaL_error(L, "AvatarAppearance.BodyColor must be {r,g,b}"); return 0; }
+            return 0;
+        }
+        if (key == "ShirtColor" || key == "shirt_color") {
+            if (!read_color(ap->shirt_color)) { luaL_error(L, "AvatarAppearance.ShirtColor must be {r,g,b}"); return 0; }
+            return 0;
+        }
+        if (key == "PantsColor" || key == "pants_color") {
+            if (!read_color(ap->pants_color)) { luaL_error(L, "AvatarAppearance.PantsColor must be {r,g,b}"); return 0; }
+            return 0;
+        }
+        luaL_error(L, "unknown AvatarAppearance field '%s'", key.c_str());
+        return 0;
+    }
+
+    // AvatarAnimator
+    auto* an = reg->try_get<crumblt::ecs::AvatarAnimator>(e);
+    const auto* ap = reg->try_get<crumblt::ecs::AvatarAppearance>(e);
+    if (!an) {
+        if (!ap) { luaL_error(L, "entity has no AvatarAnimator"); return 0; }
+        an = &reg->emplace<crumblt::ecs::AvatarAnimator>(e, crumblt::avatar::default_avatar_animator());
+    }
+    const uint8_t auth = client ? 1 : 0;
+    if (key == "CurrentClip" || key == "current_clip") {
+        if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "AvatarAnimator.CurrentClip must be a string"); return 0; }
+        const std::string clip = lua_tostring(L, 3);
+        if (clip.empty()) {
+            an->current_clip.clear();
+            an->clip_start_tick = sb->host_ctx.current_tick;
+            an->playback_authority = auth;
+            return 0;
+        }
+        if (!ap) { luaL_error(L, "AvatarAnimator.CurrentClip requires AvatarAppearance"); return 0; }
+        std::string canonical, err;
+        if (luau_avatar_resolve_clip(*ap, clip, canonical, err) < 0) {
+            sb->host_ctx.emit_log(2, "avatar animation: " + err + " (keeping current animation)");
+            luaL_error(L, "AvatarAnimator.CurrentClip: %s", err.c_str());
+            return 0;
+        }
+        an->current_clip = canonical;
+        an->clip_start_tick = sb->host_ctx.current_tick;
+        an->paused = false;
+        an->playback_authority = auth;
+        return 0;
+    }
+    if (key == "QueuedOneShot" || key == "queued_one_shot" || key == "OneShotClip" || key == "one_shot_clip") {
+        if (lua_type(L, 3) != LUA_TSTRING) { luaL_error(L, "AvatarAnimator one-shot clip must be a string"); return 0; }
+        const std::string clip = lua_tostring(L, 3);
+        if (clip.empty()) {
+            an->queued_one_shot.clear();
+            an->one_shot_clip.clear();
+            return 0;
+        }
+        if (!ap) { luaL_error(L, "AvatarAnimator one-shot requires AvatarAppearance"); return 0; }
+        std::string canonical, err;
+        if (luau_avatar_resolve_clip(*ap, clip, canonical, err) < 0) {
+            sb->host_ctx.emit_log(2, "avatar animation: " + err + " (one-shot ignored)");
+            luaL_error(L, "AvatarAnimator one-shot: %s", err.c_str());
+            return 0;
+        }
+        an->queued_one_shot = canonical;
+        an->one_shot_clip = canonical;
+        an->one_shot_speed = 1.0f;
+        an->one_shot_start_tick = sb->host_ctx.current_tick;
+        an->one_shot_seq = an->one_shot_seq + 1u;
+        if (an->one_shot_seq == 0) an->one_shot_seq = 1;
+        an->playback_authority = auth;
+        return 0;
+    }
+    if (key == "ClipTime" || key == "clip_time") {
+        const double v = lua_type(L, 3) == LUA_TNUMBER ? static_cast<double>(lua_tonumber(L, 3)) : -1.0;
+        if (!std::isfinite(v) || v < 0.0 || v > 1e9) { luaL_error(L, "AvatarAnimator.ClipTime out of range"); return 0; }
+        an->clip_time = static_cast<float>(v);
+        return 0;
+    }
+    if (key == "Speed" || key == "speed") {
+        const double v = lua_type(L, 3) == LUA_TNUMBER ? static_cast<double>(lua_tonumber(L, 3)) : -1.0;
+        if (!std::isfinite(v) || v < 0.0 || v > 100.0) { luaL_error(L, "AvatarAnimator.Speed out of range (0..100)"); return 0; }
+        an->speed = static_cast<float>(v);
+        return 0;
+    }
+    if (key == "Loop" || key == "loop") {
+        if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "AvatarAnimator.Loop must be a boolean"); return 0; }
+        an->loop = lua_toboolean(L, 3) != 0;
+        an->playback_authority = auth;
+        return 0;
+    }
+    if (key == "Paused" || key == "paused") {
+        if (lua_type(L, 3) != LUA_TBOOLEAN) { luaL_error(L, "AvatarAnimator.Paused must be a boolean"); return 0; }
+        an->paused = lua_toboolean(L, 3) != 0;
+        an->playback_authority = auth;
+        return 0;
+    }
+    if (key == "CrossfadeTime" || key == "crossfade_time") {
+        const double v = lua_type(L, 3) == LUA_TNUMBER ? static_cast<double>(lua_tonumber(L, 3)) : -1.0;
+        if (!std::isfinite(v) || v < 0.0 || v > 10.0) { luaL_error(L, "AvatarAnimator.CrossfadeTime out of range (0..10)"); return 0; }
+        an->crossfade_time = static_cast<float>(v);
+        return 0;
+    }
+    if (key == "PlaybackAuthority" || key == "playback_authority") {
+        if (lua_type(L, 3) != LUA_TNUMBER) { luaL_error(L, "AvatarAnimator.PlaybackAuthority must be 0 or 1"); return 0; }
+        const double v = static_cast<double>(lua_tonumber(L, 3));
+        if (!std::isfinite(v) || (v != 0.0 && v != 1.0)) { luaL_error(L, "AvatarAnimator.PlaybackAuthority must be 0 or 1"); return 0; }
+        an->playback_authority = static_cast<uint8_t>(v);
+        return 0;
+    }
+    if (key == "OneShotSpeed" || key == "one_shot_speed") {
+        const double v = lua_type(L, 3) == LUA_TNUMBER ? static_cast<double>(lua_tonumber(L, 3)) : -1.0;
+        if (!std::isfinite(v) || v < 0.0 || v > 100.0) { luaL_error(L, "AvatarAnimator.OneShotSpeed out of range (0..100)"); return 0; }
+        an->one_shot_speed = static_cast<float>(v);
+        return 0;
+    }
+    if (key == "LocomotionClips" || key == "locomotion_clips") {
+        if (lua_type(L, 3) != LUA_TTABLE) { luaL_error(L, "AvatarAnimator.LocomotionClips must be an array of 5 strings"); return 0; }
+        const int n = static_cast<int>(lua_objlen(L, 3));
+        if (n != 5) { luaL_error(L, "AvatarAnimator.LocomotionClips must have 5 entries (Idle,Walk,Run,Jump,Fall)"); return 0; }
+        std::array<std::string, 5> next{};
+        for (int i = 0; i < 5; ++i) {
+            lua_rawgeti(L, 3, i + 1);
+            if (lua_type(L, -1) != LUA_TSTRING) { lua_pop(L, 1); luaL_error(L, "AvatarAnimator.LocomotionClips entries must be strings"); return 0; }
+            const std::string clip = lua_tostring(L, -1);
+            lua_pop(L, 1);
+            if (clip.empty()) continue;
+            if (!ap) { luaL_error(L, "AvatarAnimator.LocomotionClips requires AvatarAppearance"); return 0; }
+            std::string canonical, err;
+            if (luau_avatar_resolve_clip(*ap, clip, canonical, err) < 0) {
+                sb->host_ctx.emit_log(2, "avatar animation: " + err);
+                luaL_error(L, "AvatarAnimator.LocomotionClips[%d]: %s", i + 1, err.c_str());
+                return 0;
+            }
+            next[static_cast<size_t>(i)] = canonical;
+        }
+        an->locomotion_clips = next;
+        an->playback_authority = auth;
+        return 0;
+    }
+    luaL_error(L, "unknown AvatarAnimator field '%s'", key.c_str());
+    return 0;
 }
 
 void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp) {
@@ -2979,6 +3434,11 @@ int fn_node_method(lua_State* L) {
             if (cid == 0) { luaL_error(L, "%s", err.c_str()); return 0; }
             return yield_for_invoke(cid, entry_id);
         }
+    }
+    if (method == "PlayAnimation" || method == "StopAnimation" || method == "QueueAnimation" ||
+        method == "SetLocomotionClip" || method == "GetJointPosition" ||
+        method == "GetJointNames" || method == "GetClips" || method == "HasClip") {
+        return luau_avatar_node_method(L, sb, node, method);
     }
     if (method == "FindFirstChild") {
         if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
@@ -3537,6 +3997,44 @@ int fn_component_index(lua_State* L) {
         if (key == "Center" || key == "center") { push_vec3(L, b->center); return 1; }
         if (key == "HalfExtents" || key == "Size" || key == "half_extents") { push_vec3(L, b->half_extents); return 1; }
         if (key == "Static" || key == "is_static") { lua_pushboolean(L, b->is_static ? 1 : 0); return 1; }
+    } else if (ref.comp == "AvatarAppearance") {
+        if (!check_object_cap(L, sb, "avatar_read")) return 0;
+        const auto* ap = reg->try_get<crumblt::ecs::AvatarAppearance>(e);
+        if (!ap) { lua_pushnil(L); return 1; }
+        if (key == "ModelAsset" || key == "model_asset" || key == "Model") { lua_pushlstring(L, ap->model_asset.data(), ap->model_asset.size()); return 1; }
+        if (key == "ModelHash" || key == "model_hash") { lua_pushlstring(L, ap->model_hash.data(), ap->model_hash.size()); return 1; }
+        if (key == "Scale" || key == "scale") { lua_pushnumber(L, ap->scale); return 1; }
+        if (key == "Height" || key == "height") { lua_pushnumber(L, ap->height); return 1; }
+        if (key == "Tint" || key == "tint") { push_color(L, ap->tint); return 1; }
+        if (key == "BodyColor" || key == "body_color") { push_color(L, ap->body_color); return 1; }
+        if (key == "ShirtColor" || key == "shirt_color") { push_color(L, ap->shirt_color); return 1; }
+        if (key == "PantsColor" || key == "pants_color") { push_color(L, ap->pants_color); return 1; }
+    } else if (ref.comp == "AvatarAnimator") {
+        if (!check_object_cap(L, sb, "avatar_read")) return 0;
+        const auto* an = reg->try_get<crumblt::ecs::AvatarAnimator>(e);
+        if (!an) { lua_pushnil(L); return 1; }
+        if (key == "CurrentClip" || key == "current_clip") { lua_pushlstring(L, an->current_clip.data(), an->current_clip.size()); return 1; }
+        if (key == "QueuedOneShot" || key == "queued_one_shot") { lua_pushlstring(L, an->queued_one_shot.data(), an->queued_one_shot.size()); return 1; }
+        if (key == "ClipTime" || key == "clip_time") { lua_pushnumber(L, an->clip_time); return 1; }
+        if (key == "Speed" || key == "speed") { lua_pushnumber(L, an->speed); return 1; }
+        if (key == "Loop" || key == "loop") { lua_pushboolean(L, an->loop ? 1 : 0); return 1; }
+        if (key == "Paused" || key == "paused") { lua_pushboolean(L, an->paused ? 1 : 0); return 1; }
+        if (key == "CrossfadeTime" || key == "crossfade_time") { lua_pushnumber(L, an->crossfade_time); return 1; }
+        if (key == "PlaybackAuthority" || key == "playback_authority") { lua_pushnumber(L, an->playback_authority); return 1; }
+        if (key == "LocomotionState" || key == "locomotion_state") { lua_pushnumber(L, an->locomotion_state); return 1; }
+        if (key == "ClipStartTick" || key == "clip_start_tick") { lua_pushnumber(L, static_cast<double>(an->clip_start_tick)); return 1; }
+        if (key == "OneShotClip" || key == "one_shot_clip") { lua_pushlstring(L, an->one_shot_clip.data(), an->one_shot_clip.size()); return 1; }
+        if (key == "OneShotSpeed" || key == "one_shot_speed") { lua_pushnumber(L, an->one_shot_speed); return 1; }
+        if (key == "OneShotSeq" || key == "one_shot_seq") { lua_pushnumber(L, an->one_shot_seq); return 1; }
+        if (key == "OneShotStartTick" || key == "one_shot_start_tick") { lua_pushnumber(L, static_cast<double>(an->one_shot_start_tick)); return 1; }
+        if (key == "LocomotionClips" || key == "locomotion_clips") {
+            lua_newtable(L);
+            for (size_t li = 0; li < an->locomotion_clips.size(); ++li) {
+                lua_pushlstring(L, an->locomotion_clips[li].data(), an->locomotion_clips[li].size());
+                lua_rawseti(L, -2, static_cast<int>(li + 1));
+            }
+            return 1;
+        }
     }
     lua_pushnil(L);
     return 1;
@@ -3552,6 +4050,9 @@ int fn_component_newindex(lua_State* L) {
     const auto e = node_entity(sb, ref.owner_id);
     if (!reg || e == entt::null) { luaL_error(L, "component owner no longer exists"); return 0; }
 
+    if (ref.comp == "AvatarAppearance" || ref.comp == "AvatarAnimator") {
+        return luau_avatar_component_newindex(L, sb, ref, e, reg, key);
+    }
     if (ref.comp == "Script" || ref.comp == "Avatar" || ref.comp == "UgcOwner") {
         luaL_error(L, "component %s is read-only", ref.comp.c_str());
         return 0;
@@ -4248,8 +4749,8 @@ bool runtime_fire_node_event(lua_State* L, LuauSandbox* t, const std::string& ke
     // Only events that actually reach a listener count against the per-tick
     // budget; unobserved ChildAdded/DescendantAdded notifications must not
     // starve the ones a script subscribed to.
-    auto it = t->signals.find(key);
-    if (it == t->signals.end() || it->second.listeners.empty()) return true;
+    auto it = t->signal_states.find(key);
+    if (it == t->signal_states.end() || it->second.listeners.empty()) return true;
     if (t->child_events_this_tick >= 64) {
         if (!t->child_event_warned) {
             t->child_event_warned = true;
@@ -4577,7 +5078,7 @@ void LuauSandbox::unbind_bridge() {
 void LuauSandbox::dispatch_event(const std::string& name, const ScriptValue& payload) {
     if (!L) return;
     const std::string key = "evt:" + name;
-    if (signals.find(key) == signals.end()) return;
+    if (signal_states.find(key) == signal_states.end()) return;
     const int base = lua_gettop(L);
     push_value(L, payload);
     signal_fire(L, this, key, "event " + name, base + 1, 1);
@@ -4592,8 +5093,8 @@ bool LuauSandbox::dispatch_remote_event(const std::string& name, const std::stri
     if (rid != 0) {
         const std::string key = "remote:" + std::to_string(rid) + ":" +
                                 (include_caller ? "OnServerEvent" : "OnClientEvent");
-        auto it = signals.find(key);
-        const bool has_listeners = it != signals.end() &&
+        auto it = signal_states.find(key);
+        const bool has_listeners = it != signal_states.end() &&
             (!it->second.listeners.empty() || !it->second.waiters.empty());
         if (has_listeners) {
             const int base = lua_gettop(L);
@@ -4731,7 +5232,7 @@ void LuauSandbox::cancel_pending_remote_invokes() {
 }
 void LuauSandbox::remove_signal_waiter(int entry_id) {
     if (entry_id == 0) return;
-    for (auto& kv : signals) {
+    for (auto& kv : signal_states) {
         auto& w = kv.second.waiters;
         w.erase(std::remove(w.begin(), w.end(), entry_id), w.end());
     }
@@ -4798,7 +5299,7 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();
-    signals.clear();
+    signal_states.clear();
     next_listener_id = 1;
     next_instance_id = 1;
     bindable_destroyed.clear();
@@ -5008,7 +5509,7 @@ void LuauSandbox::cleanup() {
     unbind_bridge();
     if (!L) {
         stdlib_rng_state = 0;
-        signals.clear();
+        signal_states.clear();
         bindable_destroyed.clear();
         tweens.clear();
         remote_callbacks.clear();
@@ -5034,7 +5535,7 @@ void LuauSandbox::cleanup() {
     module_loading.clear();
     node_refs.clear();
     // State is closed: drop signal/tween bookkeeping without lua_unref.
-    signals.clear();
+    signal_states.clear();
     next_listener_id = 1;
     next_instance_id = 1;
     bindable_destroyed.clear();

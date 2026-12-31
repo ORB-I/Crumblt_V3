@@ -23,6 +23,11 @@ namespace crumblt::ecs {
 namespace {
 constexpr char kMagic[4] = {'C','R','W','B'};
 constexpr uint8_t kKindSnapshot = 1, kKindDelta = 2, kKindDeltaCompact = 3;
+// M4 avatar extension payloads (only sent to peers that advertised
+// avatar_anim_v1). Identical to kinds 1/2/3 plus optional AvatarAppearance /
+// AvatarAnimator components; legacy peers never receive these kinds.
+constexpr uint8_t kKindSnapshotExt = 4, kKindDeltaExt = 5, kKindDeltaCompactExt = 6;
+constexpr size_t kMaxClipName = 128;
 constexpr size_t kMaxBytes = 16u*1024u*1024u;
 constexpr uint32_t kMaxEntities = 100000;
 constexpr size_t kMaxStr = 512, kMaxAsset = 1024, kMaxScript = 512u*1024u, kMaxServiceStr = 128, kMaxClassStr = 64;
@@ -71,7 +76,44 @@ bool get_settings(Reader& r, RoomSettings& rs){
     rs.lighting_ambient=r.vec3(); rs.lighting_key_ambient=r.vec3(); rs.lighting_sky=r.vec3();
     return r.ok && r.fin(rs.interest_radius);
 }
-void put_entity(Writer& w, const EntitySnapshot& e, bool include_class){
+void put_appearance(Writer& w, const AvatarAppearance& a){
+    w.str(a.model_asset); w.str(a.model_hash); w.f32(a.scale); w.f32(a.height);
+    w.vec3(a.tint); w.vec3(a.body_color); w.vec3(a.shirt_color); w.vec3(a.pants_color);
+}
+bool get_appearance(Reader& r, AvatarAppearance& a){
+    if(!r.str(a.model_asset,kMaxAsset)||!r.str(a.model_hash,128)) return false;
+    a.scale=r.f32(); a.height=r.f32();
+    a.tint=r.vec3(); a.body_color=r.vec3(); a.shirt_color=r.vec3(); a.pants_color=r.vec3();
+    if(!r.ok) return false;
+    if(!r.fin(a.scale)||a.scale<0.01f||a.scale>100.0f) return false;
+    if(!r.fin(a.height)||a.height<0.05f||a.height>100.0f) return false;
+    return true;
+}
+void put_animator(Writer& w, const AvatarAnimator& a){
+    w.str(a.current_clip); w.str(a.queued_one_shot); w.f32(a.clip_time); w.f32(a.speed);
+    w.u8(a.loop?1:0); w.u8(a.paused?1:0); w.f32(a.crossfade_time);
+    w.u8(a.playback_authority); w.u8(a.locomotion_state); w.u64(a.clip_start_tick);
+    w.str(a.one_shot_clip); w.u64(a.one_shot_start_tick); w.f32(a.one_shot_speed); w.u32(a.one_shot_seq);
+    for (const auto& c : a.locomotion_clips) w.str(c);
+}
+bool get_animator(Reader& r, AvatarAnimator& a){
+    if(!r.str(a.current_clip,kMaxClipName)||!r.str(a.queued_one_shot,kMaxClipName)) return false;
+    a.clip_time=r.f32(); a.speed=r.f32(); a.loop=r.u8()!=0; a.paused=r.u8()!=0; a.crossfade_time=r.f32();
+    a.playback_authority=r.u8(); a.locomotion_state=r.u8(); a.clip_start_tick=r.u64();
+    if(!r.str(a.one_shot_clip,kMaxClipName)) return false;
+    a.one_shot_start_tick=r.u64(); a.one_shot_speed=r.f32(); a.one_shot_seq=r.u32();
+    for (size_t li = 0; li < a.locomotion_clips.size(); ++li) {
+        if(!r.str(a.locomotion_clips[li],kMaxClipName)) return false;
+    }
+    if(!r.ok) return false;
+    if(!r.fin(a.clip_time)||a.clip_time<0.0f||a.clip_time>1e9f) return false;
+    if(!r.fin(a.speed)||a.speed<0.0f||a.speed>100.0f) return false;
+    if(!r.fin(a.crossfade_time)||a.crossfade_time<0.0f||a.crossfade_time>10.0f) return false;
+    if(a.locomotion_state>4) return false;
+    if(!r.fin(a.one_shot_speed)||a.one_shot_speed<0.0f||a.one_shot_speed>100.0f) return false;
+    return true;
+}
+void put_entity(Writer& w, const EntitySnapshot& e, bool include_class, bool include_avatar = false){
     w.u32(e.id);
     uint8_t flags=0;
     if(e.has_parent) flags|=1<<0; if(e.has_name) flags|=1<<1; if(e.has_transform) flags|=1<<2;
@@ -95,8 +137,16 @@ void put_entity(Writer& w, const EntitySnapshot& e, bool include_class){
     if(e.has_sun){ w.f32(e.sun.intensity); w.vec3(e.sun.color); w.u8(e.sun.cast_shadows?1:0); w.vec3(e.sun.direction); }
     if(e.has_post){ w.str(e.post.kind); w.u8(e.post.enabled?1:0); w.f32(e.post.strength); w.vec3(e.post.color); w.i64(e.post.priority); }
     if(e.has_light){ w.u8(e.light.enabled?1:0); w.f32(e.light.intensity); w.vec3(e.light.color); w.f32(e.light.range); w.f32(e.light.cone_angle); }
+    if(include_avatar){
+        uint8_t ext=0;
+        if(e.has_appearance) ext|=1<<0;
+        if(e.has_animator) ext|=1<<1;
+        w.u8(ext);
+        if(e.has_appearance) put_appearance(w,e.appearance);
+        if(e.has_animator) put_animator(w,e.animator);
+    }
 }
-bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas carry Script.runtime; earlier payloads default wasm
+bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true, bool has_ext=false){ // sv3 schemas carry Script.runtime; earlier payloads default wasm
     (void)sv3;
     e.id=r.u32();
     uint8_t f=r.u8(), f2=r.u8(); if(!r.ok) return false;
@@ -123,6 +173,12 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     if(has_sun){ e.has_sun=true; e.sun.intensity=r.f32(); e.sun.color=r.vec3(); e.sun.cast_shadows=r.u8()!=0; if(has_sun_dir) e.sun.direction=r.vec3(); if(!r.fin(e.sun.intensity)) return false; }
     if(has_post){ e.has_post=true; if(!r.str(e.post.kind,64)) return false; e.post.enabled=r.u8()!=0; e.post.strength=r.f32(); e.post.color=r.vec3(); e.post.priority=static_cast<int>(r.i64()); if(!r.fin(e.post.strength)) return false; }
     if(has_light){ e.has_light=true; e.light.enabled=r.u8()!=0; e.light.intensity=r.f32(); e.light.color=r.vec3(); e.light.range=r.f32(); e.light.cone_angle=r.f32(); if(!r.fin(e.light.intensity)||!r.fin(e.light.range)||!r.fin(e.light.cone_angle)) return false; }
+    if(has_ext){
+        const uint8_t ext=r.u8(); if(!r.ok) return false;
+        if(ext&1){ e.has_appearance=true; if(!get_appearance(r,e.appearance)) return false; }
+        if(ext&2){ e.has_animator=true; if(!get_animator(r,e.animator)) return false; }
+        if(ext&~3) return false;
+    }
     return r.ok;
 }
 // Compact delta entity record: only the components named in mask are
@@ -144,6 +200,8 @@ void put_compact_entity(Writer& w, const EntitySnapshot& e, uint16_t mask){
     if(mask & kEntityFieldPost){ w.u8(e.has_post?1:0); if(e.has_post){ w.str(e.post.kind); w.u8(e.post.enabled?1:0); w.f32(e.post.strength); w.vec3(e.post.color); w.i64(e.post.priority); } }
     if(mask & kEntityFieldLight){ w.u8(e.has_light?1:0); if(e.has_light){ w.u8(e.light.enabled?1:0); w.f32(e.light.intensity); w.vec3(e.light.color); w.f32(e.light.range); w.f32(e.light.cone_angle); } }
     if(mask & kEntityFieldClass){ w.u8(e.has_class?1:0); if(e.has_class) w.str(e.class_tag.name); }
+    if(mask & kEntityFieldAppearance){ w.u8(e.has_appearance?1:0); if(e.has_appearance) put_appearance(w,e.appearance); }
+    if(mask & kEntityFieldAnimator){ w.u8(e.has_animator?1:0); if(e.has_animator) put_animator(w,e.animator); }
 }
 bool get_compact_entity(Reader& r, EntitySnapshot& e, uint16_t& mask){
     e = EntitySnapshot{};
@@ -164,13 +222,9 @@ bool get_compact_entity(Reader& r, EntitySnapshot& e, uint16_t& mask){
     if(mask & kEntityFieldPost){ if(pres(e.has_post)){ if(!r.str(e.post.kind,64)) return false; e.post.enabled=r.u8()!=0; e.post.strength=r.f32(); e.post.color=r.vec3(); e.post.priority=static_cast<int>(r.i64()); if(!r.fin(e.post.strength)) return false; } }
     if(mask & kEntityFieldLight){ if(pres(e.has_light)){ e.light.enabled=r.u8()!=0; e.light.intensity=r.f32(); e.light.color=r.vec3(); e.light.range=r.f32(); e.light.cone_angle=r.f32(); if(!r.fin(e.light.intensity)||!r.fin(e.light.range)||!r.fin(e.light.cone_angle)) return false; } }
     if(mask & kEntityFieldClass){ if(pres(e.has_class) && !r.str(e.class_tag.name,kMaxClassStr)) return false; }
+    if(mask & kEntityFieldAppearance){ if(pres(e.has_appearance) && !get_appearance(r,e.appearance)) return false; }
+    if(mask & kEntityFieldAnimator){ if(pres(e.has_animator) && !get_animator(r,e.animator)) return false; }
     return r.ok;
-}
-bool header(Reader& r, uint8_t want_kind){
-    if(!r.ok||r.left()<9) return false;
-    if(std::memcmp(r.p,kMagic,4)!=0){ r.ok=false; return false; }
-    r.off=4;
-    return r.u8()==want_kind;
 }
 } // namespace
 
@@ -178,17 +232,21 @@ bool is_binary_snapshot_payload(const std::string& payload){
     return payload.size()>=4 && std::memcmp(payload.data(),kMagic,4)==0;
 }
 
-std::string WorldSnapshot::to_binary(bool include_class) const {
-    Writer w; w.buf.append(kMagic,4); w.u8(kKindSnapshot); w.u32(schema_version);
+std::string WorldSnapshot::to_binary(bool include_class, bool include_avatar) const {
+    Writer w; w.buf.append(kMagic,4); w.u8(include_avatar ? kKindSnapshotExt : kKindSnapshot); w.u32(schema_version);
     w.u64(tick); w.str(room_name); put_settings(w,room_settings);
     w.u32(static_cast<uint32_t>(entities.size()));
-    for(const auto& e: entities) put_entity(w,e,include_class);
+    for(const auto& e: entities) put_entity(w,e,include_class,include_avatar);
     return w.buf;
 }
 bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     if(payload.empty()||payload.size()>kMaxBytes) return false;
     Reader r{reinterpret_cast<const uint8_t*>(payload.data()), payload.size()};
-    if(!header(r,kKindSnapshot)) return false;
+    if(r.left() < 9 || std::memcmp(r.p, kMagic, 4) != 0) return false;
+    r.off = 4;
+    const uint8_t kind = r.u8();
+    if(kind != kKindSnapshot && kind != kKindSnapshotExt) return false;
+    const bool has_ext = (kind == kKindSnapshotExt);
     WorldSnapshot s;
     s.schema_version=r.u32();
     if(s.schema_version!=kSupportedSchemaVersion && s.schema_version!=kSchemaVersionV2 && s.schema_version!=kSchemaVersionV1) return false;
@@ -198,21 +256,30 @@ bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     uint32_t count=r.u32(); if(!r.ok||count>kMaxEntities) return false;
     s.entities.reserve(count);
     const bool sv3 = s.schema_version>=3;
-    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; s.entities.push_back(std::move(e)); }
+    for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3,has_ext)) return false; s.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
     migrate_legacy_space(s);
     out=std::move(s); return true;
 }
 
-std::string WorldDelta::to_binary(bool include_class) const {
+std::string WorldDelta::to_binary(bool include_class, bool include_avatar) const {
     const bool compact = !changed_fields.empty() && changed_fields.size() == entities.size();
-    Writer w; w.buf.append(kMagic,4); w.u8(compact ? kKindDeltaCompact : kKindDelta); w.u32(schema_version);
+    const uint8_t kind = compact ? (include_avatar ? kKindDeltaCompactExt : kKindDeltaCompact)
+                                 : (include_avatar ? kKindDeltaExt : kKindDelta);
+    Writer w; w.buf.append(kMagic,4); w.u8(kind); w.u32(schema_version);
     w.u64(base_tick); w.u64(tick); w.str(room_name); put_settings(w,room_settings);
     w.u32(static_cast<uint32_t>(removed_ids.size()));
     for(uint32_t id: removed_ids) w.u32(id);
     w.u32(static_cast<uint32_t>(entities.size()));
-    if(compact){ for(size_t i=0;i<entities.size();++i) { uint16_t mask = changed_fields[i]; if(!include_class) mask &= static_cast<uint16_t>(~kEntityFieldClass); put_compact_entity(w,entities[i],mask); } }
-    else { for(const auto& e: entities) put_entity(w,e,include_class); }
+    if(compact){
+        for(size_t i=0;i<entities.size();++i) {
+            uint16_t mask = changed_fields[i];
+            if(!include_class) mask &= static_cast<uint16_t>(~kEntityFieldClass);
+            if(!include_avatar) mask &= static_cast<uint16_t>(~(kEntityFieldAppearance | kEntityFieldAnimator));
+            put_compact_entity(w,entities[i],mask);
+        }
+    }
+    else { for(const auto& e: entities) put_entity(w,e,include_class,include_avatar); }
     return w.buf;
 }
 bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
@@ -221,8 +288,9 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
     if(r.left() < 9 || std::memcmp(r.p, kMagic, 4) != 0) return false;
     r.off = 4;
     const uint8_t kind = r.u8();
-    if(kind != kKindDelta && kind != kKindDeltaCompact) return false;
-    const bool compact = (kind == kKindDeltaCompact);
+    if(kind != kKindDelta && kind != kKindDeltaCompact && kind != kKindDeltaExt && kind != kKindDeltaCompactExt) return false;
+    const bool compact = (kind == kKindDeltaCompact || kind == kKindDeltaCompactExt);
+    const bool has_ext = (kind == kKindDeltaExt || kind == kKindDeltaCompactExt);
     WorldDelta d; d.is_delta=true;
     d.schema_version=r.u32();
     if(d.schema_version!=kSupportedSchemaVersion && d.schema_version!=kSchemaVersionV2 && d.schema_version!=kSchemaVersionV1) return false;
@@ -239,7 +307,7 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
         for(uint32_t i=0;i<count;++i){ EntitySnapshot e; uint16_t mask=0; if(!get_compact_entity(r,e,mask)) return false; d.entities.push_back(std::move(e)); d.changed_fields.push_back(mask); }
     } else {
         const bool sv3 = d.schema_version>=3;
-        for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3)) return false; d.entities.push_back(std::move(e)); }
+        for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3,has_ext)) return false; d.entities.push_back(std::move(e)); }
     }
     if(!r.ok) return false;
     { WorldSnapshot tmp; tmp.room_settings=d.room_settings; tmp.entities=d.entities; migrate_legacy_space(tmp); d.room_settings=tmp.room_settings; d.entities=std::move(tmp.entities); }

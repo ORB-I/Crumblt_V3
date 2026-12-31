@@ -1,5 +1,27 @@
 #include "snapshot_write.hpp"
 namespace crumblt::ecs::snapshot_write {
+namespace {
+bool appearance_equal(const AvatarAppearance& a, const AvatarAppearance& b) {
+    return a.model_asset == b.model_asset && a.model_hash == b.model_hash &&
+           a.scale == b.scale && a.height == b.height &&
+           a.tint.x == b.tint.x && a.tint.y == b.tint.y && a.tint.z == b.tint.z &&
+           a.body_color.x == b.body_color.x && a.body_color.y == b.body_color.y && a.body_color.z == b.body_color.z &&
+           a.shirt_color.x == b.shirt_color.x && a.shirt_color.y == b.shirt_color.y && a.shirt_color.z == b.shirt_color.z &&
+           a.pants_color.x == b.pants_color.x && a.pants_color.y == b.pants_color.y && a.pants_color.z == b.pants_color.z;
+}
+bool animator_equal(const AvatarAnimator& a, const AvatarAnimator& b) {
+    return a.current_clip == b.current_clip && a.queued_one_shot == b.queued_one_shot &&
+           a.clip_time == b.clip_time && a.speed == b.speed && a.loop == b.loop &&
+           a.paused == b.paused && a.crossfade_time == b.crossfade_time &&
+           a.playback_authority == b.playback_authority &&
+           a.locomotion_state == b.locomotion_state &&
+           a.clip_start_tick == b.clip_start_tick && a.one_shot_clip == b.one_shot_clip &&
+           a.one_shot_start_tick == b.one_shot_start_tick && a.one_shot_speed == b.one_shot_speed &&
+           a.one_shot_seq == b.one_shot_seq &&
+           a.locomotion_clips == b.locomotion_clips;
+}
+} // namespace
+
 bool vec3_equal(const math::Vec3& a, const math::Vec3& b) {
     return a.x == b.x && a.y == b.y && a.z == b.z;
 }
@@ -33,6 +55,7 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
     if (a.id != b.id || a.has_parent != b.has_parent || (a.has_parent && a.parent_id != b.parent_id) || a.service != b.service || a.has_name != b.has_name ||
         a.has_transform != b.has_transform || a.has_mesh != b.has_mesh ||
         a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
+        a.has_appearance != b.has_appearance || a.has_animator != b.has_animator ||
         a.has_script != b.has_script || a.has_space != b.has_space ||
         a.has_ugc_owner != b.has_ugc_owner || a.has_sun != b.has_sun || a.has_post != b.has_post ||
         a.has_light != b.has_light || a.has_class != b.has_class) {
@@ -75,6 +98,12 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
             a.avatar.acked_tick != b.avatar.acked_tick) {
             return false;
         }
+    }
+    if (a.has_appearance && !appearance_equal(a.appearance, b.appearance)) {
+        return false;
+    }
+    if (a.has_animator && !animator_equal(a.animator, b.animator)) {
+        return false;
     }
     if (a.has_script) {
         if (a.script.module_path != b.script.module_path || a.script.script_source != b.script.script_source ||
@@ -203,10 +232,18 @@ uint16_t entity_changed_fields(const EntitySnapshot& a, const EntitySnapshot& b)
                              a.ugc_owner.owner_entity_id != b.ugc_owner.owner_entity_id))) {
         m |= kEntityFieldUgcOwner;
     }
+    if (a.has_appearance != b.has_appearance ||
+        (a.has_appearance && !appearance_equal(a.appearance, b.appearance))) {
+        m |= kEntityFieldAppearance;
+    }
+    if (a.has_animator != b.has_animator ||
+        (a.has_animator && !animator_equal(a.animator, b.animator))) {
+        m |= kEntityFieldAnimator;
+    }
     return m;
 }
 
-void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
+void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e, bool include_avatar) {
     ss << "    {\n";
     ss << "      \"id\": " << e.id;
     if (e.has_parent) ss << ",\n      \"parent_id\": " << e.parent_id;
@@ -258,6 +295,46 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
         if (e.avatar.acked_input_seq != 0) ss << ",\n        \"acked_input_seq\": " << e.avatar.acked_input_seq;
         if (e.avatar.acked_tick != 0) ss << ",\n        \"acked_tick\": " << e.avatar.acked_tick;
         ss << "\n";
+        ss << "      }";
+    }
+
+    if (include_avatar && e.has_appearance) {
+        const AvatarAppearance& ap = e.appearance;
+        ss << ",\n      \"avatar_appearance\": {\n";
+        ss << "        \"model_asset\": \"" << json_escape(ap.model_asset) << "\",\n";
+        ss << "        \"model_hash\": \"" << json_escape(ap.model_hash) << "\",\n";
+        ss << "        \"scale\": " << ap.scale << ",\n";
+        ss << "        \"height\": " << ap.height << ",\n";
+        ss << "        \"tint\": [" << ap.tint.x << ", " << ap.tint.y << ", " << ap.tint.z << "],\n";
+        ss << "        \"body_color\": [" << ap.body_color.x << ", " << ap.body_color.y << ", " << ap.body_color.z << "],\n";
+        ss << "        \"shirt_color\": [" << ap.shirt_color.x << ", " << ap.shirt_color.y << ", " << ap.shirt_color.z << "],\n";
+        ss << "        \"pants_color\": [" << ap.pants_color.x << ", " << ap.pants_color.y << ", " << ap.pants_color.z << "]\n";
+        ss << "      }";
+    }
+
+    if (include_avatar && e.has_animator) {
+        const AvatarAnimator& an = e.animator;
+        ss << ",\n      \"avatar_animator\": {\n";
+        ss << "        \"current_clip\": \"" << json_escape(an.current_clip) << "\",\n";
+        ss << "        \"queued_one_shot\": \"" << json_escape(an.queued_one_shot) << "\",\n";
+        ss << "        \"clip_time\": " << an.clip_time << ",\n";
+        ss << "        \"speed\": " << an.speed << ",\n";
+        ss << "        \"loop\": " << (an.loop ? "true" : "false") << ",\n";
+        ss << "        \"paused\": " << (an.paused ? "true" : "false") << ",\n";
+        ss << "        \"crossfade_time\": " << an.crossfade_time << ",\n";
+        ss << "        \"playback_authority\": " << static_cast<unsigned>(an.playback_authority) << ",\n";
+        ss << "        \"locomotion_state\": " << static_cast<unsigned>(an.locomotion_state) << ",\n";
+        ss << "        \"clip_start_tick\": " << an.clip_start_tick << ",\n";
+        ss << "        \"one_shot_clip\": \"" << json_escape(an.one_shot_clip) << "\",\n";
+        ss << "        \"one_shot_start_tick\": " << an.one_shot_start_tick << ",\n";
+        ss << "        \"one_shot_speed\": " << an.one_shot_speed << ",\n";
+        ss << "        \"one_shot_seq\": " << an.one_shot_seq << ",\n";
+        ss << "        \"locomotion_clips\": [";
+        for (size_t li = 0; li < an.locomotion_clips.size(); ++li) {
+            if (li) ss << ", ";
+            ss << "\"" << json_escape(an.locomotion_clips[li]) << "\"";
+        }
+        ss << "]\n";
         ss << "      }";
     }
 

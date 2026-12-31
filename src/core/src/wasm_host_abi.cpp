@@ -1,4 +1,5 @@
 #include "crumblt/core/wasm_host_abi.hpp"
+#include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/physics.hpp"
@@ -975,6 +976,723 @@ wasm_trap_t* host_remote_invoke_client(void* env, wasmtime_caller_t* caller, con
         static_cast<uint32_t>(args[1].of.i32),
         static_cast<uint32_t>(args[2].of.i32),
         args[3].of.i32, 2, results, nresults);
+}
+
+
+// --- M4 avatar scripting (Luau parity) --------------------------------------
+
+namespace {
+
+bool avatar_is_client_context(const HostContext* ctx) {
+    if (!ctx) return false;
+    std::string c = ctx->script_context;
+    for (char& ch : c) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return c == "Client" || c == "client";
+}
+
+entt::entity avatar_resolve_entity(const HostContext* ctx, uint32_t handle) {
+    if (!ctx || !ctx->registry) return entt::null;
+    return ctx->resolve_entity(handle);
+}
+
+wasm_trap_t* avatar_control_trap(HostContext* ctx, uint32_t handle, entt::entity e) {
+    if (!avatar_is_client_context(ctx)) return nullptr;
+    if (handle == ctx->local_user_entity_id) return nullptr;
+    // M4 client authority: only the local avatar or entities owned by this
+    // script instance; plain/remote avatars (no UgcOwner) are server-authoritative.
+    const auto* owner = ctx->registry ? ctx->registry->try_get<crumblt::ecs::UgcOwner>(e) : nullptr;
+    if (!owner || owner->script_id != ctx->script_id ||
+        (owner->instance_generation != ctx->instance_generation && !ctx->persist_across_reload)) {
+        return remote_error_trap("ERR_OWNERSHIP client scripts may only modify the local avatar or owned entities");
+    }
+    return nullptr;
+}
+
+int32_t avatar_write_string(wasmtime_caller_t* caller, uint32_t ptr, uint32_t cap, const std::string& s) {
+    if (s.size() > cap) return -1;
+    if (s.empty()) return 0;
+    uint8_t* p = nullptr;
+    if (!guest_range(caller, ptr, static_cast<uint32_t>(s.size()), p)) return -1;
+    std::memcpy(p, s.data(), s.size());
+    return static_cast<int32_t>(s.size());
+}
+
+bool avatar_read_string(wasmtime_caller_t* caller, uint32_t ptr, uint32_t len, std::string& out) {
+    if (len > 1024) return false;
+    return read_guest_bytes(caller, ptr, len, out);
+}
+
+struct AvatarReadState {
+    HostContext* ctx{nullptr};
+    entt::registry* reg{nullptr};
+    uint32_t handle{0};
+    entt::entity e{entt::null};
+    const crumblt::ecs::AvatarAppearance* ap{nullptr};
+    const crumblt::ecs::AvatarAnimator* an{nullptr};
+};
+
+wasm_trap_t* avatar_read_begin(void* env, const wasmtime_val_t* args, size_t nargs, size_t min_args,
+                               const char* fn_name, AvatarReadState& st) {
+    st.ctx = static_cast<HostContext*>(env);
+    if (!st.ctx) return nullptr;
+    if (!st.ctx->has_capability("avatar_read")) return capability_denied_trap(st.ctx, "avatar_read");
+    if (nargs < min_args) {
+        return remote_error_trap(std::string("ERR_INVALID_ARG ") + fn_name + " expects more arguments");
+    }
+    st.handle = static_cast<uint32_t>(args[0].of.i32);
+    st.reg = st.ctx->registry;
+    st.e = avatar_resolve_entity(st.ctx, st.handle);
+    if (!st.reg || st.e == entt::null) return nullptr;
+    st.ap = st.reg->try_get<crumblt::ecs::AvatarAppearance>(st.e);
+    st.an = st.reg->try_get<crumblt::ecs::AvatarAnimator>(st.e);
+    return nullptr;
+}
+
+struct AvatarMutState {
+    HostContext* ctx{nullptr};
+    entt::registry* reg{nullptr};
+    uint32_t handle{0};
+    entt::entity e{entt::null};
+    crumblt::ecs::AvatarAppearance* ap{nullptr};
+    crumblt::ecs::AvatarAnimator* an{nullptr};
+    wasm_trap_t* trap{nullptr};
+    bool rate_limited{false};
+};
+
+AvatarMutState avatar_mut_begin(void* env, const wasmtime_val_t* args, size_t nargs, size_t min_args,
+                                const char* cap, const char* fn_name, bool need_animator) {
+    AvatarMutState m;
+    m.ctx = static_cast<HostContext*>(env);
+    if (!m.ctx) return m;
+    if (!m.ctx->has_capability(cap)) { m.trap = capability_denied_trap(m.ctx, cap); return m; }
+    if (nargs < min_args) {
+        m.trap = remote_error_trap(std::string("ERR_INVALID_ARG ") + fn_name + " expects more arguments");
+        return m;
+    }
+    m.handle = static_cast<uint32_t>(args[0].of.i32);
+    m.reg = m.ctx->registry;
+    m.e = avatar_resolve_entity(m.ctx, m.handle);
+    if (!m.reg || m.e == entt::null) {
+        m.trap = remote_error_trap("ERR_INVALID_ARG avatar handle does not exist");
+        return m;
+    }
+    m.ap = m.reg->try_get<crumblt::ecs::AvatarAppearance>(m.e);
+    if (!m.ap) {
+        m.trap = remote_error_trap("ERR_INVALID_ARG entity has no AvatarAppearance");
+        return m;
+    }
+    m.trap = avatar_control_trap(m.ctx, m.handle, m.e);
+    if (m.trap) return m;
+    if (!m.ctx->avatar_rate_allow(m.handle)) {
+        m.rate_limited = true;
+        m.ctx->emit_log(1, "avatar update rate limited (10/s)");
+        return m;
+    }
+    if (need_animator) {
+        m.an = m.reg->try_get<crumblt::ecs::AvatarAnimator>(m.e);
+        if (!m.an) {
+            m.an = &m.reg->emplace<crumblt::ecs::AvatarAnimator>(
+                m.e, crumblt::avatar::default_avatar_animator());
+        }
+    }
+    return m;
+}
+
+int avatar_resolve_clip_logged(HostContext* ctx, const crumblt::ecs::AvatarAppearance& ap,
+                               const std::string& clip, std::string& canonical) {
+    const auto* model = crumblt::avatar::script_avatar_model(ap.model_asset, ap.model_hash, nullptr);
+    if (!model) {
+        ctx->emit_log(2, "avatar animation: model unavailable for clip '" + clip + "'");
+        return -1;
+    }
+    const int idx = crumblt::avatar::script_avatar_resolve_clip(*model, clip);
+    if (idx < 0) {
+        ctx->emit_log(2, "avatar animation: missing clip '" + clip + "' (keeping current animation)");
+        return -1;
+    }
+    if (static_cast<size_t>(idx) < model->clips.size()) {
+        canonical = model->clips[static_cast<size_t>(idx)].name;
+    } else {
+        canonical = clip;
+    }
+    return idx;
+}
+
+void avatar_set_i32(wasmtime_val_t* results, size_t nresults, int32_t value) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = value;
+    }
+}
+
+void avatar_set_f32(wasmtime_val_t* results, size_t nresults, float value) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_F32;
+        results[0].of.f32 = value;
+    }
+}
+
+} // namespace
+
+wasm_trap_t* host_avatar_exists(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("avatar_read")) return capability_denied_trap(ctx, "avatar_read");
+    if (nargs < 1) return remote_error_trap("ERR_INVALID_ARG avatar_exists expects 1 argument");
+    const uint32_t handle = static_cast<uint32_t>(args[0].of.i32);
+    const entt::entity e = avatar_resolve_entity(ctx, handle);
+    if (e == entt::null || !ctx->registry) return nullptr;
+    if (ctx->registry->try_get<crumblt::ecs::AvatarAppearance>(e)) avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_model(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_get_model", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), st.ap->model_asset));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_model_hash(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                        size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_get_model_hash", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), st.ap->model_hash));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_scale(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_f32(results, nresults, 1.0f);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_scale", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    avatar_set_f32(results, nresults, st.ap->scale);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_height(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_f32(results, nresults, 0.0f);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_height", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    avatar_set_f32(results, nresults, st.ap->height);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_color(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_get_color", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const int32_t which = args[1].of.i32;
+    crumblt::math::Vec3 c;
+    if (which == 0) c = st.ap->tint;
+    else if (which == 1) c = st.ap->body_color;
+    else if (which == 2) c = st.ap->shirt_color;
+    else if (which == 3) c = st.ap->pants_color;
+    else return remote_error_trap("ERR_INVALID_ARG avatar_get_color which must be 0..3");
+    uint8_t* p = nullptr;
+    const uint32_t ptr = static_cast<uint32_t>(args[2].of.i32);
+    if (!guest_range(caller, ptr, 12, p)) return remote_error_trap("ERR_INVALID_ARG color output pointer out of bounds");
+    const float rgb[3] = { c.x, c.y, c.z };
+    std::memcpy(p, rgb, 12);
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                  size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_get_clip", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const std::string cur = st.an ? st.an->current_clip : std::string();
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), cur));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_clip_time(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_f32(results, nresults, 0.0f);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_clip_time", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_f32(results, nresults, st.an->clip_time);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_speed(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_f32(results, nresults, 1.0f);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_speed", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_f32(results, nresults, st.an->speed);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_loop(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                  size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_loop", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_i32(results, nresults, st.an->loop ? 1 : 0);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_paused(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_paused", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_i32(results, nresults, st.an->paused ? 1 : 0);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_state(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_state", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_i32(results, nresults, static_cast<int32_t>(st.an->locomotion_state));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_authority(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_authority", st)) return trap;
+    if (!st.ctx || !st.ap || !st.an) return nullptr;
+    avatar_set_i32(results, nresults, static_cast<int32_t>(st.an->playback_authority));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_queued_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                         size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_get_queued_clip", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const std::string queued = st.an ? st.an->queued_one_shot : std::string();
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), queued));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_clip_count(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                        size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_clip_count", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const auto clips = crumblt::avatar::script_avatar_clips(st.ap->model_asset, st.ap->model_hash);
+    avatar_set_i32(results, nresults, static_cast<int32_t>(clips.size()));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_clip_name(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 4, "avatar_get_clip_name", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const auto clips = crumblt::avatar::script_avatar_clips(st.ap->model_asset, st.ap->model_hash);
+    const int32_t index = args[1].of.i32;
+    if (index < 0 || static_cast<size_t>(index) >= clips.size()) return nullptr;
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[2].of.i32), static_cast<uint32_t>(args[3].of.i32),
+        clips[static_cast<size_t>(index)]));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_has_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                  size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 3, "avatar_has_clip", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    std::string clip;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), clip)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid clip name pointer/length");
+    }
+    const auto* model = crumblt::avatar::script_avatar_model(st.ap->model_asset, st.ap->model_hash, nullptr);
+    if (model && crumblt::avatar::script_avatar_resolve_clip(*model, clip) >= 0) {
+        avatar_set_i32(results, nresults, 1);
+    }
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_joint_count(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                         size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 1, "avatar_get_joint_count", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const auto joints = crumblt::avatar::script_avatar_joint_names(st.ap->model_asset, st.ap->model_hash);
+    avatar_set_i32(results, nresults, static_cast<int32_t>(joints.size()));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_joint_name(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                        size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, -1);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 4, "avatar_get_joint_name", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    const auto joints = crumblt::avatar::script_avatar_joint_names(st.ap->model_asset, st.ap->model_hash);
+    const int32_t index = args[1].of.i32;
+    if (index < 0 || static_cast<size_t>(index) >= joints.size()) return nullptr;
+    avatar_set_i32(results, nresults, avatar_write_string(caller,
+        static_cast<uint32_t>(args[2].of.i32), static_cast<uint32_t>(args[3].of.i32),
+        joints[static_cast<size_t>(index)]));
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_get_joint_pos(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarReadState st;
+    if (auto* trap = avatar_read_begin(env, args, nargs, 4, "avatar_get_joint_pos", st)) return trap;
+    if (!st.ctx || !st.ap) return nullptr;
+    std::string joint;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), joint)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid joint name pointer/length");
+    }
+    crumblt::math::Vec3 world;
+    if (!crumblt::avatar::script_avatar_joint_position(*st.reg, st.e, joint, world)) return nullptr;
+    uint8_t* p = nullptr;
+    const uint32_t ptr = static_cast<uint32_t>(args[3].of.i32);
+    if (!guest_range(caller, ptr, 12, p)) return remote_error_trap("ERR_INVALID_ARG joint output pointer out of bounds");
+    const float xyz[3] = { world.x, world.y, world.z };
+    std::memcpy(p, xyz, 12);
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_model(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 3, "avatar_write", "avatar_set_model", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    std::string path;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), path)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid model path pointer/length");
+    }
+    if (path.empty()) {
+        m.ap->model_asset.clear();
+        m.ap->model_hash.clear();
+        avatar_set_i32(results, nresults, 1);
+        return nullptr;
+    }
+    std::string err;
+    const auto* model = crumblt::avatar::script_avatar_model(path, std::string(), &err);
+    if (!model) {
+        m.ctx->emit_log(2, "avatar appearance: " + err);
+        return remote_error_trap("ERR_INVALID_ARG invalid avatar model asset: " + err);
+    }
+    m.ap->model_asset = path;
+    m.ap->model_hash = model->source_hash;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_model_hash(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                        size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 3, "avatar_write", "avatar_set_model_hash", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    std::string hash;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), hash)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid hash pointer/length");
+    }
+    if (!hash.empty()) {
+        std::string err;
+        if (!crumblt::avatar::script_avatar_model(m.ap->model_asset, hash, &err)) {
+            m.ctx->emit_log(2, "avatar appearance: " + err);
+            return remote_error_trap("ERR_INVALID_ARG AvatarAppearance.ModelHash does not match the model asset");
+        }
+    }
+    m.ap->model_hash = hash;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_scale(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_write", "avatar_set_scale", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float v = args[1].of.f32;
+    if (!std::isfinite(v) || v < 0.01f || v > 100.0f) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAppearance.Scale out of range (0.01..100)");
+    }
+    m.ap->scale = v;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_height(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_write", "avatar_set_height", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float v = args[1].of.f32;
+    if (!std::isfinite(v) || v < 0.05f || v > 100.0f) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAppearance.Height out of range (0.05..100)");
+    }
+    m.ap->height = v;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_color(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 5, "avatar_write", "avatar_set_color", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const int32_t which = args[1].of.i32;
+    float r = args[2].of.f32, g = args[3].of.f32, b = args[4].of.f32;
+    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAppearance color must be finite");
+    }
+    auto clampc = [](float c) { return std::max(-8.0f, std::min(8.0f, c)); };
+    const crumblt::math::Vec3 color(clampc(r), clampc(g), clampc(b));
+    if (which == 0) m.ap->tint = color;
+    else if (which == 1) m.ap->body_color = color;
+    else if (which == 2) m.ap->shirt_color = color;
+    else if (which == 3) m.ap->pants_color = color;
+    else return remote_error_trap("ERR_INVALID_ARG avatar_set_color which must be 0..3");
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_play_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 6, "avatar_animate", "avatar_play_clip", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    std::string clip;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), clip)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid clip name pointer/length");
+    }
+    if (clip.empty() || clip.size() > 128) {
+        return remote_error_trap("ERR_INVALID_ARG clip name must be 1..128 bytes");
+    }
+    const float speed = args[3].of.f32;
+    const bool loop = args[4].of.i32 != 0;
+    const float fade = args[5].of.f32;
+    if (!std::isfinite(speed) || speed < 0.0f || speed > 100.0f) {
+        return remote_error_trap("ERR_INVALID_ARG speed out of range (0..100)");
+    }
+    if (!std::isfinite(fade) || fade < 0.0f || fade > 10.0f) {
+        return remote_error_trap("ERR_INVALID_ARG fade out of range (0..10)");
+    }
+    std::string canonical;
+    if (avatar_resolve_clip_logged(m.ctx, *m.ap, clip, canonical) < 0) return nullptr;
+    m.an->current_clip = canonical;
+    m.an->loop = loop;
+    m.an->speed = speed;
+    m.an->paused = false;
+    m.an->crossfade_time = fade;
+    m.an->clip_start_tick = m.ctx->current_tick;
+    m.an->playback_authority = avatar_is_client_context(m.ctx) ? 1 : 0;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_stop_clip(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_stop_clip", false);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float fade = args[1].of.f32;
+    if (!std::isfinite(fade) || fade < 0.0f || fade > 10.0f) {
+        return remote_error_trap("ERR_INVALID_ARG fade out of range (0..10)");
+    }
+    auto* an = m.reg->try_get<crumblt::ecs::AvatarAnimator>(m.e);
+    if (an) {
+        an->current_clip.clear();
+        an->clip_start_tick = m.ctx->current_tick;
+        an->crossfade_time = fade;
+        an->paused = false;
+        an->playback_authority = avatar_is_client_context(m.ctx) ? 1 : 0;
+    }
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_queue_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 6, "avatar_animate", "avatar_queue_clip", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    std::string clip;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                            static_cast<uint32_t>(args[2].of.i32), clip)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid clip name pointer/length");
+    }
+    if (clip.empty() || clip.size() > 128) {
+        return remote_error_trap("ERR_INVALID_ARG clip name must be 1..128 bytes");
+    }
+    const float speed = args[3].of.f32;
+    const float fade = args[5].of.f32;
+    if (!std::isfinite(speed) || speed < 0.0f || speed > 100.0f) {
+        return remote_error_trap("ERR_INVALID_ARG speed out of range (0..100)");
+    }
+    if (!std::isfinite(fade) || fade < 0.0f || fade > 10.0f) {
+        return remote_error_trap("ERR_INVALID_ARG fade out of range (0..10)");
+    }
+    std::string canonical;
+    if (avatar_resolve_clip_logged(m.ctx, *m.ap, clip, canonical) < 0) return nullptr;
+    m.an->one_shot_clip = canonical;
+    m.an->one_shot_speed = speed;
+    m.an->one_shot_start_tick = m.ctx->current_tick;
+    m.an->one_shot_seq = m.an->one_shot_seq + 1u;
+    if (m.an->one_shot_seq == 0) m.an->one_shot_seq = 1;
+    m.an->queued_one_shot = canonical;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_locomotion_clip(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                             size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 4, "avatar_animate", "avatar_set_locomotion_clip", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const int32_t state = args[1].of.i32;
+    if (state < 0 || state >= 5) {
+        return remote_error_trap("ERR_INVALID_ARG locomotion state must be 0..4 (Idle/Walk/Run/Jump/Fall)");
+    }
+    std::string clip;
+    if (!avatar_read_string(caller, static_cast<uint32_t>(args[2].of.i32),
+                            static_cast<uint32_t>(args[3].of.i32), clip)) {
+        return remote_error_trap("ERR_INVALID_ARG invalid clip name pointer/length");
+    }
+    std::string canonical;
+    if (!clip.empty()) {
+        if (avatar_resolve_clip_logged(m.ctx, *m.ap, clip, canonical) < 0) return nullptr;
+    }
+    m.an->locomotion_clips[static_cast<size_t>(state)] = canonical;
+    m.an->playback_authority = avatar_is_client_context(m.ctx) ? 1 : 0;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_clip_time(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_clip_time", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float v = args[1].of.f32;
+    if (!std::isfinite(v) || v < 0.0f || v > 1.0e9f) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAnimator.ClipTime out of range");
+    }
+    m.an->clip_time = v;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_paused(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_paused", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    m.an->paused = args[1].of.i32 != 0;
+    m.an->playback_authority = avatar_is_client_context(m.ctx) ? 1 : 0;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_loop(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                  size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_loop", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    m.an->loop = args[1].of.i32 != 0;
+    m.an->playback_authority = avatar_is_client_context(m.ctx) ? 1 : 0;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_speed(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                   size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_speed", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float v = args[1].of.f32;
+    if (!std::isfinite(v) || v < 0.0f || v > 100.0f) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAnimator.Speed out of range (0..100)");
+    }
+    m.an->speed = v;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_crossfade(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_crossfade", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const float v = args[1].of.f32;
+    if (!std::isfinite(v) || v < 0.0f || v > 10.0f) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAnimator.CrossfadeTime out of range (0..10)");
+    }
+    m.an->crossfade_time = v;
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
+}
+
+wasm_trap_t* host_avatar_set_authority(void* env, wasmtime_caller_t*, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    avatar_set_i32(results, nresults, 0);
+    AvatarMutState m = avatar_mut_begin(env, args, nargs, 2, "avatar_animate", "avatar_set_authority", true);
+    if (m.trap) return m.trap;
+    if (m.rate_limited) return nullptr;
+    const int32_t v = args[1].of.i32;
+    if (v != 0 && v != 1) {
+        return remote_error_trap("ERR_INVALID_ARG AvatarAnimator.PlaybackAuthority must be 0 or 1");
+    }
+    m.an->playback_authority = static_cast<uint8_t>(v);
+    avatar_set_i32(results, nresults, 1);
+    return nullptr;
 }
 
 } // namespace crumblt::wasm::host_abi

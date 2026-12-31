@@ -114,12 +114,12 @@ struct LuauSandbox {
     std::string bridge_service;
     bool bridge_server_instance{true};
     uint32_t bridge_entity_id{0};
-    // M1 stage 2 signals: listeners + coroutine waiters keyed by
+    // M1 stage 2 signal_states: listeners + coroutine waiters keyed by
     // "evt:<name>", "bind:<id>", "tween:<id>:Completed",
     // "node:<nodekey>:<Event>", "attr:/prop:<nodekey>:<field>", "wfc:...".
     struct SignalListener { int id{0}; int fn_ref{0}; bool once{false}; };
     struct SignalState { std::vector<SignalListener> listeners; std::vector<int> waiters; };
-    std::unordered_map<std::string, SignalState> signals;
+    std::unordered_map<std::string, SignalState> signal_states;
     int next_listener_id{1};
     int next_instance_id{1};
     std::unordered_map<int, bool> bindable_destroyed;

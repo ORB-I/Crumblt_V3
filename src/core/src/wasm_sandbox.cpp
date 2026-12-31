@@ -73,6 +73,20 @@ bool all_i32_signature_ok(wasmtime_context_t* context, const wasmtime_func_t& fn
 } // namespace
 
 // Host context methods
+bool HostContext::avatar_rate_allow(uint32_t entity_id) const {
+    constexpr uint32_t kLimit = 10;
+    AvatarRateWindow& slot = avatar_rate_windows[entity_id];
+    const double now = clock_seconds;
+    if (slot.count == 0 || now < slot.window_start || now - slot.window_start >= 1.0) {
+        slot.window_start = now;
+        slot.count = 1;
+        return true;
+    }
+    if (slot.count >= kLimit) return false;
+    ++slot.count;
+    return true;
+}
+
 entt::entity HostContext::resolve_entity(uint32_t entity_id) const {
     if (!registry) return entt::null;
     if (id_to_entity) {
@@ -563,6 +577,67 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
             if (!bind_fn("invoke", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke)) return false;
             if (!bind_fn("invoke_server", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke_server)) return false;
             if (!bind_fn("invoke_client", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke_client)) return false;
+        }
+        // M4 avatar scripting imports (Luau parity, B7). Results are i32
+        // (1/0 or byte count) except the numeric getters which return f32.
+        {
+            auto bind_avatar = [&](const char* name, const std::vector<wasm_valtype_t*>& p_types,
+                                   wasm_valtype_t* result_type, wasmtime_func_callback_t cb) -> bool {
+                wasm_valtype_vec_t p_vec;
+                wasm_valtype_vec_new(&p_vec, p_types.size(), p_types.empty() ? nullptr : p_types.data());
+                wasm_valtype_t* r_types[1] = { result_type };
+                wasm_valtype_vec_t r_vec;
+                wasm_valtype_vec_new(&r_vec, 1, r_types);
+                wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+                error = wasmtime_linker_define_func(linker, "env", 3, name, std::strlen(name), ft, cb, &host_ctx, nullptr);
+                wasm_functype_delete(ft);
+                if (error) {
+                    last_error = format_error(error, (std::string("wasmtime_linker_define_func ") + name).c_str());
+                    std::cout << last_error << "\n";
+                    return false;
+                }
+                return true;
+            };
+            auto I = []() { return wasm_valtype_new_i32(); };
+            auto F = []() { return wasm_valtype_new_f32(); };
+            // Reads (avatar_read).
+            if (!bind_avatar("avatar_exists", { I() }, I(), host_abi::host_avatar_exists)) return false;
+            if (!bind_avatar("avatar_get_model", { I(), I(), I() }, I(), host_abi::host_avatar_get_model)) return false;
+            if (!bind_avatar("avatar_get_model_hash", { I(), I(), I() }, I(), host_abi::host_avatar_get_model_hash)) return false;
+            if (!bind_avatar("avatar_get_scale", { I() }, F(), host_abi::host_avatar_get_scale)) return false;
+            if (!bind_avatar("avatar_get_height", { I() }, F(), host_abi::host_avatar_get_height)) return false;
+            if (!bind_avatar("avatar_get_color", { I(), I(), I() }, I(), host_abi::host_avatar_get_color)) return false;
+            if (!bind_avatar("avatar_get_clip", { I(), I(), I() }, I(), host_abi::host_avatar_get_clip)) return false;
+            if (!bind_avatar("avatar_get_clip_time", { I() }, F(), host_abi::host_avatar_get_clip_time)) return false;
+            if (!bind_avatar("avatar_get_speed", { I() }, F(), host_abi::host_avatar_get_speed)) return false;
+            if (!bind_avatar("avatar_get_loop", { I() }, I(), host_abi::host_avatar_get_loop)) return false;
+            if (!bind_avatar("avatar_get_paused", { I() }, I(), host_abi::host_avatar_get_paused)) return false;
+            if (!bind_avatar("avatar_get_state", { I() }, I(), host_abi::host_avatar_get_state)) return false;
+            if (!bind_avatar("avatar_get_authority", { I() }, I(), host_abi::host_avatar_get_authority)) return false;
+            if (!bind_avatar("avatar_get_queued_clip", { I(), I(), I() }, I(), host_abi::host_avatar_get_queued_clip)) return false;
+            if (!bind_avatar("avatar_get_clip_count", { I() }, I(), host_abi::host_avatar_get_clip_count)) return false;
+            if (!bind_avatar("avatar_get_clip_name", { I(), I(), I(), I() }, I(), host_abi::host_avatar_get_clip_name)) return false;
+            if (!bind_avatar("avatar_has_clip", { I(), I(), I() }, I(), host_abi::host_avatar_has_clip)) return false;
+            if (!bind_avatar("avatar_get_joint_count", { I() }, I(), host_abi::host_avatar_get_joint_count)) return false;
+            if (!bind_avatar("avatar_get_joint_name", { I(), I(), I(), I() }, I(), host_abi::host_avatar_get_joint_name)) return false;
+            if (!bind_avatar("avatar_get_joint_pos", { I(), I(), I(), I() }, I(), host_abi::host_avatar_get_joint_pos)) return false;
+            // Appearance mutation (avatar_write).
+            if (!bind_avatar("avatar_set_model", { I(), I(), I() }, I(), host_abi::host_avatar_set_model)) return false;
+            if (!bind_avatar("avatar_set_model_hash", { I(), I(), I() }, I(), host_abi::host_avatar_set_model_hash)) return false;
+            if (!bind_avatar("avatar_set_scale", { I(), F() }, I(), host_abi::host_avatar_set_scale)) return false;
+            if (!bind_avatar("avatar_set_height", { I(), F() }, I(), host_abi::host_avatar_set_height)) return false;
+            if (!bind_avatar("avatar_set_color", { I(), I(), F(), F(), F() }, I(), host_abi::host_avatar_set_color)) return false;
+            // Animation (avatar_animate).
+            if (!bind_avatar("avatar_play_clip", { I(), I(), I(), F(), I(), F() }, I(), host_abi::host_avatar_play_clip)) return false;
+            if (!bind_avatar("avatar_stop_clip", { I(), F() }, I(), host_abi::host_avatar_stop_clip)) return false;
+            if (!bind_avatar("avatar_queue_clip", { I(), I(), I(), F(), I(), F() }, I(), host_abi::host_avatar_queue_clip)) return false;
+            if (!bind_avatar("avatar_set_locomotion_clip", { I(), I(), I(), I() }, I(), host_abi::host_avatar_set_locomotion_clip)) return false;
+            if (!bind_avatar("avatar_set_clip_time", { I(), F() }, I(), host_abi::host_avatar_set_clip_time)) return false;
+            if (!bind_avatar("avatar_set_paused", { I(), I() }, I(), host_abi::host_avatar_set_paused)) return false;
+            if (!bind_avatar("avatar_set_loop", { I(), I() }, I(), host_abi::host_avatar_set_loop)) return false;
+            if (!bind_avatar("avatar_set_speed", { I(), F() }, I(), host_abi::host_avatar_set_speed)) return false;
+            if (!bind_avatar("avatar_set_crossfade", { I(), F() }, I(), host_abi::host_avatar_set_crossfade)) return false;
+            if (!bind_avatar("avatar_set_authority", { I(), I() }, I(), host_abi::host_avatar_set_authority)) return false;
         }
 
         return true;

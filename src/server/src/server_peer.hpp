@@ -53,6 +53,12 @@ struct PeerSession {
     // Legacy clients keep remotes off and never receive ClassTag in binary
     // snapshots (their binary parser predates the class field).
     bool remotes{false};
+    // M4 avatar animation opt-in: client advertised "avatar_anim_v1":1.
+    // Legacy clients never receive AvatarAppearance/AvatarAnimator in
+    // snapshots/deltas and keep the capsule look (Addendum B10).
+    bool avatar_anim{false};
+    // M5 GUI opt-in advertisement ("gui_v1":1); echoed in join_accepted.
+    bool gui{false};
     bool join_rejected{false};
     std::string token;
     std::string token_tag;

@@ -122,6 +122,13 @@ struct EntitySnapshot {
     BoxCollider collider;
     bool has_avatar{false};
     Avatar avatar;
+    // M4 optional avatar appearance/animator components. Only serialized for
+    // peers that negotiated avatar_anim_v1 (binary kinds 4/5/6) or in JSON
+    // persistence; absent on legacy snapshots = capsule fallback.
+    bool has_appearance{false};
+    AvatarAppearance appearance;
+    bool has_animator{false};
+    AvatarAnimator animator;
     bool has_script{false};
     Script script;
     bool has_space{false};
@@ -168,10 +175,14 @@ struct WorldSnapshot {
     std::string room_name{"Room-Alpha"};
     std::vector<EntitySnapshot> entities;
 
-    std::string to_json() const;
+    // include_avatar=false omits avatar_appearance/avatar_animator (legacy
+    // peers); default true keeps room persistence/debug output complete.
+    std::string to_json(bool include_avatar = true) const;
     static bool from_json(const std::string& json_str, WorldSnapshot& out_snapshot);
     // Binary wire form (item 2); JSON remains persistence/debug format.
-    std::string to_binary(bool include_class = true) const;
+    // include_avatar=true writes avatar-extension kinds 4/5/6 so legacy peers
+    // never receive the new fields unless they advertised avatar_anim_v1.
+    std::string to_binary(bool include_class = true, bool include_avatar = false) const;
     static bool from_binary(const std::string& payload, WorldSnapshot& out_snapshot);
 
     // Captures all entities in the registry that have Transform (and Mesh if present)
@@ -216,6 +227,10 @@ inline constexpr uint16_t kEntityFieldPost      = 1u << 10;
 inline constexpr uint16_t kEntityFieldLight     = 1u << 11;
 inline constexpr uint16_t kEntityFieldService   = 1u << 12;
 inline constexpr uint16_t kEntityFieldClass     = 1u << 13;
+// M4 avatar extension mask bits: only sent in avatar-extension binary kinds
+// (4/5/6) to peers that advertised avatar_anim_v1.
+inline constexpr uint16_t kEntityFieldAppearance = 1u << 14;
+inline constexpr uint16_t kEntityFieldAnimator   = 1u << 15;
 
 // Authoritative state delta relative to a previous baseline snapshot.
 struct WorldDelta {
@@ -236,9 +251,9 @@ struct WorldDelta {
 
     bool empty() const { return removed_ids.empty() && entities.empty(); }
 
-    std::string to_json() const;
+    std::string to_json(bool include_avatar = true) const;
     static bool from_json(const std::string& json_str, WorldDelta& out_delta);
-    std::string to_binary(bool include_class = true) const;
+    std::string to_binary(bool include_class = true, bool include_avatar = false) const;
     static bool from_binary(const std::string& payload, WorldDelta& out_delta);
     static WorldDelta capture_delta(const WorldSnapshot& baseline, const WorldSnapshot& current);
 

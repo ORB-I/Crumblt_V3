@@ -23,6 +23,8 @@
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/avatar_model.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/raytrace_gl.hpp"
 #include <filesystem>
 #include <fstream>
@@ -6326,6 +6328,878 @@ end
         }
     }
 
+
+
+    // 10. M4 avatar animation state machine + snapshot extension.
+    {
+        using namespace crumblt::avatar;
+        auto nearf = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
+        // 10a. State machine: thresholds, rate scaling, crossfades, one-shots, overrides.
+        {
+            StateMachineConfig cfg;
+            CHECK(compute_locomotion_state(true, math::Vec3{0.0f, 0.0f, 0.0f}, cfg) == LocomotionState::Idle);
+            CHECK(compute_locomotion_state(true, math::Vec3{0.149f, 0.0f, 0.0f}, cfg) == LocomotionState::Idle);
+            CHECK(compute_locomotion_state(true, math::Vec3{0.15f, 0.0f, 0.0f}, cfg) == LocomotionState::Walk);
+            CHECK(compute_locomotion_state(true, math::Vec3{3.99f, 5.0f, 0.0f}, cfg) == LocomotionState::Walk);
+            CHECK(compute_locomotion_state(true, math::Vec3{4.0f, 0.0f, 0.0f}, cfg) == LocomotionState::Run);
+            CHECK(compute_locomotion_state(false, math::Vec3{0.0f, 0.5f, 0.0f}, cfg) == LocomotionState::Fall);
+            CHECK(compute_locomotion_state(false, math::Vec3{0.0f, 0.51f, 0.0f}, cfg) == LocomotionState::Jump);
+            CHECK(compute_locomotion_state(false, math::Vec3{8.0f, -3.0f, 0.0f}, cfg) == LocomotionState::Fall);
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Walk, 2.0f, cfg), 1.0f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Walk, 1.0f, cfg), 0.5f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Walk, 10.0f, cfg), 1.5f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Run, 6.0f, cfg), 1.0f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Run, 0.1f, cfg), 0.5f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Run, 30.0f, cfg), 1.5f, 1e-6f));
+            CHECK(nearf(locomotion_playback_rate(LocomotionState::Idle, 9.0f, cfg), 1.0f, 1e-6f));
+            LocomotionState parsed_state;
+            CHECK(parse_locomotion_state("run", parsed_state) && parsed_state == LocomotionState::Run);
+            CHECK(!parse_locomotion_state("hop", parsed_state));
+            CHECK(locomotion_alias(LocomotionState::Idle, 0) != nullptr);
+
+            const auto def_ap = default_animated_appearance();
+            CHECK(def_ap.model_asset == kDefaultAvatarModelAsset && def_ap.model_hash == kDefaultAvatarModelHash);
+            CHECK(def_ap.scale == 1.0f && def_ap.tint.x == 1.0f && def_ap.body_color.z == 1.0f);
+
+            SkinnedModelData rig;
+            std::string load_err;
+            CHECK(load_skinned_model(kDefaultAvatarModelAsset, rig, load_err));
+            CHECK(rig.clips.size() == 5 && rig.primary_skeleton() != nullptr);
+
+            AvatarAnimationRuntime rt;
+            rt.set_model(&rig);
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Idle);
+            CHECK(rt.active_clip_name() == "Idle");
+            CHECK(rt.active_clip_index() >= 0);
+            Pose pose;
+            CHECK(rt.evaluate(pose));
+            CHECK(pose.joint_count == rig.primary_skeleton()->joints.size());
+            std::string warn;
+            CHECK(!rt.consume_warning(warn));
+
+            // Crossfade Idle -> Walk: two blended states at first, one after the fade.
+            rt.update(1.0f / 60.0f, true, math::Vec3{1.0f, 0.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Walk);
+            CHECK(rt.active_clip_name() == "Walk");
+            CHECK(nearf(rt.playback_speed(), 0.5f, 1e-4f));
+            CHECK(rt.animator().state_count == 2);
+            bool saw_walk_state = false, saw_idle_fading = false;
+            for (size_t i = 0; i < rt.animator().state_count; ++i) {
+                const auto& st = rt.animator().states[i];
+                if (st.clip_index == rt.active_clip_index()) {
+                    saw_walk_state = true;
+                    CHECK(st.target_weight == 1.0f);
+                    CHECK(nearf(st.fade_in, 0.15f, 1e-5f));
+                } else {
+                    saw_idle_fading = true;
+                    CHECK(st.target_weight == 0.0f);
+                    CHECK(st.fade_speed > 0.0f);
+                }
+            }
+            CHECK(saw_walk_state && saw_idle_fading);
+            for (int i = 0; i < 14; ++i)
+                rt.update(1.0f / 60.0f, true, math::Vec3{1.0f, 0.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.animator().state_count == 1);
+
+            // Walk -> Run with rate scaling from reference speed.
+            rt.update(1.0f / 60.0f, true, math::Vec3{5.0f, 0.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Run);
+            CHECK(rt.active_clip_name() == "Run");
+            CHECK(nearf(rt.playback_speed(), 5.0f / 6.0f, 1e-4f));
+
+            // Jump -> Fall (air fade 0.10 s) -> land back to Idle.
+            rt.update(1.0f / 60.0f, false, math::Vec3{0.0f, 2.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Jump);
+            CHECK(rt.active_clip_name() == "Jump");
+            bool saw_air_fade = false;
+            for (size_t i = 0; i < rt.animator().state_count; ++i) {
+                const auto& st = rt.animator().states[i];
+                if (st.clip_index == rt.active_clip_index() && st.fade_in > 0.0f)
+                    saw_air_fade = nearf(st.fade_in, 0.10f, 1e-5f);
+            }
+            CHECK(saw_air_fade);
+            rt.update(1.0f / 60.0f, false, math::Vec3{0.0f, -2.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Fall);
+            CHECK(rt.active_clip_name() == "Fall");
+            rt.update(1.0f / 60.0f, true, math::Vec3{0.0f, 0.0f, 0.0f}, nullptr, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Idle);
+            CHECK(rt.active_clip_name() == "Idle");
+
+            // One-shot queue: starts immediately, returns to locomotion, next follows.
+            CHECK(rt.queue_clip("Jump", 1.0f));
+            CHECK(!rt.one_shot_active());
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.one_shot_active());
+            CHECK(rt.active_clip_name() == "Jump");
+            CHECK(rt.queued_one_shot_count() == 0);
+            CHECK(rt.queue_clip("Fall", 1.0f));
+            CHECK(rt.queued_one_shot_count() == 1);
+            bool saw_finish = false, saw_second = false;
+            for (int i = 0; i < 80; ++i) {
+                rt.update(1.0f / 30.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                for (const auto& ev : rt.frame_events()) {
+                    if (ev.kind == 1 && ev.clip == "Jump") saw_finish = true;
+                }
+                if (rt.active_clip_name() == "Fall" && rt.one_shot_active()) saw_second = true;
+            }
+            CHECK(saw_finish);
+            CHECK(saw_second);
+            for (int i = 0; i < 10; ++i)
+                rt.update(1.0f / 30.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(!rt.one_shot_active());
+            CHECK(rt.active_clip_name() == "Idle");
+
+            // One-shot queue capacity + warning.
+            for (size_t i = 0; i < kMaxQueuedOneShots; ++i) CHECK(rt.queue_clip("Run", 1.0f));
+            CHECK(!rt.queue_clip("Run", 1.0f));
+            CHECK(rt.consume_warning(warn) && warn.find("queue full") != std::string::npos);
+
+            // Direct override, missing clip keeps current, alias/case lookup, stop.
+            rt.set_model(&rig);
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.play_clip("Walk", 1.25f, false, 0.1f));
+            CHECK(rt.override_active());
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.active_clip_name() == "Walk");
+            CHECK(rt.locomotion_state() == LocomotionState::Idle);
+            CHECK(!rt.play_clip("NoSuchClip"));
+            CHECK(rt.consume_warning(warn) && warn.find("NoSuchClip") != std::string::npos);
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.active_clip_name() == "Walk");
+            CHECK(rt.play_clip("run"));
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.active_clip_name() == "Run");
+            rt.stop_clip();
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(!rt.override_active());
+            CHECK(rt.active_clip_name() == "Idle");
+
+            // Studio inspector preview pin.
+            CHECK(rt.set_preview("Run", 0.33f, 1.0f, true, true));
+            CHECK(rt.preview_active());
+            CHECK(nearf(rt.active_clip_time(), 0.33f, 1e-6f));
+            rt.update(0.5f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt.preview_active() && nearf(rt.active_clip_time(), 0.33f, 1e-6f));
+            CHECK(rt.evaluate(pose));
+            rt.clear_preview();
+            CHECK(!rt.preview_active());
+
+            // Replicated intent override + one-shot with server tick offset.
+            crumblt::ecs::AvatarAnimator intent = default_avatar_animator();
+            rt.set_model(&rig);
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, &intent, 0);
+            CHECK(rt.locomotion_state() == LocomotionState::Idle && rt.active_clip_name() == "Idle");
+            intent.current_clip = "Run";
+            intent.clip_start_tick = 7;
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, &intent, 7);
+            CHECK(rt.active_clip_name() == "Run");
+            CHECK(rt.override_active());
+            CHECK(rt.locomotion_state() == LocomotionState::Idle);
+            intent.current_clip.clear();
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, &intent, 8);
+            CHECK(!rt.override_active());
+            CHECK(rt.active_clip_name() == "Idle");
+            intent.one_shot_clip = "Jump";
+            intent.one_shot_start_tick = 100;
+            intent.one_shot_speed = 1.0f;
+            intent.one_shot_seq = 1;
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, &intent, 110);
+            CHECK(rt.one_shot_active());
+            CHECK(rt.active_clip_name() == "Jump");
+            CHECK(rt.active_clip_time() >= 0.49f && rt.active_clip_time() < 0.56f);
+            const float t_before = rt.active_clip_time();
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, &intent, 110);
+            CHECK(rt.queued_one_shot_count() == 0);
+            CHECK(rt.active_clip_time() > t_before);
+
+            // Missing state clip fallback: static rest -> one-time warning; default clip fallback.
+            SkinnedModelData renamed = rig;
+            const char* names[5] = {"ClipA", "ClipB", "ClipC", "ClipD", "ClipE"};
+            for (size_t i = 0; i < renamed.clips.size() && i < 5; ++i)
+                renamed.clips[i].name = names[i];
+            AvatarAnimationRuntime rt2;
+            rt2.set_model(&renamed);
+            rt2.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt2.active_clip_index() == -1);
+            CHECK(rt2.consume_warning(warn) && warn.find("missing clip") != std::string::npos);
+            rt2.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(!rt2.consume_warning(warn)); // warning is one-time per state
+            rt2.set_default_clip("ClipC");
+            rt2.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(rt2.active_clip_name() == "ClipC");
+            CHECK(rt2.consume_warning(warn) && warn.find("falling back") != std::string::npos);
+            rt2.set_locomotion_clip(LocomotionState::Walk, "ClipD");
+            rt2.update(1.0f / 60.0f, true, math::Vec3{1.0f, 0.0f, 0.0f}, nullptr, 0);
+            CHECK(rt2.active_clip_name() == "ClipD");
+            CHECK(rt2.queue_clip("MissingOneShot") == false);
+            CHECK(rt2.consume_warning(warn));
+
+            // CPU skinning through the runtime produces posed geometry + bounds.
+            std::vector<SkinnedMeshOutput> skinned;
+            Pose out_pose;
+            math::Vec3 bmin{}, bmax{};
+            rt.set_model(&rig);
+            rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+            CHECK(skin_runtime_avatar(rig, rt, skinned, out_pose, &bmin, &bmax));
+            CHECK(skinned.size() == rig.meshes.size());
+            CHECK(bmax.y > bmin.y && bmax.x > bmin.x);
+        }
+
+        // 10b. Snapshot JSON + binary avatar extension round-trip.
+        {
+            using namespace crumblt::ecs;
+            crumblt::Registry reg;
+            auto e = reg.create();
+            reg.emplace<Transform>(e, math::Vec3{1, 2, 3}, math::Quat::identity(), math::Vec3{1, 1, 1});
+            Avatar avatar;
+            avatar.user_id = "u1"; avatar.username = "Tester"; avatar.peer_id = 2;
+            avatar.eye_height = 1.6f; avatar.is_grounded = true;
+            reg.emplace<Avatar>(e, avatar);
+            AvatarAppearance ap = default_animated_appearance();
+            ap.scale = 1.1f; ap.height = 1.85f;
+            ap.tint = math::Vec3{0.9f, 0.8f, 0.7f};
+            ap.body_color = math::Vec3{0.2f, 0.3f, 0.4f};
+            ap.shirt_color = math::Vec3{0.5f, 0.6f, 0.7f};
+            ap.pants_color = math::Vec3{0.1f, 0.2f, 0.3f};
+            reg.emplace<AvatarAppearance>(e, ap);
+            AvatarAnimator an = default_avatar_animator();
+            an.current_clip = "Run";
+            an.queued_one_shot = "Jump";
+            an.clip_time = 0.42f;
+            an.speed = 1.25f;
+            an.loop = false;
+            an.paused = true;
+            an.crossfade_time = 0.1f;
+            an.playback_authority = 1;
+            an.locomotion_state = 2;
+            an.clip_start_tick = 123456789ull;
+            an.one_shot_clip = "Jump";
+            an.one_shot_start_tick = 987654321ull;
+            an.one_shot_speed = 1.5f;
+            an.one_shot_seq = 42;
+            reg.emplace<AvatarAnimator>(e, an);
+
+            WorldSnapshot snap = WorldSnapshot::capture(reg, 77, "AvatarRoom");
+            CHECK(snap.entities.size() == 1);
+            CHECK(snap.entities[0].has_appearance && snap.entities[0].has_animator);
+
+            const std::string json_full = snap.to_json();
+            CHECK(json_full.find("avatar_appearance") != std::string::npos);
+            CHECK(json_full.find("avatar_animator") != std::string::npos);
+            WorldSnapshot from_json_snap;
+            CHECK(WorldSnapshot::from_json(json_full, from_json_snap));
+            CHECK(from_json_snap.entities.size() == 1);
+            const auto& fe = from_json_snap.entities[0];
+            CHECK(fe.has_appearance && fe.has_animator);
+            CHECK(fe.appearance.model_asset == ap.model_asset && fe.appearance.model_hash == ap.model_hash);
+            CHECK(nearf(fe.appearance.scale, ap.scale, 1e-5f) && nearf(fe.appearance.height, ap.height, 1e-5f));
+            CHECK(nearf(fe.appearance.body_color.x, 0.2f, 1e-5f) && nearf(fe.appearance.pants_color.z, 0.3f, 1e-5f));
+            CHECK(fe.animator.current_clip == "Run" && fe.animator.queued_one_shot == "Jump");
+            CHECK(fe.animator.clip_start_tick == 123456789ull && fe.animator.one_shot_start_tick == 987654321ull);
+            CHECK(fe.animator.one_shot_seq == 42 && fe.animator.playback_authority == 1 && fe.animator.locomotion_state == 2);
+            CHECK(fe.animator.loop == false && fe.animator.paused == true);
+            const std::string json_legacy = snap.to_json(false);
+            CHECK(json_legacy.find("avatar_appearance") == std::string::npos);
+            CHECK(json_legacy.find("avatar_animator") == std::string::npos);
+            CHECK(WorldSnapshot::from_json(json_legacy, from_json_snap));
+            CHECK(!from_json_snap.entities[0].has_appearance && !from_json_snap.entities[0].has_animator);
+
+            const std::string bin_legacy = snap.to_binary(true, false);
+            CHECK(bin_legacy.size() > 5 && bin_legacy[4] == 1);
+            WorldSnapshot from_bin_legacy;
+            CHECK(WorldSnapshot::from_binary(bin_legacy, from_bin_legacy));
+            CHECK(!from_bin_legacy.entities[0].has_appearance && !from_bin_legacy.entities[0].has_animator);
+            const std::string bin_ext = snap.to_binary(true, true);
+            CHECK(bin_ext[4] == 4);
+            WorldSnapshot from_bin_ext;
+            CHECK(WorldSnapshot::from_binary(bin_ext, from_bin_ext));
+            CHECK(from_bin_ext.entities.size() == 1);
+            const auto& be = from_bin_ext.entities[0];
+            CHECK(be.has_appearance && be.has_animator);
+            CHECK(be.appearance.model_asset == ap.model_asset && be.appearance.model_hash == ap.model_hash);
+            CHECK(nearf(be.appearance.shirt_color.y, 0.6f, 1e-5f));
+            CHECK(be.animator.current_clip == "Run" && be.animator.one_shot_seq == 42 &&
+                  be.animator.clip_start_tick == 123456789ull);
+            std::string bad_kind = bin_ext; bad_kind[4] = 9;
+            CHECK(!WorldSnapshot::from_binary(bad_kind, from_bin_ext));
+            const std::string trunc = bin_ext.substr(0, bin_ext.size() - 3);
+            CHECK(!WorldSnapshot::from_binary(trunc, from_bin_ext));
+
+            // apply_to restores the components; legacy snapshot removes them (capsule fallback).
+            crumblt::Registry reg2;
+            snap.apply_to(reg2);
+            entt::entity found = entt::null;
+            for (auto ent : reg2.view<const Avatar>()) found = ent;
+            CHECK(found != entt::null);
+            auto* restored_ap = reg2.try_get<AvatarAppearance>(found);
+            auto* restored_an = reg2.try_get<AvatarAnimator>(found);
+            CHECK(restored_ap && restored_an);
+            if (restored_ap && restored_an) {
+                CHECK(restored_ap->model_asset == ap.model_asset && restored_ap->body_color.y == ap.body_color.y);
+                CHECK(restored_an->current_clip == "Run" && restored_an->one_shot_seq == 42);
+            }
+            WorldSnapshot legacy_snap = from_bin_legacy;
+            legacy_snap.apply_to(reg2);
+            CHECK(reg2.try_get<AvatarAppearance>(found) == nullptr);
+            CHECK(reg2.try_get<AvatarAnimator>(found) == nullptr);
+
+            // Room schema validation accepts well-formed extension fields, rejects bad ones.
+            std::string rerr;
+            CHECK(crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1,\"transform\":{\"position\":[0,0,0],\"rotation\":[0,0,0,1],\"scale\":[1,1,1]},"
+                "\"avatar_appearance\":{\"model_asset\":\"assets/models/avatar/avatar_animated_v3.glb\",\"model_hash\":\"abc\",\"scale\":1.0,\"height\":1.9,"
+                "\"tint\":[1,1,1],\"body_color\":[1,1,1],\"shirt_color\":[1,1,1],\"pants_color\":[1,1,1]},"
+                "\"avatar_animator\":{\"current_clip\":\"Wave\",\"speed\":1.0,\"loop\":true,\"paused\":false,\"crossfade_time\":0.15,"
+                "\"playback_authority\":0,\"locomotion_state\":0,\"clip_start_tick\":0,\"one_shot_clip\":\"\",\"one_shot_start_tick\":0,"
+                "\"one_shot_speed\":1.0,\"one_shot_seq\":0,\"clip_time\":0,\"queued_one_shot\":\"\"}}]}", rerr));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar_appearance\":{\"scale\":0}}]}", rerr));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar_animator\":{\"locomotion_state\":9}}]}", rerr));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar_animator\":{\"loop\":\"yes\"}}]}", rerr));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1,\"avatar_appearance\":{\"model_asset\":123}}]}", rerr));
+        }
+
+        // 10c. Delta capture/merge with avatar extension components.
+        {
+            using namespace crumblt::ecs;
+            WorldSnapshot base;
+            base.schema_version = kSupportedSchemaVersion;
+            base.tick = 1; base.room_name = "DeltaRoom";
+            EntitySnapshot e0;
+            e0.id = 5; e0.service = "Workspace"; e0.has_transform = true;
+            e0.transform.position = math::Vec3{0, 0, 0};
+            e0.transform.rotation = math::Quat::identity();
+            e0.transform.scale = math::Vec3{1, 1, 1};
+            base.entities.push_back(e0);
+
+            WorldSnapshot cur = base; cur.tick = 2;
+            cur.entities[0].has_appearance = true;
+            cur.entities[0].appearance = default_animated_appearance();
+            cur.entities[0].has_animator = true;
+            cur.entities[0].animator.current_clip = "Wave";
+            cur.entities[0].animator.one_shot_clip = "Jump";
+            cur.entities[0].animator.one_shot_seq = 9;
+            cur.entities[0].animator.one_shot_start_tick = 40;
+            WorldDelta d = WorldDelta::capture_delta(base, cur);
+            CHECK(d.entities.size() == 1 && d.changed_fields.size() == 1);
+            CHECK((d.changed_fields[0] & kEntityFieldAppearance) != 0);
+            CHECK((d.changed_fields[0] & kEntityFieldAnimator) != 0);
+            const std::string db = d.to_binary(true, true);
+            CHECK(db.size() > 5 && db[4] == 6);
+            WorldDelta d_dec;
+            CHECK(WorldDelta::from_binary(db, d_dec));
+            CHECK((d_dec.changed_fields[0] & kEntityFieldAnimator) != 0);
+            WorldSnapshot merged = base;
+            d_dec.apply_to_snapshot(merged);
+            CHECK(merged.entities[0].has_appearance && merged.entities[0].has_animator);
+            CHECK(merged.entities[0].animator.current_clip == "Wave" && merged.entities[0].animator.one_shot_seq == 9);
+            CHECK(merged.entities[0].appearance.model_hash == cur.entities[0].appearance.model_hash);
+
+            // Legacy peer delta (kind 3) strips the extension bits.
+            const std::string db_legacy = d.to_binary(true, false);
+            CHECK(db_legacy[4] == 3);
+            WorldDelta d_legacy;
+            CHECK(WorldDelta::from_binary(db_legacy, d_legacy));
+            CHECK((d_legacy.changed_fields[0] & kEntityFieldAppearance) == 0);
+            CHECK((d_legacy.changed_fields[0] & kEntityFieldAnimator) == 0);
+            WorldSnapshot merged_legacy = base;
+            d_legacy.apply_to_snapshot(merged_legacy);
+            CHECK(!merged_legacy.entities[0].has_appearance && !merged_legacy.entities[0].has_animator);
+
+            // Removing the components is replicated too.
+            WorldDelta d_remove = WorldDelta::capture_delta(cur, base);
+            CHECK(d_remove.entities.size() == 1);
+            CHECK((d_remove.changed_fields[0] & kEntityFieldAppearance) != 0);
+            WorldDelta d_remove_dec;
+            CHECK(WorldDelta::from_binary(d_remove.to_binary(true, true), d_remove_dec));
+            WorldSnapshot merged_remove = cur;
+            d_remove_dec.apply_to_snapshot(merged_remove);
+            CHECK(!merged_remove.entities[0].has_appearance && !merged_remove.entities[0].has_animator);
+
+            // Non-compact full delta (kind 5 / legacy kind 2).
+            WorldDelta full;
+            full.is_delta = true;
+            full.schema_version = kSupportedSchemaVersion;
+            full.base_tick = 1; full.tick = 2; full.room_name = "DeltaRoom";
+            full.entities.push_back(cur.entities[0]);
+            CHECK(full.changed_fields.empty());
+            const std::string fb = full.to_binary(true, true);
+            CHECK(fb[4] == 5);
+            WorldDelta full_dec;
+            CHECK(WorldDelta::from_binary(fb, full_dec));
+            CHECK(full_dec.entities.size() == 1 && full_dec.entities[0].has_appearance && full_dec.entities[0].has_animator);
+            CHECK(full_dec.entities[0].animator.one_shot_seq == 9);
+            const std::string fb_legacy = full.to_binary(true, false);
+            CHECK(fb_legacy[4] == 2);
+            WorldDelta full_legacy_dec;
+            CHECK(WorldDelta::from_binary(fb_legacy, full_legacy_dec));
+            CHECK(!full_legacy_dec.entities[0].has_appearance && !full_legacy_dec.entities[0].has_animator);
+        }
+    }
+
+    // 11. M4 avatar scripting (Luau + WASM), events, model safety, benchmark.
+    {
+        using namespace crumblt::avatar;
+        auto nearf = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
+        auto has_line = [](const std::vector<crumblt::luau::LuauSandbox::OutputLine>& out, const std::string& want) {
+            for (const auto& l : out) if (l.text == want) return true;
+            return false;
+        };
+        auto has_text = [](const std::vector<crumblt::luau::LuauSandbox::OutputLine>& out, const std::string& sub) {
+            for (const auto& l : out) if (l.text.find(sub) != std::string::npos) return true;
+            return false;
+        };
+        auto has_log = [](const std::vector<std::string>& logs, const std::string& sub) {
+            for (const auto& l : logs) if (l.find(sub) != std::string::npos) return true;
+            return false;
+        };
+        auto lower_str = [](std::string s) {
+            for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            return s;
+        };
+
+        // 11a. Luau avatar scripting: methods, components, rate limit, events, caps, ownership.
+        using namespace crumblt::ecs;
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_uid = 950;
+        auto add_avatar = [&](uint32_t id, const char* name) {
+            auto e = reg.create(static_cast<entt::entity>(id));
+            idmap[id] = e;
+            reg.emplace<Name>(e, name);
+            reg.emplace<Placement>(e, Placement{0, false, "Workspace"});
+            reg.emplace<Transform>(e, math::Vec3{0, 0, 0}, math::Quat::identity(), math::Vec3{1, 1, 1});
+            reg.emplace<AvatarAppearance>(e, default_animated_appearance());
+            reg.emplace<AvatarAnimator>(e, default_avatar_animator());
+            return e;
+        };
+        auto hero_e = add_avatar(901, "Hero");
+        auto builder_e = add_avatar(902, "Builder");
+        {
+            using crumblt::luau::LuauSandbox;
+            LuauSandbox sb;
+            std::unordered_set<std::string> caps{"hierarchy_read", "instance_events", "call_scripts",
+                                                  "avatar_read", "avatar_write", "avatar_animate", "avatar_events"};
+            std::vector<uint32_t> users;
+            CHECK(sb.init(nullptr, 800000, 16u*1024u*1024u, &reg, &idmap, &next_uid,
+                          &caps, &users, "scripts/m4_avatar_server.luau", 1, false, 0, 32));
+            std::vector<std::string> logs;
+            sb.host_ctx.log_sink = [&](int, const std::string& msg) { logs.push_back(msg); };
+            sb.host_ctx.current_tick = 42;
+            sb.host_ctx.clock_seconds = 0.0;
+            const bool loaded = sb.load_source(R"LUAU(local world = services.World
+local hero = world.Hero
+local ap = hero:GetComponent('AvatarAppearance')
+local an = hero:GetComponent('AvatarAnimator')
+assert(hero ~= nil and ap ~= nil and an ~= nil)
+local clips = hero:GetClips()
+local joints = hero:GetJointNames()
+local head = hero:GetJointPosition('Head')
+local nope = hero:GetJointPosition('NoSuchJoint')
+local ran = false
+function on_tick(dt)
+  if dt < 0.5 then return end
+  if ran then return end
+  ran = true
+  print('R:' .. tostring(#clips) .. ':' .. tostring(hero:HasClip('run')) .. ':' .. tostring(hero:HasClip('no_such_clip')) .. ':' .. tostring(#joints) .. ':' .. tostring(head ~= nil) .. ':' .. tostring(nope == nil))
+  local r1 = hero:PlayAnimation('run', {speed = 1.25, loop = false, fade = 0.2})
+  local r2 = hero:QueueAnimation('Jump')
+  local r3 = hero:SetLocomotionClip('Walk', 'Run')
+  local r4 = hero:SetLocomotionClip('Walk', 'MissingClip')
+  local r5 = hero:PlayAnimation('NotAClip')
+  ap.Scale = 1.2
+  ap.Height = 1.75
+  ap.BodyColor = {r = 0.2, g = 0.3, b = 0.4}
+  local ok1, err1 = pcall(function() ap.ModelAsset = 'assets/models/avatar/does_not_exist.glb' end)
+  local ok2, err2 = pcall(function() ap.ModelHash = 'deadbeef' end)
+  local r11 = hero:PlayAnimation('Run')
+  local ok3, err3 = pcall(function() hero.AvatarAnimator.Speed = 3 end)
+  print('A:' .. tostring(r1) .. ':' .. tostring(r2) .. ':' .. tostring(r3) .. ':' .. tostring(r4) .. ':' .. tostring(r5) .. ':' .. tostring(ok1) .. ':' .. tostring(ok2) .. ':' .. tostring(r11) .. ':' .. tostring(ok3))
+  print('PE1:' .. tostring(err1))
+  print('PE2:' .. tostring(err2))
+  print('PE3:' .. tostring(err3))
+  print('V:' .. string.format('%.2f', ap.Scale) .. ':' .. an.CurrentClip .. ':' .. string.format('%.2f', an.Speed) .. ':' .. tostring(an.Loop) .. ':' .. string.format('%.2f', an.CrossfadeTime) .. ':' .. an.QueuedOneShot .. ':' .. tostring(an.PlaybackAuthority))
+  services.Shared.Events.animation_started:Connect(function(p)
+    print('EVT:' .. tostring(p.entity_id) .. ':' .. tostring(p.clip))
+  end)
+end
+)LUAU", "m4_avatar_server", false);
+            if (!loaded) std::cerr << "[test] m4_avatar_server load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            CHECK(sb.execute_on_tick(1.0));
+            std::vector<LuauSandbox::OutputLine> out;
+            sb.drain_output(out);
+            CHECK(has_line(out, "R:5:true:false:12:true:true"));
+            CHECK(has_line(out, "A:true:true:true:false:false:false:false:false:false"));
+            CHECK(has_line(out, "V:1.20:Run:1.25:false:0.20:Jump:0"));
+            CHECK(has_text(out, "PE1:") && has_text(out, "invalid avatar model asset") && has_text(out, "avatar model asset not found"));
+            CHECK(has_text(out, "PE2:") && has_text(out, "ModelHash does not match"));
+            CHECK(has_text(out, "PE3:") && has_text(out, "rate limited"));
+            CHECK(has_log(logs, "avatar animation: missing clip 'MissingClip'"));
+            CHECK(has_log(logs, "avatar animation: missing clip 'NotAClip' (keeping current animation)"));
+            CHECK(has_log(logs, "avatar animation rate limited (10 calls/s)"));
+            const auto* hap = reg.try_get<AvatarAppearance>(hero_e);
+            const auto* han = reg.try_get<AvatarAnimator>(hero_e);
+            CHECK(hap && han);
+            if (hap && han) {
+                CHECK(nearf(hap->scale, 1.2f, 1e-4f));
+                CHECK(nearf(hap->height, 1.75f, 1e-4f));
+                CHECK(nearf(hap->body_color.y, 0.3f, 1e-4f));
+                CHECK(hap->model_asset == kDefaultAvatarModelAsset);
+                CHECK(lower_str(hap->model_hash) == lower_str(kDefaultAvatarModelHash));
+                CHECK(han->current_clip == "Run");
+                CHECK(han->loop == false);
+                CHECK(nearf(han->speed, 1.25f, 1e-4f));
+                CHECK(nearf(han->crossfade_time, 0.2f, 1e-4f));
+                CHECK(han->clip_start_tick == 42ull);
+                CHECK(han->one_shot_clip == "Jump");
+                CHECK(han->queued_one_shot == "Jump");
+                CHECK(han->one_shot_seq == 1u);
+                CHECK(han->locomotion_clips[1] == "Run");
+                CHECK(han->locomotion_clips[0].empty());
+                CHECK(han->playback_authority == 0);
+            }
+            auto payload = crumblt::luau::ScriptValue::make_table();
+            payload.fields["entity_id"] = crumblt::luau::ScriptValue::make_number(901);
+            payload.fields["clip"] = crumblt::luau::ScriptValue::make_string("Jump");
+            sb.dispatch_event("animation_started", payload);
+            CHECK(sb.execute_on_tick(0.05));
+            std::vector<LuauSandbox::OutputLine> out2;
+            sb.drain_output(out2);
+            CHECK(has_line(out2, "EVT:901:Jump"));
+            sb.cleanup();
+        }
+        {
+            // Capability denial (no avatar_* caps).
+            using crumblt::luau::LuauSandbox;
+            LuauSandbox sb;
+            std::unordered_set<std::string> caps{"hierarchy_read", "instance_events"};
+            std::vector<uint32_t> users;
+            CHECK(sb.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_uid,
+                          &caps, &users, "scripts/m4_avatar_denied.luau", 1, false, 0, 32));
+            const bool loaded = sb.load_source(R"LUAU(local hero = services.World.Hero
+local ap = hero:GetComponent('AvatarAppearance')
+local ok1, err1 = pcall(function() return hero:GetClips() end)
+local ok2, err2 = pcall(function() return hero:PlayAnimation('Run') end)
+local ok3, err3 = pcall(function() ap.Scale = 1.5 end)
+local ok4, err4 = pcall(function() return services.Shared.Events.animation_started end)
+print('D:' .. tostring(ok1) .. ':' .. tostring(ok2) .. ':' .. tostring(ok3) .. ':' .. tostring(ok4))
+print('DE1:' .. tostring(err1))
+print('DE2:' .. tostring(err2))
+print('DE3:' .. tostring(err3))
+print('DE4:' .. tostring(err4))
+)LUAU", "m4_avatar_denied", false);
+            if (!loaded) std::cerr << "[test] m4_avatar_denied load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            std::vector<LuauSandbox::OutputLine> out;
+            sb.drain_output(out);
+            CHECK(has_line(out, "D:false:false:false:false"));
+            CHECK(has_text(out, "DE1:") && has_text(out, "capability denied: avatar_read"));
+            CHECK(has_text(out, "DE2:") && has_text(out, "capability denied: avatar_animate"));
+            CHECK(has_text(out, "DE3:") && has_text(out, "capability denied: avatar_write"));
+            CHECK(has_text(out, "DE4:") && has_text(out, "capability denied: avatar_events"));
+            sb.cleanup();
+        }
+        {
+            // Client ownership: remote avatars refuse control, local avatar allowed (authority=1).
+            using crumblt::luau::LuauSandbox;
+            LuauSandbox cli;
+            cli.caller_context = "Client";
+            cli.allow_server_services = false;
+            std::unordered_set<std::string> caps{"hierarchy_read", "instance_events", "call_scripts",
+                                                  "avatar_read", "avatar_write", "avatar_animate", "avatar_events"};
+            std::vector<uint32_t> users;
+            CHECK(cli.init(nullptr, 500000, 16u*1024u*1024u, &reg, &idmap, &next_uid,
+                           &caps, &users, "scripts/m4_avatar_client.luau", 1, false, 0, 32));
+            cli.host_ctx.local_user_entity_id = 902;
+            const bool loaded = cli.load_source(R"LUAU(local hero = services.World.Hero
+local builder = services.World.Builder
+local ok1, err1 = pcall(function() return hero:PlayAnimation('Run') end)
+local ok2, err2 = pcall(function() return hero:QueueAnimation('Jump') end)
+local r3 = builder:PlayAnimation('Walk')
+local r4 = builder:QueueAnimation('Jump')
+print('C:' .. tostring(ok1) .. ':' .. tostring(ok2) .. ':' .. tostring(r3) .. ':' .. tostring(r4))
+print('CE1:' .. tostring(err1))
+print('CE2:' .. tostring(err2))
+)LUAU", "m4_avatar_client", false);
+            if (!loaded) std::cerr << "[test] m4_avatar_client load failed: " << cli.last_error << "\n";
+            CHECK(loaded);
+            std::vector<LuauSandbox::OutputLine> out;
+            cli.drain_output(out);
+            CHECK(has_line(out, "C:false:false:true:true"));
+            CHECK(has_text(out, "CE1:") && has_text(out, "ERR_OWNERSHIP"));
+            CHECK(has_text(out, "CE2:") && has_text(out, "ERR_OWNERSHIP"));
+            const auto* ban = reg.try_get<AvatarAnimator>(builder_e);
+            CHECK(ban && ban->current_clip == "Walk" && ban->queued_one_shot == "Jump" &&
+                  ban->one_shot_seq == 1u && ban->playback_authority == 1);
+            const auto* han = reg.try_get<AvatarAnimator>(hero_e);
+            CHECK(han && han->current_clip == "Run" && han->one_shot_seq == 1u && han->playback_authority == 0);
+            cli.cleanup();
+        }
+
+        // 11b. WASM avatar ABI (read/write/animate + capability denial).
+        {
+            using crumblt::wasm::WasmSandbox;
+            crumblt::Registry wreg;
+            std::unordered_map<uint32_t, entt::entity> widmap;
+            uint32_t wnext = 1000;
+            auto we = wreg.create(static_cast<entt::entity>(701));
+            widmap[701] = we;
+            wreg.emplace<Name>(we, "WasmAvatar");
+            wreg.emplace<Placement>(we, Placement{0, false, "Workspace"});
+            wreg.emplace<Transform>(we, math::Vec3{0, 0, 0}, math::Quat::identity(), math::Vec3{1, 1, 1});
+            wreg.emplace<AvatarAppearance>(we, default_animated_appearance());
+            wreg.emplace<AvatarAnimator>(we, default_avatar_animator());
+            std::unordered_set<std::string> wcaps{"avatar_read", "avatar_write", "avatar_animate"};
+            std::vector<uint32_t> wusers;
+            WasmSandbox ws;
+            CHECK(ws.init(nullptr, 800000, 16u*1024u*1024u, &wreg, &widmap, &wnext,
+                          &wcaps, &wusers, "scripts/m4_avatar_wasm.wat", 1, false, 0, 8));
+            const char* wat = R"WAT((module
+  (import "env" "avatar_exists" (func $exists (param i32) (result i32)))
+  (import "env" "avatar_get_scale" (func $get_scale (param i32) (result f32)))
+  (import "env" "avatar_get_clip_count" (func $clip_count (param i32) (result i32)))
+  (import "env" "avatar_has_clip" (func $has_clip (param i32 i32 i32) (result i32)))
+  (import "env" "avatar_get_joint_count" (func $joint_count (param i32) (result i32)))
+  (import "env" "avatar_play_clip" (func $play (param i32 i32 i32 f32 i32 f32) (result i32)))
+  (import "env" "avatar_queue_clip" (func $queue (param i32 i32 i32 f32 i32 f32) (result i32)))
+  (import "env" "avatar_get_clip" (func $get_clip (param i32 i32 i32) (result i32)))
+  (import "env" "avatar_set_scale" (func $set_scale (param i32 f32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "run")
+  (data (i32.const 32) "Jump")
+  (data (i32.const 48) "MissingClip")
+  (func (export "init")
+    (i32.store (i32.const 100) (call $exists (i32.const 701)))
+    (f32.store (i32.const 104) (call $get_scale (i32.const 701)))
+    (i32.store (i32.const 108) (call $clip_count (i32.const 701)))
+    (i32.store (i32.const 112) (call $has_clip (i32.const 701) (i32.const 16) (i32.const 3)))
+    (i32.store (i32.const 116) (call $joint_count (i32.const 701)))
+    (i32.store (i32.const 120) (call $play (i32.const 701) (i32.const 16) (i32.const 3) (f32.const 1.5) (i32.const 1) (f32.const 0.1)))
+    (i32.store (i32.const 124) (call $queue (i32.const 701) (i32.const 32) (i32.const 4) (f32.const 1.0) (i32.const 0) (f32.const 0.15)))
+    (i32.store (i32.const 128) (call $play (i32.const 701) (i32.const 48) (i32.const 11) (f32.const 1.0) (i32.const 1) (f32.const 0.15)))
+    (i32.store (i32.const 132) (call $set_scale (i32.const 701) (f32.const 1.3)))
+  )
+  (func (export "on_tick")
+    (i32.store (i32.const 140) (call $get_clip (i32.const 701) (i32.const 256) (i32.const 64)))
+  )
+)
+)WAT";
+            const bool wok = ws.load_wat(wat, "M4AvatarWasm");
+            if (!wok) std::cerr << "[test] m4_avatar_wasm load failed: " << ws.last_error << "\n";
+            CHECK(wok);
+            if (wok && ws.has_memory) {
+                const uint8_t* wd = wasmtime_memory_data(ws.context, &ws.memory);
+                CHECK(wd != nullptr);
+                if (wd) {
+                    int32_t exists = 0, clip_count = 0, has_clip = 0, joint_count = 0;
+                    int32_t play_res = 0, queue_res = 0, miss_res = 0, scale_res = 0;
+                    float scale_val = 0.0f;
+                    std::memcpy(&exists, wd + 100, 4);
+                    std::memcpy(&scale_val, wd + 104, 4);
+                    std::memcpy(&clip_count, wd + 108, 4);
+                    std::memcpy(&has_clip, wd + 112, 4);
+                    std::memcpy(&joint_count, wd + 116, 4);
+                    std::memcpy(&play_res, wd + 120, 4);
+                    std::memcpy(&queue_res, wd + 124, 4);
+                    std::memcpy(&miss_res, wd + 128, 4);
+                    std::memcpy(&scale_res, wd + 132, 4);
+                    CHECK(exists == 1);
+                    CHECK(nearf(scale_val, 1.0f, 1e-4f));
+                    CHECK(clip_count == 5);
+                    CHECK(has_clip == 1);
+                    CHECK(joint_count ==12);
+                    CHECK(play_res == 1);
+                    CHECK(queue_res == 1);
+                    CHECK(miss_res == 0);
+                    CHECK(scale_res == 1);
+                }
+            }
+            CHECK(ws.execute_on_tick(200000));
+            if (ws.has_memory) {
+                const uint8_t* wd = wasmtime_memory_data(ws.context, &ws.memory);
+                if (wd) {
+                    int32_t clip_len = 0;
+                    std::memcpy(&clip_len, wd + 140, 4);
+                    CHECK(clip_len == 3);
+                    CHECK(std::string(reinterpret_cast<const char*>(wd + 256), clip_len > 0 && clip_len < 64 ? static_cast<size_t>(clip_len) : 0) == "Run");
+                }
+            }
+            const auto* wap = wreg.try_get<AvatarAppearance>(we);
+            const auto* wan = wreg.try_get<AvatarAnimator>(we);
+            CHECK(wap && wan);
+            if (wap && wan) {
+                CHECK(nearf(wap->scale, 1.3f, 1e-4f));
+                CHECK(wan->current_clip == "Run");
+                CHECK(nearf(wan->speed, 1.5f, 1e-4f));
+                CHECK(wan->loop == true);
+                CHECK(nearf(wan->crossfade_time, 0.1f, 1e-4f));
+                CHECK(wan->one_shot_clip == "Jump");
+                CHECK(wan->one_shot_seq == 1u);
+                CHECK(wan->playback_authority == 0);
+            }
+            ws.cleanup();
+        }
+        {
+            // WASM capability denial: avatar_animate missing traps at init.
+            using crumblt::wasm::WasmSandbox;
+            std::unordered_set<std::string> ro_caps{"avatar_read"};
+            WasmSandbox ncap;
+            CHECK(ncap.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_uid,
+                            &ro_caps, nullptr, "scripts/m4_avatar_wasm_nocap.wat", 1, false, 0, 8));
+            const char* wat_nocap = R"WAT((module
+  (import "env" "avatar_play_clip" (func $play (param i32 i32 i32 f32 i32 f32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "run")
+  (func (export "init")
+    (drop (call $play (i32.const 901) (i32.const 16) (i32.const 3) (f32.const 1.0) (i32.const 1) (f32.const 0.15)))
+  )
+)
+)WAT";
+            CHECK(!ncap.load_wat(wat_nocap, "M4AvatarWasmNoCap"));
+            if (ncap.last_error.find("ERR_CAPABILITY capability denied: avatar_animate") == std::string::npos) {
+                std::cerr << "[test] m4 wasm nocap last_error: " << ncap.last_error << "\n";
+            }
+            CHECK(ncap.last_error.find("ERR_CAPABILITY capability denied: avatar_animate") != std::string::npos);
+            ncap.cleanup();
+        }
+
+        // 11c. Animation events: started/looped/finished names + payload JSON.
+        {
+            CHECK(std::string(animation_event_name(0)) == "animation_started");
+            CHECK(std::string(animation_event_name(1)) == "animation_finished");
+            CHECK(std::string(animation_event_name(2)) == "animation_looped");
+            CHECK(std::string(animation_event_name(9)) == "animation_event");
+            AnimationEventRecord rec; rec.kind = 0; rec.clip = "Jump";
+            CHECK(animation_event_payload_json(42, rec) == R"({"entity_id":42,"clip":"Jump"})");
+            SkinnedModelData rig;
+            std::string lerr;
+            CHECK(load_skinned_model(kDefaultAvatarModelAsset, rig, lerr));
+            if (rig.clips.size() == 5) {
+                AvatarAnimationRuntime rt;
+                rt.set_model(&rig);
+                rt.update(1.0f / 60.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                bool saw_idle_start = false;
+                for (const auto& ev : rt.frame_events()) if (ev.kind == 0 && ev.clip == "Idle") saw_idle_start = true;
+                CHECK(saw_idle_start);
+                bool saw_loop = false;
+                for (int i = 0; i < 300 && !saw_loop; ++i) {
+                    rt.update(1.0f / 30.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                    for (const auto& ev : rt.frame_events()) if (ev.kind == 2 && ev.clip == "Idle") saw_loop = true;
+                }
+                CHECK(saw_loop);
+                CHECK(rt.queue_clip("Jump", 1.0f));
+                rt.update(1.0f / 30.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                bool saw_jump_start = false;
+                for (const auto& ev : rt.frame_events()) if (ev.kind == 0 && ev.clip == "Jump") saw_jump_start = true;
+                CHECK(saw_jump_start);
+                bool saw_jump_finish = false;
+                for (int i = 0; i < 90 && !saw_jump_finish; ++i) {
+                    rt.update(1.0f / 30.0f, true, math::Vec3{0, 0, 0}, nullptr, 0);
+                    for (const auto& ev : rt.frame_events()) if (ev.kind == 1 && ev.clip == "Jump") saw_jump_finish = true;
+                }
+                CHECK(saw_jump_finish);
+            }
+        }
+
+        // 11d. Model safety: hash/asset validation, malformed GLB corpus, legacy snapshot fallback.
+        {
+            std::string err;
+            std::vector<std::string> clips_out;
+            CHECK(AvatarRenderer::model_available(kDefaultAvatarModelAsset, kDefaultAvatarModelHash, &err, &clips_out));
+            CHECK(clips_out.size() == 5 && err.empty());
+            CHECK(AvatarRenderer::model_clip_names(kDefaultAvatarModelAsset).size() == 5);
+            CHECK(AvatarRenderer::model_joint_names(kDefaultAvatarModelAsset).size() == 12);
+            const std::string resolved_hash = AvatarRenderer::model_resolved_hash(kDefaultAvatarModelAsset);
+            CHECK(!resolved_hash.empty());
+            CHECK(lower_str(resolved_hash) == lower_str(kDefaultAvatarModelHash));
+            std::string herr;
+            CHECK(!AvatarRenderer::model_available(kDefaultAvatarModelAsset, "deadbeef", &herr));
+            CHECK(herr.find("hash mismatch") != std::string::npos);
+            herr.clear();
+            CHECK(!AvatarRenderer::model_available("assets/models/avatar/no_such_model_xyz_123.glb", "", &herr));
+            CHECK(herr.find("asset not found") != std::string::npos);
+            herr.clear();
+            CHECK(script_avatar_model(kDefaultAvatarModelAsset, "deadbeef", &herr) == nullptr);
+            CHECK(herr.find("avatar model hash mismatch") != std::string::npos);
+            herr.clear();
+            CHECK(script_avatar_model("", "", &herr) == nullptr);
+            CHECK(herr.find("empty avatar model asset") != std::string::npos);
+
+            const std::string troot = m3test::temp_root();
+            std::string rig_bytes;
+            {
+                std::ifstream f(kDefaultAvatarModelAsset, std::ios::binary);
+                std::ostringstream ss; ss << f.rdbuf(); rig_bytes = ss.str();
+            }
+            CHECK(rig_bytes.size() > 200);
+            CHECK(m3test::write_bytes(troot + "/empty.glb", {}));
+            CHECK(m3test::write_bytes(troot + "/badmagic.glb", std::vector<uint8_t>{'N','O','T','A','G','L','B','!'}));
+            std::vector<uint8_t> trunc(rig_bytes.begin(), rig_bytes.begin() + 128);
+            CHECK(m3test::write_bytes(troot + "/truncated.glb", trunc));
+            std::vector<uint8_t> badchunk(rig_bytes.begin(), rig_bytes.end());
+            badchunk[12] = 0xff; badchunk[13] = 0xff; badchunk[14] = 0xff; badchunk[15] = 0x7f;
+            CHECK(m3test::write_bytes(troot + "/badchunk.glb", badchunk));
+            const char* bad_names[] = {"empty.glb", "badmagic.glb", "truncated.glb", "badchunk.glb"};
+            for (const char* bn : bad_names) {
+                SkinnedModelData m; std::string berr;
+                CHECK(!load_skinned_model(troot + "/" + bn, m, berr));
+                CHECK(!berr.empty());
+                std::string merr;
+                CHECK(!AvatarRenderer::model_available(troot + "/" + bn, "", &merr));
+                CHECK(!merr.empty());
+            }
+            {
+                SkinnedModelData m; std::string lerr;
+                SkinnedLoadLimits lim; lim.max_vertices = 10;
+                CHECK(!load_skinned_model(kDefaultAvatarModelAsset, m, lerr, lim));
+                CHECK(!lerr.empty());
+            }
+
+            WorldSnapshot legacy;
+            const bool legacy_ok = WorldSnapshot::from_json(R"JSON({"type":"snapshot","tick":1,"room_name":"LegacyRoom","entities":[{"id":42,"service":"Workspace","transform":{"position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]},"avatar":{"user_id":"alice","username":"Alice"}}]})JSON", legacy);
+            CHECK(legacy_ok);
+            CHECK(legacy.entities.size() == 1);
+            if (legacy.entities.size() == 1) {
+                CHECK(legacy.entities[0].has_avatar && !legacy.entities[0].has_appearance && !legacy.entities[0].has_animator);
+            }
+            crumblt::Registry lreg;
+            legacy.apply_to(lreg);
+            entt::entity found_legacy = entt::null;
+            for (auto le : lreg.view<const Avatar>()) found_legacy = le;
+            CHECK(found_legacy != entt::null);
+            if (found_legacy != entt::null) {
+                CHECK(lreg.try_get<AvatarAppearance>(found_legacy) == nullptr);
+                CHECK(lreg.try_get<AvatarAnimator>(found_legacy) == nullptr);
+            }
+            const auto dap = default_animated_appearance();
+            CHECK(dap.model_asset == kDefaultAvatarModelAsset && dap.model_hash == kDefaultAvatarModelHash);
+            CHECK(nearf(dap.scale, 1.0f, 1e-5f) && nearf(dap.height, 1.9f, 1e-5f));
+            CHECK(nearf(dap.tint.x, 1.0f, 1e-5f) && nearf(dap.body_color.y, 1.0f, 1e-5f) &&
+                  nearf(dap.shirt_color.z, 1.0f, 1e-5f) && nearf(dap.pants_color.x, 1.0f, 1e-5f));
+            const auto dan = default_avatar_animator();
+            CHECK(dan.current_clip.empty() && dan.queued_one_shot.empty() && dan.one_shot_clip.empty());
+            CHECK(nearf(dan.speed, 1.0f, 1e-5f) && dan.loop && !dan.paused);
+            CHECK(nearf(dan.crossfade_time, 0.15f, 1e-5f) && dan.playback_authority == 0 && dan.locomotion_state == 0 && dan.one_shot_seq == 0);
+            for (const auto& lc : dan.locomotion_clips) CHECK(lc.empty());
+        }
+
+        // 11e. CPU skinning benchmark (headless metric).
+        {
+            AvatarSkinBenchmark bench = benchmark_skin_avatars(16, 60);
+            std::cout << "[test] m4 skin benchmark: " << bench.avatars << " avatars x " << bench.frames
+                      << " frames avg=" << bench.avg_ms_per_frame << "ms max=" << bench.max_ms_per_frame
+                      << "ms verts/avatar=" << bench.vertices_per_avatar << "\n";
+            CHECK(bench.avatars == 16 && bench.frames == 60);
+            CHECK(bench.vertices_per_avatar > 0);
+            CHECK(bench.avg_ms_per_frame > 0.0 && bench.avg_ms_per_frame < 50.0);
+            CHECK(bench.max_ms_per_frame >= bench.avg_ms_per_frame);
+        }
+    }
 
 std::cout << "all tests passed\n";
     return 0;
