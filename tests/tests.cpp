@@ -7196,6 +7196,17 @@ print('CE2:' .. tostring(err2))
             for (const auto& lc : dan.locomotion_clips) CHECK(lc.empty());
         }
 
+        // 11d2. Legacy capsule avatar classification must not match imported
+        // models whose asset path happens to contain "avatar".
+        {
+            using crumblt::avatar::is_legacy_avatar_capsule_asset;
+            CHECK(is_legacy_avatar_capsule_asset("models/avatar_capsule.obj"));
+            CHECK(is_legacy_avatar_capsule_asset("avatar_capsule"));
+            CHECK(!is_legacy_avatar_capsule_asset("assets/models/avatar_animated_v3/avatar_animated_v3.glb"));
+            CHECK(!is_legacy_avatar_capsule_asset("assets/models/avatar/avatar_animated_v3.glb"));
+            CHECK(!is_legacy_avatar_capsule_asset(""));
+        }
+
         // 11e. CPU skinning benchmark (headless metric).
         {
             AvatarSkinBenchmark bench = benchmark_skin_avatars(16, 60);

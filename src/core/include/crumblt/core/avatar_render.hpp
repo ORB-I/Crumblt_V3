@@ -17,6 +17,12 @@ namespace crumblt::avatar {
 // packaged clients/Studio/tests find shipped assets regardless of cwd.
 std::string resolve_avatar_asset_path(const std::string& logical_path);
 
+// True only for the legacy capsule fallback mesh ("avatar_capsule"). An
+// imported model placed as a regular Mesh is not an avatar just because
+// its asset path happens to contain the word "avatar" (for example
+// assets/models/avatar_animated_v3/avatar_animated_v3.glb).
+bool is_legacy_avatar_capsule_asset(const std::string& mesh_asset);
+
 // Inputs for one avatar draw. The caller is expected to have already pushed
 // the avatar's world transform onto the GL matrix stack (translate/rotate/
 // scale), so CPU-skinned positions are in avatar-local space.

@@ -14,6 +14,7 @@
 #include "crumblt/core/shader_gl.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/physics.hpp"
 #include <GL/gl.h>
@@ -239,8 +240,8 @@ struct Scene {
             const float sy = q_safe_scale(tf.scale.y);
             const float sz = q_safe_scale(tf.scale.z);
             const bool is_local_avatar = opts.local_avatar_id != 0 && e.id == opts.local_avatar_id;
-            const bool is_avatar = e.has_avatar || is_local_avatar ||
-                (e.has_mesh && e.mesh.mesh_asset.find("avatar") != std::string::npos);
+            const bool is_avatar = e.has_avatar || is_local_avatar || e.has_appearance ||
+                (e.has_mesh && crumblt::avatar::is_legacy_avatar_capsule_asset(e.mesh.mesh_asset));
             if (is_avatar && opts.hide_local_avatar && is_local_avatar) continue;
             Prim p;
             p.center[0] = tf.position.x; p.center[1] = tf.position.y; p.center[2] = tf.position.z;

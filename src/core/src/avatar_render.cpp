@@ -112,6 +112,10 @@ void unbind_shader_program() {
 
 } // namespace
 
+bool is_legacy_avatar_capsule_asset(const std::string& mesh_asset) {
+    return mesh_asset.find("avatar_capsule") != std::string::npos;
+}
+
 std::string resolve_avatar_asset_path(const std::string& logical_path) {
     if (logical_path.empty()) return {};
 #ifdef _WIN32

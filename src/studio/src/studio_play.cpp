@@ -805,7 +805,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         const uint32_t entity_id = static_cast<uint32_t>(entity);
         const bool has_appearance = appearance && !appearance->model_asset.empty();
         const bool is_avatar_entity = avatar != nullptr || entity_id == local_avatar_id ||
-            has_appearance || (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
+            has_appearance ||
+            (mesh && crumblt::avatar::is_legacy_avatar_capsule_asset(mesh->mesh_asset));
         if (!avatar && mesh && !mesh->is_visible) {
             continue;
         }

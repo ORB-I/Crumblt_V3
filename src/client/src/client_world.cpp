@@ -1229,7 +1229,9 @@ void WorldRuntime::Impl::render(int width, int height) {
                     }
                 };
                 const bool is_avatar = entity.has_avatar || entity.id == my_entity_id ||
-                    (entity.has_mesh && entity.mesh.mesh_asset.find("avatar") != std::string::npos);
+                    entity.has_appearance ||
+                    (entity.has_mesh &&
+                     crumblt::avatar::is_legacy_avatar_capsule_asset(entity.mesh.mesh_asset));
                 if (entity.has_sun) {
                     // Atmosphere sun only: the sky disc (draw_sun_disc)
                     // is the in-client visual; no scene object.

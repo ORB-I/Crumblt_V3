@@ -100,6 +100,34 @@ See [docs/studio-plugins.md](docs/studio-plugins.md) for authoring, the
 manifest and Luau API reference, permission table, packaging and tests, and
 [plugins/examples](plugins/examples/) for three runnable examples.
 
+### Using the GUI Editor
+
+The **GUI Editor** dock edits the project's StarterGui (the UI every player
+receives when they join):
+
+1. Pick `ScreenGui` in the Insert combo and click **Add**. A ScreenGui is the
+   root of one on-screen UI layer; it is created under `StarterGui`.
+2. Select the new ScreenGui in the GUI tree, then pick an element (`Frame`,
+   `TextLabel`, `TextButton`, `TextBox`, `ImageLabel`, ...) and click **Add**.
+   Elements are nested under the selected ScreenGui or container (a Frame can
+   hold other elements). New elements start with a visible Size, Position and
+   sample text, so they show up immediately in the viewport preview and in
+   Play Mode.
+3. Select an element and edit its properties in the GUI Inspector:
+   **Transform** has Size/Position (`X s`/`X o` = X scale/offset, `Y s`/`Y o` =
+   Y scale/offset; offsets are pixels, scale is a fraction of the parent),
+   AnchorPoint, Rotation and ZIndex; **Appearance** has colors, transparency,
+   border/radius; **Text** and **Image** appear for text/image classes;
+   **Layout** holds UIListLayout/UIGridLayout/UIPadding/UIScale/constraints.
+4. Use **Del / Dup / Copy / Paste / Up / Down** to organize the tree. Preview
+   updates live in the viewport while editing; press **Play** to test in-game.
+5. Scripts create or animate UI at runtime under
+   `Players.LocalPlayer.PlayerGui` (or `gui.get_player_gui()`), using the
+   `gui_*` capabilities; see `Specifications/Scripting_API.md` section 12.
+
+World-space GUIs (`BillboardGui`, `SurfaceGui`) are inserted from the same
+Insert combo and sized in the GUI Inspector.
+
 ## Client UI (Qt 6)
 
 With Qt 6 installed, CMake builds the game client as two executables:

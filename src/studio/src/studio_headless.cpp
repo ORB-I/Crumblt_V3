@@ -2082,7 +2082,7 @@ drop
                 std::fabs(tf->position.x - predicted.x) < 1e-4f &&
                 std::fabs(tf->position.y - predicted.y) < 1e-4f &&
                 std::fabs(tf->position.z - predicted.z) < 1e-4f &&
-                mesh->mesh_asset.find("avatar") != std::string::npos &&
+                crumblt::avatar::is_legacy_avatar_capsule_asset(mesh->mesh_asset) &&
                 avatar->username == "StudioPlayer";
         }
         std::cout << "[Studio] Linked player avatar: " << (avatar_ok ? "ok" : "FAIL")

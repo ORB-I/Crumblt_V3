@@ -2595,6 +2595,9 @@ void StudioWindow::buildGuiDock() {
     gui_status_ = new QLabel(panel);
     gui_status_->setObjectName(QStringLiteral("cardHint"));
     gui_status_->setWordWrap(true);
+    gui_status_->setText(QStringLiteral(
+        "Insert a ScreenGui and click Add, select it, then insert a Frame or TextLabel. "
+        "Edit Size and Position under Properties (Size X s/o, Y s/o)."));
     root->addWidget(gui_status_);
 
     gui_dock_->setWidget(panel);
@@ -2729,8 +2732,50 @@ void StudioWindow::guiAddElement(const std::string& cls_name) {
     if (gui_undo_stack_.size() > 50) gui_undo_stack_.erase(gui_undo_stack_.begin());
     gui_redo_stack_.clear();
     doc.set_string(id, "Name", cls_name);
+    // Seed visible defaults: the GUI model leaves element Size at 0, so an
+    // inserted Frame/TextLabel would otherwise be invisible until sized.
+    std::string next_hint;
+    if (gui_class_is_element(cls)) {
+        GuiUDim2 size{GuiUDim{0.0f, 200.0f}, GuiUDim{0.0f, 40.0f}};
+        const GuiUDim2 pos{GuiUDim{0.0f, 40.0f}, GuiUDim{0.0f, 40.0f}};
+        switch (cls) {
+            case GuiClass::Frame:
+            case GuiClass::CanvasGroup:
+            case GuiClass::ViewportFrame:
+                size = GuiUDim2{GuiUDim{0.0f, 200.0f}, GuiUDim{0.0f, 120.0f}};
+                break;
+            case GuiClass::ScrollingFrame:
+                size = GuiUDim2{GuiUDim{0.0f, 240.0f}, GuiUDim{0.0f, 160.0f}};
+                break;
+            case GuiClass::TextButton:
+                size = GuiUDim2{GuiUDim{0.0f, 160.0f}, GuiUDim{0.0f, 44.0f}};
+                break;
+            case GuiClass::TextBox:
+                size = GuiUDim2{GuiUDim{0.0f, 200.0f}, GuiUDim{0.0f, 36.0f}};
+                break;
+            case GuiClass::ImageLabel:
+            case GuiClass::ImageButton:
+                size = GuiUDim2{GuiUDim{0.0f, 120.0f}, GuiUDim{0.0f, 120.0f}};
+                break;
+            default:
+                break;
+        }
+        std::string perr;
+        doc.set_property(id, "Size", GuiValue::make_udim2(size), &perr);
+        doc.set_property(id, "Position", GuiValue::make_udim2(pos), &perr);
+        if (cls == GuiClass::TextLabel) {
+            doc.set_property(id, "Text", GuiValue::make_string("Label"), &perr);
+        } else if (cls == GuiClass::TextButton) {
+            doc.set_property(id, "Text", GuiValue::make_string("Button"), &perr);
+        } else if (cls == GuiClass::TextBox) {
+            doc.set_property(id, "PlaceholderText", GuiValue::make_string("Enter text"), &perr);
+        }
+        next_hint = " - edit Size and Position under Properties";
+    } else {
+        next_hint = " - select it, then insert a Frame or TextLabel";
+    }
     project.gui_selected_node = id;
-    guiCommitChange("Added " + cls_name);
+    guiCommitChange("Added " + cls_name + next_hint);
     refreshGuiTree();
     refreshGuiInspector();
 }
