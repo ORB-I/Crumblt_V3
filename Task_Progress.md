@@ -12,7 +12,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 |---|---|---|
 | M0 Foundations | DONE | capabilities table/contexts, manifest v1, ABI v2, errors, structured logs, limits, tests, docs |
 | M1 Runtime/scheduling | DONE | clock, Luau stdlib/JSON/RNG/task scheduler/signals/bindables/TweenService/services/child events, shared-world raycast, WASM parity imports; tests + docs |
-| M2 Remote/event hardening | pending | |
+| M2 Remote/event hardening | DONE | RemoteEvent/RemoteFunction entities, payload validation, rate limits, reliable/unreliable hints, Luau + WASM remote APIs, server/client/Studio Play wiring, tests 8a–8i, API docs §9 |
 | M3 Animated avatar loader + core math | pending | |
 | M4 Avatar rendering + replication + state machine + Studio inspector | pending | |
 | M5 GUI core + renderer + input | pending | |
@@ -100,14 +100,56 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 ### Open issues
 - Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
 - `Instance.new` scene classes remain unsupported in M1 (use CreateChild); documented in Scripting_API.md §8.
+## M2 Remote/event hardening (done)
+### Shipped
+- Core `crumblt::remotes::RemoteRuntime` (new `src/core/include/crumblt/core/remotes.hpp` + `src/core/src/remotes.cpp`): client/server runtime with injectable clock, hooks (`on_event`, `on_invoke`, `on_result`, `on_error`), transport callbacks (send to server/client, peer provider, peer position, remote resolver), explicit remote registry, correlation-id tracking for pending invokes (cap 64) and shared `find_remote_entity_in_registry`.
+- Typed `RemoteEvent` / `RemoteFunction` entities: ClassTag replicated in snapshots/deltas via a JSON `class_name` field and binary class mask bit (`kEntityFieldClass = 1 << 13`, `to_binary(include_class)`); deltas drop the bit for legacy peers; snapshot capture/apply/parse carry ClassTag-only entities. Join handshake negotiates `@"remotes": 1`; legacy peers never receive the new mask bit; v1.5.0 rooms/snapshots still load.
+- Payload validation: compact canonical JSON, soft cap 16 KiB, hard cap 64 KiB (incl. envelope), depth 8, ≤256 entries, ≤16 KiB per string, non-finite numbers rejected (`ERR_SERIALIZE`/`ERR_INVALID_ARG`).
+- Rate limits: per-player 30/s burst 60, per-entity 10/s burst 20 (token buckets; player bucket checked first, player tokens not consumed on entity rejection), pending invoke cap 64, hard-cap packet drop before parsing (`ERR_LIMIT_RATE`).
+- Channels: reliable vs unreliable hints (ENet channel 0 / 1); client→server ordering and correlation ids; server fan-out `FireAllClients`/`FireClient`/`FireClientsInRadius`; server→client invoke.
+- Luau API: RemoteEvent signals `OnServerEvent`/`OnClientEvent`, RemoteFunction callbacks `OnServerInvoke`/`OnClientInvoke`, methods `FireServer`/`InvokeServer`/`FireClient`/`FireAllClients`/`FireClientsInRadius`/`InvokeClient`, `CreateChild("RemoteEvent"|"RemoteFunction", {Name=...})` under ReplicatedStorage (requires only `remotes`), yielding `InvokeServer`/`InvokeClient` with resume-on-result and cancellation on cleanup; global `on_remote_event`/`on_remote_invoke` fallbacks; capability `remotes` enforced (also for `CreateChild`).
+- WASM ABI: env imports `connect`, `disconnect`, `fire`, `invoke`, `invoke_server`, `invoke_client`; optional exports `on_remote_event`, `on_remote_invoke` (returns ptr/len JSON), `on_remote_result`; server `connect` creates entities under ReplicatedStorage; ownership/capability traps and deferred-call flush.
+- Host wiring: server (join opt-in, packet routing, script runtime pointers, binary snapshot class inclusion per session), client (`ClientScriptRuntime` transport/routing/disconnect), Studio Play loopback server + local client (all receive loops), edit preview detaches transport (`ERR_NOT_CONNECTED`).
+- `ClientScriptRuntime`: default options include `remotes`; `set_remote_transport`, `on_remote_packet`, `on_disconnect`, `remotes()`; disconnect fails pending invokes with `ERR_DISCONNECT`.
+- Docs: `Specifications/Scripting_API.md` capability row, WASM imports/exports, error taxonomy, new §9 Remotes.
+
+### Decisions
+- `remotes` capability is opt-in for manifests (not in legacy 7 defaults or untrusted baseline); `ClientScriptRuntime` default options include it so client scripts keep working.
+- Remote entities are ordinary snapshot entities with ClassTag; replication of the class is capability-gated (`remotes` in join request) instead of a new unconditional mask bit.
+- Rate limiting applies to incoming server `remote_call` packets per caller player and per remote entity; unreliable is a transport-channel hint only (no ordering guarantee).
+- Core `server_fire_radius` accepts radius 0 (exact center match) and rejects negative/non-finite; Luau/WASM `FireClientsInRadius` require a finite positive radius.
+- Server→client invoke rejects target player id ≤ 0 as `ERR_INVALID_ARG invalid target player`.
+
+### Files
+- New: src/core/include/crumblt/core/remotes.hpp, src/core/src/remotes.cpp
+- Modified: src/core/CMakeLists.txt; src/core/include/crumblt/core/{client_script_runtime,ecs/snapshot,luau_sandbox,wasm_host_abi,wasm_sandbox}.hpp; src/core/src/{client_script_runtime,luau_sandbox,snapshot,snapshot_binary,snapshot_parse,snapshot_write,wasm_host_abi,wasm_sandbox}.cpp; src/server/src/{main.cpp,server_peer.hpp}; src/client/src/{client_session.cpp,client_world.cpp}; src/studio/src/{main.cpp,studio_headless.cpp,studio_play.cpp,studio_play.hpp,studio_qt_window.cpp}; tests/tests.cpp; Specifications/Scripting_API.md
+
+### Tests run / results
+- Build (MinGW/Ninja Release, build/): crumblt-core, crumblt-server, crumblt-client-legacy, crumblt-studio-legacy, crumblt-tests all link cleanly.
+- build\tests\crumblt-tests.exe from repo root: exit 0, 0 FAIL (stdout + stderr), "all tests passed". M2 tests: 8a payload validation; 8b loopback pair; 8c no-handler/unknown remote errors; 8d rate limits; 8e fan-out + server→client invoke + disconnects; 8f snapshot ClassTag JSON/binary/delta/legacy; 8g Luau two-sandbox loopback (CreateChild, FireServer/InvokeServer yield, FireAllClients, capability denial); 8h WASM fixtures (server/client connect, fire, invoke, invoke_server, on_remote_event/invoke/result, ownership + capability traps); 8i ClientScriptRuntime wiring (transport, on_remote_packet, pending invoke resolution, on_disconnect ERR_DISCONNECT, output sink).
+- ctest --test-dir build --output-on-failure: 1/1 passed.
+- Studio headless (crumblt-studio.exe --headless, 8 s then killed): default world load, Play Mode start/stop, inline Luau script load/run, jump/reconcile, local avatar, ServerModules survival, gravity checks all ok; scripts/script_manifest.json restored to HEAD hash 291493DA9E01A5F4AA08E7DD161F2D233F1D758C068CB8C9661F1392CEF76700.
+- Not rerun: client gravity self-test, tunnel/handshake/limits scripts (no wire-format change on those paths beyond capability-gated ClassTag; M7 regression).
+
+### Metrics (M2)
+- Limits: payload soft 16 KiB / hard 64 KiB, depth 8, 256 entries/value, 16 KiB strings; rate limits 30/s player (burst 60), 10/s entity (burst 20); 64 pending invokes/sandbox; 256-entry WASM deferred remote call queue; 128-byte remote name.
+- C5 tick-cost benchmark (≤8 ms p95 server / ≤4 ms p95 client) still scheduled with M7; no new per-tick work beyond pointer wiring and clock update.
+- Full test suite wall time ~0.07–0.15 s.
+
+### Open issues
+- Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
+- Luau `OnClientInvoke` handler uses the same callback table as `OnServerInvoke` (tested) but has no dedicated integration test yet; server→client invoke is covered via core/WASM hooks.
+
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
 - M1: lead implemented stage 1 (clock, WASM parity, raycast, stdlib/JSON/RNG/task scheduler) + all tests; stage-2 sub-agent (implement signals/bindables/TweenService/services/WaitForChild/child events on the 4 Luau files) completed; lead integrated, built, tested and documented. M2 scout report already completed (server/client/studio transport touchpoints).
-- M2+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
+- M2: lead implemented core remotes runtime, snapshot ClassTag replication, Luau/WASM remote APIs, host transport wiring (server, client, Studio Play) and tests 8a–8i using the earlier M2 scout report; no new sub-agents spawned (≤4 concurrent rule respected).
+- M3+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
 
 ## Commits
 - M0: 7672c1d Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
 - M1: 4502326 deterministic script clock, shared-world raycast, WASM parity imports; da08907 tests for shared-world raycast and WASM clock/JSON/raycast imports; 53f9a59 Luau stdlib (Vector/CFrame/Color3/UDim/Enum/JSON/RNG), task scheduler, clock, raycast; 059c37a M1 stage 2: signals, bindables, TweenService, services, WaitForChild/child events, rate limit, tests and docs.
+- M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs (docs: Task_Progress + Spike_Findings §23 in the following commit).
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).

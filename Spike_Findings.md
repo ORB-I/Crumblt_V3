@@ -1205,3 +1205,94 @@ existing `load_runtime`/tick loop.
 - Details: `Specifications/Scripting_API.md` §2, §4, §8 (types, JSON,
   clock/RNG, task, signals/bindables, services, TweenService, raycast)
   and `Task_Progress.md` M1 section.
+
+## 23. M2 remote/event hardening (typed remotes, payload validation, rate limits, transport wiring)
+
+- Core runtime `crumblt::remotes::RemoteRuntime` (side Server/Client):
+  hooks `on_event(name,payload,caller)`, `on_invoke(name,payload,caller,result&,error&)->bool`,
+  `on_result(cid,ok,result,error)`, `on_error(cid,error)`; transport callbacks
+  `set_send_to_server` / `set_send_to_client(peer,json,reliable)` /
+  `set_peer_provider` / `set_peer_position` / `set_remote_resolver`;
+  explicit registry (`register_remote`/`registered_remote_id`); pending invokes capped at
+  64; `on_disconnect` fails every pending local invoke with
+  `ERR_DISCONNECT <reason>` and clears rate buckets.
+- Wire format: client→server `remote_call`
+  `{action:"fire"|"invoke",cid,name,kind,payload,reliable}`; server→client
+  `remote_fire`, `remote_invoke`, `remote_result` `{cid,ok,payload|error}`,
+  `remote_error` `{cid,error}`. Payloads are compact canonical JSON strings.
+  Every remote error begins with a stable code (`ERR_SERIALIZE`, `ERR_INVALID_ARG`,
+  `ERR_OWNERSHIP`, `ERR_LIMIT_RATE`, `ERR_NO_HANDLER`, `ERR_SCRIPT`,
+  `ERR_NOT_CONNECTED`, `ERR_DISCONNECT`).
+- Validation defaults: 16 KiB soft payload / 64 KiB hard packet cap (envelope
+  included, checked in `on_client_packet`/`on_server_packet` before parsing),
+  depth 8, 256 entries, 16 KiB string; non-finite numbers rejected.
+- Rate limits: token buckets per player (30/s, burst 60) and per remote
+  entity (10/s, burst 20) on incoming `remote_call`. Player bucket is checked
+  first and is NOT decremented when the entity bucket rejects, so a
+  rate-limited remote cannot drain the player's budget.
+- Radius/target rules: core `server_fire_radius` allows radius 0 (exact
+  center) and rejects negative/non-finite; the Luau/WASM APIs require a
+  finite positive radius. `server_fire_clients` / `server_invoke_client` reject
+  target peer 0 with `ERR_INVALID_ARG invalid target player`.
+- Snapshot ClassTag replication: `EntitySnapshot::has_class/class_tag`,
+  `kEntityFieldClass = 1u << 13`, JSON fields `class_name` (and existing
+  `entity_name`, NOT `name`), binary `to_binary(include_class)` on
+  `WorldSnapshot` and `WorldDelta`. `WorldDelta::to_binary(false)` drops the
+  class mask bit, `WorldDelta::apply_to_snapshot` merges masked fields, and
+  ClassTag-only entities round-trip through capture/apply/parse. Legacy peers
+  get `include_class=false` via `session->remotes` (join request
+  `@"remotes": 1`), so no new mask bit ever reaches non-opted-in clients;
+  a legacy JSON fixture without class fields still loads (`has_class == false`).
+- Luau: remote nodes key signals as `remote:<rid>:OnServerEvent|OnClientEvent`
+  and invoke callbacks as `<rid>:OnServerInvoke|OnClientInvoke`;
+  `FireServer`/`InvokeServer`/`FireClient`/`FireAllClients`/
+  `FireClientsInRadius`/`InvokeClient` check `remotes` and the side/class
+  (ERR_OWNERSHIP / ERR_INVALID_ARG). `CreateChild("RemoteEvent"|"RemoteFunction")`
+  requires only `remotes`, creates under the parent, registers in the runtime
+  and stores ClassTag + Name. `InvokeServer`/`InvokeClient` require a script
+  coroutine, register the cid in `pending_remote_invokes` and yield
+  `__signal_wait` with timeout 1e30; `resolve_remote_invoke` wakes the entry via
+  `scheduler_wake_entry` so the coroutine resumes on the next scheduler pump
+  (a later tick). A failed invoke resumes with `nil` and emits
+  "remote invoke error (cid=N): ERR_..." (it does not raise). Pre-resolved cids
+  are kept in `resolved_remote_invokes` and consumed on the next call.
+- WASM: env imports connect(i32,i32,i32)->i32, disconnect(i32)->i32,
+  fire(i32×6,f32,i32)->i32 (returns 1), invoke(i32×4)->i32,
+  invoke_server(i32×3)->i32, invoke_client(i32×4)->i32 (return cid; cid is
+  added to the sandbox pending set). Exports on_remote_event(i32×5)->void,
+  on_remote_invoke(i32×5)->(i32,i32) (ptr/len, len 0 = null, invalid JSON
+  traps ERR_SERIALIZE), on_remote_result(i32×4)->void. Name at guest offset
+  0, payload at 4-byte-aligned offset; result blob is written at guest offset
+  0 before on_remote_result. Server connect reuses an existing same-name
+  entity, creates one if absent (spawn limit → ERR_LIMIT_RATE, kind conflict →
+  ERR_INVALID_ARG, client creating → ERR_OWNERSHIP); other calls on handles
+  not in connected_remotes trap ERR_OWNERSHIP remote handle is not connected.
+  Invoke results that arrive re-entrantly during a guest call are queued
+  (deferred_remote_calls, cap 256) and flushed after the call; init traps are
+  reported via `load_wat` returning false with `last_error` containing the trap
+  text. `cleanup()` clears handles/pending/deferred but keeps remote_runtime.
+- Host wiring: server `PeerSession::remotes` opt-in, `join_accepted` echoes
+  it, remote packets routed only for joined opted-in sessions,
+  `room_remotes.set_time(room.tick/20.0)` per tick, peer disconnect notifies
+  the runtime; binary snapshots/deltas resyncs use `to_binary(session->remotes)`.
+  Client sends `@"remotes": 1`, routes `remote_*` packets to
+  `ClientScriptRuntime::on_remote_packet`, detaches on stop/disconnect.
+  Studio Play runs a real loopback RemoteRuntime on its embedded server and
+  installs the client transport only while `session.is_playing` (edit preview
+  fails with ERR_NOT_CONNECTED), with `route_play_client_remote_packet` used in
+  all four Studio client receive loops (legacy, Qt, headless ×2).
+- ClientScriptRuntime default options now include `remotes`; its
+  `on_result` hook resolves only cids present in a sandbox pending set, and
+  `stop_sandboxes` calls `remotes_.on_disconnect("client scripts restarted")`.
+- Testing gotchas: CHECK failures print to stderr without changing the exit
+  code (grep FAIL in both streams); in raw-string WAT fixtures the module's
+  closing paren is content, so the literal needs one extra `)` line before
+  `)WAT"`; client event prints only reach the output sink after the runtime's
+  next `tick()` drains sandbox output.
+- Verification: full build (core/server/client-legacy/studio-legacy/tests)
+  clean; crumblt-tests.exe exit 0, 0 FAIL, "all tests passed" (M2 blocks
+  8a–8i); ctest 1/1 passed; Studio --headless 8 s smoke ok with manifest
+  restored (hash 291493DA...F76700). Full C5 tick-cost benchmark deferred to M7.
+- Details: Specifications/Scripting_API.md §2 (WASM imports/exports), §5
+  (capability table, error codes), §9 Remotes; Task_Progress.md M2 section.
+
