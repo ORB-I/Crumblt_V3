@@ -1638,3 +1638,17 @@ existing `load_runtime`/tick loop.
   capsules (unchanged); windowed visual verification of the new model/orbit
   pending a desktop session. Rig license/provenance still needs confirmation
   (see NOTICE files).
+
+### 35a. Studio Play local avatar jitter follow-up
+
+- Cause: `servicePlayNetwork` called `sync_local_play_avatar(..., camera.pos)`
+  after applying each snapshot, while `stepPlayMovement` synced to the
+  smoothed `play_render_pos`. `render_scene_3d` reads the registry transform
+  for the local avatar (it is excluded from remote interpolation), so the model
+  jumped ahead to `camera.pos` on snapshot frames and back to
+  `play_render_pos` on other frames.
+- Fix: sync to `play_render_pos` after reconciliation, force the local
+  avatar's render transform position to `play_render_pos` in
+  `render_scene_3d` while playing, and pivot the Play orbit camera on the same
+  smoothed position in `ViewportWidget::paintGL`. Physics, reconciliation and
+  input sequencing still use `camera.pos`.

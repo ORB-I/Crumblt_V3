@@ -2027,7 +2027,13 @@ void StudioWindow::servicePlayNetwork(float /*dt*/) {
                         if (e.id == session.my_avatar_id) e.transform.position = auth_pos;
                     }
                     crumblt::studio_play::reconcile_play_camera(session, camera, registry, auth_snap);
-                    crumblt::studio_play::sync_local_play_avatar(registry, session, camera.pos);
+                    // Keep the registry copy on the same smoothed display
+                    // position stepPlayMovement uses; camera.pos is the
+                    // predicted/reconciled physics pivot and would make the
+                    // drawn avatar jump ahead for one frame per snapshot.
+                    crumblt::studio_play::sync_local_play_avatar(
+                        registry, session,
+                        session.play_render_pos_init ? session.play_render_pos : camera.pos);
                 }
                 scene_changed = true;
             }

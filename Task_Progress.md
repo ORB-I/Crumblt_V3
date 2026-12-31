@@ -601,3 +601,19 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
   `Avatar console/packaging: commands=ok, package/upload=ok`; Client
   `--self-test-gravity` all ok and `--help` exit 0. Windowed visual
   inspection still needs a desktop session. Releases were not published.
+
+### 2026-12-31 follow-up - Studio Play local avatar jitter
+
+- Fixed the local player model snapping back and forth while moving in Studio
+  Play Mode: snapshot apply wrote the authoritative/reconciled `camera.pos`
+  into the local avatar entity (one frame per snapshot) while other frames drew
+  the smoothed `play_render_pos`, producing a ~snapshot-rate oscillation.
+  `servicePlayNetwork` now syncs the entity to `play_render_pos`,
+  `render_scene_3d` draws the local avatar at `play_render_pos` when playing,
+  and the Play orbit camera pivots on the same smoothed position. `camera.pos`
+  remains the predicted/reconciled physics and network pivot.
+- **Verification**: `crumblt-studio`, `crumblt-client`, `crumblt-tests` build
+  exit 0; `crumblt-tests` all tests passed; `ctest` 1/1; Studio `--headless`
+  exit 0 with Play interp smoothing, Play Mode local avatar, Linked player
+  avatar and Avatar console/packaging all ok; Client `--self-test-gravity`
+  all ok. Windowed visual check still pending a desktop session.

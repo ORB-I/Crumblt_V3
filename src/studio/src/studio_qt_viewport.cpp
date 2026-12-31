@@ -88,8 +88,13 @@ void ViewportWidget::paintGL() {
         if (look.length() > 1e-5f) look = look * (1.0f / look.length());
         else look = crumblt::math::Vec3(0.0f, 0.0f, -1.0f);
         constexpr float kPlayOrbitDistance = 10.0f;
-        view_camera.target = owner_->camera.pos;
-        view_camera.pos = owner_->camera.pos - look * kPlayOrbitDistance;
+        // Orbit around the displayed (smoothed) player position so the camera
+        // follows exactly what the local avatar draws; camera.pos itself stays
+        // the predicted physics/network pivot.
+        const crumblt::math::Vec3 pivot = owner_->session.play_render_pos_init
+            ? owner_->session.play_render_pos : owner_->camera.pos;
+        view_camera.target = pivot;
+        view_camera.pos = pivot - look * kPlayOrbitDistance;
     }
     crumblt::studio_play::render_scene_3d(
         owner_->registry, owner_->assets, view_camera,

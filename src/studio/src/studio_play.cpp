@@ -543,6 +543,14 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                     info.render_tf = interp_tf;
                 }
                 if (eid == local_avatar_id) {
+                    // Display-only smoothed local position. Snapshot apply can
+                    // briefly write the authoritative transform into the
+                    // registry between ticks; always draw the local avatar at
+                    // the same smoothed position the camera orbits, otherwise
+                    // it snaps back and forth at snapshot rate.
+                    if (play_session->play_render_pos_init) {
+                        info.render_tf.position = play_session->play_render_pos;
+                    }
                     info.grounded = play_session->player_body.grounded;
                 } else if (const auto* av = registry.try_get<crumblt::ecs::Avatar>(entity)) {
                     info.grounded = av->is_grounded;
