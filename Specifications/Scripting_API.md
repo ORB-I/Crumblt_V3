@@ -270,6 +270,7 @@ fixed order (deny-wins) and filtered by script context.
 | `input` | user input state | Client, Editor locally; Replicated/Module only on a client machine |
 | `camera` | local camera read/control | Client, Editor locally; Replicated/Module only on a client machine |
 | `datastore` | room-scoped persistent key-value storage | Server, Editor locally; Replicated/Module only on a server machine |
+| `studio_ui`, `studio_scene_read`, `studio_scene_write`, `studio_project_write`, `studio_files_read`, `studio_files_write`, `studio_network`, `studio_clipboard` | M8 Studio plugin host only: panels/menus/toolbar, scene access (undo-grouped), project assets/files, host HTTP GET, clipboard | Studio plugins only (never room/server/client scripts) |
 
 The seven legacy defaults are `spawn_prop`, `set_transform`, `identity`,
 `read_transform`, `hierarchy_read`, `hierarchy_write`, `call_scripts`.
@@ -1557,4 +1558,71 @@ raises `ERR_INVALID_STATE`. Missing capability raises
   pointer is attached).
 - No room/snapshot/room-package schema changes are required: the DataStore
   lives beside the room state file and is not replicated.
+
+---
+
+## 15. Studio plugins (M8)
+
+Studio plugins are sandboxed Luau editor extensions. They are **not** part of
+the room/server/client scripting model: plugin code never ships in rooms,
+snapshots or room packages, and the server/client never load plugins. A full
+authoring guide (manifest reference, widget tree, packaging, permissions,
+limits and examples) lives in [docs/studio-plugins.md](../docs/studio-plugins.md).
+
+### 15.1 Plugin capabilities (Studio context only)
+
+These eight capabilities are valid only for Studio plugin manifests; they are
+not accepted by room script manifests and are never granted to room scripts.
+Grants are explicit (consent) with deny-wins; a denial raises
+`ERR_CAPABILITY capability denied: <cap>`.
+
+| Capability | Grants |
+|---|---|
+| `studio_ui` | Panels (`studio.CreatePanel`), `studio.Toolbar:AddButton`, `studio.Menus:AddItem`, `Notify`, `Prompt`, `Confirm`, widget events |
+| `studio_scene_read` | Node handles through `GetService`/`GetRoot`, selection `Get`, `Assets:List`, component/property reads |
+| `studio_scene_write` | Instance create/destroy/edit and property writes (undo-grouped; blocked during Play Mode), `Selection:Set` |
+| `studio_project_write` | `Assets:Import`, `ReadProjectFile`/`WriteProjectFile` |
+| `studio_files_read` | `PickFile` read mode and `ReadFile` on picked paths |
+| `studio_files_write` | `PickFile` write/save mode and `WriteFile` on picked paths |
+| `studio_network` | Host-mediated `HttpGet` (http/https GET, 1 MiB response, 10 s timeout, no auth headers/redirects) |
+| `studio_clipboard` | `CopyToClipboard`, `GetClipboard` |
+
+### 15.2 Luau surface
+
+- Globals: read-only `studio` and `plugin` tables (`plugin.Id/Name/Version/Scope`,
+  `plugin:GetSetting/SetSetting`).
+- UI: `studio.CreatePanel{title, dock, content, on_event}` returning a handle
+  (`Destroy`, `SetTitle`, `SetContent`, `Update(id, props)`), toolbar/menu
+  registrations returning handles; declarative widget tree types `Panel`, `Row`,
+  `Column`, `Label`, `Button`, `TextInput`, `TextArea`, `Checkbox`, `Slider`,
+  `Dropdown`, `List`, `Separator`, `Spacer` (200 nodes, depth 16, 128 KiB).
+- Scene: `studio.GetService`, `studio.GetRoot`, `studio.Selection` (`Get`, `Set`,
+  `Connect`/`Once`/`Wait`); node handles use the script API semantics, with
+  `node.Name` as a read-only string and renames via
+  `node:GetComponent("Name").Value`.
+- Editor services: `Notify`, `Log`, `Prompt`, `Confirm`, `GetTheme`,
+  `HasCapability`, `HttpGet`, clipboard, `PickFile`/`ReadFile`/`WriteFile`,
+  `ReadProjectFile`/`WriteProjectFile`, `Assets:List/Import`,
+  `BeginUndo`/`EndUndo`.
+- Signals: `RoomOpened`, `RoomClosed`, `SelectionChanged`, `PlayModeStarted`,
+  `PlayModeStopped` on `studio.<Signal>` and `studio.Signals.<Signal>`.
+- Hooks exported by the entry script: `on_enable`, `on_disable`, `on_unload`,
+  `on_room_open`, `on_room_close`, `on_play_start`, `on_play_stop`, `on_tick`.
+
+### 15.3 Limits and lifecycle
+
+- One Luau sandbox per plugin instance; defaults: 200,000 instructions per
+  callback, 32 MiB memory, 64 coroutines, 64 log lines/s, 50 ms/200 ms callback
+  warning/limit (clamped by manifest `limits`).
+- 5 uncaught errors within 60 s quarantine the plugin until re-enabled.
+- Entry runs on enable; disabling cancels pending tasks/waits, unregisters UI
+  and signals and releases the sandbox. Dev (directory-installed) plugins hot
+  reload after a 300 ms debounce; a failed reload keeps the previous instance.
+- All scene edits made by callbacks/hooks run in an undo transaction (or an
+  explicit `BeginUndo`/`EndUndo` scope): success adds one undo entry, error
+  rolls back.
+- Console: `plugins list|enable <id>|disable <id>|reload <id>|consent <id>|install <path> [--project]|package <dir> [out]|remove <id> [--keep-settings]|undo|notifications|logs [id]`.
+- No changes to room, snapshot or room-package schemas; the component schema
+  remains 12 entries. WASM plugins, signing and a marketplace are out of scope
+  for M8.
 

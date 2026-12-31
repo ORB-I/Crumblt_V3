@@ -76,6 +76,30 @@ Dev hooks: `CRUMBLT_QT_GRAB=<png>` (optionally `CRUMBLT_QT_GRAB_MS=<ms>`) saves
 a `QWidget::grab()` screenshot of the window and exits; `CRUMBLT_QT_ACTION=<publish|login|open|saveas|import|about|controls>`
 opens that dialog on launch for UI automation.
 
+### Studio plugins (M8)
+
+Qt Studio includes a **Plugins** dock (and menu) for sandboxed Luau editor
+plugins: install a folder or `.crumblt-plugin` archive (or drag it onto the
+window), review and consent to declared capabilities, enable/disable, reload,
+remove, open the plugin folder and read plugin logs. Enabled plugins can add
+dockable panels (declarative widget tree), toolbar buttons and menu items, and
+edit the scene through undo-grouped transactions (blocked during Play Mode).
+Each plugin runs in its own Luau sandbox with per-callback instruction/time
+budgets, log rate limits and automatic quarantine after repeated errors; dev
+installs hot-reload on save and keep the last good instance when a reload
+fails.
+
+The same operations are available from the Developer Console:
+`plugins list|enable <id>|disable <id>|reload <id>|consent <id>|install <path> [--project]|package <dir>|remove <id>|undo|notifications|logs`.
+The legacy ImGui Studio shows only the plugin list and console commands (no
+plugin panels). Plugin packages, settings and state live in Studio user
+config (`%APPDATA%/Crumblt/Studio`, override with `CRUMBLT_STUDIO_CONFIG_DIR`)
+and project `plugins/`; nothing is written into rooms or snapshots.
+
+See [docs/studio-plugins.md](docs/studio-plugins.md) for authoring, the
+manifest and Luau API reference, permission table, packaging and tests, and
+[plugins/examples](plugins/examples/) for three runnable examples.
+
 ## Client UI (Qt 6)
 
 With Qt 6 installed, CMake builds the game client as two executables:
