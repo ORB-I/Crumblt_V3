@@ -26,6 +26,7 @@
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/gui.hpp"
+#include "crumblt/core/gui_script.hpp"
 #include "crumblt/core/raytrace_gl.hpp"
 #include <filesystem>
 #include <fstream>
@@ -8257,6 +8258,278 @@ print('CE2:' .. tostring(err2))
             CHECK(out.to_json(&err).find("\"next_id\":3") != std::string::npos);
         }
 
+
+        // 12h. GUI scripting host: handles/generations, ownership, capabilities, limits, listeners, focus, tweens.
+        {
+            using namespace crumblt::gui;
+            auto make_runtime = [](GuiRuntime& rt) {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                rt.set_document(std::move(doc));
+                rt.set_viewport(1600, 900);
+            };
+            auto code = [](int32_t rc) { return static_cast<GuiScriptError>(-rc); };
+
+            // Handles, creation, properties, queries, ownership and stale handles.
+            {
+                GuiRuntime rt;
+                make_runtime(rt);
+                GuiScriptHost h(&rt, 100);
+                CHECK(h.last_error_code() == GuiScriptError::Ok);
+                const int32_t root = h.root_handle();
+                CHECK(root > 0 && h.class_name(root) == "PlayerGui");
+                CHECK(h.set_number(root, "Name", 1.0) == -static_cast<int32_t>(GuiScriptError::Protected));
+                const int32_t screen = h.create("ScreenGui", root);
+                CHECK(screen > 0 && h.class_name(screen) == "ScreenGui");
+                CHECK(h.create("Bogus", screen) == -static_cast<int32_t>(GuiScriptError::UnknownClass));
+                CHECK(h.create("Frame", 9999) == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+                const int32_t frame = h.create("Frame", screen);
+                CHECK(frame > 0 && frame != screen);
+                CHECK(h.set_udim2(frame, "Size", GuiUDim2{{0.5f, 0}, {0, 100}}) == 0);
+                GuiUDim2 sz;
+                CHECK(h.get_udim2(frame, "Size", &sz) == 0 && sz.x.scale == 0.5f && sz.y.offset == 100.0f);
+                CHECK(h.set_number(frame, "Rotation", 15.0) == 0);
+                double rot = 0;
+                CHECK(h.get_number(frame, "Rotation", &rot) == 0 && rot == 15.0);
+                CHECK(h.set_int(frame, "ZIndex", 7) == 0);
+                CHECK(h.get_number(frame, "ZIndex", &rot) == 0 && rot == 7.0);
+                CHECK(h.set_bool(frame, "ClipsDescendants", true) == 0);
+                bool clips = false;
+                CHECK(h.get_bool(frame, "ClipsDescendants", &clips) == 0 && clips);
+                CHECK(h.set_color(frame, "BackgroundColor3", GuiColor3{0.25f, 0.5f, 0.75f}) == 0);
+                GuiColor3 col;
+                CHECK(h.get_color(frame, "BackgroundColor3", &col) == 0 && col.g == 0.5f);
+                CHECK(h.set_string(frame, "Name", "Panel") == 0);
+                std::string name;
+                CHECK(h.get_string(frame, "Name", &name) == 0 && name == "Panel");
+                CHECK(h.set_number(frame, "Bogus", 1.0) == -static_cast<int32_t>(GuiScriptError::UnknownProperty));
+                CHECK(h.set_string(frame, "Size", "big") == -static_cast<int32_t>(GuiScriptError::Type));
+                CHECK(h.set_number(frame, "Rotation", std::numeric_limits<double>::quiet_NaN()) ==
+                      -static_cast<int32_t>(GuiScriptError::NonFinite));
+                CHECK(h.set_number(frame, "MouseFilter", 99.0) == -static_cast<int32_t>(GuiScriptError::Range));
+                CHECK(h.set_string(frame, "Text", "x") == -static_cast<int32_t>(GuiScriptError::UnknownProperty)); // Frame has no Text
+                CHECK(h.set_udim(frame, "CornerRadius", GuiUDim{0, 8}) == 0);
+                CHECK(h.get_number(frame, "Rotation", nullptr) == 0);
+                CHECK(h.get_string(frame, "Rotation", &name) == -static_cast<int32_t>(GuiScriptError::Type));
+                // Queries.
+                CHECK(h.child_count(screen) == 1);
+                CHECK(h.child(screen, 0) == frame); // same node -> same handle
+                CHECK(h.child(screen, 5) == 0);
+                CHECK(h.find_child(screen, "Panel") == frame);
+                CHECK(h.find_child(screen, "Nope") == 0);
+                CHECK(h.parent_handle(frame) == screen);
+                CHECK(h.parent_handle(screen) == root);
+                CHECK(h.parent_handle(root) == 0);
+                CHECK(h.node_of(frame) != 0 && h.node_of(0) == 0);
+                CHECK(h.node_of(12345) == 0);
+                CHECK(rt.document().find(h.node_of(frame))->owner_script == 100);
+                // A second script can read but not write this script's nodes.
+                GuiScriptHost other(&rt, 200);
+                const int32_t oroot = other.root_handle();
+                // Walk to the ScreenGui through the root children.
+                CHECK(other.child_count(oroot) == 1);
+                const int32_t os = other.child(oroot, 0);
+                CHECK(os > 0 && other.class_name(os) == "ScreenGui");
+                const int32_t oframe = other.find_child(os, "Panel");
+                CHECK(oframe > 0 && other.node_of(oframe) == h.node_of(frame)); // per-script handle values
+                CHECK(other.set_number(oframe, "Rotation", 1.0) == -static_cast<int32_t>(GuiScriptError::Ownership));
+                CHECK(other.destroy(oframe) == -static_cast<int32_t>(GuiScriptError::Ownership));
+                // (frame belongs to h, not other; other can still create its own children)
+                const int32_t of = other.create("Frame", os);
+                CHECK(of > 0 && other.node_of(of) != h.node_of(frame));
+                CHECK(h.node_of(of) == 0); // handle values are per-script; other's handle is meaningless to h
+                CHECK(rt.document().find(other.node_of(of))->owner_script == 200);
+                // Stale handles after destroy.
+                CHECK(h.destroy(frame) == 0);
+                CHECK(h.node_of(frame) == 0);
+                CHECK(h.set_number(frame, "Rotation", 2.0) == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+                CHECK(h.destroy(frame) == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+                CHECK(h.child_count(screen) == 1); // other's Frame remains (h's frame is gone)
+                const int32_t frame2 = h.create("Frame", screen);
+                CHECK(frame2 > 0 && frame2 != frame); // generation changed
+                CHECK(h.node_of(frame) == 0 && h.node_of(frame2) != 0);
+                // Reparenting and cycles.
+                const int32_t frame3 = h.create("Frame", screen);
+                CHECK(h.set_parent(frame3, frame2) == 0);
+                CHECK(h.parent_handle(frame3) == frame2);
+                CHECK(h.set_parent(frame2, frame3) == -static_cast<int32_t>(GuiScriptError::Cycle));
+                CHECK(h.set_parent(frame2, 0) == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+                CHECK(h.set_parent(root, frame2) == -static_cast<int32_t>(GuiScriptError::Protected));
+            }
+
+            // Clone copies properties, children and ownership.
+            {
+                GuiRuntime rt;
+                make_runtime(rt);
+                GuiScriptHost h(&rt, 300);
+                const int32_t root = h.root_handle();
+                const int32_t screen = h.create("ScreenGui", root);
+                const int32_t panel = h.create("Frame", screen);
+                CHECK(h.set_string(panel, "Name", "Panel") == 0);
+                CHECK(h.set_udim2(panel, "Size", GuiUDim2{{0, 200}, {0, 100}}) == 0);
+                CHECK(h.set_number(panel, "CornerRadius", 0.0) == -static_cast<int32_t>(GuiScriptError::Type));
+                CHECK(h.set_udim(panel, "CornerRadius", GuiUDim{0, 12}) == 0);
+                const int32_t label = h.create("TextLabel", panel);
+                CHECK(h.set_string(label, "Text", "hello") == 0);
+                const int32_t copy = h.clone(panel);
+                CHECK(copy > 0 && copy != panel);
+                std::string s;
+                CHECK(h.get_string(copy, "Name", &s) == 0 && s == "Panel");
+                GuiUDim2 csz;
+                CHECK(h.get_udim2(copy, "Size", &csz) == 0 && csz.x.offset == 200.0f);
+                CHECK(h.child_count(copy) == 1);
+                const int32_t clabel = h.child(copy, 0);
+                CHECK(clabel > 0 && clabel != label);
+                CHECK(h.get_string(clabel, "Text", &s) == 0 && s == "hello");
+                const uint32_t cnid = h.node_of(copy);
+                CHECK(rt.document().find(cnid)->owner_script == 300);
+                // Editing the clone leaves the original alone.
+                CHECK(h.set_udim2(copy, "Size", GuiUDim2{{0, 50}, {0, 50}}) == 0);
+                GuiUDim2 osz;
+                CHECK(h.get_udim2(panel, "Size", &osz) == 0 && osz.x.offset == 200.0f);
+                // Cloning the root is protected; destroying the clone removes its subtree and handles.
+                CHECK(h.clone(root) == -static_cast<int32_t>(GuiScriptError::Protected));
+                CHECK(h.destroy(copy) == 0);
+                CHECK(h.node_of(copy) == 0 && h.node_of(clabel) == 0);
+                CHECK(h.child_count(screen) == 1);
+                CHECK(h.node_of(clabel) == 0);
+                CHECK(h.set_string(clabel, "Text", "x") == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+            }
+
+            // Capability gating.
+            {
+                GuiRuntime rt;
+                make_runtime(rt);
+                const std::unordered_set<std::string> read_only{"gui_read"};
+                GuiScriptHost h(&rt, 400, &read_only);
+                const int32_t root = h.root_handle();
+                CHECK(root > 0);
+                CHECK(h.create("ScreenGui", root) == -static_cast<int32_t>(GuiScriptError::Capability));
+                CHECK(h.last_error().find("ERR_CAPABILITY") != std::string::npos);
+                CHECK(h.create("Frame", root) == -static_cast<int32_t>(GuiScriptError::Capability));
+                const int32_t root2 = h.root_handle();
+                CHECK(root2 == root);
+                CHECK(h.capture_focus(root) == -static_cast<int32_t>(GuiScriptError::Capability)); // gui_focus missing
+                const std::unordered_set<std::string> none{};
+                GuiScriptHost h0(&rt, 401, &none);
+                CHECK(h0.root_handle() == -static_cast<int32_t>(GuiScriptError::Capability));
+                // Creation/write but no read: create works, queries do not.
+                const std::unordered_set<std::string> write_only{"gui_create", "gui_write"};
+                GuiScriptHost hw(&rt, 402, &write_only);
+                const int32_t wroot = hw.root_handle();
+                CHECK(wroot == -static_cast<int32_t>(GuiScriptError::Capability));
+            }
+
+            // Limits: mutations per tick, listeners, events, tweens.
+            {
+                GuiRuntime rt;
+                make_runtime(rt);
+                rt.document().limits.mutations_per_script_per_tick = 3;
+                rt.document().limits.max_listeners_per_script = 2;
+                rt.document().limits.events_per_script_per_tick = 2;
+                rt.document().limits.max_tweens_per_script = 1;
+                GuiScriptHost h(&rt, 500);
+                const int32_t root = h.root_handle();
+                h.begin_tick(1);
+                const int32_t screen = h.create("ScreenGui", root); // mutation 1
+                const int32_t frame = h.create("Frame", screen);    // mutation 2
+                CHECK(h.set_number(frame, "Rotation", 1.0) == 0);   // mutation 3
+                CHECK(h.set_number(frame, "Rotation", 2.0) == -static_cast<int32_t>(GuiScriptError::RateLimit));
+                CHECK(h.last_error().find("ERR_RATE_LIMIT") != std::string::npos);
+                CHECK(h.mutations_this_tick() == 3);
+                h.begin_tick(2);
+                CHECK(h.set_number(frame, "Rotation", 3.0) == 0);
+                double rot = 0;
+                CHECK(h.get_number(frame, "Rotation", &rot) == 0 && rot == 3.0);
+
+                // Listeners (limit 2).
+                const int32_t c1 = h.connect(frame, "mouse_entered");
+                const int32_t c2 = h.connect(frame, "mouse_left");
+                CHECK(c1 > 0 && c2 > 0 && c1 != c2);
+                CHECK(h.connect(frame, "mouse_down") == -static_cast<int32_t>(GuiScriptError::Limit));
+                CHECK(h.connect(frame, "bogus_event") == -static_cast<int32_t>(GuiScriptError::InvalidEvent));
+                CHECK(h.live_listeners() == 2);
+                const uint32_t fnode = h.node_of(frame);
+                // Event delivery to matching listeners only; cap 2 events per tick.
+                h.begin_tick(3);
+                h.deliver_event(GuiEvent{fnode, "mouse_entered", 3});
+                h.deliver_event(GuiEvent{fnode, "activated", 3});
+                h.deliver_event(GuiEvent{fnode, "mouse_left", 3});
+                h.deliver_event(GuiEvent{fnode, "mouse_entered", 3});
+                CHECK(h.pending_event_count() == 2);
+                CHECK(h.dropped_events() == 1);
+                GuiScriptEvent se;
+                CHECK(h.pop_event(se) && se.handle == frame && se.name == "mouse_entered" && se.tick == 3);
+                CHECK(h.pop_event(se) && se.name == "mouse_left");
+                CHECK(!h.pop_event(se));
+                // Disconnect stops delivery.
+                h.begin_tick(4);
+                CHECK(h.disconnect(c1) == 0);
+                CHECK(h.disconnect(c1) == -static_cast<int32_t>(GuiScriptError::InvalidHandle));
+                h.deliver_event(GuiEvent{fnode, "mouse_entered", 4});
+                CHECK(h.pending_event_count() == 0);
+                h.deliver_event(GuiEvent{fnode, "mouse_left", 4});
+                CHECK(h.pending_event_count() == 1);
+                CHECK(h.pop_event(se) && se.name == "mouse_left");
+                CHECK(h.live_listeners() == 1);
+                // property_changed is emitted by writes.
+                CHECK(h.connect(frame, "property_changed") > 0);
+                h.begin_tick(5);
+                CHECK(h.set_number(frame, "Rotation", 4.0) == 0);
+                CHECK(h.pop_event(se) && se.name == "property_changed" && se.property == "Rotation" && se.handle == frame);
+
+                // Tweens (max 1 active).
+                h.begin_tick(6);
+                CHECK(h.set_number(frame, "Rotation", 10.0) == 0);
+                CHECK(h.tween_number(frame, "Rotation", 20.0, 1.0) == 0);
+                CHECK(h.active_tweens() == 1);
+                CHECK(h.tween_number(frame, "Rotation", 30.0, 1.0) == -static_cast<int32_t>(GuiScriptError::Limit));
+                h.advance(0.5);
+                CHECK(h.get_number(frame, "Rotation", &rot) == 0 && std::fabs(rot - 15.0) < 1e-3);
+                h.advance(0.6);
+                CHECK(h.get_number(frame, "Rotation", &rot) == 0 && std::fabs(rot - 20.0) < 1e-3);
+                CHECK(h.active_tweens() == 0);
+                // Zero-duration tween applies immediately; non-tweenable props and non-owned nodes fail.
+                CHECK(h.tween_number(frame, "Rotation", 45.0, 0.0) == 0);
+                CHECK(h.get_number(frame, "Rotation", &rot) == 0 && rot == 45.0);
+                CHECK(h.set_string(frame, "Name", "F") == 0);
+                CHECK(h.tween_value(frame, "Name", GuiValue::make_string("G"), 1.0) ==
+                      -static_cast<int32_t>(GuiScriptError::Type));
+                CHECK(h.tween_number(frame, "Rotation", 1.0, -1.0) == -static_cast<int32_t>(GuiScriptError::InvalidArg));
+                CHECK(h.tween_number(frame, "Rotation", 1.0, std::numeric_limits<double>::quiet_NaN()) ==
+                      -static_cast<int32_t>(GuiScriptError::InvalidArg));
+                CHECK(h.tween_color(frame, "BackgroundColor3", GuiColor3{1, 0, 0}, 1.0) == 0);
+                h.advance(1.0);
+                GuiColor3 cc;
+                CHECK(h.get_color(frame, "BackgroundColor3", &cc) == 0 && cc.r == 1.0f && cc.b == 0.0f);
+                // Destroying a node cancels its tween and removes its listeners.
+                CHECK(h.connect(frame, "mouse_up") == -static_cast<int32_t>(GuiScriptError::Limit));
+                while (h.pop_event(se)) {
+                }
+                h.begin_tick(7);
+                CHECK(h.tween_number(frame, "Rotation", 0.0, 1.0) == 0);
+                CHECK(h.destroy(frame) == 0);
+                CHECK(h.active_tweens() == 0);
+                CHECK(h.pending_event_count() == 0);
+                CHECK(h.live_listeners() == 0);
+                h.advance(1.0);
+
+                // Focus.
+                h.begin_tick(8);
+                const int32_t box = h.create("TextBox", screen);
+                CHECK(box > 0);
+                CHECK(h.capture_focus(box) == 0);
+                CHECK(rt.focused() == h.node_of(box));
+                bool focused = false;
+                CHECK(h.is_focused(box, &focused) == 0 && focused);
+                CHECK(h.release_focus(box) == 0);
+                CHECK(h.is_focused(box, &focused) == 0 && !focused);
+                CHECK(h.capture_focus(screen) == -static_cast<int32_t>(GuiScriptError::InvalidArg));
+                // Cleanup.
+                CHECK(rt.document().destroy_owned_by(500) == 2); // screen + box
+                CHECK(h.node_of(screen) == 0 && h.node_of(box) == 0);
+            }
+        }
 
 std::cout << "all tests passed\n";
     return 0;
