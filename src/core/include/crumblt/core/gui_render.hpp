@@ -116,6 +116,52 @@ GuiDisplayList build_gui_display_list(const GuiRuntime& runtime,
 // clip rectangle and a texture (solid / font / one image) form one batch.
 size_t count_gui_draw_calls(const GuiDisplayList& list);
 
+// ---- World-space GUI (M6) -------------------------------------------------
+
+// Builds the display list of one BillboardGui/SurfaceGui laid out into its
+// canvas (compute_world_layout) in canvas pixel coordinates. No runtime state
+// (no hover/pressed/focus caret) is applied; options still control text,
+// images and placeholders.
+GuiDisplayList build_world_gui_display_list(const GuiDocument& doc, uint32_t world_id,
+                                            float canvas_w, float canvas_h,
+                                            const GuiRenderOptions& options = {});
+
+// Adornee description supplied by the host from its snapshot/registry.
+// Units are studs. rot is a w,x,y,z quaternion; size is the full box extents
+// (half_extents * 2 * abs(scale)) in the adornee's local axes. Avatars use
+// size {2*radius, height, 2*radius}. Entity transforms are capsule centres, so
+// the "Head" bone anchor is approximated at height * 0.35 above the centre and
+// torso/root part anchors at the transform itself (other bone names ignored).
+struct GuiWorldEntity {
+    uint32_t id{0};
+    std::string name;
+    float pos[3]{0.0f, 0.0f, 0.0f};
+    float rot[4]{1.0f, 0.0f, 0.0f, 0.0f}; // w,x,y,z
+    float size[3]{1.0f, 1.0f, 1.0f};
+    bool is_avatar{false};
+    float avatar_height{5.0f};
+};
+
+struct GuiWorldCamera {
+    float pos[3]{0.0f, 10.0f, 20.0f};
+    float forward[3]{0.0f, 0.0f, -1.0f};
+    float up[3]{0.0f, 1.0f, 0.0f};
+    float right[3]{1.0f, 0.0f, 0.0f};
+    float fov_y_deg{60.0f};
+    float near_z{0.1f};
+    float far_z{1000.0f};
+};
+
+struct GuiWorldStats {
+    size_t world_guis{0};
+    size_t drawn{0};
+    size_t skipped_disabled{0};
+    size_t skipped_no_adornee{0};
+    size_t skipped_too_far{0};
+    size_t canvases{0};
+    size_t display_primitives{0};
+};
+
 // ---- GL painter -----------------------------------------------------------
 
 // Fixed-function GL 1.1 renderer with a pimpl (no GL headers in this file).
@@ -151,6 +197,16 @@ public:
     size_t draw_runtime_in_rect(const GuiRuntime& runtime, int width, int height,
                                 int offset_x, int offset_y, int target_width, int target_height,
                                 const GuiRenderOptions& options = {});
+
+    // M6: renders every enabled BillboardGui/SurfaceGui in doc into its own
+    // offscreen FBO (pos/neg alpha), then maps the result onto camera-facing
+    // billboard quads or adornee face quads in the current 3D scene (using
+    // camera projection/viewport target_width x target_height). Depth test /
+    // AlwaysOnTop / MaxDistance fade are applied per GUI; GL state is saved
+    // and restored. Returns the number of GL batches issued.
+    size_t draw_world(const GuiDocument& doc, const std::vector<GuiWorldEntity>& entities,
+                      const GuiWorldCamera& camera, int target_width, int target_height,
+                      const GuiRenderOptions& options = {}, GuiWorldStats* stats = nullptr);
 
     // Frees cached GPU textures (font atlas + images). Safe to call anytime.
     void release();

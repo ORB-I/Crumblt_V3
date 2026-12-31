@@ -1501,6 +1501,8 @@ enum class EnumType : int {
     TextTruncate,
     ResampleMode,
     AutomaticCanvasSize,
+    Face,
+    SizingMode,
     Count
 };
 
@@ -1571,6 +1573,8 @@ const char* const kSafeAreaCompatibilityNames[] = {"None", "Fullscreen", "Legacy
 const char* const kTextTruncateNames[] = {"None", "AtEnd", "SplitWord"};
 const char* const kResampleModeNames[] = {"Default", "Pixelated"};
 const char* const kAutomaticCanvasSizeNames[] = {"None", "X", "Y", "XY"};
+const char* const kFaceNames[] = {"Front", "Back", "Left", "Right", "Top", "Bottom"};
+const char* const kSizingModeNames[] = {"FixedSize", "PixelsPerStud"};
 
 template <size_t N>
 constexpr int enum_count(const char* const (&)[N]) { return static_cast<int>(N); }
@@ -1607,6 +1611,8 @@ const EnumDef kEnumDefs[] = {
     {"TextTruncate", kTextTruncateNames, enum_count(kTextTruncateNames)},
     {"ResampleMode", kResampleModeNames, enum_count(kResampleModeNames)},
     {"AutomaticCanvasSize", kAutomaticCanvasSizeNames, enum_count(kAutomaticCanvasSizeNames)},
+    {"Face", kFaceNames, enum_count(kFaceNames)},
+    {"SizingMode", kSizingModeNames, enum_count(kSizingModeNames)},
 };
 constexpr int kEnumTypeCount = static_cast<int>(EnumType::Count);
 

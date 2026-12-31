@@ -4909,6 +4909,8 @@ const char* const kGuiSafeArea[] = {"None", "Fullscreen", "Legacy"};
 const char* const kGuiTextTruncate[] = {"None", "AtEnd", "SplitWord"};
 const char* const kGuiResample[] = {"Default", "Pixelated"};
 const char* const kGuiAutoCanvas[] = {"None", "X", "Y", "XY"};
+const char* const kGuiFace[] = {"Front", "Back", "Left", "Right", "Top", "Bottom"};
+const char* const kGuiSizingMode[] = {"FixedSize", "PixelsPerStud"};
 
 const GuiEnumInfo* gui_enum_for_prop(const std::string& prop) {
     static const GuiEnumInfo infos[] = {
@@ -4928,6 +4930,8 @@ const GuiEnumInfo* gui_enum_for_prop(const std::string& prop) {
         {"TextTruncate", kGuiTextTruncate, gui_enum_count(kGuiTextTruncate)},
         {"ResampleMode", kGuiResample, gui_enum_count(kGuiResample)},
         {"AutomaticCanvasSize", kGuiAutoCanvas, gui_enum_count(kGuiAutoCanvas)},
+        {"Face", kGuiFace, gui_enum_count(kGuiFace)},
+        {"SizingMode", kGuiSizingMode, gui_enum_count(kGuiSizingMode)},
     };
     for (const auto& info : infos) {
         if (prop == info.type_name) return &info;
@@ -5632,7 +5636,10 @@ bool gui_class_is_a(const std::string& cls, const std::string& what) {
     if (cls == what) return true;
     const gui::GuiClass c = gui::gui_class_from_name(cls);
     if (what == "GuiObject") return gui::gui_class_is_element(c);
-    if (what == "GuiBase2d") return gui::gui_class_is_element(c) || c == gui::GuiClass::ScreenGui;
+    if (what == "GuiBase2d") {
+        return gui::gui_class_is_element(c) || c == gui::GuiClass::ScreenGui || gui::gui_class_is_world(c);
+    }
+    if (what == "LayerCollector") return c == gui::GuiClass::ScreenGui || gui::gui_class_is_world(c);
     if (what == "UILayout") return gui::gui_class_is_layout(c);
     return false;
 }
@@ -5844,7 +5851,7 @@ bool fn_gui_instance_new(lua_State* L, LuauSandbox* sb, const std::string& class
             return true;
         }
         parent = ph;
-    } else if (cls == gui::GuiClass::ScreenGui) {
+    } else if (cls == gui::GuiClass::ScreenGui || gui::gui_class_is_world(cls)) {
         parent = host->root_handle();
         if (parent <= 0) { luaL_error(L, "Instance.new: %s", host->last_error().c_str()); return true; }
     } else {

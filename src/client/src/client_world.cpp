@@ -1353,6 +1353,73 @@ void WorldRuntime::Impl::render(int width, int height) {
         }
         crumblt::avatar::shared_renderer().prune(live_avatars);
     }
+    // M6: world-space GUIs (BillboardGui/SurfaceGui) are drawn into offscreen
+    // canvases and mapped onto adornee billboards/faces in the 3D scene before
+    // post-processing. ScreenGui/PlayerGui 2D drawing stays after post-process.
+    if (client_scripts) {
+        const auto& gui_doc = client_scripts->gui_runtime().document();
+        bool has_world = false;
+        for (uint32_t cid : gui_doc.children_of(gui_doc.root())) {
+            const auto* wn = gui_doc.find(cid);
+            if (wn && crumblt::gui::gui_class_is_world(wn->cls)) {
+                has_world = true;
+                break;
+            }
+        }
+        if (has_world) {
+            std::vector<crumblt::gui::GuiWorldEntity> wentities;
+            wentities.reserve(render_snapshot_local.entities.size());
+            for (const auto& e : render_snapshot_local.entities) {
+                if (!e.has_transform && !e.has_collider && !e.has_avatar) continue;
+                crumblt::gui::GuiWorldEntity we;
+                we.id = e.id;
+                if (e.has_name) we.name = e.name.value;
+                const crumblt::ecs::Transform& tf = e.transform;
+                we.pos[0] = tf.position.x;
+                we.pos[1] = tf.position.y;
+                we.pos[2] = tf.position.z;
+                we.rot[0] = tf.rotation.w;
+                we.rot[1] = tf.rotation.x;
+                we.rot[2] = tf.rotation.y;
+                we.rot[3] = tf.rotation.z;
+                const float sx = std::fabs(tf.scale.x), sy = std::fabs(tf.scale.y), sz = std::fabs(tf.scale.z);
+                if (e.has_avatar) {
+                    we.is_avatar = true;
+                    we.avatar_height = 2.0f * sy;
+                    we.size[0] = 0.8f * sx;
+                    we.size[1] = we.avatar_height;
+                    we.size[2] = 0.8f * sz;
+                } else if (e.has_collider) {
+                    we.size[0] = e.collider.half_extents.x * 2.0f * sx;
+                    we.size[1] = e.collider.half_extents.y * 2.0f * sy;
+                    we.size[2] = e.collider.half_extents.z * 2.0f * sz;
+                } else {
+                    we.size[0] = sx;
+                    we.size[1] = sy;
+                    we.size[2] = sz;
+                }
+                wentities.push_back(std::move(we));
+            }
+            const crumblt::math::Vec3 f = (camera.target - camera.pos);
+            const float fl = f.length();
+            const crumblt::math::Vec3 fwd = fl > 1e-6f ? f * (1.0f / fl)
+                                                       : crumblt::math::Vec3{0.0f, 0.0f, -1.0f};
+            crumblt::math::Vec3 rgt{-fwd.z, 0.0f, fwd.x};
+            const float rl = rgt.length();
+            rgt = rl > 1e-6f ? rgt * (1.0f / rl) : crumblt::math::Vec3{1.0f, 0.0f, 0.0f};
+            const crumblt::math::Vec3 upv{rgt.y * fwd.z - rgt.z * fwd.y, rgt.z * fwd.x - rgt.x * fwd.z,
+                                          rgt.x * fwd.y - rgt.y * fwd.x};
+            crumblt::gui::GuiWorldCamera gc;
+            gc.pos[0] = camera.pos.x; gc.pos[1] = camera.pos.y; gc.pos[2] = camera.pos.z;
+            gc.forward[0] = fwd.x; gc.forward[1] = fwd.y; gc.forward[2] = fwd.z;
+            gc.up[0] = upv.x; gc.up[1] = upv.y; gc.up[2] = upv.z;
+            gc.right[0] = rgt.x; gc.right[1] = rgt.y; gc.right[2] = rgt.z;
+            gc.fov_y_deg = 60.0f;
+            gc.near_z = 0.1f;
+            gc.far_z = 1000.0f;
+            gui_renderer.draw_world(gui_doc, wentities, gc, width, height);
+        }
+    }
     crumblt::client_render::draw_post_process(0, 0, width, height, aspect);
 
     // M5: per-client PlayerGui drawn above the world and its post-process.

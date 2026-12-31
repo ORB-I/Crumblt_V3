@@ -2398,6 +2398,10 @@ QStringList guiEnumNames(const std::string& prop) {
     if (prop == "ResampleMode") return {QStringLiteral("Default"), QStringLiteral("Pixelated")};
     if (prop == "SafeAreaCompatibility") return {QStringLiteral("None"), QStringLiteral("FullscreenOnly")};
     if (prop == "TextTruncate") return {QStringLiteral("None"), QStringLiteral("AtEnd"), QStringLiteral("SplitWord")};
+    if (prop == "Face")
+        return {QStringLiteral("Front"), QStringLiteral("Back"), QStringLiteral("Left"),
+                QStringLiteral("Right"), QStringLiteral("Top"), QStringLiteral("Bottom")};
+    if (prop == "SizingMode") return {QStringLiteral("FixedSize"), QStringLiteral("PixelsPerStud")};
     return {};
 }
 
@@ -2419,6 +2423,11 @@ int guiPropGroup(const std::string& name) {
     if (name.rfind("Image", 0) == 0 || name == "ScaleType" || name.rfind("Slice", 0) == 0 ||
         name == "ResampleMode")
         return 3;
+    if (name == "Adornee" || name == "AdorneeBone" || name == "AlwaysOnTop" || name == "MaxDistance" ||
+        name == "LightInfluence" || name == "StudsOffset" || name == "ExtentsOffsetWorldSpace" ||
+        name == "Face" || name == "SizingMode" || name == "PixelsPerStud" || name == "Enabled" ||
+        name == "ResetOnSpawn" || name == "DisplayOrder")
+        return 6;
     if (name.rfind("Canvas", 0) == 0 || name.rfind("Scroll", 0) == 0 || name == "FillDirection" ||
         name == "Padding" || name == "HorizontalAlignment" || name == "VerticalAlignment" ||
         name == "SortOrder" || name == "Wraps" || name == "CellSize" || name == "CellPadding" ||
@@ -2479,7 +2488,8 @@ void StudioWindow::buildGuiDock() {
         QStringLiteral("ImageButton"), QStringLiteral("ScrollingFrame"), QStringLiteral("CanvasGroup"),
         QStringLiteral("ViewportFrame"), QStringLiteral("UIListLayout"), QStringLiteral("UIGridLayout"),
         QStringLiteral("UIPadding"), QStringLiteral("UIAspectRatioConstraint"),
-        QStringLiteral("UISizeConstraint"), QStringLiteral("UIScale")});
+        QStringLiteral("UISizeConstraint"), QStringLiteral("UIScale"),
+        QStringLiteral("BillboardGui"), QStringLiteral("SurfaceGui")});
     QPushButton* addBtn = new QPushButton(QStringLiteral("Add"), panel);
     addBtn->setToolTip(QStringLiteral("Insert a new GUI instance under the selected container (or its parent)"));
     addRow->addWidget(addLabel);
@@ -2680,7 +2690,7 @@ void StudioWindow::guiAddElement(const std::string& cls_name) {
     }
     GuiDocument& doc = project.starter_gui;
     std::vector<uint32_t> candidates;
-    if (cls == GuiClass::ScreenGui) {
+    if (cls == GuiClass::ScreenGui || gui_class_is_world(cls)) {
         candidates.push_back(doc.root());
     } else {
         const uint32_t sel = project.gui_selected_node;
@@ -3013,6 +3023,46 @@ void StudioWindow::refreshGuiInspector() {
                 row_lay->addWidget(edit, 1);
                 connect(edit, &QPlainTextEdit::textChanged, this, [edit, applyValue]() {
                     applyValue(GuiValue::make_string(ss(edit->toPlainText())));
+                });
+            } else if (prop == "Adornee") {
+                QLineEdit* edit = new QLineEdit(qs(text), row);
+                edit->setPlaceholderText(QStringLiteral("entity name or #id (optionally Name:Bone)"));
+                row_lay->addWidget(edit, 1);
+                QPushButton* pick = new QPushButton(QStringLiteral("..."), row);
+                pick->setFixedWidth(24);
+                row_lay->addWidget(pick);
+                connect(edit, &QLineEdit::editingFinished, this, [edit, applyValue]() {
+                    applyValue(GuiValue::make_string(ss(edit->text().trimmed())));
+                });
+                connect(pick, &QPushButton::clicked, this, [this, edit, applyValue, row, pick]() {
+                    QMenu menu(row);
+                    std::unordered_map<std::string, int> name_counts;
+                    std::vector<std::pair<std::string, std::string>> entries;
+                    for (entt::entity e : collectSceneEntities(registry)) {
+                        const uint32_t eid = static_cast<uint32_t>(e);
+                        const std::string nm = studio_scene_fwd::entity_display_name(registry, e);
+                        ++name_counts[nm];
+                        entries.emplace_back(nm, std::to_string(eid));
+                    }
+                    for (const auto& ent : entries) {
+                        const bool unique = !ent.first.empty() && name_counts[ent.first] == 1;
+                        const std::string ref = unique ? ent.first : ("#" + ent.second);
+                        QAction* act = menu.addAction(qs(ent.first.empty() ? ("#" + ent.second)
+                                                                         : (ent.first + "  #" + ent.second)));
+                        act->setData(qs(ref));
+                    }
+                    if (entries.empty()) menu.addAction(QStringLiteral("(no entities)"))->setEnabled(false);
+                    QAction* chosen = menu.exec(pick->mapToGlobal(QPoint(0, pick->height())));
+                    if (!chosen || chosen->data().toString().isEmpty()) return;
+                    edit->setText(chosen->data().toString());
+                    applyValue(GuiValue::make_string(ss(chosen->data().toString())));
+                });
+            } else if (prop == "AdorneeBone") {
+                QLineEdit* edit = new QLineEdit(qs(text), row);
+                edit->setPlaceholderText(QStringLiteral("Head / Torso (optional)"));
+                row_lay->addWidget(edit, 1);
+                connect(edit, &QLineEdit::editingFinished, this, [edit, applyValue]() {
+                    applyValue(GuiValue::make_string(ss(edit->text().trimmed())));
                 });
             } else if (prop == "Image") {
                 QLineEdit* edit = new QLineEdit(qs(text), row);

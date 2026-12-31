@@ -1781,11 +1781,29 @@ void DeveloperConsole::cmd_gui(const std::vector<std::string>& args, const std::
                 doc_ok = false;
             }
             size_t screens = 0;
+            size_t worlds = 0;
             size_t images = 0;
             for (uint32_t id : doc.preorder()) {
                 const GuiNode* n = doc.find(id);
                 if (!n) continue;
                 if (n->cls == GuiClass::ScreenGui) ++screens;
+                if (gui_class_is_world(n->cls)) {
+                    ++worlds;
+                    if (doc.get_string(id, "Adornee").empty()) {
+                        warn("gui validate: " + label + ": " + gui_node_path(doc, id) +
+                             ": world GUI has no Adornee (will not render)");
+                    }
+                    float cw = 0.0f, ch = 0.0f;
+                    gui_world_canvas_size(doc, id, 1.0f, 1.0f, cw, ch);
+                    if (cw < 2.0f || ch < 2.0f) {
+                        warn("gui validate: " + label + ": " + gui_node_path(doc, id) +
+                             ": world GUI canvas is empty (zero size)");
+                    }
+                }
+                if (doc.depth_of(id) > 16) {
+                    warn("gui validate: " + label + ": " + gui_node_path(doc, id) +
+                         ": GUI nesting is deeper than 16 levels");
+                }
                 const auto kind = gui_property_kind(n->cls, "Image");
                 if (kind && *kind == PropKind::String) {
                     const std::string img = doc.get_string(id, "Image");
@@ -1810,6 +1828,7 @@ void DeveloperConsole::cmd_gui(const std::vector<std::string>& args, const std::
             if (doc_ok) {
                 info("gui validate: " + label + " OK (" + std::to_string(doc.node_count()) +
                      " nodes, " + std::to_string(screens) + " ScreenGui(s), " +
+                     std::to_string(worlds) + " world GUI(s), " +
                      std::to_string(images) + " image asset(s))");
             }
             return doc_ok;

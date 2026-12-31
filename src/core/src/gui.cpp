@@ -31,6 +31,10 @@ enum : uint32_t {
     A_Aspect = 1u << 11,
     A_SizeConstraint = 1u << 12,
     A_UIScale = 1u << 13,
+    // M6 world-space GUI properties.
+    A_World = 1u << 14,
+    A_Billboard = 1u << 15,
+    A_Surface = 1u << 16,
 };
 
 struct PropDef {
@@ -80,14 +84,14 @@ const std::vector<PropDef>& prop_table() {
         add("Visible", K::Bool, A_Element, v_bool(true));
         add("Active", K::Bool, A_Element, v_bool(false));
         add("Interactable", K::Bool, A_Element, v_bool(true));
-        add("Size", K::UDim2, A_Element, v_udim2(0, 0, 0, 0));
+        add("Size", K::UDim2, A_Element | A_Billboard, v_udim2(0, 0, 0, 0));
         add("Position", K::UDim2, A_Element, v_udim2(0, 0, 0, 0));
         add("AnchorPoint", K::Vector2, A_Element, v_vec2(0, 0));
         add("PivotOffset", K::UDim2, A_Element, v_udim2(0, 0, 0, 0));
         add("Rotation", K::Number, A_Element, v_num(0));
         add("ZIndex", K::Number, A_Element, v_num(1));
         add("LayoutOrder", K::Number, A_Element, v_num(0));
-        add("ClipsDescendants", K::Bool, A_Element, v_bool(false));
+        add("ClipsDescendants", K::Bool, A_Element | A_World, v_bool(false));
         add("BackgroundColor3", K::Color3, A_Element, v_color(0.64f, 0.64f, 0.64f));
         add("BackgroundTransparency", K::Number, A_Element, v_num(0));
         add("BorderColor3", K::Color3, A_Element, v_color(0, 0, 0));
@@ -135,15 +139,15 @@ const std::vector<PropDef>& prop_table() {
         add("Modal", K::Bool, A_Button, v_bool(false));
         add("Selected", K::Bool, A_Button, v_bool(false));
         // ScreenGui.
-        add("Enabled", K::Bool, A_Screen, v_bool(true));
-        add("ResetOnSpawn", K::Bool, A_Screen, v_bool(true));
-        add("DisplayOrder", K::Number, A_Screen, v_num(0));
+        add("Enabled", K::Bool, A_Screen | A_World, v_bool(true));
+        add("ResetOnSpawn", K::Bool, A_Screen | A_World, v_bool(true));
+        add("DisplayOrder", K::Number, A_Screen | A_World, v_num(0));
         add("IgnoreGuiInset", K::Bool, A_Screen, v_bool(false));
         add("ZIndexBehavior", K::Number, A_Screen, v_num(0));
         add("SafeAreaCompatibility", K::Number, A_Screen, v_num(0));
         add("ScreenPadding", K::Vector2, A_Screen, v_vec2(0, 0));
         // ScrollingFrame.
-        add("CanvasSize", K::UDim2, A_Scrolling, v_udim2(0, 0, 0, 0));
+        add("CanvasSize", K::UDim2, A_Scrolling | A_Surface, v_udim2(0, 0, 0, 0));
         add("AutomaticCanvasSize", K::Number, A_Scrolling, v_num(0));
         add("CanvasPosition", K::Vector2, A_Scrolling, v_vec2(0, 0));
         add("ScrollBarThickness", K::Number, A_Scrolling, v_num(12));
@@ -168,6 +172,17 @@ const std::vector<PropDef>& prop_table() {
         add("MaxSize", K::Vector2, A_SizeConstraint, v_vec2(1.0e5f, 1.0e5f));
         add("MinSize", K::Vector2, A_SizeConstraint, v_vec2(0, 0));
         add("Scale", K::Number, A_UIScale, v_num(1));
+        // World-space GUI (M6): BillboardGui / SurfaceGui.
+        add("Adornee", K::String, A_World, v_str(""));
+        add("AdorneeBone", K::String, A_World, v_str(""));
+        add("AlwaysOnTop", K::Bool, A_World, v_bool(false));
+        add("MaxDistance", K::Number, A_World, v_num(1000));
+        add("LightInfluence", K::Number, A_World, v_num(0));
+        add("StudsOffset", K::Vector2, A_Billboard, v_vec2(0, 0));
+        add("ExtentsOffsetWorldSpace", K::Vector2, A_Billboard, v_vec2(0, 0));
+        add("Face", K::Number, A_Surface, v_num(0));
+        add("SizingMode", K::Number, A_Surface, v_num(0));
+        add("PixelsPerStud", K::Number, A_Surface, v_num(50));
         return t;
     }();
     return table;
@@ -176,6 +191,8 @@ const std::vector<PropDef>& prop_table() {
 uint32_t class_mask(GuiClass cls) {
     if (cls == GuiClass::PlayerGui || cls == GuiClass::StarterGui) return A_All;
     if (cls == GuiClass::ScreenGui) return A_All | A_Screen;
+    if (cls == GuiClass::BillboardGui) return A_All | A_Screen | A_World | A_Billboard;
+    if (cls == GuiClass::SurfaceGui) return A_All | A_Screen | A_World | A_Surface;
     if (gui_class_is_element(cls)) {
         uint32_t m = A_All | A_Element;
         if (gui_class_is_text(cls)) m |= A_Text;
@@ -218,6 +235,8 @@ bool is_enum_1(const std::string& n) {
 bool is_enum_3(const std::string& n) {
     return n == "ScaleType" || n == "AutomaticSize" || n == "AutomaticCanvasSize";
 }
+bool is_enum_5(const std::string& n) { return n == "Face"; }
+bool is_enum_6(const std::string& n) { return n == "SizingMode"; }
 
 bool validate_image_path(const std::string& s, std::string& err) {
     if (s.empty()) return true;
@@ -347,6 +366,34 @@ bool normalize_property_value(GuiClass cls, const PropDef& def, GuiValue& v, con
                     v.n = std::clamp(std::floor(v.n), -1.0, 100000.0);
                 } else if (n == "MaxEntries") {
                     v.n = std::clamp(std::floor(v.n), 0.0, 100000.0);
+                } else if (n == "MaxDistance") {
+                    if (v.n < 0) {
+                        err = "ERR_RANGE: MaxDistance must be non-negative";
+                        break;
+                    }
+                    v.n = std::clamp(v.n, 0.0, 1.0e6);
+                } else if (n == "LightInfluence") {
+                    v.n = std::clamp(v.n, 0.0, 1.0);
+                } else if (n == "PixelsPerStud") {
+                    if (v.n <= 0) {
+                        err = "ERR_RANGE: PixelsPerStud must be positive";
+                        break;
+                    }
+                    v.n = std::clamp(v.n, 1.0, 256.0);
+                } else if (is_enum_5(n)) {
+                    const double r = std::round(v.n);
+                    if (r < 0 || r > 5) {
+                        err = "ERR_RANGE: Face enum out of range";
+                        break;
+                    }
+                    v.n = r;
+                } else if (is_enum_6(n)) {
+                    const double r = std::round(v.n);
+                    if (r < 0 || r > 1) {
+                        err = "ERR_RANGE: SizingMode enum out of range";
+                        break;
+                    }
+                    v.n = r;
                 } else if (is_enum_1(n)) {
                     const double r = std::round(v.n);
                     if (r < 0 || r > 1) {
@@ -398,6 +445,10 @@ bool normalize_property_value(GuiClass cls, const PropDef& def, GuiValue& v, con
                     }
                 } else if (n == "Font") {
                     v.s = sanitize_gui_text(v.s, 64);
+                } else if (n == "Adornee") {
+                    v.s = sanitize_gui_text(v.s, 256);
+                } else if (n == "AdorneeBone") {
+                    v.s = sanitize_gui_text(v.s, 128);
                 } else {
                     v.s = sanitize_gui_text(v.s, 1024);
                 }
@@ -476,6 +527,8 @@ const char* gui_class_name(GuiClass cls) {
         case GuiClass::UIAspectRatioConstraint: return "UIAspectRatioConstraint";
         case GuiClass::UISizeConstraint: return "UISizeConstraint";
         case GuiClass::UIScale: return "UIScale";
+        case GuiClass::BillboardGui: return "BillboardGui";
+        case GuiClass::SurfaceGui: return "SurfaceGui";
         default: return "None";
     }
 }
@@ -506,7 +559,10 @@ bool gui_class_is_button(GuiClass cls) {
 bool gui_class_is_scrolling(GuiClass cls) { return cls == GuiClass::ScrollingFrame; }
 bool gui_class_is_container(GuiClass cls) {
     return cls == GuiClass::PlayerGui || cls == GuiClass::StarterGui || cls == GuiClass::ScreenGui ||
-           gui_class_is_element(cls);
+           gui_class_is_world(cls) || gui_class_is_element(cls);
+}
+bool gui_class_is_world(GuiClass cls) {
+    return cls == GuiClass::BillboardGui || cls == GuiClass::SurfaceGui;
 }
 
 // ---- Values & property schema ---------------------------------------------
@@ -550,6 +606,9 @@ std::optional<PropKind> gui_property_kind(GuiClass cls, const std::string& prop)
 GuiValue gui_property_default(GuiClass cls, const std::string& prop) {
     const PropDef* def = find_prop(cls, prop);
     if (!def) return GuiValue{};
+    // Class-specific defaults (M6 world GUI canvases).
+    if (cls == GuiClass::BillboardGui && prop == "Size") return v_udim2(0, 256, 0, 128);
+    if (cls == GuiClass::SurfaceGui && prop == "CanvasSize") return v_udim2(0, 400, 0, 300);
     return def->def;
 }
 
@@ -1107,14 +1166,15 @@ bool GuiDocument::node_allowed_parent(GuiClass cls, GuiClass parent_cls, bool pa
         cls == GuiClass::Count || static_cast<int>(cls) > static_cast<int>(GuiClass::Count)) {
         return false;
     }
-    if (cls == GuiClass::ScreenGui) {
+    if (cls == GuiClass::ScreenGui || gui_class_is_world(cls)) {
         return parent_is_root && (parent_cls == GuiClass::PlayerGui || parent_cls == GuiClass::StarterGui);
     }
     if (gui_class_is_layout(cls)) {
-        return !parent_is_root && gui_class_is_element(parent_cls);
+        return !parent_is_root && (gui_class_is_element(parent_cls) || gui_class_is_world(parent_cls));
     }
     if (gui_class_is_element(cls)) {
-        return parent_cls == GuiClass::ScreenGui || gui_class_is_element(parent_cls);
+        return parent_cls == GuiClass::ScreenGui || gui_class_is_world(parent_cls) ||
+               gui_class_is_element(parent_cls);
     }
     return false;
 }
@@ -1139,12 +1199,20 @@ uint32_t GuiDocument::create(GuiClass cls, uint32_t parent, uint32_t owner_scrip
     if (new_depth > limits.max_depth) return fail("ERR_DEPTH: maximum GUI depth exceeded");
     size_t non_root = nodes_.empty() ? 0 : nodes_.size() - 1;
     if (non_root >= limits.max_elements) return fail("ERR_LIMIT: maximum GUI element count exceeded");
-    if (cls == GuiClass::ScreenGui) {
+    if (cls == GuiClass::ScreenGui || gui_class_is_world(cls)) {
         size_t screens = 0;
+        size_t worlds = 0;
         for (const auto& [id, node] : nodes_) {
-            if (id != root_ && node.cls == GuiClass::ScreenGui) ++screens;
+            if (id == root_) continue;
+            if (node.cls == GuiClass::ScreenGui) ++screens;
+            else if (gui_class_is_world(node.cls)) ++worlds;
         }
-        if (screens >= limits.max_screen_guis) return fail("ERR_LIMIT: maximum ScreenGui count exceeded");
+        if (cls == GuiClass::ScreenGui && screens >= limits.max_screen_guis) {
+            return fail("ERR_LIMIT: maximum ScreenGui count exceeded");
+        }
+        if (gui_class_is_world(cls) && worlds >= limits.max_screen_guis) {
+            return fail("ERR_LIMIT: maximum world GUI count exceeded");
+        }
     }
     if (owner_script != 0) {
         size_t owned = 0;
@@ -1274,7 +1342,7 @@ bool image_assets_within_limit(const GuiDocument& doc, uint32_t node_id, std::st
     // Find the enclosing ScreenGui (or the root when not under one).
     const GuiNode* n = doc.find(node_id);
     while (n && n->parent != 0) {
-        if (n->cls == GuiClass::ScreenGui) break;
+        if (n->cls == GuiClass::ScreenGui || gui_class_is_world(n->cls)) break;
         n = doc.find(n->parent);
     }
     if (!n) return true;
@@ -1417,6 +1485,7 @@ bool GuiDocument::validate(std::string* error) const {
     std::unordered_map<uint32_t, size_t> owner_counts;
     size_t non_root = 0;
     size_t screens = 0;
+    size_t worlds = 0;
     size_t total_text = 0;
     bool ok = true;
     std::string first_err;
@@ -1462,6 +1531,12 @@ bool GuiDocument::validate(std::string* error) const {
                     set_err("ERR_LIMIT: maximum ScreenGui count exceeded");
                     return;
                 }
+            } else if (gui_class_is_world(n->cls)) {
+                ++worlds;
+                if (worlds > limits.max_screen_guis) {
+                    set_err("ERR_LIMIT: maximum world GUI count exceeded");
+                    return;
+                }
             }
             if (n->owner_script != 0) {
                 size_t& c = owner_counts[n->owner_script];
@@ -1494,7 +1569,7 @@ bool GuiDocument::validate(std::string* error) const {
                 uint32_t top = id;
                 const GuiNode* cur = n;
                 while (cur && cur->parent != 0) {
-                    if (cur->cls == GuiClass::ScreenGui) break;
+                    if (cur->cls == GuiClass::ScreenGui || gui_class_is_world(cur->cls)) break;
                     cur = find(cur->parent);
                     if (cur) top = cur->id;
                 }
@@ -1881,7 +1956,7 @@ size_t gui_apply_starter_gui(const GuiDocument& starter, GuiDocument& dst,
     std::vector<uint32_t> to_remove;
     for (uint32_t cid : dst.children_of(dst.root())) {
         const GuiNode* n = dst.find(cid);
-        if (!n || n->cls != GuiClass::ScreenGui || n->owner_script != 0) continue;
+        if (!n || (n->cls != GuiClass::ScreenGui && !gui_class_is_world(n->cls)) || n->owner_script != 0) continue;
         if (respawn && !dst.get_bool(cid, "ResetOnSpawn", false)) continue;
         to_remove.push_back(cid);
     }
@@ -1892,7 +1967,7 @@ size_t gui_apply_starter_gui(const GuiDocument& starter, GuiDocument& dst,
     size_t applied = 0;
     for (uint32_t sid : starter.children_of(starter.root())) {
         const GuiNode* sn = starter.find(sid);
-        if (!sn || sn->cls != GuiClass::ScreenGui) continue;
+        if (!sn || (sn->cls != GuiClass::ScreenGui && !gui_class_is_world(sn->cls))) continue;
         if (respawn && !starter.get_bool(sid, "ResetOnSpawn", false)) continue;
         std::string cerr;
         if (gui_clone_subtree(starter, sid, dst, dst.root(), 0, &cerr) == 0) {
@@ -2579,6 +2654,94 @@ GuiLayout compute_layout(const GuiDocument& doc, float viewport_w, float viewpor
         const GuiLayoutEntry* eb = out.find(b);
         if (!ea || !eb) return false;
         if (ea->display_order != eb->display_order) return ea->display_order < eb->display_order;
+        if (ea->z_index != eb->z_index) return ea->z_index < eb->z_index;
+        return ea->order < eb->order;
+    });
+    return out;
+}
+
+void gui_world_canvas_size(const GuiDocument& doc, uint32_t world_id,
+                           float face_w_studs, float face_h_studs,
+                           float& out_w, float& out_h) {
+    out_w = 0.0f;
+    out_h = 0.0f;
+    const GuiNode* n = doc.find(world_id);
+    if (!n) return;
+    auto clamp_dim = [](double v) -> float {
+        if (!std::isfinite(v)) v = 1.0;
+        return static_cast<float>(std::clamp(v, 1.0, 4096.0));
+    };
+    if (n->cls == GuiClass::BillboardGui) {
+        // BillboardGui Size: offsets in canvas pixels, scale against 256x128.
+        const GuiUDim2 s = doc.get_udim2(world_id, "Size");
+        out_w = clamp_dim(static_cast<double>(s.x.scale) * 256.0 + static_cast<double>(s.x.offset));
+        out_h = clamp_dim(static_cast<double>(s.y.scale) * 128.0 + static_cast<double>(s.y.offset));
+    } else if (n->cls == GuiClass::SurfaceGui) {
+        const int mode = static_cast<int>(doc.get_number(world_id, "SizingMode", 0.0));
+        if (mode == enums::SizingMode_PixelsPerStud) {
+            const double pps = doc.get_number(world_id, "PixelsPerStud", 50.0);
+            out_w = clamp_dim(static_cast<double>(face_w_studs) * pps);
+            out_h = clamp_dim(static_cast<double>(face_h_studs) * pps);
+        } else {
+            // FixedSize: CanvasSize offsets in pixels, scale against 1024.
+            const GuiUDim2 c = doc.get_udim2(world_id, "CanvasSize");
+            out_w = clamp_dim(static_cast<double>(c.x.scale) * 1024.0 + static_cast<double>(c.x.offset));
+            out_h = clamp_dim(static_cast<double>(c.y.scale) * 1024.0 + static_cast<double>(c.y.offset));
+        }
+    }
+}
+
+GuiLayout compute_world_layout(const GuiDocument& doc, uint32_t world_id,
+                               float canvas_w, float canvas_h) {
+    GuiLayout out;
+    const GuiNode* wn = doc.find(world_id);
+    if (!wn || !gui_class_is_world(wn->cls)) return out;
+    if (!std::isfinite(canvas_w) || canvas_w <= 0.0f) canvas_w = 1.0f;
+    if (!std::isfinite(canvas_h) || canvas_h <= 0.0f) canvas_h = 1.0f;
+    canvas_w = std::clamp(canvas_w, 1.0f, 4096.0f);
+    canvas_h = std::clamp(canvas_h, 1.0f, 4096.0f);
+    out.viewport.scale = 1.0f;
+    out.viewport.offset_x = 0.0f;
+    out.viewport.offset_y = 0.0f;
+    out.viewport.virtual_w = canvas_w;
+    out.viewport.virtual_h = canvas_h;
+    LayoutBuilder b;
+    b.doc = &doc;
+    b.out = &out;
+    b.root_w = canvas_w;
+    b.root_h = canvas_h;
+    GuiLayoutEntry we;
+    we.id = world_id;
+    we.cls = wn->cls;
+    we.rect = GuiRect{0.0f, 0.0f, canvas_w, canvas_h};
+    we.content_rect = we.rect;
+    we.pivot = GuiVec2{0.0f, 0.0f};
+    we.visible = doc.get_bool(world_id, "Enabled", true);
+    we.interactable = false;
+    we.mouse_filter = enums::MouseFilter_Stop;
+    we.clips_descendants = true;
+    we.clip_rect = we.rect;
+    we.clip_active = true;
+    we.is_root = false;
+    we.is_screen_gui = false;
+    we.is_world_gui = true;
+    we.display_order = static_cast<int>(doc.get_number(world_id, "DisplayOrder", 0.0));
+    we.z_index = 0;
+    we.order = 0;
+    const size_t w_idx = out.entries.size();
+    out.entries.push_back(we);
+    if (we.visible) {
+        layout_container_children(b, world_id, out.entries[w_idx], w_idx, 1.0f);
+    }
+    for (const auto& e : out.entries) {
+        if (!e.visible) continue;
+        if (!gui_class_is_element(e.cls)) continue;
+        out.draw_order.push_back(e.id);
+    }
+    std::stable_sort(out.draw_order.begin(), out.draw_order.end(), [&](uint32_t a, uint32_t b) {
+        const GuiLayoutEntry* ea = out.find(a);
+        const GuiLayoutEntry* eb = out.find(b);
+        if (!ea || !eb) return false;
         if (ea->z_index != eb->z_index) return ea->z_index < eb->z_index;
         return ea->order < eb->order;
     });

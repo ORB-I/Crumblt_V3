@@ -38,6 +38,8 @@ enum class GuiClass : uint16_t {
     UIAspectRatioConstraint,
     UISizeConstraint,
     UIScale,
+    BillboardGui,
+    SurfaceGui,
     Count
 };
 
@@ -54,6 +56,9 @@ bool gui_class_is_image(GuiClass cls);
 bool gui_class_is_button(GuiClass cls);
 bool gui_class_is_scrolling(GuiClass cls);
 bool gui_class_is_container(GuiClass cls); // can hold element children
+// World-space GUI containers (BillboardGui, SurfaceGui). They live directly
+// under PlayerGui/StarterGui like ScreenGui and hold elements/layout modifiers.
+bool gui_class_is_world(GuiClass cls);
 
 // Stable integer enum ids (Luau Enum.* and WASM use the same values).
 namespace enums {
@@ -91,6 +96,15 @@ inline constexpr int AspectType_FitWithinMaxSize = 0;
 inline constexpr int AspectType_ScaleWithParentSize = 1;
 inline constexpr int DominantAxis_Width = 0;
 inline constexpr int DominantAxis_Height = 1;
+// World GUI enums (M6).
+inline constexpr int Face_Front = 0;
+inline constexpr int Face_Back = 1;
+inline constexpr int Face_Left = 2;
+inline constexpr int Face_Right = 3;
+inline constexpr int Face_Top = 4;
+inline constexpr int Face_Bottom = 5;
+inline constexpr int SizingMode_FixedSize = 0;
+inline constexpr int SizingMode_PixelsPerStud = 1;
 } // namespace enums
 
 enum class PropKind : uint8_t { None = 0, Bool, Number, String, UDim, UDim2, Vector2, Color3 };
@@ -329,6 +343,7 @@ struct GuiLayoutEntry {
     int z_index{0};
     int order{0};              // pre-order index
     bool is_screen_gui{false};
+    bool is_world_gui{false};
     bool is_root{false};
     GuiRect content_rect{};    // rect children are laid out in
     GuiValue text_value{};     // cached Text for text classes (empty otherwise)
@@ -344,6 +359,24 @@ struct GuiLayout {
 };
 
 GuiLayout compute_layout(const GuiDocument& doc, float viewport_w, float viewport_h, float ui_scale = 1.0f);
+// M6 world-space GUI layout: lays out the children of a BillboardGui or
+// SurfaceGui into a virtual canvas of canvas_w x canvas_h pixels. The world
+// container itself is the first entry (is_world_gui=true, rect 0,0,cw,ch) and
+// the layout's viewport is {scale=1, offset=0, virtual_w=cw, virtual_h=ch}.
+// Returns an empty layout when world_id is not a world GUI in doc.
+GuiLayout compute_world_layout(const GuiDocument& doc, uint32_t world_id,
+                               float canvas_w, float canvas_h);
+// Resolves the canvas pixel dimensions of a world GUI container (clamped to
+// at least 1x1 and at most 4096x4096):
+//  - BillboardGui: Size = {size.x.scale*256 + size.x.offset, size.y.scale*128 +
+//    size.y.offset} (default 256x128).
+//  - SurfaceGui FixedSize: CanvasSize offsets + scale*1024 (default 400x300).
+//  - SurfaceGui PixelsPerStud: face_w_studs * PixelsPerStud,
+//    face_h_studs * PixelsPerStud (face extents come from the adornee part;
+//    pass the stud dimensions to gui_world_canvas_size).
+void gui_world_canvas_size(const GuiDocument& doc, uint32_t world_id,
+                           float face_w_studs, float face_h_studs,
+                           float& out_w, float& out_h);
 // Rotation-aware point test in virtual coordinates (clip already folded into
 // the caller's check). Rotation is clockwise about entry.pivot.
 bool gui_point_in_entry(const GuiLayoutEntry& e, float x, float y);

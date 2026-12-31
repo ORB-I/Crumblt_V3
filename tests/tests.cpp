@@ -10093,6 +10093,525 @@ function on_tick(dt) error("boom") end
             }
         }
 
+        // 15a. M6 world-space GUI model: classes, enums, parenting rules,
+        // properties/defaults/validation and count limits.
+        {
+            using namespace crumblt::gui;
+            CHECK(std::string(gui_class_name(GuiClass::BillboardGui)) == "BillboardGui");
+            CHECK(std::string(gui_class_name(GuiClass::SurfaceGui)) == "SurfaceGui");
+            CHECK(gui_class_from_name("BillboardGui") == GuiClass::BillboardGui);
+            CHECK(gui_class_from_name("SurfaceGui") == GuiClass::SurfaceGui);
+            CHECK(gui_class_is_world(GuiClass::BillboardGui) && gui_class_is_world(GuiClass::SurfaceGui));
+            CHECK(!gui_class_is_world(GuiClass::ScreenGui) && !gui_class_is_world(GuiClass::Frame));
+            // World containers hold children but are not GuiObjects themselves.
+            CHECK(!gui_class_is_element(GuiClass::BillboardGui) && gui_class_is_container(GuiClass::BillboardGui));
+            CHECK(!gui_class_is_element(GuiClass::SurfaceGui) && gui_class_is_container(GuiClass::SurfaceGui));
+            // Existing class ids are unchanged; the new classes are appended.
+            CHECK(static_cast<int>(GuiClass::ScreenGui) == 3);
+            CHECK(static_cast<int>(GuiClass::UIScale) == 18);
+            CHECK(static_cast<int>(GuiClass::BillboardGui) == 19);
+            CHECK(static_cast<int>(GuiClass::SurfaceGui) == 20);
+
+            GuiDocument doc;
+            CHECK(doc.reset(GuiClass::StarterGui));
+            std::string err;
+            const uint32_t sg = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+            CHECK(sg != 0);
+            const uint32_t bb = doc.create(GuiClass::BillboardGui, doc.root(), 0, &err);
+            CHECK(bb != 0);
+            const uint32_t sf = doc.create(GuiClass::SurfaceGui, doc.root(), 0, &err);
+            CHECK(sf != 0);
+            // World containers only live directly under PlayerGui/StarterGui.
+            CHECK(doc.create(GuiClass::BillboardGui, sg, 0, &err) == 0);
+            CHECK(err.find("ERR_INVALID_PARENT") != std::string::npos);
+            const uint32_t frame = doc.create(GuiClass::Frame, bb, 0, &err);
+            CHECK(frame != 0);
+            CHECK(doc.create(GuiClass::SurfaceGui, frame, 0, &err) == 0);
+            CHECK(doc.create(GuiClass::ScreenGui, bb, 0, &err) == 0);
+            CHECK(doc.create(GuiClass::Frame, doc.root(), 0, &err) == 0);
+            const uint32_t list = doc.create(GuiClass::UIListLayout, sf, 0, &err);
+            CHECK(list != 0);
+            CHECK(doc.create(GuiClass::UIPadding, bb, 0, &err) != 0);
+            CHECK(doc.create(GuiClass::UIListLayout, sg, 0, &err) == 0);
+            // Reparenting follows the same rules.
+            CHECK(!doc.set_parent(frame, doc.root(), &err)); // elements need a container parent
+            CHECK(doc.set_parent(frame, sf, &err));
+            CHECK(doc.children_of(bb).size() == 1 && doc.children_of(sf).size() == 2); // UIPadding stays on bb
+            CHECK(!doc.set_parent(sf, sg, &err));
+            CHECK(!doc.set_parent(sf, list, &err));
+            CHECK(doc.set_parent(frame, bb, &err));
+
+            // BillboardGui defaults and properties.
+            const GuiUDim2 bsize = doc.get_udim2(bb, "Size");
+            CHECK(std::fabs(bsize.x.offset - 256.0f) < 1e-6f && std::fabs(bsize.y.offset - 128.0f) < 1e-6f);
+            CHECK(bsize.x.scale == 0.0f && bsize.y.scale == 0.0f);
+            CHECK(doc.get_bool(bb, "Enabled", false) == true);
+            CHECK(doc.get_bool(bb, "ResetOnSpawn", false) == true);
+            CHECK(doc.get_bool(bb, "AlwaysOnTop", true) == false);
+            CHECK(std::fabs(doc.get_number(bb, "MaxDistance", 0.0) - 1000.0) < 1e-9);
+            CHECK(doc.get_string(bb, "Adornee").empty());
+            CHECK(doc.set_string(bb, "Adornee", "Sign") && doc.get_string(bb, "Adornee") == "Sign");
+            CHECK(doc.set_vec2(bb, "StudsOffset", GuiVec2{1.5f, -2.0f}));
+            const GuiVec2 so = doc.get_vec2(bb, "StudsOffset");
+            CHECK(std::fabs(so.x - 1.5f) < 1e-6f && std::fabs(so.y + 2.0f) < 1e-6f);
+            CHECK(doc.set_vec2(bb, "ExtentsOffsetWorldSpace", GuiVec2{0.25f, 3.0f}));
+            CHECK(!doc.set_number(bb, "MaxDistance", -1.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(doc.set_number(bb, "MaxDistance", 0.0)); // 0 = unlimited
+            CHECK(doc.set_number(bb, "LightInfluence", 5.0));
+            CHECK(std::fabs(doc.get_number(bb, "LightInfluence") - 1.0) < 1e-9);
+            CHECK(doc.set_bool(bb, "AlwaysOnTop", true));
+            CHECK(doc.set_number(bb, "DisplayOrder", 3.0));
+            CHECK(doc.set_udim2(bb, "Size", GuiUDim2{{0.5f, 10.0f}, {0.25f, 4.0f}}));
+            CHECK(!doc.set_number(bb, "Face", 0.0, &err));        // SurfaceGui-only
+            CHECK(!doc.set_number(bb, "PixelsPerStud", 50.0, &err));
+            CHECK(!doc.set_udim2(bb, "CanvasSize", GuiUDim2{{0, 100}, {0, 100}}, &err));
+
+            // SurfaceGui defaults and properties.
+            const GuiUDim2 csize = doc.get_udim2(sf, "CanvasSize");
+            CHECK(std::fabs(csize.x.offset - 400.0f) < 1e-6f && std::fabs(csize.y.offset - 300.0f) < 1e-6f);
+            CHECK(doc.set_number(sf, "Face", 5.0));
+            CHECK(std::fabs(doc.get_number(sf, "Face") - 5.0) < 1e-9);
+            CHECK(!doc.set_number(sf, "Face", 6.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(!doc.set_number(sf, "Face", -1.0, &err));
+            CHECK(doc.set_number(sf, "Face", 2.4)); // rounds to the nearest enum
+            CHECK(std::fabs(doc.get_number(sf, "Face") - 2.0) < 1e-9);
+            CHECK(doc.set_number(sf, "SizingMode", 1.0));
+            CHECK(!doc.set_number(sf, "SizingMode", 2.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(doc.set_number(sf, "SizingMode", 0.4));
+            CHECK(std::fabs(doc.get_number(sf, "SizingMode")) < 1e-9);
+            CHECK(doc.get_number(sf, "PixelsPerStud") == 50.0);
+            CHECK(!doc.set_number(sf, "PixelsPerStud", 0.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(!doc.set_number(sf, "PixelsPerStud", -5.0, &err));
+            CHECK(doc.set_number(sf, "PixelsPerStud", 1000.0));
+            CHECK(std::fabs(doc.get_number(sf, "PixelsPerStud") - 256.0) < 1e-9);
+            CHECK(doc.set_number(sf, "PixelsPerStud", 0.25));
+            CHECK(std::fabs(doc.get_number(sf, "PixelsPerStud") - 1.0) < 1e-9);
+            CHECK(!doc.set_vec2(sf, "StudsOffset", GuiVec2{1.0f, 1.0f}, &err)); // BillboardGui-only
+            CHECK(doc.set_udim2(sf, "CanvasSize", GuiUDim2{{0.5f, 0.0f}, {0.25f, 0.0f}}));
+            // Adornee strings are truncated to their limits.
+            CHECK(doc.set_string(sf, "Adornee", "Sign"));
+            CHECK(doc.get_string(sf, "Adornee") == "Sign");
+            const std::string long_ref(400, 'A');
+            CHECK(doc.set_string(sf, "Adornee", long_ref));
+            CHECK(doc.get_string(sf, "Adornee").size() == 256);
+            CHECK(doc.set_string(sf, "AdorneeBone", long_ref));
+            CHECK(doc.get_string(sf, "AdorneeBone").size() == 128);
+            CHECK(doc.validate(&err));
+
+            // ScreenGui cap and world GUI cap are independent.
+            GuiDocument limited;
+            limited.limits.max_screen_guis = 2;
+            CHECK(limited.reset(GuiClass::StarterGui));
+            CHECK(limited.create(GuiClass::BillboardGui, limited.root(), 0, &err) != 0);
+            CHECK(limited.create(GuiClass::SurfaceGui, limited.root(), 0, &err) != 0);
+            std::string lim_err;
+            CHECK(limited.create(GuiClass::BillboardGui, limited.root(), 0, &lim_err) == 0);
+            CHECK(lim_err.find("ERR_LIMIT") != std::string::npos);
+            CHECK(lim_err.find("world GUI") != std::string::npos);
+            CHECK(limited.create(GuiClass::ScreenGui, limited.root(), 0, &lim_err) != 0);
+            CHECK(limited.create(GuiClass::ScreenGui, limited.root(), 0, &lim_err) != 0);
+            CHECK(limited.create(GuiClass::ScreenGui, limited.root(), 0, &lim_err) == 0);
+        }
+
+        // 15b. M6 world-space layout, canvas sizing and display list.
+        {
+            using namespace crumblt::gui;
+            GuiDocument doc;
+            CHECK(doc.reset(GuiClass::StarterGui));
+            const uint32_t bb = doc.create(GuiClass::BillboardGui, doc.root());
+            CHECK(doc.set_string(bb, "Name", "Plate"));
+            const uint32_t frame = doc.create(GuiClass::Frame, bb);
+            CHECK(doc.set_udim2(frame, "Position", GuiUDim2{{0, 10}, {0, 20}}));
+            CHECK(doc.set_udim2(frame, "Size", GuiUDim2{{0.5f, 0}, {0, 50}}));
+            CHECK(doc.set_color(frame, "BackgroundColor3", GuiColor3{0.2f, 0.4f, 0.6f}));
+            CHECK(doc.set_bool(frame, "ClipsDescendants", true));
+            const uint32_t label = doc.create(GuiClass::TextLabel, frame);
+            CHECK(doc.set_string(label, "Text", "Hi"));
+            CHECK(doc.set_udim2(label, "Position", GuiUDim2{{0, -10}, {0, 40}}));
+            CHECK(doc.set_udim2(label, "Size", GuiUDim2{{0, 60}, {0, 20}}));
+            CHECK(doc.set_number(label, "FontSize", 14.0));
+
+            float cw = 0.0f, ch = 0.0f;
+            gui_world_canvas_size(doc, bb, 0.0f, 0.0f, cw, ch);
+            CHECK(std::fabs(cw - 256.0f) < 1e-4f && std::fabs(ch - 128.0f) < 1e-4f);
+            CHECK(doc.set_udim2(bb, "Size", GuiUDim2{{0.5f, 16.0f}, {0.25f, 4.0f}}));
+            gui_world_canvas_size(doc, bb, 0.0f, 0.0f, cw, ch);
+            CHECK(std::fabs(cw - 144.0f) < 1e-4f && std::fabs(ch - 36.0f) < 1e-4f); // 0.5*256+16, 0.25*128+4
+            // Clamped to at least 1x1 and at most 4096x4096.
+            CHECK(doc.set_udim2(bb, "Size", GuiUDim2{{0, 100000}, {0, -500}}));
+            gui_world_canvas_size(doc, bb, 0.0f, 0.0f, cw, ch);
+            CHECK(cw == 4096.0f && ch == 1.0f);
+            CHECK(doc.set_udim2(bb, "Size", GuiUDim2{{0, 256}, {0, 128}}));
+
+            const GuiLayout lay = compute_world_layout(doc, bb, 256.0f, 128.0f);
+            CHECK(lay.entries.size() == 3); // world container + Frame + TextLabel
+            CHECK(lay.viewport.scale == 1.0f && lay.viewport.offset_x == 0.0f && lay.viewport.offset_y == 0.0f);
+            CHECK(std::fabs(lay.viewport.virtual_w - 256.0f) < 1e-4f &&
+                  std::fabs(lay.viewport.virtual_h - 128.0f) < 1e-4f);
+            CHECK(lay.entries[0].id == bb && lay.entries[0].is_world_gui && !lay.entries[0].is_screen_gui);
+            CHECK(std::fabs(lay.entries[0].rect.w - 256.0f) < 1e-4f &&
+                  std::fabs(lay.entries[0].rect.h - 128.0f) < 1e-4f);
+            const GuiLayoutEntry* fe = lay.find(frame);
+            CHECK(fe != nullptr);
+            if (fe) {
+                CHECK(std::fabs(fe->rect.x - 10.0f) < 1e-4f && std::fabs(fe->rect.y - 20.0f) < 1e-4f);
+                CHECK(std::fabs(fe->rect.w - 128.0f) < 1e-4f && std::fabs(fe->rect.h - 50.0f) < 1e-4f);
+                CHECK(fe->clips_descendants && fe->clip_active);
+            }
+            const GuiLayoutEntry* le = lay.find(label);
+            CHECK(le != nullptr);
+            if (le) {
+                CHECK(std::fabs(le->rect.x - 0.0f) < 1e-4f && std::fabs(le->rect.y - 60.0f) < 1e-4f);
+                CHECK(std::fabs(le->rect.w - 60.0f) < 1e-4f && std::fabs(le->rect.h - 20.0f) < 1e-4f);
+                CHECK(le->clip_active && std::fabs(le->clip_rect.x - 10.0f) < 1e-4f &&
+                      std::fabs(le->clip_rect.y - 20.0f) < 1e-4f &&
+                      std::fabs(le->clip_rect.w - 128.0f) < 1e-4f &&
+                      std::fabs(le->clip_rect.h - 50.0f) < 1e-4f);
+                // gui_point_clipped == point is inside the entry and its clip rect.
+                CHECK(!gui_point_clipped(lay, *le, 5.0f, 65.0f)); // left of the clipping Frame
+                CHECK(gui_point_clipped(lay, *le, 20.0f, 65.0f)); // inside Frame and label
+                CHECK(!gui_point_clipped(lay, *le, 20.0f, 75.0f)); // below the clipping Frame
+                CHECK(le->text_value.kind == PropKind::String && le->text_value.s == "Hi");
+            }
+            CHECK(lay.draw_order.size() == 2 && lay.draw_order[0] == frame && lay.draw_order[1] == label);
+            CHECK(lay.find(bb) != nullptr);
+
+            // Disabled world GUI: only the hidden container entry, nothing drawn.
+            CHECK(doc.set_bool(bb, "Enabled", false));
+            const GuiLayout lay_off = compute_world_layout(doc, bb, 256.0f, 128.0f);
+            CHECK(lay_off.entries.size() == 1 && lay_off.draw_order.empty());
+            CHECK(!lay_off.entries[0].visible && lay_off.find(frame) == nullptr);
+            CHECK(doc.set_bool(bb, "Enabled", true));
+
+            // Display list in canvas pixel coordinates contains only world children.
+            const GuiRenderOptions ropts;
+            const GuiDisplayList list = build_world_gui_display_list(doc, bb, 256.0f, 128.0f, ropts);
+            CHECK(!list.primitives.empty());
+            CHECK(std::fabs(list.viewport.virtual_w - 256.0f) < 1e-4f);
+            CHECK(list.stats.elements_visited >= 2);
+            size_t glyphs = 0, rects = 0;
+            bool nodes_ok = true, label_clipped = false;
+            for (const auto& p : list.primitives) {
+                if (p.node_id != frame && p.node_id != label) nodes_ok = false;
+                if (p.kind == GuiPrimitiveKind::Glyph) ++glyphs;
+                if (p.kind == GuiPrimitiveKind::Rect) ++rects;
+                if (p.node_id == label) {
+                    label_clipped = true;
+                    CHECK(p.clip_active);
+                }
+            }
+            CHECK(nodes_ok);
+            CHECK(glyphs >= 2); // "Hi"
+            CHECK(rects >= 1);
+            CHECK(label_clipped);
+
+            // Non-world ids produce empty layouts/lists.
+            const uint32_t screen = doc.create(GuiClass::ScreenGui, doc.root());
+            CHECK(screen != 0);
+            CHECK(compute_world_layout(doc, screen, 100.0f, 100.0f).entries.empty());
+            CHECK(build_world_gui_display_list(doc, screen, 100.0f, 100.0f).primitives.empty());
+            CHECK(build_world_gui_display_list(doc, 999999, 100.0f, 100.0f).primitives.empty());
+
+            // SurfaceGui canvas sizing: FixedSize vs PixelsPerStud.
+            const uint32_t sf = doc.create(GuiClass::SurfaceGui, doc.root());
+            CHECK(sf != 0);
+            gui_world_canvas_size(doc, sf, 4.0f, 2.0f, cw, ch);
+            CHECK(std::fabs(cw - 400.0f) < 1e-4f && std::fabs(ch - 300.0f) < 1e-4f); // FixedSize default
+            CHECK(doc.set_udim2(sf, "CanvasSize", GuiUDim2{{1.0f, 24.0f}, {0.25f, 0.0f}}));
+            gui_world_canvas_size(doc, sf, 4.0f, 2.0f, cw, ch);
+            CHECK(std::fabs(cw - 1048.0f) < 1e-4f && std::fabs(ch - 256.0f) < 1e-4f);
+            CHECK(doc.set_number(sf, "SizingMode", 1.0));
+            gui_world_canvas_size(doc, sf, 4.0f, 2.0f, cw, ch);
+            CHECK(std::fabs(cw - 200.0f) < 1e-4f && std::fabs(ch - 100.0f) < 1e-4f); // 4*50, 2*50
+            CHECK(doc.set_number(sf, "PixelsPerStud", 10.0));
+            gui_world_canvas_size(doc, sf, 4.0f, 2.0f, cw, ch);
+            CHECK(std::fabs(cw - 40.0f) < 1e-4f && std::fabs(ch - 20.0f) < 1e-4f);
+
+            // Oversized canvas requests are clamped to 4096 per axis in layout.
+            const GuiLayout big = compute_world_layout(doc, bb, 10000.0f, 9000.0f);
+            CHECK(std::fabs(big.viewport.virtual_w - 4096.0f) < 1e-4f &&
+                  std::fabs(big.viewport.virtual_h - 4096.0f) < 1e-4f);
+        }
+
+        // 15c. M6 world GUIs in StarterGui apply/respawn, cloning, room
+        // package serialization and JSON round-trip.
+        {
+            using namespace crumblt::gui;
+            GuiDocument starter;
+            CHECK(starter.reset(GuiClass::StarterGui));
+            std::string err;
+            const uint32_t hud = starter.create(GuiClass::ScreenGui, starter.root(), 0, &err);
+            CHECK(hud != 0 && starter.set_string(hud, "Name", "Hud"));
+            const uint32_t plate = starter.create(GuiClass::BillboardGui, starter.root(), 0, &err);
+            CHECK(plate != 0);
+            CHECK(starter.set_string(plate, "Name", "Nameplate"));
+            CHECK(starter.set_string(plate, "Adornee", "Head"));
+            CHECK(starter.set_string(plate, "AdorneeBone", "Head"));
+            CHECK(starter.set_bool(plate, "AlwaysOnTop", true));
+            CHECK(starter.set_number(plate, "MaxDistance", 50.0));
+            CHECK(starter.set_vec2(plate, "StudsOffset", GuiVec2{0.0f, 2.5f}));
+            CHECK(starter.set_vec2(plate, "ExtentsOffsetWorldSpace", GuiVec2{0.5f, -0.25f}));
+            const uint32_t tag = starter.create(GuiClass::TextLabel, plate, 0, &err);
+            CHECK(tag != 0 && starter.set_string(tag, "Name", "Tag") && starter.set_string(tag, "Text", "Player"));
+            const uint32_t sign = starter.create(GuiClass::SurfaceGui, starter.root(), 0, &err);
+            CHECK(sign != 0);
+            CHECK(starter.set_string(sign, "Name", "Sign"));
+            CHECK(starter.set_bool(sign, "ResetOnSpawn", false));
+            CHECK(starter.set_string(sign, "Adornee", "Board"));
+            CHECK(starter.set_number(sign, "Face", 3.0));
+            CHECK(starter.set_number(sign, "SizingMode", 1.0));
+            CHECK(starter.set_number(sign, "PixelsPerStud", 25.0));
+            const uint32_t body = starter.create(GuiClass::TextLabel, sign, 0, &err);
+            CHECK(body != 0 && starter.set_string(body, "Text", "Welcome"));
+            CHECK(starter.create(GuiClass::UIListLayout, sign, 0, &err) != 0);
+            CHECK(starter.validate(&err));
+
+            // JSON round trip preserves world nodes, properties and children.
+            std::string jerr;
+            const std::string jtext = starter.to_json(&jerr);
+            CHECK(!jtext.empty() && jerr.empty());
+            GuiDocument back;
+            CHECK(GuiDocument::from_json(jtext, back, &jerr));
+            CHECK(back.root_class() == GuiClass::StarterGui);
+            CHECK(back.node_count() == starter.node_count());
+            const auto top = back.children_of(back.root());
+            CHECK(top.size() == 3);
+            uint32_t b_plate = 0, b_sign = 0, b_hud = 0;
+            for (uint32_t id : top) {
+                const std::string nm = back.get_string(id, "Name");
+                if (nm == "Nameplate") b_plate = id;
+                else if (nm == "Sign") b_sign = id;
+                else if (nm == "Hud") b_hud = id;
+            }
+            CHECK(b_plate != 0 && back.find(b_plate)->cls == GuiClass::BillboardGui);
+            CHECK(b_sign != 0 && back.find(b_sign)->cls == GuiClass::SurfaceGui);
+            CHECK(b_hud != 0 && back.find(b_hud)->cls == GuiClass::ScreenGui);
+            if (b_plate != 0) {
+                CHECK(back.get_string(b_plate, "Adornee") == "Head");
+                CHECK(back.get_string(b_plate, "AdorneeBone") == "Head");
+                CHECK(back.get_bool(b_plate, "AlwaysOnTop", false) == true);
+                CHECK(std::fabs(back.get_number(b_plate, "MaxDistance") - 50.0) < 1e-9);
+                const GuiVec2 so = back.get_vec2(b_plate, "StudsOffset");
+                CHECK(std::fabs(so.y - 2.5f) < 1e-6f);
+                const GuiVec2 eo = back.get_vec2(b_plate, "ExtentsOffsetWorldSpace");
+                CHECK(std::fabs(eo.x - 0.5f) < 1e-6f && std::fabs(eo.y + 0.25f) < 1e-6f);
+                const auto kids = back.children_of(b_plate);
+                CHECK(kids.size() == 1 && back.get_string(kids[0], "Text") == "Player");
+            }
+            if (b_sign != 0) {
+                CHECK(back.get_bool(b_sign, "ResetOnSpawn", true) == false);
+                CHECK(back.get_string(b_sign, "Adornee") == "Board");
+                CHECK(std::fabs(back.get_number(b_sign, "Face") - 3.0) < 1e-9);
+                CHECK(std::fabs(back.get_number(b_sign, "SizingMode") - 1.0) < 1e-9);
+                CHECK(std::fabs(back.get_number(b_sign, "PixelsPerStud") - 25.0) < 1e-9);
+                const auto kids = back.children_of(b_sign);
+                CHECK(kids.size() == 2 && back.get_string(kids[0], "Text") == "Welcome");
+                CHECK(back.find(kids[1]) && back.find(kids[1])->cls == GuiClass::UIListLayout);
+            }
+
+            // A world GUI nested under a ScreenGui is rejected on load.
+            {
+                json::Value docj;
+                std::string perr;
+                CHECK(json::Value::parse(jtext, docj, perr));
+                auto& top_arr = docj["root"]["children"].as_array();
+                CHECK(top_arr.size() == 3);
+                json::Value moved = top_arr[2];
+                top_arr.erase(top_arr.begin() + 2);
+                top_arr[0]["children"].as_array().push_back(std::move(moved));
+                GuiDocument bad;
+                std::string berr;
+                CHECK(!GuiDocument::from_json(docj.dump(), bad, &berr));
+                CHECK(berr.find("ERR_") != std::string::npos);
+            }
+
+            // Room package "ui" section carries world GUIs.
+            const std::string room = gui_room_ui_embed("{\"format\":\"crumblt-room\",\"version\":1}", &starter);
+            CHECK(!room.empty() && room.find("\"ui\"") != std::string::npos);
+            GuiDocument from_room;
+            bool present = false;
+            CHECK(gui_room_ui_from_json(room, from_room, present, &err));
+            CHECK(present && from_room.node_count() == starter.node_count());
+            const auto rtop = from_room.children_of(from_room.root());
+            CHECK(rtop.size() == 3);
+            uint32_t r_plate = 0;
+            for (uint32_t id : rtop) {
+                if (from_room.get_string(id, "Name") == "Nameplate") r_plate = id;
+            }
+            CHECK(r_plate != 0 && from_room.get_string(r_plate, "Adornee") == "Head" &&
+                  from_room.find(r_plate)->cls == GuiClass::BillboardGui);
+            const std::string stripped = gui_room_ui_embed(room, nullptr);
+            CHECK(!stripped.empty() && stripped.find("\"ui\"") == std::string::npos);
+            GuiDocument none;
+            CHECK(gui_room_ui_from_json(stripped, none, present, &err) && !present);
+
+            // StarterGui -> PlayerGui apply and respawn semantics.
+            GuiDocument pg;
+            CHECK(pg.reset(GuiClass::PlayerGui));
+            const uint32_t owned_world = pg.create(GuiClass::BillboardGui, pg.root(), 42, &err);
+            CHECK(owned_world != 0 && pg.set_string(owned_world, "Name", "OwnedPlate"));
+            auto find_top = [](const GuiDocument& d, const std::string& name) -> uint32_t {
+                for (uint32_t id : d.children_of(d.root())) {
+                    if (d.get_string(id, "Name") == name) return id;
+                }
+                return 0;
+            };
+            CHECK(gui_apply_starter_gui(starter, pg, false, &err) == 3);
+            CHECK(find_top(pg, "Hud") != 0 && find_top(pg, "Nameplate") != 0 && find_top(pg, "Sign") != 0);
+            const uint32_t pg_plate = find_top(pg, "Nameplate");
+            const uint32_t pg_sign = find_top(pg, "Sign");
+            CHECK(pg.find(pg_plate) && pg.find(pg_plate)->cls == GuiClass::BillboardGui);
+            CHECK(pg.find(pg_sign) && pg.find(pg_sign)->cls == GuiClass::SurfaceGui);
+            CHECK(pg.get_string(pg_plate, "Adornee") == "Head" && pg.get_string(pg_sign, "Adornee") == "Board");
+            CHECK(pg.children_of(pg_plate).size() == 1);
+            CHECK(pg.children_of(pg_sign).size() == 2);
+            // Respawn replaces only owner-less root GUIs with ResetOnSpawn=true.
+            CHECK(gui_apply_starter_gui(starter, pg, true, &err) == 2); // Hud + Nameplate
+            CHECK(find_top(pg, "Sign") == pg_sign); // ResetOnSpawn=false kept
+            CHECK(find_top(pg, "Nameplate") != 0 && find_top(pg, "Nameplate") != pg_plate);
+            CHECK(find_top(pg, "OwnedPlate") == owned_world);
+            // A non-respawn replace removes room world GUIs but keeps script-owned ones.
+            CHECK(gui_apply_starter_gui(starter, pg, false, &err) == 3);
+            CHECK(find_top(pg, "OwnedPlate") == owned_world);
+            CHECK(find_top(pg, "Sign") != 0 && find_top(pg, "Sign") != pg_sign);
+        }
+
+        // 15d. M6 Luau world GUI API: Enum.Face/Enum.SizingMode,
+        // Instance.new world classes, property round-trip and error paths.
+        {
+            namespace gui = crumblt::gui;
+            using crumblt::luau::LuauSandbox;
+            crumblt::Registry reg;
+            std::unordered_map<uint32_t, entt::entity> idmap;
+            uint32_t next_id = 700;
+            std::vector<uint32_t> users{7};
+            const entt::entity local_user = reg.create(static_cast<entt::entity>(7));
+            idmap[7] = local_user;
+            reg.emplace<crumblt::ecs::Name>(local_user, "LocalUser");
+            reg.emplace<crumblt::ecs::Placement>(local_user, crumblt::ecs::Placement{0, false, "Players"});
+            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween"};
+            gui::GuiRuntime rt;
+            gui::GuiDocument doc;
+            doc.reset(gui::GuiClass::PlayerGui);
+            rt.set_document(std::move(doc));
+            LuauSandbox sb;
+            CHECK(sb.init(nullptr, 400000, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                          &caps, &users, "scripts/m6_world_gui.luau", 1, false, 0, 8));
+            sb.bind_gui(&rt, 905);
+            CHECK(sb.execute_on_user_enter(7));
+            const bool ok = sb.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+assert(pg ~= nil and pg.ClassName == "PlayerGui")
+
+local bb = Instance.new("BillboardGui", pg)
+assert(bb.ClassName == "BillboardGui" and bb.Parent == pg)
+assert(bb:IsA("BillboardGui") and bb:IsA("LayerCollector") and bb:IsA("GuiBase2d"))
+assert(not bb:IsA("GuiObject"))
+assert(Enum.Face.Front.Value == 0 and Enum.Face.Back.Value == 1)
+assert(Enum.Face.Left.Value == 2 and Enum.Face.Right.Value == 3)
+assert(Enum.Face.Top.Value == 4 and Enum.Face.Bottom.Value == 5)
+assert(Enum.Face.Bottom.Name == "Bottom" and Enum.SizingMode.FixedSize.Value == 0)
+assert(Enum.SizingMode.PixelsPerStud.Value == 1)
+
+-- BillboardGui: class-specific Size default and world properties.
+assert(bb.Size.X.Offset == 256 and bb.Size.Y.Offset == 128)
+bb.Name = "Nameplate"
+bb.Adornee = "Head"
+bb.AdorneeBone = "Head"
+bb.AlwaysOnTop = true
+bb.MaxDistance = 50
+bb.LightInfluence = 0.25
+bb.DisplayOrder = 4
+bb.StudsOffset = Vector2.new(0, 2)
+bb.ExtentsOffsetWorldSpace = Vector2.new(0.5, -0.25)
+assert(bb.Adornee == "Head" and bb.AdorneeBone == "Head")
+assert(bb.AlwaysOnTop == true and bb.MaxDistance == 50)
+assert(math.abs(bb.LightInfluence - 0.25) < 1e-5 and bb.DisplayOrder == 4)
+assert(math.abs(bb.StudsOffset.Y - 2) < 1e-5)
+assert(math.abs(bb.ExtentsOffsetWorldSpace.X - 0.5) < 1e-5)
+assert(math.abs(bb.ExtentsOffsetWorldSpace.Y + 0.25) < 1e-5)
+local label = Instance.new("TextLabel", bb)
+label.Name = "Tag"
+label.Text = "Player"
+assert(#bb:GetChildren() == 1 and bb:FindFirstChild("Tag") == label)
+assert(pg:FindFirstChild("Nameplate") == bb)
+
+-- A second world container defaults to the PlayerGui root when parentless.
+local bb2 = Instance.new("BillboardGui")
+assert(bb2.Parent == pg)
+
+-- SurfaceGui: canvas defaults, enums and canvas sizing properties.
+local surf = Instance.new("SurfaceGui", pg)
+assert(surf:IsA("SurfaceGui") and surf:IsA("LayerCollector") and not surf:IsA("GuiObject"))
+surf.Name = "Sign"
+assert(surf.CanvasSize.X.Offset == 400 and surf.CanvasSize.Y.Offset == 300)
+surf.Adornee = "Board"
+surf.Face = Enum.Face.Right
+assert(surf.Face == Enum.Face.Right and surf.Face.Name == "Right" and surf.Face.Value == 3)
+surf.SizingMode = Enum.SizingMode.PixelsPerStud
+assert(surf.SizingMode == Enum.SizingMode.PixelsPerStud)
+surf.PixelsPerStud = 25
+assert(surf.PixelsPerStud == 25)
+local frame = Instance.new("Frame", surf)
+frame.Name = "Backdrop"
+assert(#surf:GetChildren() == 1)
+
+-- Error paths: mismatched enum type, out-of-range numbers, wrong parenting.
+local wrongEnum = pcall(function() surf.Face = Enum.SizingMode.FixedSize end)
+assert(not wrongEnum)
+local wrongEnum2 = pcall(function() surf.SizingMode = Enum.Face.Front end)
+assert(not wrongEnum2)
+local badFace = pcall(function() surf.Face = 99 end)
+assert(not badFace)
+local badMode = pcall(function() surf.SizingMode = 7 end)
+assert(not badMode)
+local badPps = pcall(function() surf.PixelsPerStud = 0 end)
+assert(not badPps)
+local badDist = pcall(function() bb.MaxDistance = -5 end)
+assert(not badDist)
+local badParent = pcall(function() Instance.new("BillboardGui", frame) end)
+assert(not badParent)
+local sg = Instance.new("ScreenGui", pg)
+local badParent2 = pcall(function() surf.Parent = sg end)
+assert(not badParent2)
+local noFace = pcall(function() bb.Face = Enum.Face.Front end)
+assert(not noFace)
+local noStuds = pcall(function() surf.StudsOffset = Vector2.new(1, 1) end)
+assert(not noStuds)
+print("gui-world-luau-ok")
+)LUAU", "m6_world_gui");
+            if (!ok) std::cerr << "[test] m6_world_gui failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            const auto& pdoc = rt.document();
+            uint32_t bb_id = 0, surf_id = 0;
+            for (uint32_t id : pdoc.children_of(pdoc.root())) {
+                const auto* n = pdoc.find(id);
+                if (!n) continue;
+                const std::string nm = pdoc.get_string(id, "Name");
+                if (n->cls == gui::GuiClass::BillboardGui && nm == "Nameplate") bb_id = id;
+                if (n->cls == gui::GuiClass::SurfaceGui && nm == "Sign") surf_id = id;
+            }
+            CHECK(bb_id != 0 && surf_id != 0);
+            if (bb_id != 0) {
+                CHECK(pdoc.get_string(bb_id, "Adornee") == "Head");
+                CHECK(pdoc.get_bool(bb_id, "AlwaysOnTop", false) == true);
+                CHECK(std::fabs(pdoc.get_number(bb_id, "MaxDistance") - 50.0) < 1e-9);
+                CHECK(pdoc.children_of(bb_id).size() == 1);
+            }
+            if (surf_id != 0) {
+                CHECK(pdoc.get_string(surf_id, "Adornee") == "Board");
+                CHECK(std::fabs(pdoc.get_number(surf_id, "Face") - 3.0) < 1e-9);
+                CHECK(std::fabs(pdoc.get_number(surf_id, "SizingMode") - 1.0) < 1e-9);
+                CHECK(std::fabs(pdoc.get_number(surf_id, "PixelsPerStud") - 25.0) < 1e-9);
+                CHECK(pdoc.children_of(surf_id).size() == 1);
+            }
+            sb.cleanup();
+        }
+
 std::cout << "all tests passed\n";
     return 0;
 }

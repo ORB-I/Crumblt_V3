@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -27,6 +28,118 @@
 #include "stb_image.h"
 
 namespace crumblt::gui {
+
+// ---- M6 world-space FBO support -------------------------------------------
+
+namespace {
+
+#ifdef _WIN32
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER 0x8D40
+#endif
+#ifndef GL_COLOR_ATTACHMENT0
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#endif
+#ifndef GL_FRAMEBUFFER_COMPLETE
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+#ifndef GL_FRAMEBUFFER_BINDING
+#define GL_FRAMEBUFFER_BINDING 0x8CA6
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+typedef void (APIENTRY *GuiPFNGenFramebuffers)(GLsizei, GLuint*);
+typedef void (APIENTRY *GuiPFNBindFramebuffer)(GLenum, GLuint);
+typedef void (APIENTRY *GuiPFNFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum (APIENTRY *GuiPFNCheckFramebufferStatus)(GLenum);
+typedef void (APIENTRY *GuiPFNDeleteFramebuffers)(GLsizei, const GLuint*);
+
+void* gui_gl_proc(const char* name) {
+    typedef void* (WINAPI *PFNSDLGETPROC)(const char*);
+    static PFNSDLGETPROC sdl_get = nullptr;
+    static bool sdl_tried = false;
+    if (!sdl_tried) {
+        sdl_tried = true;
+        HMODULE sdl = GetModuleHandleA("SDL3.dll");
+        if (sdl) sdl_get = reinterpret_cast<PFNSDLGETPROC>(GetProcAddress(sdl, "SDL_GL_GetProcAddress"));
+    }
+    if (sdl_get) {
+        void* p = sdl_get(name);
+        if (p) return p;
+    }
+    void* wp = reinterpret_cast<void*>(wglGetProcAddress(name));
+    if (wp) return wp;
+    HMODULE opengl = GetModuleHandleA("opengl32.dll");
+    if (!opengl) opengl = LoadLibraryA("opengl32.dll");
+    if (opengl) return reinterpret_cast<void*>(GetProcAddress(opengl, name));
+    return nullptr;
+}
+
+struct GuiFboApi {
+    GuiPFNGenFramebuffers gen_fbo{nullptr};
+    GuiPFNBindFramebuffer bind_fbo{nullptr};
+    GuiPFNFramebufferTexture2D fbo_tex{nullptr};
+    GuiPFNCheckFramebufferStatus check_fbo{nullptr};
+    GuiPFNDeleteFramebuffers del_fbo{nullptr};
+    bool ok{false};
+    GuiFboApi() {
+        gen_fbo = reinterpret_cast<GuiPFNGenFramebuffers>(gui_gl_proc("glGenFramebuffers"));
+        bind_fbo = reinterpret_cast<GuiPFNBindFramebuffer>(gui_gl_proc("glBindFramebuffer"));
+        fbo_tex = reinterpret_cast<GuiPFNFramebufferTexture2D>(gui_gl_proc("glFramebufferTexture2D"));
+        check_fbo = reinterpret_cast<GuiPFNCheckFramebufferStatus>(gui_gl_proc("glCheckFramebufferStatus"));
+        del_fbo = reinterpret_cast<GuiPFNDeleteFramebuffers>(gui_gl_proc("glDeleteFramebuffers"));
+        ok = gen_fbo && bind_fbo && fbo_tex && check_fbo && del_fbo;
+    }
+};
+
+GuiFboApi& gui_fbo_api() {
+    static GuiFboApi api;
+    return api;
+}
+#endif
+
+struct GWVec3 {
+    float x{0.0f}, y{0.0f}, z{0.0f};
+};
+GWVec3 gw_add(GWVec3 a, GWVec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+GWVec3 gw_sub(GWVec3 a, GWVec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+GWVec3 gw_mul(GWVec3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+float gw_dot(GWVec3 a, GWVec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+// Rotate vector v by quaternion (w,x,y,z).
+GWVec3 gw_rot(float w, float x, float y, float z, GWVec3 v) {
+    // t = 2 * cross(q.xyz, v); v' = v + w*t + cross(q.xyz, t)
+    const GWVec3 q{x, y, z};
+    const GWVec3 t{2.0f * (q.y * v.z - q.z * v.y), 2.0f * (q.z * v.x - q.x * v.z), 2.0f * (q.x * v.y - q.y * v.x)};
+    return {v.x + w * t.x + (q.y * t.z - q.z * t.y), v.y + w * t.y + (q.z * t.x - q.x * t.z),
+            v.z + w * t.z + (q.x * t.y - q.y * t.x)};
+}
+GWVec3 gw_norm(GWVec3 v) {
+    const float l = std::sqrt(gw_dot(v, v));
+    return l > 1e-6f ? GWVec3{v.x / l, v.y / l, v.z / l} : GWVec3{0.0f, 0.0f, -1.0f};
+}
+
+std::string gw_lower(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+struct GWQuad {
+    GLuint tex{0};
+    GLuint fbo{0};
+    GWVec3 center{};
+    GWVec3 right{};
+    GWVec3 up{};
+    float half_w{0.5f};
+    float half_h{0.5f};
+    float alpha{1.0f};
+    bool always_on_top{false};
+    int display_order{0};
+};
+
+} // namespace
 
 // ---- Bitmap font ---------------------------------------------------------
 
@@ -395,10 +508,11 @@ bool parse_slice_center(const std::string& s, float& x0, float& y0, float& x1, f
 
 } // namespace
 
-GuiDisplayList build_gui_display_list(const GuiRuntime& runtime, const GuiRenderOptions& options) {
+namespace {
+
+GuiDisplayList build_display_list_from_layout(const GuiDocument& doc, const GuiLayout& layout, uint32_t pressed,
+                                              uint32_t focused, const GuiRenderOptions& options) {
     GuiDisplayList list;
-    const GuiLayout& layout = runtime.layout();
-    const GuiDocument& doc = runtime.document();
     list.viewport = layout.viewport;
     GuiDisplayListStats& st = list.stats;
     std::unordered_set<std::string> seen_images;
@@ -446,7 +560,7 @@ GuiDisplayList build_gui_display_list(const GuiRuntime& runtime, const GuiRender
         }
         GuiColor3 bg_color = bg;
         if (gui_class_is_button(node->cls) && doc.get_bool(id, "AutoButtonColor", true) &&
-            runtime.pressed() == id) {
+            pressed == id) {
             bg_color.r *= 0.8f;
             bg_color.g *= 0.8f;
             bg_color.b *= 0.8f;
@@ -698,7 +812,7 @@ GuiDisplayList build_gui_display_list(const GuiRuntime& runtime, const GuiRender
             }
 
             // TextBox caret at the end of the text (no selection model yet).
-            if (node->cls == GuiClass::TextBox && options.draw_carets && runtime.focused() == id &&
+            if (node->cls == GuiClass::TextBox && options.draw_carets && focused == id &&
                 doc.get_bool(id, "TextEditable", true)) {
                 float caret_x = block_x;
                 float caret_line = 0.0f;
@@ -718,6 +832,19 @@ GuiDisplayList build_gui_display_list(const GuiRuntime& runtime, const GuiRender
         }
     }
     return list;
+}
+
+} // namespace
+
+GuiDisplayList build_gui_display_list(const GuiRuntime& runtime, const GuiRenderOptions& options) {
+    return build_display_list_from_layout(runtime.document(), runtime.layout(), runtime.pressed(), runtime.focused(),
+                                          options);
+}
+
+GuiDisplayList build_world_gui_display_list(const GuiDocument& doc, uint32_t world_id, float canvas_w,
+                                            float canvas_h, const GuiRenderOptions& options) {
+    const GuiLayout layout = compute_world_layout(doc, world_id, canvas_w, canvas_h);
+    return build_display_list_from_layout(doc, layout, 0, 0, options);
 }
 
 size_t count_gui_draw_calls(const GuiDisplayList& list) {
@@ -1286,6 +1413,297 @@ size_t GuiRenderer::draw_runtime_in_rect(const GuiRuntime& runtime, int width, i
                                          int target_height, const GuiRenderOptions& options) {
     const GuiDisplayList list = build_gui_display_list(runtime, options);
     return draw_in_rect(list, width, height, offset_x, offset_y, target_width, target_height);
+}
+
+size_t GuiRenderer::draw_world(const GuiDocument& doc, const std::vector<GuiWorldEntity>& entities,
+                               const GuiWorldCamera& camera, int target_width, int target_height,
+                               const GuiRenderOptions& options, GuiWorldStats* stats) {
+#ifndef _WIN32
+    (void)doc; (void)entities; (void)camera; (void)target_width; (void)target_height; (void)options;
+    if (stats) *stats = GuiWorldStats{};
+    return 0;
+#else
+    GuiWorldStats st;
+    if (stats) *stats = GuiWorldStats{};
+    if (target_width <= 0 || target_height <= 0) return 0;
+    GuiFboApi& api = gui_fbo_api();
+    if (!api.ok) return 0;
+    Impl& im = *impl_;
+    if (!im.ensure_font()) return 0;
+
+    const GWVec3 cam_pos{camera.pos[0], camera.pos[1], camera.pos[2]};
+    const GWVec3 cam_r{camera.right[0], camera.right[1], camera.right[2]};
+    const GWVec3 cam_u{camera.up[0], camera.up[1], camera.up[2]};
+    const GWVec3 cam_f{camera.forward[0], camera.forward[1], camera.forward[2]};
+
+    auto find_entity = [&](const std::string& ref) -> const GuiWorldEntity* {
+        if (ref.empty()) return nullptr;
+        if (ref[0] == '#') {
+            const unsigned long id = std::strtoul(ref.c_str() + 1, nullptr, 10);
+            for (const auto& e : entities) {
+                if (e.id == static_cast<uint32_t>(id) && id > 0) return &e;
+            }
+            return nullptr;
+        }
+        for (const auto& e : entities) {
+            if (!e.name.empty() && e.name == ref) return &e;
+        }
+        char* end = nullptr;
+        const unsigned long id = std::strtoul(ref.c_str(), &end, 10);
+        if (end && end != ref.c_str() && *end == '\0' && id > 0) {
+            for (const auto& e : entities) {
+                if (e.id == static_cast<uint32_t>(id)) return &e;
+            }
+        }
+        return nullptr;
+    };
+
+    std::vector<GWQuad> quads;
+    GLint prev_fbo = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
+    GLint prev_vp[4] = {0, 0, target_width, target_height};
+    glGetIntegerv(GL_VIEWPORT, prev_vp);
+
+    for (uint32_t wid : doc.children_of(doc.root())) {
+        const GuiNode* wn = doc.find(wid);
+        if (!wn || !gui_class_is_world(wn->cls)) continue;
+        ++st.world_guis;
+        if (!doc.get_bool(wid, "Enabled", true)) {
+            ++st.skipped_disabled;
+            continue;
+        }
+        std::string adornee = doc.get_string(wid, "Adornee", "");
+        std::string bone = doc.get_string(wid, "AdorneeBone", "");
+        const size_t colon = adornee.find(':');
+        if (colon != std::string::npos) {
+            if (bone.empty()) bone = adornee.substr(colon + 1);
+            adornee = adornee.substr(0, colon);
+        }
+        const GuiWorldEntity* ent = find_entity(adornee);
+        if (!ent) {
+            ++st.skipped_no_adornee;
+            continue;
+        }
+        GWVec3 base{ent->pos[0], ent->pos[1], ent->pos[2]};
+        const float qw = ent->rot[0], qx = ent->rot[1], qy = ent->rot[2], qz = ent->rot[3];
+        GWVec3 size{std::fabs(ent->size[0]), std::fabs(ent->size[1]), std::fabs(ent->size[2])};
+        const float av_h = ent->avatar_height > 0.0f ? ent->avatar_height : 5.0f;
+        if (ent->is_avatar) {
+            // Entity transforms are capsule centres: the "Head" bone anchor is
+            // approximated 0.35 * height above the centre; torso/root part anchors
+            // at the transform itself.
+            const std::string b = gw_lower(bone);
+            if (b == "head") base.y += av_h * 0.35f;
+            if (size.y <= 0.01f) size = {2.0f, av_h, 2.0f};
+        }
+        bool always_on_top = doc.get_bool(wid, "AlwaysOnTop", false);
+        const double maxd_raw = doc.get_number(wid, "MaxDistance", 1000.0);
+        float alpha = 1.0f;
+        GWQuad quad;
+        quad.always_on_top = always_on_top;
+        quad.display_order = static_cast<int>(doc.get_number(wid, "DisplayOrder", 0.0));
+
+        float cw = 0.0f, ch = 0.0f;
+        if (wn->cls == GuiClass::BillboardGui) {
+            gui_world_canvas_size(doc, wid, 0.0f, 0.0f, cw, ch);
+            const GuiVec2 so = doc.get_vec2(wid, "StudsOffset");
+            const GuiVec2 eo = doc.get_vec2(wid, "ExtentsOffsetWorldSpace");
+            GWVec3 center = base;
+            center = gw_add(center, gw_mul(cam_r, so.x));
+            center = gw_add(center, gw_mul(cam_u, so.y));
+            center = gw_add(center, GWVec3{eo.x, 0.0f, eo.y});
+            if (maxd_raw > 0.0 && std::isfinite(maxd_raw) && !always_on_top) {
+                const float maxd = static_cast<float>(std::min(maxd_raw, 1.0e7));
+                const float dist = std::sqrt(gw_dot(gw_sub(center, cam_pos), gw_sub(center, cam_pos)));
+                if (dist > maxd) {
+                    ++st.skipped_too_far;
+                    continue;
+                }
+                if (dist > maxd * 0.9f) alpha = std::clamp((maxd - dist) / (maxd * 0.1f), 0.0f, 1.0f);
+            }
+            quad.center = center;
+            quad.right = cam_r;
+            quad.up = cam_u;
+            quad.half_w = cw / 64.0f * 0.5f;
+            quad.half_h = ch / 64.0f * 0.5f;
+        } else {
+            // SurfaceGui face frame (see Specifications/Scripting_API.md).
+            int face = static_cast<int>(doc.get_number(wid, "Face", 0.0));
+            face = std::clamp(face, 0, 5);
+            GWVec3 ln{0, 0, 1}, lr{1, 0, 0}, lu{0, 1, 0};
+            switch (face) {
+                case enums::Face_Front: ln = {0, 0, 1}; lr = {1, 0, 0}; lu = {0, 1, 0}; break;
+                case enums::Face_Back: ln = {0, 0, -1}; lr = {-1, 0, 0}; lu = {0, 1, 0}; break;
+                case enums::Face_Left: ln = {-1, 0, 0}; lr = {0, 0, 1}; lu = {0, 1, 0}; break;
+                case enums::Face_Right: ln = {1, 0, 0}; lr = {0, 0, -1}; lu = {0, 1, 0}; break;
+                case enums::Face_Top: ln = {0, 1, 0}; lr = {1, 0, 0}; lu = {0, 0, -1}; break;
+                default: ln = {0, -1, 0}; lr = {1, 0, 0}; lu = {0, 0, 1}; break;
+            }
+            auto comp = [](GWVec3 a, GWVec3 b) { return std::fabs(a.x * b.x + a.y * b.y + a.z * b.z); };
+            const float half = 0.5f * comp(size, ln);
+            const float face_w = comp(size, lr);
+            const float face_h = comp(size, lu);
+            gui_world_canvas_size(doc, wid, face_w, face_h, cw, ch);
+            const GWVec3 rw = gw_norm(gw_rot(qw, qx, qy, qz, lr));
+            const GWVec3 uw = gw_norm(gw_rot(qw, qx, qy, qz, lu));
+            const GWVec3 nw = gw_norm(gw_rot(qw, qx, qy, qz, ln));
+            GWVec3 center = gw_add(base, gw_rot(qw, qx, qy, qz, gw_mul(ln, half)));
+            center = gw_add(center, gw_mul(nw, 0.002f));
+            if (maxd_raw > 0.0 && std::isfinite(maxd_raw)) {
+                const float maxd = static_cast<float>(std::min(maxd_raw, 1.0e7));
+                const float dist = std::sqrt(gw_dot(gw_sub(center, cam_pos), gw_sub(center, cam_pos)));
+                if (dist > maxd) {
+                    ++st.skipped_too_far;
+                    continue;
+                }
+                if (dist > maxd * 0.9f) alpha = std::clamp((maxd - dist) / (maxd * 0.1f), 0.0f, 1.0f);
+            }
+            quad.center = center;
+            quad.right = rw;
+            quad.up = uw;
+            quad.half_w = face_w * 0.5f;
+            quad.half_h = face_h * 0.5f;
+        }
+        if (!(cw >= 1.0f) || !(ch >= 1.0f) || quad.half_w <= 1e-6f || quad.half_h <= 1e-6f) continue;
+        const GLsizei tw = static_cast<GLsizei>(std::min(cw, 2048.0f));
+        const GLsizei th = static_cast<GLsizei>(std::min(ch, 2048.0f));
+
+        GLuint fbo = 0, tex = 0;
+        api.gen_fbo(1, &fbo);
+        glGenTextures(1, &tex);
+        if (fbo == 0 || tex == 0) {
+            if (fbo) api.del_fbo(1, &fbo);
+            if (tex) glDeleteTextures(1, &tex);
+            continue;
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        api.bind_fbo(GL_FRAMEBUFFER, fbo);
+        api.fbo_tex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        if (api.check_fbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            api.bind_fbo(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+            api.del_fbo(1, &fbo);
+            glDeleteTextures(1, &tex);
+            continue;
+        }
+        glViewport(0, 0, tw, th);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const GuiDisplayList list = build_world_gui_display_list(doc, wid, static_cast<float>(tw),
+                                                                 static_cast<float>(th), options);
+        st.display_primitives += list.primitives.size();
+        ++st.canvases;
+        if (!list.primitives.empty()) draw_in_rect(list, tw, th, 0, 0, tw, th);
+        api.bind_fbo(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+        glBindTexture(GL_TEXTURE_2D, 0);
+        quad.tex = tex;
+        quad.fbo = fbo;
+        quad.alpha = alpha;
+        quads.push_back(quad);
+    }
+    st.drawn = quads.size();
+    if (stats) *stats = st;
+    // Restore the caller's viewport after the offscreen canvas passes.
+    glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+    if (quads.empty()) return 0;
+
+    // Phase 2: map the offscreen canvases onto billboard/face quads in 3D.
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glViewport(0, 0, target_width, target_height);
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    const float aspect = static_cast<float>(target_width) / static_cast<float>(std::max(1, target_height));
+    float fov = camera.fov_y_deg;
+    if (!std::isfinite(fov) || fov < 5.0f || fov > 170.0f) fov = 60.0f;
+    const float nearz = camera.near_z > 0.0f ? camera.near_z : 0.1f;
+    const float farz = camera.far_z > nearz ? camera.far_z : nearz + 1000.0f;
+    const float topv = nearz * std::tan(fov * 0.5f * 3.14159265358979323846f / 180.0f);
+    const float rightv = topv * aspect;
+    glFrustum(-rightv, rightv, -topv, topv, nearz, farz);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    const GWVec3 vr = gw_norm(cam_r);
+    const GWVec3 vu = gw_norm(cam_u);
+    const GWVec3 vf = gw_norm(cam_f);
+    const float mv[16] = {vr.x, vu.x, -vf.x, 0.0f, vr.y, vu.y, -vf.y, 0.0f, vr.z, vu.z, -vf.z, 0.0f,
+                          -gw_dot(vr, cam_pos), -gw_dot(vu, cam_pos), gw_dot(vf, cam_pos), 1.0f};
+    glMultMatrixf(mv);
+
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); // FBO output is premultiplied
+    glEnable(GL_TEXTURE_2D);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glDepthMask(GL_FALSE);
+
+    size_t batches = 0;
+    auto draw_quad = [&](const GWQuad& q) {
+        glBindTexture(GL_TEXTURE_2D, q.tex);
+        glColor4f(1.0f, 1.0f, 1.0f, q.alpha);
+        const GWVec3 tl = gw_add(q.center, gw_add(gw_mul(q.right, -q.half_w), gw_mul(q.up, q.half_h)));
+        const GWVec3 tr = gw_add(q.center, gw_add(gw_mul(q.right, q.half_w), gw_mul(q.up, q.half_h)));
+        const GWVec3 br = gw_add(q.center, gw_sub(gw_mul(q.right, q.half_w), gw_mul(q.up, q.half_h)));
+        const GWVec3 bl = gw_add(q.center, gw_sub(gw_mul(q.right, -q.half_w), gw_mul(q.up, q.half_h)));
+        glBegin(GL_QUADS);
+        glTexCoord2f(0.0f, 1.0f); glVertex3f(tl.x, tl.y, tl.z);
+        glTexCoord2f(1.0f, 1.0f); glVertex3f(tr.x, tr.y, tr.z);
+        glTexCoord2f(1.0f, 0.0f); glVertex3f(br.x, br.y, br.z);
+        glTexCoord2f(0.0f, 0.0f); glVertex3f(bl.x, bl.y, bl.z);
+        glEnd();
+        ++batches;
+    };
+
+    std::vector<size_t> normal_idx, top_idx;
+    for (size_t i = 0; i < quads.size(); ++i) {
+        if (quads[i].always_on_top) top_idx.push_back(i);
+        else normal_idx.push_back(i);
+    }
+    auto dist2 = [&](const GWQuad& q) {
+        const GWVec3 d = gw_sub(q.center, cam_pos);
+        return gw_dot(d, d);
+    };
+    std::stable_sort(normal_idx.begin(), normal_idx.end(), [&](size_t a, size_t b) {
+        return dist2(quads[a]) > dist2(quads[b]);
+    });
+    std::stable_sort(top_idx.begin(), top_idx.end(), [&](size_t a, size_t b) {
+        if (quads[a].display_order != quads[b].display_order) {
+            return quads[a].display_order < quads[b].display_order;
+        }
+        return a < b;
+    });
+    if (!normal_idx.empty()) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        for (size_t i : normal_idx) draw_quad(quads[i]);
+    }
+    if (!top_idx.empty()) {
+        glDisable(GL_DEPTH_TEST);
+        for (size_t i : top_idx) draw_quad(quads[i]);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopMatrix();
+    glPopAttrib();
+
+    for (const auto& q : quads) {
+        if (q.tex) glDeleteTextures(1, &q.tex);
+        if (q.fbo) api.del_fbo(1, &q.fbo);
+    }
+    return batches;
+#endif
 }
 
 } // namespace crumblt::gui
