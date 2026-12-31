@@ -1372,12 +1372,18 @@ void WasmSandbox::unbind_gui() {
 
 size_t WasmSandbox::pump_gui(int64_t tick, double dt_seconds) {
         if (!host_ctx.gui_runtime || !host_ctx.gui_host) return 0;
-        host_ctx.gui_host->begin_tick(tick);
-        host_ctx.gui_host->advance(dt_seconds);
         std::vector<crumblt::gui::GuiEvent> evs;
         host_ctx.gui_runtime->drain_events(evs);
-        for (const auto& ev : evs) host_ctx.gui_host->deliver_event(ev);
-        return evs.size();
+        return pump_gui_events(tick, dt_seconds, evs);
+    }
+
+size_t WasmSandbox::pump_gui_events(int64_t tick, double dt_seconds,
+                                    const std::vector<crumblt::gui::GuiEvent>& events) {
+        if (!host_ctx.gui_runtime || !host_ctx.gui_host) return 0;
+        host_ctx.gui_host->begin_tick(tick);
+        host_ctx.gui_host->advance(dt_seconds);
+        for (const auto& ev : events) host_ctx.gui_host->deliver_event(ev);
+        return events.size();
     }
 
 void WasmSandbox::cleanup() {

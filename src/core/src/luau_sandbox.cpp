@@ -6313,6 +6313,15 @@ void LuauSandbox::unbind_gui() {
 size_t LuauSandbox::pump_gui(int64_t tick, double dt_seconds) {
     auto* host = gui_host();
     if (!host || !host->runtime() || !L) return 0;
+    std::vector<crumblt::gui::GuiEvent> evs;
+    host->runtime()->drain_events(evs);
+    return pump_gui_events(tick, dt_seconds, evs);
+}
+
+size_t LuauSandbox::pump_gui_events(int64_t tick, double dt_seconds,
+                                    const std::vector<crumblt::gui::GuiEvent>& events) {
+    auto* host = gui_host();
+    if (!host || !host->runtime() || !L) return 0;
     host->begin_tick(tick);
     if (std::isfinite(dt_seconds) && dt_seconds > 0.0) host->advance(dt_seconds);
     const int base = lua_gettop(L);
@@ -6320,12 +6329,10 @@ size_t LuauSandbox::pump_gui(int64_t tick, double dt_seconds) {
     lua_settop(L, base);
     host = gui_host();
     if (!host || !host->runtime()) return 0;
-    std::vector<crumblt::gui::GuiEvent> evs;
-    host->runtime()->drain_events(evs);
-    for (const auto& ev : evs) host->deliver_event(ev);
+    for (const auto& ev : events) host->deliver_event(ev);
     gui_dispatch_events(L, this);
     lua_settop(L, base);
-    return evs.size();
+    return events.size();
 }
 
 void notify_child_added(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id) {

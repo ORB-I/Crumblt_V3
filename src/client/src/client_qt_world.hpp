@@ -14,9 +14,11 @@
 
 class QComboBox;
 class QFrame;
+class QKeyEvent;
 class QLabel;
 class QLineEdit;
 class QTextEdit;
+class QWheelEvent;
 
 namespace crumblt::client_qt {
 
@@ -48,6 +50,8 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void leaveEvent(QEvent* event) override;
     void focusOutEvent(QFocusEvent* event) override;
 
 private:
@@ -74,7 +78,17 @@ public:
     void toggleSessionMenu();
     void openChat();
     bool menuOpen() const { return session_menu_open_; }
+    bool chatOpen() const { return chat_open_; }
     void addOrbitDelta(float dx, float dy);
+    // M5 PlayerGui input (device-pixel coordinates, same space as render).
+    void guiPointerMove(float x, float y);
+    void guiPointerDown(int button, float x, float y);
+    void guiPointerUp(int button, float x, float y);
+    void guiPointerWheel(float x, float y, float delta);
+    void guiPointerLeave();
+    // Returns true when the key was consumed by PlayerGui (a focused TextBox
+    // or Tab focus navigation into the first TextBox).
+    bool guiHandleKey(QKeyEvent* event);
 
 signals:
     void finished(bool quit);

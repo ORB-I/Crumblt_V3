@@ -168,6 +168,11 @@ struct LuauSandbox {
     // Advances the bound GUI host + Luau GUI tweens, drains runtime events and
     // dispatches queued host events to Luau signal listeners. Call once per tick.
     size_t pump_gui(int64_t tick, double dt_seconds);
+    // Same as pump_gui but takes events already drained from the shared
+    // GuiRuntime, so a host running several scripts can fan out one drain to
+    // every sandbox instead of letting the first script consume them all.
+    size_t pump_gui_events(int64_t tick, double dt_seconds,
+                           const std::vector<crumblt::gui::GuiEvent>& events);
     // Per-tick ChildAdded/DescendantAdded/... fire budget.
     int child_events_this_tick{0};
     bool child_event_warned{false};

@@ -400,6 +400,11 @@ public:
     void key_submit();                         // focused TextBox: text_submitted + release focus
     void key_escape();                         // release focus
     void focus_node(uint32_t id);              // TextBox focus (focus_gained/lost)
+    // Tab focus navigation: moves focus to the next (or previous) visible,
+    // editable TextBox in draw order. Returns true when a TextBox is focused
+    // (including when focus stayed on the current one). TextBoxes with
+    // TextEditable=false are skipped.
+    bool focus_next_text_box(bool reverse = false);
 
     uint32_t hovered() const { return hovered_; }
     uint32_t pressed() const { return pressed_; }

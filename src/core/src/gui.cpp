@@ -2754,6 +2754,32 @@ void GuiRuntime::focus_node(uint32_t id) {
     set_focus_internal(id);
 }
 
+bool GuiRuntime::focus_next_text_box(bool reverse) {
+    refresh_layout_if_needed();
+    std::vector<uint32_t> boxes;
+    boxes.reserve(4);
+    for (uint32_t id : layout_.draw_order) {
+        const GuiLayoutEntry* e = layout_.find(id);
+        if (!e || e->cls != GuiClass::TextBox) continue;
+        if (!doc_.get_bool(id, "TextEditable", true)) continue;
+        boxes.push_back(id);
+    }
+    if (boxes.empty()) return false;
+    int idx = -1;
+    for (size_t i = 0; i < boxes.size(); ++i) {
+        if (boxes[i] == focused_) { idx = static_cast<int>(i); break; }
+    }
+    int next = 0;
+    if (idx >= 0) {
+        const int n = static_cast<int>(boxes.size());
+        next = reverse ? (idx - 1 + n) % n : (idx + 1) % n;
+    } else {
+        next = reverse ? static_cast<int>(boxes.size()) - 1 : 0;
+    }
+    set_focus_internal(boxes[static_cast<size_t>(next)]);
+    return true;
+}
+
 void GuiRuntime::set_pointer(float virtual_x, float virtual_y) {
     if (!std::isfinite(virtual_x) || !std::isfinite(virtual_y)) return;
     refresh_layout_if_needed();

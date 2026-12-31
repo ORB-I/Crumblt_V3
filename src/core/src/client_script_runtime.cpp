@@ -569,6 +569,12 @@ void ClientScriptRuntime::tick(double dt_seconds) {
     if (std::isfinite(dt_seconds) && dt_seconds > 0.0) clock_seconds_ += dt_seconds;
     remotes_.set_time(clock_seconds_);
     gui_runtime_.set_tick(static_cast<int64_t>(room_.tick));
+    // Drain runtime-originated GUI events (hover/click/text/focus) once per
+    // tick and fan them out to every sandbox, so one script cannot consume
+    // events meant for another script's listeners. Draining even with no
+    // scripts keeps the bounded queue from filling with stale events.
+    std::vector<crumblt::gui::GuiEvent> frame_gui_events;
+    gui_runtime_.drain_events(frame_gui_events);
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         entry.tick_counter++;
@@ -581,7 +587,8 @@ void ClientScriptRuntime::tick(double dt_seconds) {
             entry.luau->host_ctx.current_tick = room_.tick;
             entry.luau->host_ctx.clock_seconds = clock_seconds_;
             entry.luau->host_ctx.physics_world = physics_world_;
-            entry.luau->pump_gui(static_cast<int64_t>(tick_value), dt_seconds);
+            entry.luau->pump_gui_events(static_cast<int64_t>(tick_value), dt_seconds,
+                                        frame_gui_events);
             if (!run_this_tick) continue;
             // execute_on_tick also pumps the task scheduler when on_tick is absent.
             if (!entry.luau->execute_on_tick(dt_seconds)) {
@@ -596,7 +603,8 @@ void ClientScriptRuntime::tick(double dt_seconds) {
             entry.wasm->host_ctx.current_tick = room_.tick;
             entry.wasm->host_ctx.clock_seconds = clock_seconds_;
             entry.wasm->host_ctx.physics_world = physics_world_;
-            entry.wasm->pump_gui(static_cast<int64_t>(tick_value), dt_seconds);
+            entry.wasm->pump_gui_events(static_cast<int64_t>(tick_value), dt_seconds,
+                                        frame_gui_events);
             if (!run_this_tick) continue;
             if (!entry.wasm->has_on_tick) continue;
             if (!entry.wasm->execute_on_tick(entry.fuel_limit)) {

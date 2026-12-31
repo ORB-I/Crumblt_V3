@@ -9,6 +9,7 @@
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "client_session.hpp"
+namespace crumblt::gui { class GuiRuntime; }
 namespace crumblt::client_world {
 extern std::atomic<bool> g_running;
 struct WorldParams {
@@ -74,6 +75,26 @@ public:
     void render(int width, int height);
     // Send a chat message as the local player and record it locally.
     void send_chat(const std::string& text);
+
+    // M5 GUI: PlayerGui input, in the same pixel space passed to render()
+    // (device pixels; the runtime maps it into the 1600x900 virtual canvas).
+    // Hosts call these from their raw input handlers and must check
+    // gui_keyboard_captured() before treating Esc/Enter/Slash as host
+    // shortcuts or forwarding WASD as gameplay input.
+    void gui_set_view_size(int width, int height);
+    void gui_pointer_move(float x, float y);
+    void gui_pointer_down(int button, float x, float y);
+    void gui_pointer_up(int button, float x, float y);
+    void gui_pointer_wheel(float x, float y, float delta);
+    void gui_char(const std::string& utf8);
+    void gui_backspace();
+    void gui_submit();
+    void gui_escape();
+    bool gui_tab_focus(bool reverse = false);
+    bool gui_keyboard_captured() const;
+    bool gui_pointer_over() const;
+    uint32_t gui_focused_node() const;
+    const crumblt::gui::GuiRuntime* gui_runtime() const;
     // Print the summary and release client scripts once. Returns exit reason.
     WorldExit stop_and_exit();
 

@@ -213,6 +213,10 @@ struct WasmSandbox {
     void bind_gui(crumblt::gui::GuiRuntime* runtime, uint32_t owner_script);
     void unbind_gui();
     size_t pump_gui(int64_t tick, double dt_seconds);
+    // Same as pump_gui but delivers events already drained from the shared
+    // GuiRuntime (multi-script fanout).
+    size_t pump_gui_events(int64_t tick, double dt_seconds,
+                           const std::vector<crumblt::gui::GuiEvent>& events);
 
     bool execute_on_tick(uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);

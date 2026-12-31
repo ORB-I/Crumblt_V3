@@ -51,6 +51,7 @@
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/http_client.hpp"
 #include "crumblt/core/client_script_runtime.hpp"
+#include "crumblt/core/gui_render.hpp"
 
 #include "join_menu.hpp"
 #include "client_world.hpp"
@@ -289,6 +290,11 @@ struct WorldRuntime::Impl {
     std::chrono::steady_clock::time_point local_avatar_prev_time{};
     WorldOverlayState overlay;
     std::vector<WorldChatMessage> chat_log;
+    // M5 GUI: GL painter for PlayerGui + last render size (device pixels)
+    // used to map host pointer coordinates into the virtual canvas.
+    crumblt::gui::GuiRenderer gui_renderer;
+    int gui_view_w{1600};
+    int gui_view_h{900};
 
     Impl(client_session::SessionState& s, const WorldParams& p)
         : session(s), params(p),
@@ -302,6 +308,8 @@ struct WorldRuntime::Impl {
     void finish_frame(bool pace);
     WorldExit stop_and_exit();
     void send_chat(const std::string& text);
+    void gui_set_view_size(int width, int height);
+    crumblt::gui::GuiVec2 gui_virtual_from_screen(float x, float y) const;
 
     void apply_authoritative_snapshot();
     void observe_latency(const crumblt::ecs::EntitySnapshot& entity);
@@ -446,6 +454,11 @@ bool WorldRuntime::Impl::init() {
 
     client_scripts = std::make_unique<client_script::ClientScriptRuntime>(client_registry, my_entity_id);
     client_scripts->set_physics_world(&client_physics);
+    gui_view_w = params.win_width > 0 ? params.win_width : 1600;
+    gui_view_h = params.win_height > 0 ? params.win_height : 900;
+    client_scripts->gui_runtime().set_viewport(static_cast<float>(gui_view_w),
+                                               static_cast<float>(gui_view_h), 1.0f);
+    if (std::filesystem::exists("assets")) gui_renderer.set_asset_root("assets");
     // M5: apply the room StarterGui document received during the handshake
     // (ui_sync) into the local PlayerGui before client scripts start.
     if (session.has_starter_gui && !session.starter_gui_json.empty()) {
@@ -1341,6 +1354,29 @@ void WorldRuntime::Impl::render(int width, int height) {
         crumblt::avatar::shared_renderer().prune(live_avatars);
     }
     crumblt::client_render::draw_post_process(0, 0, width, height, aspect);
+
+    // M5: per-client PlayerGui drawn above the world and its post-process.
+    // Host overlays (ImGui / Qt widgets) are drawn after render() returns.
+    if (client_scripts) {
+        gui_set_view_size(width, height);
+        gui_renderer.draw_runtime(client_scripts->gui_runtime(), width, height);
+    }
+}
+
+void WorldRuntime::Impl::gui_set_view_size(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    gui_view_w = width;
+    gui_view_h = height;
+    if (client_scripts) {
+        client_scripts->gui_runtime().set_viewport(static_cast<float>(width),
+                                                   static_cast<float>(height), 1.0f);
+    }
+}
+
+crumblt::gui::GuiVec2 WorldRuntime::Impl::gui_virtual_from_screen(float x, float y) const {
+    const crumblt::gui::GuiVirtualViewport vp = crumblt::gui::compute_virtual_viewport(
+        static_cast<float>(gui_view_w), static_cast<float>(gui_view_h), 1.0f);
+    return crumblt::gui::screen_to_virtual(vp, x, y);
 }
 
 void WorldRuntime::Impl::finish_frame(bool pace) {
@@ -1460,6 +1496,54 @@ bool WorldRuntime::step(const WorldInput& input, bool allow_gameplay_input) {
 void WorldRuntime::finish_frame(bool pace) { impl_->finish_frame(pace); }
 void WorldRuntime::render(int width, int height) { impl_->render(width, height); }
 void WorldRuntime::send_chat(const std::string& text) { impl_->send_chat(text); }
+void WorldRuntime::gui_set_view_size(int width, int height) { impl_->gui_set_view_size(width, height); }
+void WorldRuntime::gui_pointer_move(float x, float y) {
+    if (!impl_->client_scripts) return;
+    const auto v = impl_->gui_virtual_from_screen(x, y);
+    impl_->client_scripts->gui_runtime().set_pointer(v.x, v.y);
+}
+void WorldRuntime::gui_pointer_down(int button, float x, float y) {
+    if (!impl_->client_scripts) return;
+    const auto v = impl_->gui_virtual_from_screen(x, y);
+    impl_->client_scripts->gui_runtime().pointer_down(button, v.x, v.y);
+}
+void WorldRuntime::gui_pointer_up(int button, float x, float y) {
+    if (!impl_->client_scripts) return;
+    const auto v = impl_->gui_virtual_from_screen(x, y);
+    impl_->client_scripts->gui_runtime().pointer_up(button, v.x, v.y);
+}
+void WorldRuntime::gui_pointer_wheel(float x, float y, float delta) {
+    if (!impl_->client_scripts) return;
+    const auto v = impl_->gui_virtual_from_screen(x, y);
+    impl_->client_scripts->gui_runtime().pointer_wheel(v.x, v.y, delta);
+}
+void WorldRuntime::gui_char(const std::string& utf8) {
+    if (impl_->client_scripts) impl_->client_scripts->gui_runtime().key_char(utf8);
+}
+void WorldRuntime::gui_backspace() {
+    if (impl_->client_scripts) impl_->client_scripts->gui_runtime().key_backspace();
+}
+void WorldRuntime::gui_submit() {
+    if (impl_->client_scripts) impl_->client_scripts->gui_runtime().key_submit();
+}
+void WorldRuntime::gui_escape() {
+    if (impl_->client_scripts) impl_->client_scripts->gui_runtime().key_escape();
+}
+bool WorldRuntime::gui_tab_focus(bool reverse) {
+    return impl_->client_scripts && impl_->client_scripts->gui_runtime().focus_next_text_box(reverse);
+}
+bool WorldRuntime::gui_keyboard_captured() const {
+    return impl_->client_scripts && impl_->client_scripts->gui_runtime().focused() != 0;
+}
+bool WorldRuntime::gui_pointer_over() const {
+    return impl_->client_scripts && impl_->client_scripts->gui_runtime().hovered() != 0;
+}
+uint32_t WorldRuntime::gui_focused_node() const {
+    return impl_->client_scripts ? impl_->client_scripts->gui_runtime().focused() : 0;
+}
+const crumblt::gui::GuiRuntime* WorldRuntime::gui_runtime() const {
+    return impl_->client_scripts ? &impl_->client_scripts->gui_runtime() : nullptr;
+}
 WorldExit WorldRuntime::stop_and_exit() { return impl_->stop_and_exit(); }
 const WorldOverlayState& WorldRuntime::overlay() const { return impl_->overlay; }
 const std::vector<WorldChatMessage>& WorldRuntime::chat_log() const { return impl_->chat_log; }
@@ -1479,6 +1563,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
     bool in_chat_mode = false;
     bool show_session_menu = false;
     std::string chat_input_buffer;
+    bool gui_text_active = false;
 
     while (g_running && rt.running()) {
         WorldInput in;
@@ -1491,8 +1576,36 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 } else if (sdl_event.type == SDL_EVENT_WINDOW_RESIZED) {
                     params.win_width = sdl_event.window.data1;
                     params.win_height = sdl_event.window.data2;
+                } else if (sdl_event.type == SDL_EVENT_MOUSE_MOTION) {
+                    if (!in_chat_mode && !show_session_menu)
+                        rt.gui_pointer_move(sdl_event.motion.x, sdl_event.motion.y);
+                } else if (sdl_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    if (sdl_event.button.button == SDL_BUTTON_LEFT && !in_chat_mode && !show_session_menu)
+                        rt.gui_pointer_down(1, sdl_event.button.x, sdl_event.button.y);
+                } else if (sdl_event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                    if (sdl_event.button.button == SDL_BUTTON_LEFT && !in_chat_mode && !show_session_menu)
+                        rt.gui_pointer_up(1, sdl_event.button.x, sdl_event.button.y);
+                } else if (sdl_event.type == SDL_EVENT_MOUSE_WHEEL) {
+                    if (!in_chat_mode && !show_session_menu)
+                        rt.gui_pointer_wheel(sdl_event.wheel.mouse_x, sdl_event.wheel.mouse_y,
+                                             sdl_event.wheel.y);
                 } else if (sdl_event.type == SDL_EVENT_KEY_DOWN) {
-                    if (!in_chat_mode) {
+                    if (!in_chat_mode && !show_session_menu && rt.gui_keyboard_captured()) {
+                        // A focused TextBox owns the keyboard: host shortcuts
+                        // (Esc menu, Slash/Enter chat) and WASD wait.
+                        if (!sdl_event.key.repeat) {
+                            switch (sdl_event.key.key) {
+                                case SDLK_ESCAPE: rt.gui_escape(); break;
+                                case SDLK_RETURN:
+                                case SDLK_KP_ENTER: rt.gui_submit(); break;
+                                case SDLK_BACKSPACE: rt.gui_backspace(); break;
+                                case SDLK_TAB:
+                                    rt.gui_tab_focus((sdl_event.key.mod & SDL_KMOD_SHIFT) != 0);
+                                    break;
+                                default: break;
+                            }
+                        }
+                    } else if (!in_chat_mode) {
                         if (!sdl_event.key.repeat && sdl_event.key.key == SDLK_ESCAPE) {
                             show_session_menu = !show_session_menu;
                         } else if (sdl_event.key.key == SDLK_SLASH || sdl_event.key.key == SDLK_RETURN) {
@@ -1501,6 +1614,10 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             SDL_StartTextInput(params.window);
                             std::cout << "[Chat] Type your message (press ENTER to send, ESC to cancel):\n> ";
                             std::cout.flush();
+                        } else if (!sdl_event.key.repeat && sdl_event.key.key == SDLK_TAB) {
+                            // Tab moves focus into the first PlayerGui TextBox,
+                            // if the room has one (Shift+Tab: last one).
+                            rt.gui_tab_focus((sdl_event.key.mod & SDL_KMOD_SHIFT) != 0);
                         }
                     } else {
                         if (sdl_event.key.key == SDLK_RETURN || sdl_event.key.key == SDLK_KP_ENTER) {
@@ -1521,17 +1638,31 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                             }
                         }
                     }
-                } else if (sdl_event.type == SDL_EVENT_TEXT_INPUT && in_chat_mode) {
-                    chat_input_buffer += sdl_event.text.text;
-                    std::cout << sdl_event.text.text;
-                    std::cout.flush();
+                } else if (sdl_event.type == SDL_EVENT_TEXT_INPUT) {
+                    if (in_chat_mode) {
+                        chat_input_buffer += sdl_event.text.text;
+                        std::cout << sdl_event.text.text;
+                        std::cout.flush();
+                    } else if (!show_session_menu && rt.gui_keyboard_captured()) {
+                        rt.gui_char(sdl_event.text.text);
+                    }
                 }
+            }
+            // Text input is enabled only while a GUI TextBox owns focus (chat
+            // mode manages its own start/stop).
+            const bool want_gui_text = !in_chat_mode && rt.gui_keyboard_captured();
+            if (want_gui_text && !gui_text_active) {
+                SDL_StartTextInput(params.window);
+                gui_text_active = true;
+            } else if (!want_gui_text && gui_text_active) {
+                if (!in_chat_mode) SDL_StopTextInput(params.window);
+                gui_text_active = false;
             }
             ImGui_ImplOpenGL3_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
 
-            if (!in_chat_mode && !show_session_menu) {
+            if (!in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured()) {
                 ImGuiIO& io = ImGui::GetIO();
                 if (io.MouseDown[ImGuiMouseButton_Right]) {
                     in.orbit_dx = io.MouseDelta.x;
@@ -1539,7 +1670,8 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
                 }
             }
 
-            if (!in_chat_mode && !show_session_menu && !ImGui::GetIO().WantCaptureKeyboard) {
+            if (!in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured() &&
+                !ImGui::GetIO().WantCaptureKeyboard) {
                 const bool* key_state = SDL_GetKeyboardState(nullptr);
                 if (key_state) {
                     in.forward = key_state[SDL_SCANCODE_W] || key_state[SDL_SCANCODE_UP];
@@ -1551,7 +1683,7 @@ WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldPa
             }
         }
 
-        const bool allow_gameplay = !in_chat_mode && !show_session_menu;
+        const bool allow_gameplay = !in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured();
         if (!rt.step(in, allow_gameplay)) {
             if (gui) ImGui::Render();
             break;

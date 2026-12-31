@@ -1,6 +1,8 @@
 #include "client_qt_world.hpp"
 
+#include <QByteArray>
 #include <QComboBox>
+#include <QEvent>
 #include <QFrame>
 #include <QFocusEvent>
 #include <QGridLayout>
@@ -15,6 +17,7 @@
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 
@@ -72,6 +75,13 @@ void WorldView::keyPressEvent(QKeyEvent* event) {
         QOpenGLWidget::keyPressEvent(event);
         return;
     }
+    // A focused PlayerGui TextBox (or Tab focus navigation into one) takes
+    // priority over host shortcuts like Esc (session menu) and Slash/Enter
+    // (chat), and over WASD gameplay keys.
+    if (owner_->guiHandleKey(event)) {
+        event->accept();
+        return;
+    }
     const int key = event->key();
     if (key == Qt::Key_Escape) {
         if (!event->isAutoRepeat()) owner_->toggleSessionMenu();
@@ -104,6 +114,13 @@ void WorldView::keyReleaseEvent(QKeyEvent* event) {
 
 void WorldView::mousePressEvent(QMouseEvent* event) {
     setFocus(Qt::MouseFocusReason);
+    if (owner_ && !owner_->menuOpen() && !owner_->chatOpen() &&
+        event->button() == Qt::LeftButton) {
+        const QPointF p = event->position() * devicePixelRatioF();
+        owner_->guiPointerDown(1, static_cast<float>(p.x()), static_cast<float>(p.y()));
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::RightButton) {
         right_drag_ = true;
         last_mouse_ = event->position().toPoint();
@@ -115,6 +132,12 @@ void WorldView::mousePressEvent(QMouseEvent* event) {
 }
 
 void WorldView::mouseReleaseEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && owner_ && !owner_->menuOpen() && !owner_->chatOpen()) {
+        const QPointF p = event->position() * devicePixelRatioF();
+        owner_->guiPointerUp(1, static_cast<float>(p.x()), static_cast<float>(p.y()));
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::RightButton && right_drag_) {
         right_drag_ = false;
         releaseMouse();
@@ -125,6 +148,10 @@ void WorldView::mouseReleaseEvent(QMouseEvent* event) {
 }
 
 void WorldView::mouseMoveEvent(QMouseEvent* event) {
+    if (owner_ && !owner_->menuOpen() && !owner_->chatOpen() && !right_drag_) {
+        const QPointF p = event->position() * devicePixelRatioF();
+        owner_->guiPointerMove(static_cast<float>(p.x()), static_cast<float>(p.y()));
+    }
     if (right_drag_ && owner_) {
         const QPoint p = event->position().toPoint();
         const QPoint delta = p - last_mouse_;
@@ -136,6 +163,25 @@ void WorldView::mouseMoveEvent(QMouseEvent* event) {
         return;
     }
     QOpenGLWidget::mouseMoveEvent(event);
+}
+
+void WorldView::wheelEvent(QWheelEvent* event) {
+    if (owner_ && !owner_->menuOpen() && !owner_->chatOpen()) {
+        const int dy = event->angleDelta().y();
+        if (dy != 0) {
+            const QPointF p = event->position() * devicePixelRatioF();
+            owner_->guiPointerWheel(static_cast<float>(p.x()), static_cast<float>(p.y()),
+                                    static_cast<float>(dy) / 120.0f);
+            event->accept();
+            return;
+        }
+    }
+    QOpenGLWidget::wheelEvent(event);
+}
+
+void WorldView::leaveEvent(QEvent* event) {
+    if (owner_) owner_->guiPointerLeave();
+    QOpenGLWidget::leaveEvent(event);
 }
 
 void WorldView::focusOutEvent(QFocusEvent* event) {
@@ -300,8 +346,11 @@ void WorldPage::start(crumblt::client_session::SessionState& session, const Worl
     wp.headless = false;   // Qt shell owns the GL context (widget FBO)
     wp.window = nullptr;
     wp.gl_context = nullptr;
-    wp.win_width = std::max(1, view_->width());
-    wp.win_height = std::max(1, view_->height());
+    {
+        const qreal dpr = view_->devicePixelRatioF();
+        wp.win_width = std::max(1, static_cast<int>(std::lround(view_->width() * dpr)));
+        wp.win_height = std::max(1, static_cast<int>(std::lround(view_->height() * dpr)));
+    }
     wp.client_name = launch.client_name;
     wp.face_name = launch.face_name;
     wp.initial_chat = launch.initial_chat;
@@ -357,10 +406,80 @@ void WorldPage::addOrbitDelta(float dx, float dy) {
     orbit_dy_ += dy;
 }
 
+void WorldPage::guiPointerMove(float x, float y) {
+    if (runtime_) runtime_->gui_pointer_move(x, y);
+}
+
+void WorldPage::guiPointerDown(int button, float x, float y) {
+    if (runtime_) runtime_->gui_pointer_down(button, x, y);
+}
+
+void WorldPage::guiPointerUp(int button, float x, float y) {
+    if (runtime_) runtime_->gui_pointer_up(button, x, y);
+}
+
+void WorldPage::guiPointerWheel(float x, float y, float delta) {
+    if (runtime_) runtime_->gui_pointer_wheel(x, y, delta);
+}
+
+void WorldPage::guiPointerLeave() {
+    // Far outside the virtual canvas clears hover (mouse_left).
+    if (runtime_) runtime_->gui_pointer_move(-1.0e6f, -1.0e6f);
+}
+
+bool WorldPage::guiHandleKey(QKeyEvent* event) {
+    if (!runtime_) return false;
+    const int key = event->key();
+    if (runtime_->gui_keyboard_captured()) {
+        if (key == Qt::Key_Escape) {
+            if (!event->isAutoRepeat()) runtime_->gui_escape();
+            return true;
+        }
+        if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+            if (!event->isAutoRepeat()) runtime_->gui_submit();
+            return true;
+        }
+        if (key == Qt::Key_Backspace) {
+            runtime_->gui_backspace();
+            return true;
+        }
+        if (key == Qt::Key_Tab) {
+            if (!event->isAutoRepeat()) {
+                runtime_->gui_tab_focus((event->modifiers() & Qt::ShiftModifier) != 0);
+            }
+            return true;
+        }
+        // Consume every other key while a TextBox is focused so WASD/arrows
+        // never leak into gameplay; printable text arrives via text().
+        if ((event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) == 0) {
+            QString filtered;
+            const QString text = event->text();
+            for (QChar ch : text) {
+                if (ch.unicode() >= 32 && ch.unicode() != 127) filtered.append(ch);
+            }
+            if (!filtered.isEmpty()) {
+                const QByteArray utf8 = filtered.toUtf8();
+                runtime_->gui_char(std::string(utf8.constData(), static_cast<size_t>(utf8.size())));
+            }
+        }
+        return true;
+    }
+    if (key == Qt::Key_Tab && !event->isAutoRepeat()) {
+        return runtime_->gui_tab_focus((event->modifiers() & Qt::ShiftModifier) != 0);
+    }
+    return false;
+}
+
 void WorldPage::tick() {
     if (!runtime_ || finishing_) return;
+    if (view_) {
+        const qreal dpr = view_->devicePixelRatioF();
+        runtime_->gui_set_view_size(
+            std::max(1, static_cast<int>(std::lround(view_->width() * dpr))),
+            std::max(1, static_cast<int>(std::lround(view_->height() * dpr))));
+    }
     crumblt::client_world::WorldInput in;
-    const bool allow = !session_menu_open_ && !chat_open_;
+    const bool allow = !session_menu_open_ && !chat_open_ && !runtime_->gui_keyboard_captured();
     if (allow && view_) {
         in.forward = view_->isHeld(Qt::Key_W) || view_->isHeld(Qt::Key_Up);
         in.backward = view_->isHeld(Qt::Key_S) || view_->isHeld(Qt::Key_Down);
