@@ -236,6 +236,23 @@ private:
     void addLightingServicePanel(QVBoxLayout* layout);
     void populateHierarchy();
     void populateAssets();
+
+    // M5 GUI Editor dock (studio_qt_panels.cpp).
+    void buildGuiDock();
+    void refreshGuiTree();
+    void refreshGuiInspector();
+    void guiCommitChange(const std::string& status, bool rebuild_tree = false);
+    void guiPushUndo();
+    void guiRestoreDoc(const std::string& json);
+    void guiUndo();
+    void guiRedo();
+    void guiAddElement(const std::string& cls_name);
+    void guiDeleteSelected();
+    void guiDuplicateSelected();
+    void guiCopySelected();
+    void guiPasteIntoSelected();
+    void guiMoveSelected(int delta);
+    void guiReparentNode(uint32_t node, uint32_t new_parent);
     QMenu* buildHierarchyContextMenu(QTreeWidgetItem* item);
     bool handleScriptAction(const QString& action, entt::entity entity, QString& feedback);
     QString readScriptFile(const std::string& modulePath, bool& ok);
@@ -264,6 +281,21 @@ private:
     QDockWidget* assets_dock_ = nullptr;
     QDockWidget* inspector_dock_ = nullptr;
     QDockWidget* console_dock_ = nullptr;
+    QDockWidget* gui_dock_ = nullptr;
+    QComboBox* gui_palette_combo_ = nullptr;
+    QComboBox* gui_device_combo_ = nullptr;
+    QCheckBox* gui_guides_check_ = nullptr;
+    QTreeWidget* gui_tree_ = nullptr;
+    QScrollArea* gui_inspector_scroll_ = nullptr;
+    QWidget* gui_inspector_body_ = nullptr;
+    QVBoxLayout* gui_inspector_layout_ = nullptr;
+    QLabel* gui_status_ = nullptr;
+    bool gui_tree_updating_ = false;
+    bool gui_inspector_updating_ = false;
+    std::vector<std::string> gui_undo_stack_;
+    std::vector<std::string> gui_redo_stack_;
+    std::string gui_clipboard_doc_;
+    uint32_t gui_clipboard_node_ = 0;
     QTabWidget* tabs_ = nullptr;
     QWidget* viewport_page_ = nullptr;
     std::vector<ScriptTab> script_tabs_;

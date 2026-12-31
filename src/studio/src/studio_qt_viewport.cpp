@@ -364,6 +364,18 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
     const QPointF pos = event->position();
     last_mouse_ = pos;
     mouse_tracking_valid_ = true;
+    if (owner_->session.is_playing.load()) {
+        // M5: Play Mode pointer input goes to PlayerGui. Coordinates are
+        // device pixels to match the render viewport.
+        const qreal dpr = devicePixelRatioF();
+        int button = 1;
+        if (event->button() == Qt::RightButton) button = 2;
+        else if (event->button() == Qt::MiddleButton) button = 3;
+        crumblt::studio_play::play_gui_pointer_down(
+            owner_->session, button, static_cast<float>(pos.x() * dpr), static_cast<float>(pos.y() * dpr));
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         if (!owner_->session.is_playing.load()) {
             const int axis = hitTestGizmo(pos);
@@ -392,6 +404,16 @@ void ViewportWidget::mousePressEvent(QMouseEvent* event) {
 void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
     if (!owner_) return;
     const QPointF pos = event->position();
+    if (owner_->session.is_playing.load()) {
+        const qreal dpr = devicePixelRatioF();
+        const float gx = static_cast<float>(pos.x() * dpr);
+        const float gy = static_cast<float>(pos.y() * dpr);
+        const bool over = crumblt::studio_play::play_gui_pointer_move(owner_->session, gx, gy);
+        if (over) setCursor(Qt::PointingHandCursor);
+        else unsetCursor();
+        event->accept();
+        return;
+    }
     if (drag_ == DragMode::FreeLook || drag_ == DragMode::Pan) {
         const QPointF delta = pos - last_mouse_;
         last_mouse_ = pos;
@@ -429,6 +451,17 @@ void ViewportWidget::mouseMoveEvent(QMouseEvent* event) {
 
 void ViewportWidget::mouseReleaseEvent(QMouseEvent* event) {
     if (!owner_) return;
+    if (owner_->session.is_playing.load()) {
+        const QPointF pos = event->position();
+        const qreal dpr = devicePixelRatioF();
+        int button = 1;
+        if (event->button() == Qt::RightButton) button = 2;
+        else if (event->button() == Qt::MiddleButton) button = 3;
+        crumblt::studio_play::play_gui_pointer_up(
+            owner_->session, button, static_cast<float>(pos.x() * dpr), static_cast<float>(pos.y() * dpr));
+        event->accept();
+        return;
+    }
     const bool was_gizmo = drag_ == DragMode::GizmoTranslate || drag_ == DragMode::GizmoRotate || drag_ == DragMode::GizmoScale;
     if (was_gizmo) {
         drag_ = DragMode::None;
@@ -455,7 +488,15 @@ void ViewportWidget::mouseDoubleClickEvent(QMouseEvent* event) {
 
 void ViewportWidget::wheelEvent(QWheelEvent* event) {
     if (!owner_) return;
-    if (owner_->session.is_playing.load()) { event->accept(); return; }
+    if (owner_->session.is_playing.load()) {
+        const QPointF pos = event->position();
+        const qreal dpr = devicePixelRatioF();
+        crumblt::studio_play::play_gui_pointer_wheel(
+            owner_->session, static_cast<float>(pos.x() * dpr), static_cast<float>(pos.y() * dpr),
+            static_cast<float>(event->angleDelta().y()) / 120.0f);
+        event->accept();
+        return;
+    }
     const float steps = static_cast<float>(event->angleDelta().y()) / 120.0f;
     if (std::fabs(steps) > 1e-4f) {
         const crumblt::math::Vec3 offset = owner_->camera.pos - owner_->camera.target;
@@ -469,6 +510,45 @@ void ViewportWidget::wheelEvent(QWheelEvent* event) {
 
 void ViewportWidget::keyPressEvent(QKeyEvent* event) {
     if (!owner_) { QOpenGLWidget::keyPressEvent(event); return; }
+    if (owner_->session.is_playing.load()) {
+        PlaySession& sess = owner_->session;
+        const bool captured = crumblt::studio_play::play_gui_keyboard_captured(sess);
+        const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+        if (event->key() == Qt::Key_Escape && captured) {
+            crumblt::studio_play::play_gui_escape(sess);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Tab) {
+            crumblt::studio_play::play_gui_tab_focus(sess, shift);
+            event->accept();
+            return;
+        }
+        if (captured) {
+            if (event->key() == Qt::Key_Backspace) {
+                crumblt::studio_play::play_gui_backspace(sess);
+                event->accept();
+                return;
+            }
+            if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+                crumblt::studio_play::play_gui_submit(sess);
+                event->accept();
+                return;
+            }
+            const QString text = event->text();
+            if (!text.isEmpty()) {
+                const QChar first = text.at(0);
+                if (!first.isNull() && first.unicode() >= 32 && first.unicode() != 127) {
+                    crumblt::studio_play::play_gui_char(sess, text.toStdString());
+                }
+            }
+            event->accept();
+            return;
+        }
+        keys_.insert(event->key());
+        event->accept();
+        return;
+    }
     keys_.insert(event->key());
     if (!event->isAutoRepeat() && !owner_->session.is_playing.load()) {
         if (event->key() == Qt::Key_1) { owner_->gizmo.operation = ImGuizmo::TRANSLATE; owner_->syncActionStates(); }

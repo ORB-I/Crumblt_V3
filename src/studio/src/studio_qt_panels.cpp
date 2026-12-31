@@ -1,24 +1,33 @@
 #include "studio_qt_window.hpp"
 
+#include <QAbstractItemView>
 #include <QAction>
 #include <QCheckBox>
 #include <QColor>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDockWidget>
+#include <QDir>
 #include <QDoubleSpinBox>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QFileDialog>
 #include <QFont>
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QHash>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLayout>
+#include <QLayoutItem>
 #include <QLineEdit>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -2330,4 +2339,803 @@ void StudioWindow::syncActionStates() {
     }
 
     updateWindowTitle();
+}
+
+// ===========================================================================
+// M5 GUI Editor dock
+// ===========================================================================
+
+namespace {
+
+class GuiTreeWidget : public QTreeWidget {
+public:
+    std::function<void(uint32_t, uint32_t)> onReparent;
+    explicit GuiTreeWidget(QWidget* parent = nullptr) : QTreeWidget(parent) {}
+protected:
+    void dragMoveEvent(QDragMoveEvent* event) override { event->acceptProposedAction(); }
+    void dropEvent(QDropEvent* event) override {
+        QTreeWidgetItem* dragged = currentItem();
+        QTreeWidgetItem* target = itemAt(event->position().toPoint());
+        event->accept();
+        if (!dragged || !target || dragged == target) return;
+        const uint32_t src = dragged->data(0, Qt::UserRole).toUInt();
+        const uint32_t dst = target->data(0, Qt::UserRole).toUInt();
+        if (onReparent && src != 0 && dst != 0) onReparent(src, dst);
+    }
+};
+
+QString guiColorToHex(const crumblt::gui::GuiColor3& c) {
+    const QColor col = QColor::fromRgbF(
+        std::clamp(c.r, 0.0f, 1.0f), std::clamp(c.g, 0.0f, 1.0f), std::clamp(c.b, 0.0f, 1.0f));
+    return col.name(QColor::HexRgb).toUpper();
+}
+
+bool guiParseHex(QString text, crumblt::gui::GuiColor3& out) {
+    text = text.trimmed();
+    if (!text.startsWith(QLatin1Char('#'))) text.prepend(QLatin1Char('#'));
+    const QColor col(text);
+    if (!col.isValid()) return false;
+    out.r = static_cast<float>(col.redF());
+    out.g = static_cast<float>(col.greenF());
+    out.b = static_cast<float>(col.blueF());
+    return true;
+}
+
+QStringList guiEnumNames(const std::string& prop) {
+    if (prop == "MouseFilter") return {QStringLiteral("Stop"), QStringLiteral("Pass"), QStringLiteral("Ignore")};
+    if (prop == "TextXAlignment") return {QStringLiteral("Left"), QStringLiteral("Right"), QStringLiteral("Center")};
+    if (prop == "TextYAlignment") return {QStringLiteral("Top"), QStringLiteral("Center"), QStringLiteral("Bottom")};
+    if (prop == "ScaleType") return {QStringLiteral("Stretch"), QStringLiteral("Slice"), QStringLiteral("Tile"), QStringLiteral("Fit")};
+    if (prop == "SortOrder") return {QStringLiteral("LayoutOrder"), QStringLiteral("Name"), QStringLiteral("Index")};
+    if (prop == "FillDirection") return {QStringLiteral("Horizontal"), QStringLiteral("Vertical")};
+    if (prop == "HorizontalAlignment") return {QStringLiteral("Left"), QStringLiteral("Center"), QStringLiteral("Right")};
+    if (prop == "VerticalAlignment") return {QStringLiteral("Top"), QStringLiteral("Center"), QStringLiteral("Bottom")};
+    if (prop == "AutomaticSize" || prop == "AutomaticCanvasSize")
+        return {QStringLiteral("None"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("XY")};
+    if (prop == "ZIndexBehavior") return {QStringLiteral("Sibling"), QStringLiteral("Global")};
+    if (prop == "AspectType") return {QStringLiteral("FitWithinMaxSize"), QStringLiteral("ScaleWithParentSize")};
+    if (prop == "DominantAxis") return {QStringLiteral("Width"), QStringLiteral("Height")};
+    if (prop == "ResampleMode") return {QStringLiteral("Default"), QStringLiteral("Pixelated")};
+    if (prop == "SafeAreaCompatibility") return {QStringLiteral("None"), QStringLiteral("FullscreenOnly")};
+    if (prop == "TextTruncate") return {QStringLiteral("None"), QStringLiteral("AtEnd"), QStringLiteral("SplitWord")};
+    return {};
+}
+
+int guiPropGroup(const std::string& name) {
+    if (name == "Name" || name == "Visible" || name == "Active" || name == "Interactable" ||
+        name == "Selectable" || name == "SelectionOrder")
+        return 4;
+    if (name == "Size" || name == "Position" || name == "AnchorPoint" || name == "PivotOffset" ||
+        name == "Rotation" || name == "ZIndex" || name == "LayoutOrder" || name == "AutomaticSize")
+        return 0;
+    if (name == "BackgroundColor3" || name == "BackgroundTransparency" || name == "BorderColor3" ||
+        name == "BorderSizePixel" || name == "CornerRadius" || name == "Transparency" ||
+        name == "ClipsDescendants" || name == "MouseFilter")
+        return 1;
+    if (name.rfind("Text", 0) == 0 || name.rfind("Font", 0) == 0 || name == "RichText" ||
+        name == "PlaceholderText" || name == "MaxVisibleGraphemes" || name == "LineHeight" ||
+        name == "ClearTextOnFocus" || name == "MultiLine")
+        return 2;
+    if (name.rfind("Image", 0) == 0 || name == "ScaleType" || name.rfind("Slice", 0) == 0 ||
+        name == "ResampleMode")
+        return 3;
+    if (name.rfind("Canvas", 0) == 0 || name.rfind("Scroll", 0) == 0 || name == "FillDirection" ||
+        name == "Padding" || name == "HorizontalAlignment" || name == "VerticalAlignment" ||
+        name == "SortOrder" || name == "Wraps" || name == "CellSize" || name == "CellPadding" ||
+        name == "MaxEntries" || name.rfind("Padding", 0) == 0 || name == "AspectRatio" ||
+        name == "AspectType" || name == "DominantAxis" || name == "MaxSize" || name == "MinSize" ||
+        name == "Scale")
+        return 5;
+    return 4;
+}
+
+bool guiCopySubtree(const crumblt::gui::GuiDocument& src, uint32_t src_id,
+                    crumblt::gui::GuiDocument& dst, uint32_t dst_parent,
+                    uint32_t& out_id, std::string& err) {
+    using namespace crumblt::gui;
+    const GuiNode* n = src.find(src_id);
+    if (!n || src_id == src.root()) { err = "invalid source node"; return false; }
+    const uint32_t id = dst.create(n->cls, dst_parent, 0, &err);
+    if (id == 0) return false;
+    for (const auto& kv : n->props) {
+        if (kv.first == "Name") continue;
+        std::string perr;
+        dst.set_property(id, kv.first, kv.second, &perr);
+    }
+    std::string base_name = src.get_string(src_id, "Name");
+    if (!base_name.empty()) dst.set_string(id, "Name", base_name);
+    for (uint32_t c : n->children) {
+        uint32_t copy = 0;
+        if (!guiCopySubtree(src, c, dst, id, copy, err)) return false;
+    }
+    out_id = id;
+    return true;
+}
+
+void guiStylePropLabel(QLabel* label, bool overridden) {
+    if (!label) return;
+    label->setStyleSheet(overridden ? QStringLiteral("color: #F0B54A; font-weight: 600;")
+                                    : QStringLiteral("color: #9A9AA5;"));
+}
+
+} // namespace
+
+void StudioWindow::buildGuiDock() {
+    gui_dock_ = new QDockWidget(QStringLiteral("GUI Editor"), this);
+    gui_dock_->setObjectName(QStringLiteral("guiDock"));
+    QWidget* panel = new QWidget(gui_dock_);
+    QVBoxLayout* root = new QVBoxLayout(panel);
+    root->setContentsMargins(8, 8, 8, 8);
+    root->setSpacing(6);
+
+    // Insert palette.
+    QHBoxLayout* addRow = new QHBoxLayout();
+    addRow->setSpacing(4);
+    QLabel* addLabel = new QLabel(QStringLiteral("Insert:"), panel);
+    gui_palette_combo_ = new QComboBox(panel);
+    gui_palette_combo_->addItems(QStringList{
+        QStringLiteral("ScreenGui"), QStringLiteral("Frame"), QStringLiteral("TextLabel"),
+        QStringLiteral("TextButton"), QStringLiteral("TextBox"), QStringLiteral("ImageLabel"),
+        QStringLiteral("ImageButton"), QStringLiteral("ScrollingFrame"), QStringLiteral("CanvasGroup"),
+        QStringLiteral("ViewportFrame"), QStringLiteral("UIListLayout"), QStringLiteral("UIGridLayout"),
+        QStringLiteral("UIPadding"), QStringLiteral("UIAspectRatioConstraint"),
+        QStringLiteral("UISizeConstraint"), QStringLiteral("UIScale")});
+    QPushButton* addBtn = new QPushButton(QStringLiteral("Add"), panel);
+    addBtn->setToolTip(QStringLiteral("Insert a new GUI instance under the selected container (or its parent)"));
+    addRow->addWidget(addLabel);
+    addRow->addWidget(gui_palette_combo_, 1);
+    addRow->addWidget(addBtn);
+    root->addLayout(addRow);
+    connect(addBtn, &QPushButton::clicked, this, [this]() {
+        if (!gui_palette_combo_) return;
+        guiAddElement(ss(gui_palette_combo_->currentText()));
+    });
+
+    // Edit buttons.
+    QHBoxLayout* btnRow1 = new QHBoxLayout();
+    btnRow1->setSpacing(3);
+    auto makeBtn = [&](const QString& text, const QString& tip) {
+        QPushButton* b = new QPushButton(text, panel);
+        b->setToolTip(tip);
+        b->setMinimumWidth(0);
+        btnRow1->addWidget(b);
+        return b;
+    };
+    connect(makeBtn(QStringLiteral("Del"), QStringLiteral("Delete the selected GUI node and its children")),
+            &QPushButton::clicked, this, [this]() { guiDeleteSelected(); });
+    connect(makeBtn(QStringLiteral("Dup"), QStringLiteral("Duplicate the selected GUI subtree")),
+            &QPushButton::clicked, this, [this]() { guiDuplicateSelected(); });
+    connect(makeBtn(QStringLiteral("Copy"), QStringLiteral("Copy the selected GUI subtree")),
+            &QPushButton::clicked, this, [this]() { guiCopySelected(); });
+    connect(makeBtn(QStringLiteral("Paste"), QStringLiteral("Paste the copied subtree as a child of the selection")),
+            &QPushButton::clicked, this, [this]() { guiPasteIntoSelected(); });
+    connect(makeBtn(QStringLiteral("Up"), QStringLiteral("Move the selected node up among its siblings")),
+            &QPushButton::clicked, this, [this]() { guiMoveSelected(-1); });
+    connect(makeBtn(QStringLiteral("Down"), QStringLiteral("Move the selected node down among its siblings")),
+            &QPushButton::clicked, this, [this]() { guiMoveSelected(1); });
+    connect(makeBtn(QStringLiteral("Undo"), QStringLiteral("Undo the last GUI edit")),
+            &QPushButton::clicked, this, [this]() { guiUndo(); });
+    connect(makeBtn(QStringLiteral("Redo"), QStringLiteral("Redo the last undone GUI edit")),
+            &QPushButton::clicked, this, [this]() { guiRedo(); });
+    root->addLayout(btnRow1);
+
+    // Device preset + guides.
+    QHBoxLayout* viewRow = new QHBoxLayout();
+    viewRow->setSpacing(4);
+    viewRow->addWidget(new QLabel(QStringLiteral("Device:"), panel));
+    gui_device_combo_ = new QComboBox(panel);
+    gui_device_combo_->addItem(QStringLiteral("16:9 (1600x900)"), QPoint(1600, 900));
+    gui_device_combo_->addItem(QStringLiteral("4:3 (1200x900)"), QPoint(1200, 900));
+    gui_device_combo_->addItem(QStringLiteral("Phone portrait (900x1600)"), QPoint(900, 1600));
+    gui_device_combo_->addItem(QStringLiteral("1080p (1920x1080)"), QPoint(1920, 1080));
+    gui_device_combo_->addItem(QStringLiteral("1440p (2560x1440)"), QPoint(2560, 1440));
+    gui_device_combo_->setCurrentIndex(0);
+    viewRow->addWidget(gui_device_combo_, 1);
+    gui_guides_check_ = new QCheckBox(QStringLiteral("Guides"), panel);
+    gui_guides_check_->setChecked(true);
+    viewRow->addWidget(gui_guides_check_);
+    root->addLayout(viewRow);
+    connect(gui_device_combo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (idx < 0 || !gui_device_combo_) return;
+        const QPoint p = gui_device_combo_->itemData(idx).toPoint();
+        if (p.x() > 0 && p.y() > 0) {
+            project.gui_device_w = p.x();
+            project.gui_device_h = p.y();
+            if (viewport_) viewport_->update();
+        }
+    });
+    connect(gui_guides_check_, &QCheckBox::toggled, this, [this](bool on) {
+        project.gui_show_guides = on;
+        if (viewport_) viewport_->update();
+    });
+
+    // StarterGui explorer.
+    gui_tree_ = new GuiTreeWidget(panel);
+    gui_tree_->setHeaderHidden(true);
+    gui_tree_->setDragEnabled(true);
+    gui_tree_->setAcceptDrops(true);
+    gui_tree_->setDropIndicatorShown(true);
+    gui_tree_->setDragDropMode(QAbstractItemView::DragDrop);
+    gui_tree_->setDefaultDropAction(Qt::MoveAction);
+    gui_tree_->setSelectionMode(QAbstractItemView::SingleSelection);
+    gui_tree_->setMinimumHeight(120);
+    if (auto* gt = static_cast<GuiTreeWidget*>(gui_tree_)) {
+        gt->onReparent = [this](uint32_t src, uint32_t dst) { guiReparentNode(src, dst); };
+    }
+    root->addWidget(gui_tree_, 2);
+    connect(gui_tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item, QTreeWidgetItem*) {
+        if (gui_tree_updating_ || !item) return;
+        const uint32_t id = item->data(0, Qt::UserRole).toUInt();
+        project.gui_selected_node = id;
+        refreshGuiInspector();
+        if (viewport_) viewport_->update();
+    });
+
+    root->addWidget(new QLabel(QStringLiteral("Properties"), panel));
+    gui_inspector_scroll_ = new QScrollArea(panel);
+    gui_inspector_scroll_->setWidgetResizable(true);
+    gui_inspector_body_ = new QWidget(gui_inspector_scroll_);
+    gui_inspector_layout_ = new QVBoxLayout(gui_inspector_body_);
+    gui_inspector_layout_->setContentsMargins(0, 0, 0, 0);
+    gui_inspector_layout_->setSpacing(4);
+    gui_inspector_layout_->setAlignment(Qt::AlignTop);
+    gui_inspector_scroll_->setWidget(gui_inspector_body_);
+    root->addWidget(gui_inspector_scroll_, 3);
+
+    gui_status_ = new QLabel(panel);
+    gui_status_->setObjectName(QStringLiteral("cardHint"));
+    gui_status_->setWordWrap(true);
+    root->addWidget(gui_status_);
+
+    gui_dock_->setWidget(panel);
+    gui_dock_->setMinimumWidth(300);
+}
+
+void StudioWindow::refreshGuiTree() {
+    if (!gui_tree_) return;
+    gui_tree_updating_ = true;
+    gui_tree_->clear();
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    std::function<void(QTreeWidgetItem*, uint32_t)> addNode = [&](QTreeWidgetItem* parentItem, uint32_t id) {
+        const GuiNode* n = doc.find(id);
+        if (!n) return;
+        std::string name = doc.get_string(id, "Name");
+        if (name.empty()) name = gui_class_name(n->cls);
+        const QString text = QStringLiteral("%1 [%2 #%3]%4")
+            .arg(qs(name), qs(gui_class_name(n->cls)))
+            .arg(id)
+            .arg(n->owner_script != 0 ? QStringLiteral(" (script)") : QString());
+        QTreeWidgetItem* item = new QTreeWidgetItem();
+        item->setText(0, text);
+        item->setData(0, Qt::UserRole, static_cast<uint>(id));
+        if (parentItem) parentItem->addChild(item);
+        else gui_tree_->addTopLevelItem(item);
+        for (uint32_t c : n->children) addNode(item, c);
+    };
+    if (doc.root() != 0) addNode(nullptr, doc.root());
+    gui_tree_->expandAll();
+    QTreeWidgetItem* selected = nullptr;
+    QTreeWidgetItemIterator it(gui_tree_);
+    while (*it) {
+        if ((*it)->data(0, Qt::UserRole).toUInt() == project.gui_selected_node) { selected = *it; break; }
+        ++it;
+    }
+    if (selected) gui_tree_->setCurrentItem(selected);
+    gui_tree_updating_ = false;
+}
+
+void StudioWindow::guiPushUndo() {
+    const std::string snap = project.starter_gui.to_json();
+    if (!gui_undo_stack_.empty() && gui_undo_stack_.back() == snap) return;
+    gui_undo_stack_.push_back(snap);
+    if (gui_undo_stack_.size() > 50) gui_undo_stack_.erase(gui_undo_stack_.begin());
+    gui_redo_stack_.clear();
+}
+
+void StudioWindow::guiCommitChange(const std::string& status, bool rebuild_tree) {
+    crumblt::studio_play::invalidate_gui_preview(project);
+    markDirty(status);
+    if (gui_status_ && !status.empty()) gui_status_->setText(qs(status));
+    if (rebuild_tree) refreshGuiTree();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::guiRestoreDoc(const std::string& json) {
+    std::string err;
+    if (!crumblt::studio_play::apply_starter_gui_json(project, json, err)) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Restore failed: %1").arg(qs(err)));
+        return;
+    }
+    refreshGuiTree();
+    refreshGuiInspector();
+    if (viewport_) viewport_->update();
+}
+
+void StudioWindow::guiUndo() {
+    if (gui_undo_stack_.empty()) return;
+    gui_redo_stack_.push_back(project.starter_gui.to_json());
+    const std::string snap = gui_undo_stack_.back();
+    gui_undo_stack_.pop_back();
+    guiRestoreDoc(snap);
+    if (gui_status_) gui_status_->setText(QStringLiteral("Undid GUI edit"));
+}
+
+void StudioWindow::guiRedo() {
+    if (gui_redo_stack_.empty()) return;
+    gui_undo_stack_.push_back(project.starter_gui.to_json());
+    const std::string snap = gui_redo_stack_.back();
+    gui_redo_stack_.pop_back();
+    guiRestoreDoc(snap);
+    if (gui_status_) gui_status_->setText(QStringLiteral("Redid GUI edit"));
+}
+
+void StudioWindow::guiAddElement(const std::string& cls_name) {
+    using namespace crumblt::gui;
+    const GuiClass cls = gui_class_from_name(cls_name);
+    if (cls == GuiClass::None || cls == GuiClass::Count || cls == GuiClass::StarterGui ||
+        cls == GuiClass::PlayerGui) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Cannot insert %1").arg(qs(cls_name)));
+        return;
+    }
+    GuiDocument& doc = project.starter_gui;
+    std::vector<uint32_t> candidates;
+    if (cls == GuiClass::ScreenGui) {
+        candidates.push_back(doc.root());
+    } else {
+        const uint32_t sel = project.gui_selected_node;
+        if (sel != 0 && doc.has(sel)) {
+            candidates.push_back(sel);
+            const GuiNode* sn = doc.find(sel);
+            if (sn && sn->parent != 0) candidates.push_back(sn->parent);
+        }
+        candidates.push_back(doc.root());
+        for (uint32_t id : doc.preorder()) {
+            const GuiNode* n = doc.find(id);
+            if (!n) continue;
+            if (n->cls == GuiClass::ScreenGui || gui_class_is_element(n->cls) ||
+                gui_class_is_container(n->cls)) {
+                if (std::find(candidates.begin(), candidates.end(), id) == candidates.end())
+                    candidates.push_back(id);
+            }
+        }
+    }
+    std::string last_err;
+    uint32_t id = 0;
+    const std::string snap = doc.to_json();
+    for (uint32_t p : candidates) {
+        std::string e;
+        const uint32_t probe = doc.create(cls, p, 0, &e);
+        if (probe != 0) { id = probe; break; }
+        last_err = e;
+    }
+    if (id == 0) {
+        // Failed create probes do not add nodes, but restore to be safe.
+        guiRestoreDoc(snap);
+        if (gui_status_) gui_status_->setText(QStringLiteral("Insert failed: %1").arg(qs(last_err)));
+        return;
+    }
+    gui_undo_stack_.push_back(snap);
+    if (gui_undo_stack_.size() > 50) gui_undo_stack_.erase(gui_undo_stack_.begin());
+    gui_redo_stack_.clear();
+    doc.set_string(id, "Name", cls_name);
+    project.gui_selected_node = id;
+    guiCommitChange("Added " + cls_name);
+    refreshGuiTree();
+    refreshGuiInspector();
+}
+
+void StudioWindow::guiDeleteSelected() {
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    const uint32_t id = project.gui_selected_node;
+    if (id == 0 || id == doc.root()) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Select a GUI node to delete"));
+        return;
+    }
+    if (!doc.find(id) || doc.find(id)->owner_script != 0) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Script-owned GUI nodes cannot be edited"));
+        return;
+    }
+    guiPushUndo();
+    std::string err;
+    if (!doc.destroy(id, &err)) {
+        gui_undo_stack_.pop_back();
+        if (gui_status_) gui_status_->setText(QStringLiteral("Delete failed: %1").arg(qs(err)));
+        return;
+    }
+    if (project.gui_selected_node == id || !doc.has(project.gui_selected_node))
+        project.gui_selected_node = doc.root();
+    guiCommitChange("Deleted GUI node");
+    refreshGuiTree();
+    refreshGuiInspector();
+}
+
+void StudioWindow::guiDuplicateSelected() {
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    const uint32_t id = project.gui_selected_node;
+    const GuiNode* n = id ? doc.find(id) : nullptr;
+    if (!n || id == doc.root()) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Select a GUI node to duplicate"));
+        return;
+    }
+    guiPushUndo();
+    std::string err;
+    uint32_t copy = 0;
+    if (!guiCopySubtree(doc, id, doc, n->parent, copy, err)) {
+        gui_undo_stack_.pop_back();
+        if (gui_status_) gui_status_->setText(QStringLiteral("Duplicate failed: %1").arg(qs(err)));
+        return;
+    }
+    doc.set_string(copy, "Name", doc.get_string(id, "Name") + "Copy");
+    project.gui_selected_node = copy;
+    guiCommitChange("Duplicated GUI node");
+    refreshGuiTree();
+    refreshGuiInspector();
+}
+
+void StudioWindow::guiCopySelected() {
+    const uint32_t id = project.gui_selected_node;
+    if (id == 0 || id == project.starter_gui.root()) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Select a GUI node to copy"));
+        return;
+    }
+    gui_clipboard_doc_ = project.starter_gui.to_json();
+    gui_clipboard_node_ = id;
+    if (gui_status_) gui_status_->setText(QStringLiteral("Copied GUI node"));
+}
+
+void StudioWindow::guiPasteIntoSelected() {
+    using namespace crumblt::gui;
+    if (gui_clipboard_doc_.empty() || gui_clipboard_node_ == 0) {
+        if (gui_status_) gui_status_->setText(QStringLiteral("Nothing copied"));
+        return;
+    }
+    GuiDocument clip;
+    std::string err;
+    if (!GuiDocument::from_json(gui_clipboard_doc_, clip, &err)) return;
+    GuiDocument& doc = project.starter_gui;
+    uint32_t parent = project.gui_selected_node;
+    if (parent == 0 || !doc.has(parent)) parent = doc.root();
+    guiPushUndo();
+    std::string perr;
+    uint32_t out = 0;
+    if (!guiCopySubtree(clip, gui_clipboard_node_, doc, parent, out, perr)) {
+        gui_undo_stack_.pop_back();
+        if (gui_status_) gui_status_->setText(QStringLiteral("Paste failed: %1").arg(qs(perr)));
+        return;
+    }
+    project.gui_selected_node = out;
+    guiCommitChange("Pasted GUI node");
+    refreshGuiTree();
+    refreshGuiInspector();
+}
+
+void StudioWindow::guiMoveSelected(int delta) {
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    const uint32_t id = project.gui_selected_node;
+    const GuiNode* n = id ? doc.find(id) : nullptr;
+    if (!n || id == doc.root() || n->parent == 0) return;
+    GuiNode* parent = doc.find(n->parent);
+    if (!parent) return;
+    auto it = std::find(parent->children.begin(), parent->children.end(), id);
+    if (it == parent->children.end()) return;
+    const int idx = static_cast<int>(it - parent->children.begin());
+    const int dst = idx + delta;
+    if (dst < 0 || dst >= static_cast<int>(parent->children.size())) return;
+    guiPushUndo();
+    std::swap(parent->children[idx], parent->children[dst]);
+    guiCommitChange(delta < 0 ? "Moved GUI node up" : "Moved GUI node down");
+    refreshGuiTree();
+}
+
+void StudioWindow::guiReparentNode(uint32_t node, uint32_t new_parent) {
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    if (node == 0 || node == doc.root() || !doc.has(node)) return;
+    if (!doc.has(new_parent) || node == new_parent) return;
+    // Reject dropping a node into its own subtree.
+    for (const GuiNode* p = doc.find(new_parent); p; p = p->parent ? doc.find(p->parent) : nullptr) {
+        if (p->id == node) {
+            if (gui_status_) gui_status_->setText(QStringLiteral("Cannot move a node into itself"));
+            return;
+        }
+    }
+    const GuiNode* src = doc.find(node);
+    if (src && src->owner_script != 0) return;
+    guiPushUndo();
+    std::string err;
+    if (!doc.set_parent(node, new_parent, &err)) {
+        gui_undo_stack_.pop_back();
+        if (gui_status_) gui_status_->setText(QStringLiteral("Reparent failed: %1").arg(qs(err)));
+        return;
+    }
+    project.gui_selected_node = node;
+    guiCommitChange("Reparented GUI node");
+    refreshGuiTree();
+    refreshGuiInspector();
+}
+
+void StudioWindow::refreshGuiInspector() {
+    if (!gui_inspector_layout_) return;
+    gui_inspector_updating_ = true;
+    while (QLayoutItem* item = gui_inspector_layout_->takeAt(0)) {
+        if (QWidget* w = item->widget()) w->deleteLater();
+        delete item;
+    }
+    using namespace crumblt::gui;
+    GuiDocument& doc = project.starter_gui;
+    uint32_t id = project.gui_selected_node;
+    if (id == 0 || !doc.has(id)) id = doc.root();
+    const GuiNode* n = doc.find(id);
+    if (!n) {
+        gui_inspector_layout_->addWidget(new QLabel(QStringLiteral("No GUI node selected."), gui_inspector_body_));
+        gui_inspector_updating_ = false;
+        return;
+    }
+    const std::string node_name = doc.get_string(id, "Name");
+    QLabel* head = new QLabel(QStringLiteral("%1  \u00b7  %2 #%3")
+        .arg(qs(node_name.empty() ? gui_class_name(n->cls) : node_name), qs(gui_class_name(n->cls)))
+        .arg(id), gui_inspector_body_);
+    head->setStyleSheet(QStringLiteral("font-weight: 700; color: #F2F2F4;"));
+    gui_inspector_layout_->addWidget(head);
+    QLabel* path_label = new QLabel(qs(crumblt::studio_play::gui_node_path(doc, id)), gui_inspector_body_);
+    path_label->setObjectName(QStringLiteral("cardHint"));
+    path_label->setWordWrap(true);
+    gui_inspector_layout_->addWidget(path_label);
+    if (n->owner_script != 0) {
+        gui_inspector_layout_->addWidget(new QLabel(
+            QStringLiteral("Script-owned (read-only in the editor)"), gui_inspector_body_));
+        gui_inspector_updating_ = false;
+        return;
+    }
+
+    const GuiClass cls = n->cls;
+    std::vector<std::pair<int, std::string>> props;
+    for (int pid = 1; pid < 512; ++pid) {
+        const char* pname = gui_property_name_by_id(cls, pid);
+        if (!pname) continue;
+        props.emplace_back(guiPropGroup(pname), pname);
+    }
+    if (props.empty()) {
+        QLabel* hint = new QLabel(QStringLiteral("This root has no editable properties."), gui_inspector_body_);
+        hint->setObjectName(QStringLiteral("cardHint"));
+        gui_inspector_layout_->addWidget(hint);
+        gui_inspector_updating_ = false;
+        return;
+    }
+    std::stable_sort(props.begin(), props.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    const char* const kGroupNames[] = {"Transform", "Appearance", "Text", "Image", "Behavior", "Layout"};
+    int last_group = -1;
+    QWidget* form_host = nullptr;
+    QFormLayout* form = nullptr;
+
+    for (const auto& entry : props) {
+        const int group = entry.first;
+        const std::string& prop = entry.second;
+        if (group != last_group) {
+            last_group = group;
+            QLabel* gh = new QLabel(qs(kGroupNames[std::clamp(group, 0, 5)]), gui_inspector_body_);
+            gh->setStyleSheet(QStringLiteral("color: #8FB7FF; font-weight: 600; margin-top: 4px;"));
+            gui_inspector_layout_->addWidget(gh);
+            form_host = new QWidget(gui_inspector_body_);
+            form = new QFormLayout(form_host);
+            form->setContentsMargins(0, 0, 0, 0);
+            form->setSpacing(4);
+            form->setLabelAlignment(Qt::AlignLeft);
+            gui_inspector_layout_->addWidget(form_host);
+        }
+        const auto kind_opt = gui_property_kind(cls, prop);
+        if (!kind_opt) continue;
+        const PropKind kind = *kind_opt;
+        const GuiValue def = gui_property_default(cls, prop);
+        const GuiValue cur = doc.get_property(id, prop);
+        const GuiNode* cnode = doc.find(id);
+        bool overridden = cnode && cnode->props.count(prop) != 0 && !(cnode->props.at(prop) == def);
+
+        QLabel* label_widget = new QLabel(qs(prop), form_host);
+        label_widget->setToolTip(qs(prop));
+        guiStylePropLabel(label_widget, overridden);
+
+        QWidget* row = new QWidget(form_host);
+        QHBoxLayout* row_lay = new QHBoxLayout(row);
+        row_lay->setContentsMargins(0, 0, 0, 0);
+        row_lay->setSpacing(3);
+        QPushButton* reset_btn = new QPushButton(QStringLiteral("x"), row);
+        reset_btn->setFixedWidth(20);
+        reset_btn->setToolTip(QStringLiteral("Reset to default"));
+        reset_btn->setEnabled(overridden);
+
+        auto applyValue = [this, id, prop, label_widget, reset_btn, def](const GuiValue& v) {
+            guiPushUndo();
+            std::string err;
+            if (!project.starter_gui.set_property(id, prop, v, &err)) {
+                gui_undo_stack_.pop_back();
+                if (gui_status_) gui_status_->setText(QStringLiteral("%1: %2").arg(qs(prop), qs(err)));
+                return;
+            }
+            const bool still_over = !(project.starter_gui.get_property(id, prop) == def);
+            guiStylePropLabel(label_widget, still_over);
+            if (reset_btn) reset_btn->setEnabled(still_over);
+            guiCommitChange(prop + " changed", false);
+            if (prop == "Name") refreshGuiTree();
+        };
+        connect(reset_btn, &QPushButton::clicked, this, [this, id, prop, def]() {
+            guiPushUndo();
+            std::string err;
+            project.starter_gui.set_property(id, prop, def, &err);
+            if (GuiNode* node = project.starter_gui.find(id)) node->props.erase(prop);
+            guiCommitChange(prop + " reset", false);
+            refreshGuiInspector();
+            if (prop == "Name") refreshGuiTree();
+        });
+
+        if (kind == PropKind::Bool) {
+            QCheckBox* box = new QCheckBox(row);
+            box->setChecked(cur.kind == PropKind::Bool ? cur.b : false);
+            row_lay->addWidget(box, 1);
+            connect(box, &QCheckBox::toggled, this, [applyValue](bool on) {
+                applyValue(GuiValue::make_bool(on));
+            });
+        } else if (kind == PropKind::Number) {
+            const QStringList enums = guiEnumNames(prop);
+            if (!enums.isEmpty()) {
+                QComboBox* combo = new QComboBox(row);
+                combo->addItems(enums);
+                int idx = static_cast<int>(std::lround(cur.kind == PropKind::Number ? cur.n : def.n));
+                if (idx < 0 || idx >= enums.size()) idx = 0;
+                combo->setCurrentIndex(idx);
+                row_lay->addWidget(combo, 1);
+                connect(combo, &QComboBox::currentIndexChanged, this, [applyValue](int i) {
+                    applyValue(GuiValue::make_number(static_cast<double>(i)));
+                });
+            } else {
+                QDoubleSpinBox* spin = new QDoubleSpinBox(row);
+                spin->setRange(-1000000.0, 1000000.0);
+                spin->setDecimals(3);
+                spin->setSingleStep(prop == "Rotation" ? 5.0 : 1.0);
+                spin->setValue(cur.kind == PropKind::Number ? cur.n : def.n);
+                row_lay->addWidget(spin, 1);
+                connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [applyValue](double v) {
+                    applyValue(GuiValue::make_number(v));
+                });
+            }
+        } else if (kind == PropKind::String) {
+            const std::string text = cur.kind == PropKind::String ? cur.s : std::string();
+            if (prop == "Text" || prop == "PlaceholderText") {
+                QPlainTextEdit* edit = new QPlainTextEdit(row);
+                edit->setPlainText(qs(text));
+                edit->setFixedHeight(52);
+                edit->setTabChangesFocus(true);
+                row_lay->addWidget(edit, 1);
+                connect(edit, &QPlainTextEdit::textChanged, this, [edit, applyValue]() {
+                    applyValue(GuiValue::make_string(ss(edit->toPlainText())));
+                });
+            } else if (prop == "Image") {
+                QLineEdit* edit = new QLineEdit(qs(text), row);
+                edit->setPlaceholderText(QStringLiteral("assets/... (no remote URLs)"));
+                row_lay->addWidget(edit, 1);
+                QPushButton* pick = new QPushButton(QStringLiteral("..."), row);
+                pick->setFixedWidth(24);
+                row_lay->addWidget(pick);
+                connect(edit, &QLineEdit::editingFinished, this, [edit, applyValue]() {
+                    applyValue(GuiValue::make_string(ss(edit->text().trimmed())));
+                });
+                connect(pick, &QPushButton::clicked, this, [this, edit, applyValue, row]() {
+                    const QString file = QFileDialog::getOpenFileName(
+                        row, QStringLiteral("Pick image asset"), QStringLiteral("assets"),
+                        QStringLiteral("Images (*.png *.jpg *.jpeg *.bmp)"));
+                    if (file.isEmpty()) return;
+                    QString rel = QDir(QDir::currentPath()).relativeFilePath(file);
+                    rel.replace(QLatin1Char('\\'), QLatin1Char('/'));
+                    edit->setText(rel);
+                    applyValue(GuiValue::make_string(ss(rel)));
+                });
+            } else {
+                QLineEdit* edit = new QLineEdit(qs(text), row);
+                row_lay->addWidget(edit, 1);
+                connect(edit, &QLineEdit::editingFinished, this, [edit, applyValue]() {
+                    applyValue(GuiValue::make_string(ss(edit->text())));
+                });
+            }
+        } else if (kind == PropKind::Color3) {
+            const GuiColor3 c = cur.kind == PropKind::Color3 ? cur.color : def.color;
+            QLineEdit* edit = new QLineEdit(guiColorToHex(c), row);
+            edit->setFixedWidth(78);
+            row_lay->addWidget(edit, 1);
+            QPushButton* pick = new QPushButton(QStringLiteral("..."), row);
+            pick->setFixedWidth(24);
+            row_lay->addWidget(pick);
+            auto applyColor = [edit, applyValue]() {
+                GuiColor3 col;
+                if (guiParseHex(edit->text(), col)) applyValue(GuiValue::make_color(col));
+            };
+            connect(edit, &QLineEdit::editingFinished, this, applyColor);
+            connect(pick, &QPushButton::clicked, this, [edit, applyValue, row]() {
+                GuiColor3 parsed;
+                guiParseHex(edit->text(), parsed);
+                const QColor initial = QColor::fromRgbF(parsed.r, parsed.g, parsed.b);
+                const QColor chosen = QColorDialog::getColor(initial, row, QStringLiteral("Pick color"));
+                if (!chosen.isValid()) return;
+                edit->setText(chosen.name(QColor::HexRgb).toUpper());
+                GuiColor3 col;
+                col.r = static_cast<float>(chosen.redF());
+                col.g = static_cast<float>(chosen.greenF());
+                col.b = static_cast<float>(chosen.blueF());
+                applyValue(GuiValue::make_color(col));
+            });
+        } else if (kind == PropKind::Vector2) {
+            const GuiVec2 v = cur.kind == PropKind::Vector2 ? cur.v2 : def.v2;
+            QDoubleSpinBox* sx = new QDoubleSpinBox(row);
+            QDoubleSpinBox* sy = new QDoubleSpinBox(row);
+            for (QDoubleSpinBox* s : {sx, sy}) {
+                s->setRange(-1000000.0, 1000000.0);
+                s->setDecimals(3);
+            }
+            sx->setValue(v.x);
+            sy->setValue(v.y);
+            row_lay->addWidget(sx, 1);
+            row_lay->addWidget(sy, 1);
+            auto push = [applyValue, sx, sy]() {
+                applyValue(GuiValue::make_vec2(GuiVec2{static_cast<float>(sx->value()),
+                                                       static_cast<float>(sy->value())}));
+            };
+            connect(sx, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [push](double) { push(); });
+            connect(sy, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [push](double) { push(); });
+        } else if (kind == PropKind::UDim) {
+            const GuiUDim u = cur.kind == PropKind::UDim ? cur.u : def.u;
+            QDoubleSpinBox* scale_spin = new QDoubleSpinBox(row);
+            QDoubleSpinBox* off_spin = new QDoubleSpinBox(row);
+            for (QDoubleSpinBox* s : {scale_spin, off_spin}) {
+                s->setRange(-1000000.0, 1000000.0);
+                s->setDecimals(3);
+                row_lay->addWidget(s, 1);
+            }
+            scale_spin->setPrefix(QStringLiteral("s "));
+            off_spin->setPrefix(QStringLiteral("o "));
+            scale_spin->setValue(u.scale);
+            off_spin->setValue(u.offset);
+            auto push = [applyValue, scale_spin, off_spin]() {
+                applyValue(GuiValue::make_udim(GuiUDim{static_cast<float>(scale_spin->value()),
+                                                       static_cast<float>(off_spin->value())}));
+            };
+            connect(scale_spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [push](double) { push(); });
+            connect(off_spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [push](double) { push(); });
+        } else if (kind == PropKind::UDim2) {
+            const GuiUDim2 u = cur.kind == PropKind::UDim2 ? cur.u2 : def.u2;
+            QWidget* grid_host = new QWidget(row);
+            QGridLayout* grid = new QGridLayout(grid_host);
+            grid->setContentsMargins(0, 0, 0, 0);
+            grid->setSpacing(2);
+            const char* const names[4] = {"X s", "X o", "Y s", "Y o"};
+            const double vals[4] = {u.x.scale, u.x.offset, u.y.scale, u.y.offset};
+            QDoubleSpinBox* spins[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int i = 0; i < 4; ++i) {
+                QLabel* mini = new QLabel(qs(names[i]), grid_host);
+                mini->setStyleSheet(QStringLiteral("color:#9A9AA5;font-size:10px;"));
+                grid->addWidget(mini, 0, i);
+                spins[i] = new QDoubleSpinBox(grid_host);
+                spins[i]->setRange(-1000000.0, 1000000.0);
+                spins[i]->setDecimals(3);
+                spins[i]->setValue(vals[i]);
+                grid->addWidget(spins[i], 1, i);
+            }
+            row_lay->addWidget(grid_host, 1);
+            auto push = [applyValue, spins]() {
+                applyValue(GuiValue::make_udim2(GuiUDim2{
+                    GuiUDim{static_cast<float>(spins[0]->value()), static_cast<float>(spins[1]->value())},
+                    GuiUDim{static_cast<float>(spins[2]->value()), static_cast<float>(spins[3]->value())}}));
+            };
+            for (int i = 0; i < 4; ++i) {
+                connect(spins[i], qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                        [push](double) { push(); });
+            }
+        }
+        row_lay->addWidget(reset_btn);
+        form->addRow(label_widget, row);
+    }
+    gui_inspector_updating_ = false;
 }

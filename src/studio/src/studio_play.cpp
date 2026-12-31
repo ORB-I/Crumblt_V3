@@ -1168,6 +1168,82 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             g_last_draw_calls += static_cast<int>(preview_renderer.draw_runtime_in_rect(
                 preview, viewport_width, viewport_height,
                 viewport_x, gui_top, framebuffer_width, framebuffer_height));
+
+            // Editor overlay: device-preset frame, safe-area guide and the
+            // selected element's bounds + anchor/pivot cross. Drawn in a
+            // top-left pixel ortho so it lines up with the GUI pass.
+            if (project->gui_show_guides) {
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_TEXTURE_2D);
+                glDisable(GL_SCISSOR_TEST);
+                glMatrixMode(GL_PROJECTION);
+                glPushMatrix();
+                glLoadIdentity();
+                glOrtho(0.0, static_cast<double>(framebuffer_width),
+                        static_cast<double>(framebuffer_height), 0.0, -1.0, 1.0);
+                glMatrixMode(GL_MODELVIEW);
+                glPushMatrix();
+                glLoadIdentity();
+                glLineWidth(1.0f);
+                auto rect_lines = [](float x0, float y0, float x1, float y1) {
+                    glBegin(GL_LINES);
+                    glVertex2f(x0, y0); glVertex2f(x1, y0);
+                    glVertex2f(x1, y0); glVertex2f(x1, y1);
+                    glVertex2f(x1, y1); glVertex2f(x0, y1);
+                    glVertex2f(x0, y1); glVertex2f(x0, y0);
+                    glEnd();
+                };
+                // Device frame with the preset aspect ratio, centered in the viewport.
+                const float dw = static_cast<float>(std::max(1, project->gui_device_w));
+                const float dh = static_cast<float>(std::max(1, project->gui_device_h));
+                float fx0 = static_cast<float>(viewport_x);
+                float fy0 = static_cast<float>(viewport_y);
+                float fw_vp = static_cast<float>(viewport_width);
+                float fh_vp = static_cast<float>(viewport_height);
+                float box_w = fw_vp, box_h = fw_vp * dh / dw;
+                if (box_h > fh_vp) { box_h = fh_vp; box_w = fh_vp * dw / dh; }
+                const float bx0 = fx0 + (fw_vp - box_w) * 0.5f;
+                const float by0 = fy0 + (fh_vp - box_h) * 0.5f;
+                const float bx1 = bx0 + box_w;
+                const float by1 = by0 + box_h;
+                glColor4f(0.45f, 0.74f, 1.0f, 0.9f);
+                rect_lines(bx0, by0, bx1, by1);
+                // Safe area inset 5%.
+                glColor4f(0.35f, 0.9f, 0.55f, 0.75f);
+                rect_lines(bx0 + box_w * 0.05f, by0 + box_h * 0.05f,
+                           bx1 - box_w * 0.05f, by1 - box_h * 0.05f);
+                // Selected element outline + anchor cross.
+                if (project->gui_selected_node != 0 &&
+                    project->starter_gui.has(project->gui_selected_node)) {
+                    const std::string sel_path =
+                        gui_node_path(project->starter_gui, project->gui_selected_node);
+                    const uint32_t sel_preview = gui_resolve_path(preview.document(), sel_path);
+                    const crumblt::gui::GuiLayoutEntry* sel_entry =
+                        sel_preview ? preview.layout().find(sel_preview) : nullptr;
+                    if (sel_entry && sel_entry->rect.w > 0.0f && sel_entry->rect.h > 0.0f) {
+                        const crumblt::gui::GuiVirtualViewport vv = crumblt::gui::compute_virtual_viewport(
+                            static_cast<float>(viewport_width), static_cast<float>(viewport_height), 1.0f);
+                        const float ox = static_cast<float>(viewport_x) + vv.offset_x;
+                        const float oy = static_cast<float>(viewport_y) + vv.offset_y;
+                        const float x0 = ox + sel_entry->rect.x * vv.scale;
+                        const float y0 = oy + sel_entry->rect.y * vv.scale;
+                        const float x1 = x0 + sel_entry->rect.w * vv.scale;
+                        const float y1 = y0 + sel_entry->rect.h * vv.scale;
+                        glColor4f(1.0f, 0.82f, 0.25f, 0.95f);
+                        rect_lines(x0, y0, x1, y1);
+                        const float cx = (x0 + x1) * 0.5f;
+                        const float cy = (y0 + y1) * 0.5f;
+                        glBegin(GL_LINES);
+                        glVertex2f(cx - 8.0f, cy); glVertex2f(cx + 8.0f, cy);
+                        glVertex2f(cx, cy - 8.0f); glVertex2f(cx, cy + 8.0f);
+                        glEnd();
+                    }
+                }
+                glMatrixMode(GL_PROJECTION);
+                glPopMatrix();
+                glMatrixMode(GL_MODELVIEW);
+                glPopMatrix();
+            }
         }
     }
 

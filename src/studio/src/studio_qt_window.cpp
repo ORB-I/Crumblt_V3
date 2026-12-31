@@ -183,6 +183,8 @@ StudioWindow::StudioWindow(int durationSeconds, int maxFrames)
     refreshHierarchy();
     refreshInspector();
     refreshScriptEditor();
+    refreshGuiTree();
+    refreshGuiInspector();
     syncActionStates();
     syncConsole();
     updateWindowTitle();
@@ -935,7 +937,11 @@ void StudioWindow::buildDocks() {
     addDockWidget(Qt::LeftDockWidgetArea, assets_dock_);
     splitDockWidget(hierarchy_dock_, assets_dock_, Qt::Vertical);
     addDockWidget(Qt::RightDockWidgetArea, inspector_dock_);
+    buildGuiDock();
+    addDockWidget(Qt::RightDockWidgetArea, gui_dock_);
+    tabifyDockWidget(inspector_dock_, gui_dock_);
     addDockWidget(Qt::BottomDockWidgetArea, console_dock_);
+    inspector_dock_->raise();
     console_dock_->raise();
     console_dock_->show();
     console.open = true;
@@ -974,6 +980,8 @@ void StudioWindow::actionNewProject() {
     afterSceneChanged(true, true);
     refreshScriptEditor();
     refreshAssets();
+    refreshGuiTree();
+    refreshGuiInspector();
     updateWindowTitle();
     setStatus(project.status_message);
     console.info(project.status_message);
@@ -1055,6 +1063,8 @@ void StudioWindow::actionOpenProject() {
     afterSceneChanged(true, true);
     refreshScriptEditor();
     refreshAssets();
+    refreshGuiTree();
+    refreshGuiInspector();
     updateWindowTitle();
     setStatus(project.status_message);
     console.info(project.status_message);

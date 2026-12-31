@@ -168,6 +168,10 @@ struct ProjectState {
     bool gui_preview_dirty{true};
     uint64_t gui_revision{1};
     uint32_t gui_selected_node{0};
+    // Editor overlay: device preset frame + safe-area + selection guides.
+    bool gui_show_guides{true};
+    int gui_device_w{1600};
+    int gui_device_h{900};
     std::string selected_service; // Hierarchy service selection (empty = none); services are structural nodes, not entities
     std::string status_message;
     bool dirty{false};
