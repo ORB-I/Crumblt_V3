@@ -1,16 +1,33 @@
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 
+#include <Jolt/Jolt.h>
+#include <Jolt/RegisterTypes.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/Memory.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyActivationListener.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Character/CharacterVirtual.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
 
 namespace crumblt::physics {
 
 namespace {
 
-constexpr float kSkin = 1e-4f;
-constexpr float kGroundTolerance = 0.01f;
+constexpr JPH::ObjectLayer kObjectLayerStatic = 0;
 
 void quat_to_mat3(const math::Quat& q_in, float m[3][3]) {
     math::Quat q = q_in;
@@ -37,119 +54,184 @@ void quat_to_mat3(const math::Quat& q_in, float m[3][3]) {
     m[2][2] = 1.0f - 2.0f * (xx + yy);
 }
 
-bool vertical_overlap(const math::Vec3& position, float half_height, const AABB& box) {
-    return box.max.y > position.y - half_height + kSkin &&
-           box.min.y < position.y + half_height - kSkin;
+// Jolt needs one allocator/factory registration per process. Intentionally
+// process-lifetime: no Jolt objects may outlive the factory during shutdown.
+void ensure_jolt_initialized() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        JPH::RegisterDefaultAllocator();
+        JPH::Factory::sInstance = new JPH::Factory();
+        JPH::RegisterTypes();
+    });
 }
 
-bool horizontal_circle_overlap(const math::Vec3& position, float radius, const AABB& box) {
-    float dx = 0.0f;
-    if (position.x < box.min.x) dx = box.min.x - position.x;
-    else if (position.x > box.max.x) dx = position.x - box.max.x;
-    float dz = 0.0f;
-    if (position.z < box.min.z) dz = box.min.z - position.z;
-    else if (position.z > box.max.z) dz = position.z - box.max.z;
-    return dx * dx + dz * dz < radius * radius - kSkin;
-}
-
-float axis_distance_outside(float value, float box_min, float box_max) {
-    if (value < box_min) return box_min - value;
-    if (value > box_max) return value - box_max;
-    return 0.0f;
-}
-
-void move_axis_x(math::Vec3& position, float delta_x,
-                 const std::vector<AABB>& colliders,
-                 float half_height, float radius) {
-    if (std::fabs(delta_x) < 1e-8f) return;
-    const float prev_x = position.x;
-    position.x += delta_x;
-    for (const auto& box : colliders) {
-        if (!vertical_overlap(position, half_height, box)) continue;
-        const float dz = axis_distance_outside(position.z, box.min.z, box.max.z);
-        if (dz >= radius) continue;
-        const float allowance = std::sqrt(std::max(0.0f, radius * radius - dz * dz));
-        if (delta_x > 0.0f) {
-            const float boundary = box.min.x - allowance;
-            if (prev_x <= boundary + kSkin && position.x > boundary) position.x = boundary;
-        } else {
-            const float boundary = box.max.x + allowance;
-            if (prev_x >= boundary - kSkin && position.x < boundary) position.x = boundary;
-        }
+class StaticBroadPhaseLayerInterface final : public JPH::BroadPhaseLayerInterface {
+public:
+    JPH::uint GetNumBroadPhaseLayers() const override { return 1; }
+    JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer) const override {
+        return JPH::BroadPhaseLayer(0);
     }
-}
+#if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
+    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer) const override { return "STATIC"; }
+#endif
+};
 
-void move_axis_z(math::Vec3& position, float delta_z,
-                 const std::vector<AABB>& colliders,
-                 float half_height, float radius) {
-    if (std::fabs(delta_z) < 1e-8f) return;
-    const float prev_z = position.z;
-    position.z += delta_z;
-    for (const auto& box : colliders) {
-        if (!vertical_overlap(position, half_height, box)) continue;
-        const float dx = axis_distance_outside(position.x, box.min.x, box.max.x);
-        if (dx >= radius) continue;
-        const float allowance = std::sqrt(std::max(0.0f, radius * radius - dx * dx));
-        if (delta_z > 0.0f) {
-            const float boundary = box.min.z - allowance;
-            if (prev_z <= boundary + kSkin && position.z > boundary) position.z = boundary;
-        } else {
-            const float boundary = box.max.z + allowance;
-            if (prev_z >= boundary - kSkin && position.z < boundary) position.z = boundary;
-        }
-    }
-}
+// Initializes Jolt before other members allocate through JPH::Allocate.
+struct JoltRuntimeGuard {
+    JoltRuntimeGuard() { ensure_jolt_initialized(); }
+};
 
-void depenetrate_horizontal(math::Vec3& position, const std::vector<AABB>& colliders,
-                            float half_height, float radius) {
-    for (int iteration = 0; iteration < 4; ++iteration) {
-        bool changed = false;
-        for (const auto& box : colliders) {
-            if (!vertical_overlap(position, half_height, box)) continue;
-            // If the capsule center is above or below the box's vertical span,
-            // vertical landing/ceiling resolution owns that contact. Pushing
-            // horizontally here would eject a capsule standing on a floor or
-            // bumping a ceiling out to the nearest box edge.
-            if (position.y >= box.max.y || position.y <= box.min.y) continue;
-            const float closest_x = std::max(box.min.x, std::min(position.x, box.max.x));
-            const float closest_z = std::max(box.min.z, std::min(position.z, box.max.z));
-            const float dx = position.x - closest_x;
-            const float dz = position.z - closest_z;
-            const float dist_sq = dx * dx + dz * dz;
-            if (dist_sq >= radius * radius - kSkin) continue;
+// Only static colliders exist in the player's world; all bodies share one layer.
+class PhysicsWorld {
+public:
+    explicit PhysicsWorld(const std::vector<AABB>& colliders) : mTempAllocator(1024 * 1024) {
+        const JPH::uint body_capacity = static_cast<JPH::uint>(
+            std::max<std::size_t>(colliders.size(), 1));
+        const JPH::uint body_pairs = std::max<JPH::uint>(1024, body_capacity * 2);
+        const JPH::uint contact_constraints = std::max<JPH::uint>(256, body_capacity);
+        mSystem.Init(body_capacity, 0, body_pairs, contact_constraints,
+                     mBroadPhaseLayerInterface, mObjectVsBroadPhaseFilter,
+                     mObjectLayerPairFilter);
 
-            if (dist_sq > 1e-10f) {
-                const float dist = std::sqrt(dist_sq);
-                const float push = radius - dist;
-                position.x += (dx / dist) * push;
-                position.z += (dz / dist) * push;
-            } else {
-                // Capsule center is inside the box footprint: exit through the
-                // nearest expanded face.
-                const float left = (position.x - box.min.x) + radius;
-                const float right = (box.max.x - position.x) + radius;
-                const float near_z = (position.z - box.min.z) + radius;
-                const float far_z = (box.max.z - position.z) + radius;
-                const float best = std::min(std::min(left, right), std::min(near_z, far_z));
-                if (best == left) position.x = box.min.x - radius;
-                else if (best == right) position.x = box.max.x + radius;
-                else if (best == near_z) position.z = box.min.z - radius;
-                else position.z = box.max.z + radius;
+        JPH::BodyInterface& bodies = mSystem.GetBodyInterface();
+        mBodies.reserve(colliders.size());
+        for (const AABB& box : colliders) {
+            const float min_x = std::min(box.min.x, box.max.x);
+            const float min_y = std::min(box.min.y, box.max.y);
+            const float min_z = std::min(box.min.z, box.max.z);
+            const float max_x = std::max(box.min.x, box.max.x);
+            const float max_y = std::max(box.min.y, box.max.y);
+            const float max_z = std::max(box.min.z, box.max.z);
+            if (!std::isfinite(min_x) || !std::isfinite(min_y) || !std::isfinite(min_z) ||
+                !std::isfinite(max_x) || !std::isfinite(max_y) || !std::isfinite(max_z)) {
+                continue;
             }
-            changed = true;
+            const math::Vec3 half(0.5f * (max_x - min_x),
+                                  0.5f * (max_y - min_y),
+                                  0.5f * (max_z - min_z));
+            if (half.x <= 1e-6f || half.y <= 1e-6f || half.z <= 1e-6f) continue;
+
+            // Zero convex radius keeps the collision volume exactly the AABB
+            // authored by the ECS collider (Jolt's default rounds corners).
+            auto* shape = new JPH::BoxShape(
+                JPH::Vec3(half.x, half.y, half.z), 0.0f);
+            const JPH::BodyCreationSettings settings(
+                shape,
+                JPH::RVec3(0.5f * (min_x + max_x),
+                           0.5f * (min_y + max_y),
+                           0.5f * (min_z + max_z)),
+                JPH::Quat::sIdentity(),
+                JPH::EMotionType::Static,
+                kObjectLayerStatic);
+            mBodies.push_back(bodies.CreateAndAddBody(settings, JPH::EActivation::DontActivate));
         }
-        if (!changed) break;
+        mSystem.OptimizeBroadPhase();
     }
+
+    ~PhysicsWorld() {
+        JPH::BodyInterface& bodies = mSystem.GetBodyInterface();
+        for (const JPH::BodyID id : mBodies) {
+            bodies.RemoveBody(id);
+        }
+    }
+
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+
+    JPH::PhysicsSystem& system() { return mSystem; }
+    JPH::TempAllocator& temp_allocator() { return mTempAllocator; }
+
+private:
+    JoltRuntimeGuard mJoltRuntime;
+    StaticBroadPhaseLayerInterface mBroadPhaseLayerInterface;
+    JPH::ObjectVsBroadPhaseLayerFilter mObjectVsBroadPhaseFilter;
+    JPH::ObjectLayerPairFilter mObjectLayerPairFilter;
+    JPH::PhysicsSystem mSystem;
+    JPH::TempAllocatorImpl mTempAllocator;
+    std::vector<JPH::BodyID> mBodies;
+};
+
+bool same_colliders(const std::vector<AABB>& a, const std::vector<AABB>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].min.x != b[i].min.x || a[i].min.y != b[i].min.y || a[i].min.z != b[i].min.z ||
+            a[i].max.x != b[i].max.x || a[i].max.y != b[i].max.y || a[i].max.z != b[i].max.z) {
+            return false;
+        }
+    }
+    return true;
 }
 
-bool is_supported(const math::Vec3& position, float half_height, float radius,
-                  const std::vector<AABB>& colliders) {
-    const float bottom = position.y - half_height;
-    for (const auto& box : colliders) {
-        if (!horizontal_circle_overlap(position, radius, box)) continue;
-        if (std::fabs(bottom - box.max.y) <= kGroundTolerance) return true;
+// The public physics API passes the static collider set on every call. Keep one
+// Jolt world per thread per distinct set so stationary rooms do not rebuild the
+// broadphase every tick, while still honoring collider changes immediately.
+PhysicsWorld& world_for(const std::vector<AABB>& colliders) {
+    struct CachedWorld {
+        std::vector<AABB> colliders;
+        std::unique_ptr<PhysicsWorld> world;
+    };
+    thread_local CachedWorld cache;
+    if (!cache.world || !same_colliders(cache.colliders, colliders)) {
+        cache.world = std::make_unique<PhysicsWorld>(colliders);
+        cache.colliders = colliders;
     }
-    return false;
+    return *cache.world;
+}
+
+struct CharacterState {
+    math::Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
+    bool grounded{false};
+};
+
+// Moves a Jolt CharacterVirtual capsule. position is the capsule center;
+// velocity is the desired linear velocity for this step in m/s.
+CharacterState move_character(PhysicsWorld& world, math::Vec3& position,
+                              const math::Vec3& velocity, float dt,
+                              float radius, float height,
+                              const math::Vec3& gravity) {
+    const float half_height = 0.5f * height;
+    const float safe_radius = std::max(radius, 1e-3f);
+    const float cylinder_half_height = std::max(1e-3f, half_height - safe_radius);
+
+    JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
+    settings->mShape = new JPH::CapsuleShape(cylinder_half_height, safe_radius);
+    // CharacterVirtual's position is the shape origin. Offset the capsule so
+    // that position is the capsule's center, matching PlayerBody semantics.
+    settings->mShapeOffset = JPH::Vec3(0.0f, half_height, 0.0f);
+    settings->mMaxSlopeAngle = JPH::DegreesToRadians(50.0f);
+    // The player has no collision skin of its own; the capsule should touch
+    // floors and walls exactly. Contacts behind the lower hemisphere support us.
+    settings->mCharacterPadding = 0.0f;
+    settings->mPredictiveContactDistance = 0.02f;
+    settings->mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -safe_radius);
+
+    JPH::PhysicsSystem& system = world.system();
+    JPH::CharacterVirtual character(
+        settings,
+        JPH::RVec3(position.x, position.y - half_height, position.z),
+        JPH::Quat::sIdentity(),
+        &system);
+    character.SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+
+    const auto broad_phase_filter = system.GetDefaultBroadPhaseLayerFilter(kObjectLayerStatic);
+    const auto object_layer_filter = system.GetDefaultLayerFilter(kObjectLayerStatic);
+    const JPH::BodyFilter body_filter;
+    const JPH::ShapeFilter shape_filter;
+    character.Update(dt, JPH::Vec3(gravity.x, gravity.y, gravity.z),
+                     broad_phase_filter, object_layer_filter,
+                     body_filter, shape_filter, world.temp_allocator());
+
+    const JPH::RVec3 feet = character.GetPosition();
+    const JPH::Vec3 post_velocity = character.GetLinearVelocity();
+    position.x = static_cast<float>(feet.GetX());
+    position.y = static_cast<float>(feet.GetY()) + half_height;
+    position.z = static_cast<float>(feet.GetZ());
+
+    CharacterState state;
+    state.linear_velocity = math::Vec3(post_velocity.GetX(), post_velocity.GetY(),
+                                       post_velocity.GetZ());
+    state.grounded = character.GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround;
+    return state;
 }
 
 } // namespace
@@ -235,130 +317,42 @@ std::vector<AABB> collect_static_colliders(const entt::registry& registry) {
 void move_player_horizontal(math::Vec3& position, const math::Vec3& horizontal_delta,
                             const std::vector<AABB>& colliders,
                             float radius, float height) {
-    const float half_height = 0.5f * height;
     const float dx = horizontal_delta.x;
     const float dz = horizontal_delta.z;
-    depenetrate_horizontal(position, colliders, half_height, radius);
+    if (std::fabs(dx) < 1e-8f && std::fabs(dz) < 1e-8f) return;
 
-    const float distance = std::sqrt(dx * dx + dz * dz);
-    if (distance < 1e-8f) return;
-
-    const float max_substep = std::max(0.05f, radius * 0.5f);
-    int steps = static_cast<int>(std::ceil(distance / max_substep));
-    steps = std::max(1, std::min(steps, 256));
-    const float step_x = dx / static_cast<float>(steps);
-    const float step_z = dz / static_cast<float>(steps);
-    for (int i = 0; i < steps; ++i) {
-        move_axis_x(position, step_x, colliders, half_height, radius);
-        move_axis_z(position, step_z, colliders, half_height, radius);
-    }
-    depenetrate_horizontal(position, colliders, half_height, radius);
+    // Jolt's character solver resolves the capsule against the static boxes,
+    // including rounded capsule-vs-corner contacts and penetration recovery.
+    const float dt = 1.0f;
+    PhysicsWorld& world = world_for(colliders);
+    const math::Vec3 velocity(dx, 0.0f, dz);
+    move_character(world, position, velocity, dt, radius, height,
+                   math::Vec3(0.0f, 0.0f, 0.0f));
 }
 
 void step_player(PlayerBody& body, math::Vec3& position, const math::Vec3& gravity,
                  float dt, bool jump_pressed, const std::vector<AABB>& colliders,
                  const math::Vec3& horizontal_delta, float radius, float height,
                  float jump_speed) {
-    if (dt <= 0.0f) return;
-    const float half_height = 0.5f * height;
+    if (!(dt > 0.0f)) return;
 
-    if (std::fabs(horizontal_delta.x) > 1e-8f || std::fabs(horizontal_delta.z) > 1e-8f) {
-        move_player_horizontal(position, horizontal_delta, colliders, radius, height);
-    }
-
+    float vertical_velocity = body.vertical_velocity;
     if (jump_pressed && body.grounded) {
-        body.vertical_velocity = jump_speed;
+        vertical_velocity = jump_speed;
         body.grounded = false;
     }
+    vertical_velocity += gravity.y * dt;
 
-    body.vertical_velocity += gravity.y * dt;
-    float remaining_dy = body.vertical_velocity * dt;
-    const float max_vertical_substep = std::max(0.05f, radius * 0.5f);
-    int vsteps = static_cast<int>(std::ceil(std::fabs(remaining_dy) / max_vertical_substep));
-    vsteps = std::max(1, std::min(vsteps, 256));
-    const float step_dy = remaining_dy / static_cast<float>(vsteps);
-
-    bool landed = false;
-    bool hit_ceiling = false;
-    for (int i = 0; i < vsteps; ++i) {
-        const float prev_y = position.y;
-        const float next_y = prev_y + step_dy;
-        if (step_dy < 0.0f) {
-            const float prev_bottom = prev_y - half_height;
-            const float next_bottom = next_y - half_height;
-            bool hit = false;
-            float land_y = -std::numeric_limits<float>::infinity();
-            for (const auto& box : colliders) {
-                if (!horizontal_circle_overlap(position, radius, box)) continue;
-                const bool crossing = prev_bottom >= box.max.y - kGroundTolerance &&
-                                      next_bottom <= box.max.y + kSkin;
-                // Recover small pre-existing penetration when the capsule
-                // center is at/above the top surface (e.g. world colliders
-                // arriving just after spawn): snap up onto the static box
-                // instead of falling through it.
-                const bool recovering = prev_bottom <= box.max.y + kSkin &&
-                                        prev_bottom > box.min.y &&
-                                        prev_y >= box.max.y;
-                if (crossing || recovering) {
-                    const float candidate = box.max.y + half_height;
-                    if (!hit || candidate > land_y) land_y = candidate;
-                    hit = true;
-                }
-            }
-            if (hit) {
-                position.y = land_y;
-                body.vertical_velocity = 0.0f;
-                body.grounded = true;
-                landed = true;
-                remaining_dy = 0.0f;
-                break;
-            }
-            position.y = next_y;
-        } else if (step_dy > 0.0f) {
-            const float prev_top = prev_y + half_height;
-            const float next_top = next_y + half_height;
-            bool hit = false;
-            float ceiling_y = std::numeric_limits<float>::infinity();
-            for (const auto& box : colliders) {
-                if (!horizontal_circle_overlap(position, radius, box)) continue;
-                const bool crossing = prev_top <= box.min.y + kGroundTolerance &&
-                                      next_top >= box.min.y - kSkin;
-                const bool recovering = prev_top >= box.min.y - kSkin &&
-                                        prev_top < box.max.y &&
-                                        prev_y <= box.min.y;
-                if (crossing || recovering) {
-                    const float candidate = box.min.y - half_height;
-                    if (!hit || candidate < ceiling_y) ceiling_y = candidate;
-                    hit = true;
-                }
-            }
-            if (hit) {
-                position.y = ceiling_y;
-                body.vertical_velocity = 0.0f;
-                body.grounded = false;
-                hit_ceiling = true;
-                break;
-            }
-            position.y = next_y;
-        }
+    PhysicsWorld& world = world_for(colliders);
+    const math::Vec3 velocity(horizontal_delta.x / dt, vertical_velocity,
+                              horizontal_delta.z / dt);
+    const CharacterState state = move_character(world, position, velocity, dt,
+                                                radius, height, gravity);
+    body.vertical_velocity = state.linear_velocity.y;
+    body.grounded = state.grounded && gravity.y <= 0.0f;
+    if (gravity.y == 0.0f && body.vertical_velocity == 0.0f) {
+        body.grounded = state.grounded;
     }
-
-    if (!landed && !hit_ceiling) {
-        if (gravity.y < 0.0f) {
-            if (body.vertical_velocity <= 0.0f &&
-                is_supported(position, half_height, radius, colliders)) {
-                body.grounded = true;
-            } else if (body.vertical_velocity < 0.0f) {
-                body.grounded = false;
-            }
-        } else if (gravity.y > 0.0f) {
-            body.grounded = false;
-        } else {
-            body.grounded = body.vertical_velocity == 0.0f &&
-                            is_supported(position, half_height, radius, colliders);
-        }
-    }
-    (void)remaining_dy;
 }
 
 } // namespace crumblt::physics

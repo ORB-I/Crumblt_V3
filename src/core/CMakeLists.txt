@@ -60,6 +60,7 @@ add_library(crumblt-core STATIC
 target_link_libraries(crumblt-core
     PUBLIC
         EnTT::EnTT
+        Jolt::Jolt
         wasmtime
         crumblt-luau
 )

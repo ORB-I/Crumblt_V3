@@ -1407,6 +1407,80 @@ int main() {
         legacy.get<Space>(sp2).gravity = {0.0f, -7.0f, 0.0f};
         CHECK(std::fabs(crumblt::physics::world_gravity(legacy).y + 7.0f) < 1e-4f);
     }
+    {
+        // Shared Jolt-backed capsule physics used by server, client and Studio.
+        using namespace crumblt::physics;
+        const auto gravity = kDefaultGravity;
+        const float ground = kPlayerGroundY;
+        const float radius = kCapsuleRadius;
+        const float height = kCapsuleHeight;
+        const AABB floor{{-10.0f, -1.0f, -10.0f}, {10.0f, 0.0f, 10.0f}};
+        const AABB wall{{1.0f, 0.0f, -10.0f}, {2.0f, 3.0f, 10.0f}};
+        const AABB ceiling{{-10.0f, 3.0f, -10.0f}, {10.0f, 4.0f, 10.0f}};
+        const std::vector<AABB> floor_only{floor};
+
+        PlayerBody body;
+        crumblt::math::Vec3 pos(0.0f, 4.0f, 0.0f);
+        for (int i = 0; i < 100; ++i) {
+            step_player(body, pos, gravity, 0.05f, false, floor_only);
+        }
+        CHECK(body.grounded);
+        CHECK(std::fabs(pos.y - ground) < 1e-3f);
+
+        PlayerBody jump_body;
+        jump_body.grounded = true;
+        crumblt::math::Vec3 jump_pos(0.0f, ground, 0.0f);
+        step_player(jump_body, jump_pos, gravity, 0.05f, true, floor_only);
+        CHECK(!jump_body.grounded);
+        CHECK(jump_pos.y > ground + 1e-4f);
+        for (int i = 0; i < 100; ++i) {
+            step_player(jump_body, jump_pos, gravity, 0.05f, false, floor_only);
+        }
+        CHECK(jump_body.grounded);
+        CHECK(std::fabs(jump_pos.y - ground) < 1e-3f);
+
+        const std::vector<AABB> wall_colliders{floor, wall};
+        PlayerBody wall_body;
+        wall_body.grounded = true;
+        crumblt::math::Vec3 wall_pos(0.0f, ground, 0.0f);
+        for (int i = 0; i < 20; ++i) {
+            step_player(wall_body, wall_pos, gravity, 0.05f, false, wall_colliders,
+                        crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
+        }
+        CHECK(std::fabs(wall_pos.x - (1.0f - radius)) < 1e-3f);
+        CHECK(std::fabs(wall_pos.y - ground) < 1e-3f);
+
+        crumblt::math::Vec3 horizontal_pos(0.0f, ground, 0.0f);
+        move_player_horizontal(horizontal_pos, crumblt::math::Vec3(2.0f, 0.0f, 0.0f),
+                               wall_colliders, radius, height);
+        CHECK(std::fabs(horizontal_pos.x - (1.0f - radius)) < 1e-3f);
+        CHECK(std::fabs(horizontal_pos.y - ground) < 1e-5f);
+
+        const std::vector<AABB> room_colliders{floor, ceiling};
+        PlayerBody ceil_body;
+        ceil_body.grounded = true;
+        crumblt::math::Vec3 ceil_pos(0.0f, ground, 0.0f);
+        float max_top = 0.0f;
+        bool ceiling_hit = false;
+        step_player(ceil_body, ceil_pos, gravity, 0.05f, true, room_colliders);
+        for (int i = 0; i < 60; ++i) {
+            step_player(ceil_body, ceil_pos, gravity, 0.05f, false, room_colliders);
+            max_top = std::max(max_top, ceil_pos.y + height * 0.5f);
+            if (std::fabs(ceil_pos.y - (3.0f - height * 0.5f)) < 1e-3f) ceiling_hit = true;
+        }
+        CHECK(ceiling_hit);
+        CHECK(max_top <= 3.0f + 1e-3f);
+
+        const AABB crate{{-2.0f, 0.0f, -2.0f}, {0.0f, 2.0f, 0.0f}};
+        const std::vector<AABB> crate_colliders{floor, crate};
+        PlayerBody crate_body;
+        crumblt::math::Vec3 crate_pos(-1.0f, 5.0f, -1.0f);
+        for (int i = 0; i < 80; ++i) {
+            step_player(crate_body, crate_pos, gravity, 0.05f, false, crate_colliders);
+        }
+        CHECK(crate_body.grounded);
+        CHECK(std::fabs(crate_pos.y - (2.0f + ground)) < 1e-3f);
+    }
 
     // --- Light entity: class conversion, wire round-trip, validation, RT collection ---
     {
