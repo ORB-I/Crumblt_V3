@@ -7,6 +7,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 namespace fs = std::filesystem;
 namespace crumblt::studio_project {
 using crumblt::studio_types::AssetCache;
@@ -296,6 +297,19 @@ bool save_project_to_file(ProjectState& project, const crumblt::Registry& regist
         error = "Failed to save project: " + path;
         return false;
     }
+    // M5: persist the authored StarterGui next to the project file as a
+    // sidecar (<path>.ui.json). Best-effort: the room snapshot itself stays
+    // loadable without it.
+    {
+        const std::string ui_path = path + ".ui.json";
+        const std::string ui_json = project.starter_gui.to_json();
+        std::ofstream ui_out(ui_path, std::ios::binary | std::ios::trunc);
+        if (ui_out) {
+            ui_out.write(ui_json.data(), static_cast<std::streamsize>(ui_json.size()));
+        } else {
+            std::cout << "[Studio] Warning: could not write GUI sidecar " << ui_path << "\n";
+        }
+    }
     project.current_path = path;
     project.project_name = fs_path.stem().string();
     project.dirty = false;
@@ -314,6 +328,25 @@ bool load_project_from_file(ProjectState& project, crumblt::Registry& registry,
     project.room_settings = snapshot.room_settings;
     crumblt::ecs::set_room_settings(registry, project.room_settings);
     selected_entity = entt::null;
+    // M5: restore the authored StarterGui from the sidecar when present; a
+    // missing or invalid sidecar leaves an empty StarterGui.
+    project.starter_gui.reset(crumblt::gui::GuiClass::StarterGui);
+    project.gui_selected_node = 0;
+    project.gui_preview_dirty = true;
+    ++project.gui_revision;
+    {
+        const std::string ui_path = path + ".ui.json";
+        std::ifstream ui_in(ui_path, std::ios::binary);
+        if (ui_in) {
+            std::string ui_text((std::istreambuf_iterator<char>(ui_in)),
+                                std::istreambuf_iterator<char>());
+            std::string ui_err;
+            if (!ui_text.empty() &&
+                !crumblt::studio_play::apply_starter_gui_json(project, ui_text, ui_err)) {
+                std::cout << "[Studio] Ignoring invalid GUI sidecar " << ui_path << ": " << ui_err << "\n";
+            }
+        }
+    }
     project.current_path = path;
     project.project_name = std::filesystem::path(path).stem().string();
     project.room_name = snapshot.room_name.empty() ? "Room-Alpha" : snapshot.room_name;
@@ -333,6 +366,10 @@ void create_new_project(ProjectState& project, crumblt::Registry& registry, entt
     project.room_settings = starter.room_settings;
     crumblt::ecs::set_room_settings(registry, project.room_settings);
     selected_entity = entt::null;
+    project.starter_gui.reset(crumblt::gui::GuiClass::StarterGui);
+    project.gui_selected_node = 0;
+    project.gui_preview_dirty = true;
+    ++project.gui_revision;
     project.current_path.clear();
     project.project_name = "Untitled Project";
     project.room_name = starter.room_name;

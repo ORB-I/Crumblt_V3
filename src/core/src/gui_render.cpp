@@ -946,7 +946,16 @@ size_t GuiRenderer::cached_image_count() const { return impl_->images.size(); }
 size_t GuiRenderer::missing_image_count() const { return impl_->missing_count(); }
 
 size_t GuiRenderer::draw(const GuiDisplayList& list, int width, int height) {
+    return draw_in_rect(list, width, height, 0, 0, width, height);
+}
+
+size_t GuiRenderer::draw_in_rect(const GuiDisplayList& list, int width, int height,
+                                 int offset_x, int offset_y, int target_width, int target_height) {
     if (width <= 0 || height <= 0 || list.primitives.empty()) return 0;
+    if (target_width <= 0) target_width = width;
+    if (target_height <= 0) target_height = height;
+    if (offset_x < 0) offset_x = 0;
+    if (offset_y < 0) offset_y = 0;
     Impl& im = *impl_;
     if (!im.ensure_font()) return 0;
 
@@ -965,7 +974,7 @@ size_t GuiRenderer::draw(const GuiDisplayList& list, int width, int height) {
     glPushMatrix();
     glLoadIdentity();
 
-    glViewport(0, 0, width, height);
+    glViewport(offset_x, target_height - offset_y - height, width, height);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_LIGHTING);
@@ -1036,8 +1045,8 @@ size_t GuiRenderer::draw(const GuiDisplayList& list, int width, int height) {
         iyt = std::clamp(iyt, 0, height);
         iyb = std::clamp(iyb, 0, height);
         if (ix1 <= ix0 || iyb <= iyt) return false;
-        out[0] = ix0;
-        out[1] = height - iyb;
+        out[0] = offset_x + ix0;
+        out[1] = target_height - (offset_y + iyb);
         out[2] = ix1 - ix0;
         out[3] = iyb - iyt;
         return true;
@@ -1270,6 +1279,13 @@ size_t GuiRenderer::draw_runtime(const GuiRuntime& runtime, int width, int heigh
                                  const GuiRenderOptions& options) {
     const GuiDisplayList list = build_gui_display_list(runtime, options);
     return draw(list, width, height);
+}
+
+size_t GuiRenderer::draw_runtime_in_rect(const GuiRuntime& runtime, int width, int height,
+                                         int offset_x, int offset_y, int target_width,
+                                         int target_height, const GuiRenderOptions& options) {
+    const GuiDisplayList list = build_gui_display_list(runtime, options);
+    return draw_in_rect(list, width, height, offset_x, offset_y, target_width, target_height);
 }
 
 } // namespace crumblt::gui

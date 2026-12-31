@@ -1404,7 +1404,8 @@ void StudioWindow::actionPublish() {
         msgLabel->show();
         uploadBtn->setEnabled(false);
         QApplication::setOverrideCursor(Qt::WaitCursor);
-        const std::string room_json = crumblt::studio_publish::serialize_room_json(registry, room_name);
+        const std::string room_json = crumblt::studio_publish::serialize_room_json(
+            registry, room_name, std::string(), &project.starter_gui);
         std::string room_id, uploader, error, listing_note;
         const bool ok = crumblt::studio_publish::upload_room_json(supervisor_url, room_name, room_json, bearer, use_acc,
                                                                   "", "", room_id, uploader, error, &listing_note);
@@ -1734,6 +1735,10 @@ void StudioWindow::startPlay() {
     camera.target = spawn + dir * 4.0f;
     prev_jump_down_ = false;
 
+    // M5: hand the authored StarterGui to Play Mode so the client runtime
+    // builds PlayerGui from the room UI.
+    session.starter_gui_json = crumblt::studio_play::serialize_starter_gui(project);
+    session.starter_gui_revision = project.gui_revision;
     crumblt::studio_play::start_play_mode(session, registry);
     if (!session.is_playing.load()) {
         setStatus("Play Mode failed to start (see console).");
@@ -1946,6 +1951,12 @@ void StudioWindow::tick() {
         stepPlayMovement(dt);
         servicePlayNetwork(dt);
         console.drain_play_luau_output();
+        // M5: live GUI edits made while playing hot-sync into PlayerGui
+        // (room ScreenGuis persist; script-owned screens are preserved).
+        if (session.starter_gui_revision != project.gui_revision) {
+            session.starter_gui_json = crumblt::studio_play::serialize_starter_gui(project);
+            session.starter_gui_revision = project.gui_revision;
+        }
         crumblt::studio_play::tick_play_client_scripts(session, static_cast<double>(dt));
     } else if (viewport_ && viewport_->hasFocus()) {
         const bool ctrl = (QApplication::keyboardModifiers() & Qt::ControlModifier);

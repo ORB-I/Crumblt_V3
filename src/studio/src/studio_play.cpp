@@ -6,6 +6,7 @@
 #include <GL/gl.h>
 #include <GL/glu.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -49,7 +50,16 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
     if (!session.client_scripts) {
         crumblt::client_script::Options opts;
         opts.allow_editor = true;
-        if (!session.script_capabilities.empty()) opts.capabilities = session.script_capabilities;
+        if (!session.script_capabilities.empty()) {
+            opts.capabilities = session.script_capabilities;
+            // Play Mode client scripts are real client-context scripts, so the
+            // GUI capability set is always available even when a manifest
+            // only lists gameplay capabilities.
+            for (const char* c : {"gui_create", "gui_read", "gui_write",
+                                  "gui_events", "gui_focus", "gui_tween"}) {
+                opts.capabilities.insert(c);
+            }
+        }
         opts.limits = session.script_limits;
         // Client script print/warn/error lines go to the Studio Developer
         // Console (drained on the UI thread from luau_output_queue).
@@ -63,6 +73,11 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
             registry, session.my_avatar_id, std::move(opts));
         // Prediction world backs client-side Workspace:Raycast/env.raycast.
         session.client_scripts->set_physics_world(&session.play_world);
+        if (!session.gui_renderer) {
+            session.gui_renderer = std::make_unique<crumblt::gui::GuiRenderer>();
+            std::error_code ec;
+            if (fs::is_directory("assets", ec)) session.gui_renderer->set_asset_root("assets");
+        }
     }
     // M2 remotes transport for Studio Play: only install while Play Mode has
     // a live ENet loopback peer; editor-preview mode stays unconnected so
@@ -117,11 +132,15 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
         runtime_snap.entities.push_back(std::move(es));
         present.insert(id);
     }
+    // Apply room UI before scripts load so top-level GUI lookups (PlayerGui
+    // children / WaitForChild) see the authored screens immediately.
+    sync_play_gui(session);
     session.client_scripts->sync(runtime_snap);
 }
 
 void tick_play_client_scripts(PlaySession& session, double dt_seconds) {
     if (!session.client_scripts) return;
+    sync_play_gui(session);
     session.client_scripts->tick(dt_seconds);
 }
 
@@ -131,6 +150,267 @@ void stop_play_client_scripts(PlaySession& session) {
         session.client_scripts->stop();
         session.client_scripts.reset();
     }
+    session.applied_gui_json.clear();
+    session.has_applied_gui = false;
+    if (session.gui_renderer) {
+        session.gui_renderer->release();
+        session.gui_renderer.reset();
+    }
+}
+
+// ---- M5 GUI: StarterGui authoring + Play input plumbing ------------------
+
+namespace {
+std::string gui_trim_copy(const std::string& s) {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+std::string gui_lower_copy(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+} // namespace
+
+std::string serialize_starter_gui(const ProjectState& project) {
+    return project.starter_gui.to_json();
+}
+
+void invalidate_gui_preview(ProjectState& project) {
+    project.gui_preview_dirty = true;
+    ++project.gui_revision;
+}
+
+void reset_starter_gui(ProjectState& project) {
+    project.starter_gui.reset(crumblt::gui::GuiClass::StarterGui);
+    project.gui_selected_node = 0;
+    invalidate_gui_preview(project);
+}
+
+bool apply_starter_gui_json(ProjectState& project, const std::string& json, std::string& error) {
+    if (json.empty()) {
+        reset_starter_gui(project);
+        return true;
+    }
+    crumblt::gui::GuiDocument doc;
+    std::string err;
+    if (!crumblt::gui::GuiDocument::from_json(json, doc, &err)) {
+        error = err.empty() ? "invalid GUI document JSON" : err;
+        return false;
+    }
+    if (doc.root_class() != crumblt::gui::GuiClass::StarterGui) {
+        error = "ERR_INVALID_ROOT: GUI document root must be StarterGui";
+        return false;
+    }
+    if (!doc.validate(&err)) {
+        error = err.empty() ? "GUI document failed validation" : err;
+        return false;
+    }
+    project.starter_gui = std::move(doc);
+    if (project.gui_selected_node != 0 && project.gui_selected_node != project.starter_gui.root() &&
+        !project.starter_gui.has(project.gui_selected_node)) {
+        project.gui_selected_node = 0;
+    }
+    invalidate_gui_preview(project);
+    return true;
+}
+
+crumblt::gui::GuiRuntime& ensure_gui_preview_runtime(ProjectState& project) {
+    if (!project.gui_preview_runtime) {
+        project.gui_preview_runtime = std::make_shared<crumblt::gui::GuiRuntime>();
+        project.gui_preview_dirty = true;
+    }
+    if (project.gui_preview_dirty) {
+        crumblt::gui::GuiDocument pg;
+        pg.reset(crumblt::gui::GuiClass::PlayerGui);
+        std::string err;
+        crumblt::gui::gui_apply_starter_gui(project.starter_gui, pg, false, &err);
+        project.gui_preview_runtime->set_document(std::move(pg));
+        project.gui_preview_dirty = false;
+    }
+    return *project.gui_preview_runtime;
+}
+
+void sync_play_gui(PlaySession& session) {
+    if (!session.client_scripts) return;
+    if (session.starter_gui_revision == 0 && session.starter_gui_json.empty()) return;
+    if (session.has_applied_gui && session.applied_gui_json == session.starter_gui_json) return;
+    std::string err;
+    if (!session.client_scripts->apply_room_ui(session.starter_gui_json, &err)) {
+        std::cerr << "[Studio] Play GUI update rejected: " << err << "\n";
+    }
+    // Record the payload attempted so a rejected document is not retried
+    // every tick (the previous PlayerGui stays in place).
+    session.applied_gui_json = session.starter_gui_json;
+    session.has_applied_gui = true;
+}
+
+void play_set_gui_view(PlaySession& session, int width, int height) {
+    if (width > 0) session.gui_view_w = width;
+    if (height > 0) session.gui_view_h = height;
+    if (session.client_scripts) {
+        session.client_scripts->gui_runtime().set_viewport(
+            static_cast<float>(std::max(1, session.gui_view_w)),
+            static_cast<float>(std::max(1, session.gui_view_h)), 1.0f);
+    }
+}
+
+bool play_gui_keyboard_captured(const PlaySession& session) {
+    return session.client_scripts && session.client_scripts->gui_runtime().focused() != 0;
+}
+
+namespace {
+crumblt::gui::GuiVec2 play_gui_virtual_point(PlaySession& session, float x, float y) {
+    play_set_gui_view(session, session.gui_view_w, session.gui_view_h);
+    const crumblt::gui::GuiVirtualViewport vp = crumblt::gui::compute_virtual_viewport(
+        static_cast<float>(std::max(1, session.gui_view_w)),
+        static_cast<float>(std::max(1, session.gui_view_h)), 1.0f);
+    return crumblt::gui::screen_to_virtual(vp, x, y);
+}
+} // namespace
+
+bool play_gui_pointer_move(PlaySession& session, float x, float y) {
+    if (!session.client_scripts) return false;
+    const crumblt::gui::GuiVec2 v = play_gui_virtual_point(session, x, y);
+    auto& rt = session.client_scripts->gui_runtime();
+    rt.set_pointer(v.x, v.y);
+    return rt.hovered() != 0;
+}
+
+bool play_gui_pointer_down(PlaySession& session, int button, float x, float y) {
+    if (!session.client_scripts) return false;
+    const crumblt::gui::GuiVec2 v = play_gui_virtual_point(session, x, y);
+    auto& rt = session.client_scripts->gui_runtime();
+    rt.pointer_down(button, v.x, v.y);
+    return rt.pressed() != 0;
+}
+
+void play_gui_pointer_up(PlaySession& session, int button, float x, float y) {
+    if (!session.client_scripts) return;
+    const crumblt::gui::GuiVec2 v = play_gui_virtual_point(session, x, y);
+    session.client_scripts->gui_runtime().pointer_up(button, v.x, v.y);
+}
+
+void play_gui_pointer_wheel(PlaySession& session, float x, float y, float delta) {
+    if (!session.client_scripts) return;
+    const crumblt::gui::GuiVec2 v = play_gui_virtual_point(session, x, y);
+    session.client_scripts->gui_runtime().pointer_wheel(v.x, v.y, delta);
+}
+
+void play_gui_char(PlaySession& session, const std::string& utf8) {
+    if (!session.client_scripts) return;
+    session.client_scripts->gui_runtime().key_char(utf8);
+}
+
+void play_gui_backspace(PlaySession& session) {
+    if (!session.client_scripts) return;
+    session.client_scripts->gui_runtime().key_backspace();
+}
+
+void play_gui_submit(PlaySession& session) {
+    if (!session.client_scripts) return;
+    session.client_scripts->gui_runtime().key_submit();
+}
+
+void play_gui_escape(PlaySession& session) {
+    if (!session.client_scripts) return;
+    session.client_scripts->gui_runtime().key_escape();
+}
+
+void play_gui_tab_focus(PlaySession& session, bool reverse) {
+    if (!session.client_scripts) return;
+    session.client_scripts->gui_runtime().focus_next_text_box(reverse);
+}
+
+uint32_t gui_resolve_path(const crumblt::gui::GuiDocument& doc, const std::string& path) {
+    const uint32_t root = doc.root();
+    if (root == 0) return 0;
+    std::string p = gui_trim_copy(path);
+    if (p.empty() || p == "." || p == "/") return root;
+    if (p[0] == '/') p.erase(p.begin());
+    std::vector<std::string> tokens;
+    std::string cur;
+    for (char c : p) {
+        if (c == '/' || c == '.') {
+            if (!cur.empty()) {
+                tokens.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) tokens.push_back(cur);
+    const crumblt::gui::GuiNode* root_node = doc.find(root);
+    const std::string root_cls = root_node ? gui_lower_copy(crumblt::gui::gui_class_name(root_node->cls)) : std::string();
+    uint32_t cur_id = root;
+    for (const std::string& raw_tok : tokens) {
+        const std::string tok = gui_trim_copy(raw_tok);
+        if (tok.empty()) continue;
+        const std::string lower = gui_lower_copy(tok);
+        if (cur_id == root && (lower == root_cls || lower == "startergui" || lower == "playergui")) continue;
+        if (lower == "game" || lower == "players" || lower == "localplayer" ||
+            lower == "starterplayer" || lower == "coregui") {
+            continue;
+        }
+        const crumblt::gui::GuiNode* node = doc.find(cur_id);
+        if (!node) return 0;
+        if (tok[0] == '#' || std::isdigit(static_cast<unsigned char>(tok[0]))) {
+            uint32_t id = 0;
+            bool numeric = true;
+            bool any_digit = false;
+            for (char c : tok) {
+                if (c == '#') continue;
+                if (!std::isdigit(static_cast<unsigned char>(c))) {
+                    numeric = false;
+                    break;
+                }
+                any_digit = true;
+                id = id * 10 + static_cast<uint32_t>(c - '0');
+            }
+            if (numeric && any_digit && id != 0 && doc.has(id)) {
+                cur_id = id;
+                continue;
+            }
+        }
+        uint32_t next = 0;
+        uint32_t ci_match = 0;
+        for (uint32_t child : doc.children_of(cur_id)) {
+            const std::string name = doc.get_string(child, "Name");
+            if (name == tok) {
+                next = child;
+                break;
+            }
+            if (ci_match == 0 && gui_lower_copy(name) == lower) ci_match = child;
+        }
+        if (next == 0) next = ci_match;
+        if (next == 0) return 0;
+        cur_id = next;
+    }
+    return cur_id;
+}
+
+std::string gui_node_path(const crumblt::gui::GuiDocument& doc, uint32_t id) {
+    std::vector<std::string> parts;
+    uint32_t cur = id;
+    size_t guard = 0;
+    while (cur != 0 && guard++ < 256) {
+        const crumblt::gui::GuiNode* n = doc.find(cur);
+        if (!n) break;
+        std::string name = doc.get_string(cur, "Name");
+        if (name.empty()) name = crumblt::gui::gui_class_name(n->cls);
+        parts.push_back(name);
+        if (cur == doc.root()) break;
+        cur = n->parent;
+    }
+    std::string out;
+    for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+        if (!out.empty()) out += ".";
+        out += *it;
+    }
+    return out;
 }
 
 bool route_play_client_remote_packet(PlaySession& session, const std::string& payload) {
@@ -859,6 +1139,37 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     }
     glEnable(GL_DEPTH_TEST);
     crumblt::studio_render::draw_post_process(viewport_x, viewport_y, viewport_width, viewport_height, aspect);
+
+    // M5: 2D ScreenGui pass, drawn above the 3D world + post-process and
+    // below host overlays. Play Mode renders the client PlayerGui built from
+    // the room StarterGui; edit mode previews ProjectState::starter_gui.
+    if (viewport_width > 0 && viewport_height > 0 && framebuffer_width > 0 && framebuffer_height > 0) {
+        const int gui_top = framebuffer_height - (viewport_y + viewport_height);
+        if (play_session && play_session->is_playing && play_session->client_scripts) {
+            play_set_gui_view(*play_session, viewport_width, viewport_height);
+            if (!play_session->gui_renderer) {
+                play_session->gui_renderer = std::make_unique<crumblt::gui::GuiRenderer>();
+                std::error_code ec;
+                if (fs::is_directory("assets", ec)) play_session->gui_renderer->set_asset_root("assets");
+            }
+            g_last_draw_calls += static_cast<int>(play_session->gui_renderer->draw_runtime_in_rect(
+                play_session->client_scripts->gui_runtime(), viewport_width, viewport_height,
+                viewport_x, gui_top, framebuffer_width, framebuffer_height));
+        } else if (project) {
+            crumblt::gui::GuiRuntime& preview = ensure_gui_preview_runtime(*project);
+            preview.set_viewport(static_cast<float>(viewport_width), static_cast<float>(viewport_height), 1.0f);
+            static crumblt::gui::GuiRenderer preview_renderer;
+            static bool preview_renderer_init = false;
+            if (!preview_renderer_init) {
+                std::error_code ec;
+                if (fs::is_directory("assets", ec)) preview_renderer.set_asset_root("assets");
+                preview_renderer_init = true;
+            }
+            g_last_draw_calls += static_cast<int>(preview_renderer.draw_runtime_in_rect(
+                preview, viewport_width, viewport_height,
+                viewport_x, gui_top, framebuffer_width, framebuffer_height));
+        }
+    }
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, framebuffer_width, framebuffer_height);

@@ -5,6 +5,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,6 +39,8 @@ enum MODE { LOCAL = 0, WORLD = 1 };
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/client_script_runtime.hpp"
+#include "crumblt/core/gui.hpp"
+#include "crumblt/core/gui_render.hpp"
 namespace crumblt::studio_types {
 std::string stable_script_id(const std::string& path);
 
@@ -157,6 +160,14 @@ struct ProjectState {
     crumblt::ecs::RoomSettings room_settings{};
     bool atmosphere_selected{false}; // Inspector shows Atmosphere singleton editor
     AvatarPreviewState avatar_preview{};
+    // M5 GUI editing: StarterGui authored in Studio (persisted next to the
+    // project file as <path>.ui.json and published in the room "ui" section).
+    // The edit-mode viewport previews it through gui_preview_runtime.
+    crumblt::gui::GuiDocument starter_gui{};
+    std::shared_ptr<crumblt::gui::GuiRuntime> gui_preview_runtime;
+    bool gui_preview_dirty{true};
+    uint64_t gui_revision{1};
+    uint32_t gui_selected_node{0};
     std::string selected_service; // Hierarchy service selection (empty = none); services are structural nodes, not entities
     std::string status_message;
     bool dirty{false};
@@ -246,6 +257,17 @@ struct PlaySession {
     // Stop Play).
     std::unique_ptr<crumblt::client_script::ClientScriptRuntime> client_scripts;
     bool has_edit_snapshot{false};
+
+    // M5 GUI Play wiring: the room StarterGui JSON handed to the Play client
+    // (synced from ProjectState.starter_gui on Play start / revision change)
+    // and the JSON last applied to the client runtime's PlayerGui.
+    std::string starter_gui_json;
+    std::string applied_gui_json;
+    bool has_applied_gui{false};
+    uint64_t starter_gui_revision{0};
+    std::unique_ptr<crumblt::gui::GuiRenderer> gui_renderer;
+    int gui_view_w{1600};
+    int gui_view_h{900};
 
     // Scripts launched in the embedded Play Mode server: active Script
     // components on entities in the room only (no folder autoload).
@@ -737,13 +759,30 @@ struct DeveloperConsole {
         std::vector<uint32_t> online;
         if (luau) {
             crumblt::luau::LuauSandbox sandbox;
+            // Validation runs with the GUI capabilities so GUI scripts that
+            // call gui.get_player_gui() / Instance.new at top level validate
+            // the same way they run in a real client.
+            std::unordered_set<std::string> luau_caps = script_capabilities;
+            for (const char* c : {"gui_create", "gui_read", "gui_write",
+                                  "gui_events", "gui_focus", "gui_tween"}) {
+                luau_caps.insert(c);
+            }
             if (!sandbox.init(nullptr, crumblt::luau::kDefaultInstructionBudget,
                               crumblt::luau::kDefaultMemoryLimitBytes, &dummy_registry,
-                              &id_map, &next_id, &script_capabilities, &online)) {
+                              &id_map, &next_id, &luau_caps, &online)) {
                 info.error = sandbox.last_error.empty() ? "Luau sandbox init failed" : sandbox.last_error;
                 sandbox.cleanup();
                 return false;
             }
+            crumblt::gui::GuiRuntime scratch_gui;
+            scratch_gui.document().reset(crumblt::gui::GuiClass::PlayerGui);
+            if (project) {
+                std::string gerr;
+                crumblt::gui::gui_apply_starter_gui(project->starter_gui, scratch_gui.document(),
+                                                   false, &gerr);
+            }
+            sandbox.host_ctx.local_user_entity_id = 1;
+            sandbox.bind_gui(&scratch_gui, 1);
             if (!sandbox.load_file(info.path, info.name, false)) {
                 info.error = sandbox.last_error.empty() ? "Luau validation failed" : sandbox.last_error;
                 sandbox.drain_output(info.luau_output);
@@ -804,5 +843,6 @@ struct DeveloperConsole {
     void cmd_tick(const std::vector<std::string>& args);
     void cmd_validate();
     void cmd_nancheck(const std::vector<std::string>& args);
+    void cmd_gui(const std::vector<std::string>& args, const std::string& raw_line);
 };
 } // namespace crumblt::studio_types

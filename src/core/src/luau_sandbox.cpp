@@ -5353,7 +5353,7 @@ const char* gui_signal_event_name(const std::string& field) {
 
 bool gui_is_method_name(const std::string& key) {
     static const char* const kMethods[] = {
-        "Destroy", "IsA", "FindFirstChild", "GetChildren", "GetDescendants",
+        "Destroy", "IsA", "FindFirstChild", "WaitForChild", "GetChildren", "GetDescendants",
         "Clone", "SetAttribute", "GetAttribute", "GetPropertyChangedSignal",
         "CaptureFocus", "ReleaseFocus", "IsFocused", "GetFullName",
     };
@@ -5663,7 +5663,7 @@ int fn_gui_method(lua_State* L) {
         lua_pushboolean(L, gui_class_is_a(cls, lua_tostring(L, 2)) ? 1 : 0);
         return 1;
     }
-    if (method == "FindFirstChild") {
+    if (method == "FindFirstChild" || method == "WaitForChild") {
         if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
         const std::string name = lua_tostring(L, 2);
         const bool recursive = lua_toboolean(L, 3) != 0;

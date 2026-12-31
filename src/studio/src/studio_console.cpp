@@ -81,7 +81,13 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"avatar clips <asset>", "List animation clip names in a rigged glTF/GLB avatar asset."},
         {"avatar play <name|id> <clip> [speed]", "Pin and play an animation clip on an avatar (edit-mode preview)."},
         {"avatar stop <name|id>", "Clear an avatar's preview pin and animator clip override."},
-        {"avatar bones <name|id>", "Toggle the skeleton/bone overlay for an avatar."}
+        {"avatar bones <name|id>", "Toggle the skeleton/bone overlay for an avatar."},
+        {"gui tree [player] [--json]", "Show the GUI hierarchy (edit StarterGui or Play Mode PlayerGui)."},
+        {"gui inspect <path>", "Show class, owner and properties of one GUI node."},
+        {"gui dump", "Dump the 2D GUI display list as JSON with draw stats."},
+        {"gui click <player> <path>", "Send a left click to a GUI node (Play Mode pumps script events)."},
+        {"gui type <player> <path> <text>", "Focus a TextBox and type/replace its text."},
+        {"gui validate", "Validate the StarterGui/PlayerGui document and image asset paths."}
     };
     std::string key = lower_copy(trim_copy(topic));
     if (key.empty()) {
@@ -820,7 +826,9 @@ void DeveloperConsole::execute(const std::string& raw_line) {
             const std::string out_dir = std::string(kRoomsDirectory) + "/packages/" + (stem.empty() ? std::string("room") : stem);
             std::vector<crumblt::studio_publish::RoomPackageAsset> assets;
             std::string err;
-            if (!crumblt::studio_publish::write_room_package(*registry, name, out_dir, &assets, err)) {
+            if (!crumblt::studio_publish::write_room_package(
+                    *registry, name, out_dir, &assets, err,
+                    project ? &project->starter_gui : nullptr)) {
                 error("Room package failed: " + err);
                 return;
             }
@@ -973,6 +981,10 @@ void DeveloperConsole::execute(const std::string& raw_line) {
             warn("Play Mode is already active.");
             return;
         }
+        if (project) {
+            session->starter_gui_json = serialize_starter_gui(*project);
+            session->starter_gui_revision = project->gui_revision;
+        }
         start_play_mode(*session, *registry, script_capabilities);
         if (session->is_playing) {
             std::string script_desc = "none";
@@ -1012,6 +1024,10 @@ void DeveloperConsole::execute(const std::string& raw_line) {
     }
     if (cmd == "restart") {
         if (session->is_playing) stop_play_mode(*session, registry);
+        if (project) {
+            session->starter_gui_json = serialize_starter_gui(*project);
+            session->starter_gui_revision = project->gui_revision;
+        }
         start_play_mode(*session, *registry, script_capabilities);
         if (session->is_playing) info("Play Mode restarted on port " + std::to_string(session->port) + ".");
         else error("Play Mode restart failed.");
@@ -1077,6 +1093,10 @@ void DeveloperConsole::execute(const std::string& raw_line) {
     }
     if (cmd == "nancheck") {
         cmd_nancheck(tokens);
+        return;
+    }
+    if (cmd == "gui") {
+        cmd_gui(tokens, trimmed);
         return;
     }
 
@@ -1504,6 +1524,304 @@ void DeveloperConsole::cmd_nancheck(const std::vector<std::string>& args) {
     }
 }
 
+
+static std::string gui_value_text(const crumblt::gui::GuiValue& v) {
+    using namespace crumblt::gui;
+    char buf[192];
+    switch (v.kind) {
+        case PropKind::Bool: return v.b ? "true" : "false";
+        case PropKind::Number:
+            std::snprintf(buf, sizeof(buf), "%.4g", v.n);
+            return buf;
+        case PropKind::String: return "\"" + v.s + "\"";
+        case PropKind::UDim:
+            std::snprintf(buf, sizeof(buf), "{%.4g, %.4g}", v.u.scale, v.u.offset);
+            return buf;
+        case PropKind::UDim2:
+            std::snprintf(buf, sizeof(buf), "{{%.4g, %.4g}, {%.4g, %.4g}}",
+                          v.u2.x.scale, v.u2.x.offset, v.u2.y.scale, v.u2.y.offset);
+            return buf;
+        case PropKind::Vector2:
+            std::snprintf(buf, sizeof(buf), "(%.4g, %.4g)", v.v2.x, v.v2.y);
+            return buf;
+        case PropKind::Color3:
+            std::snprintf(buf, sizeof(buf), "rgb(%.4g, %.4g, %.4g)", v.color.r, v.color.g, v.color.b);
+            return buf;
+        default: return "(none)";
+    }
+}
+
+void DeveloperConsole::cmd_gui(const std::vector<std::string>& args, const std::string& raw_line) {
+    (void)raw_line;
+    using namespace crumblt::gui;
+    auto join_from = [&](size_t start) {
+        std::string out;
+        for (size_t i = start; i < args.size(); ++i) {
+            if (i > start) out += ' ';
+            out += args[i];
+        }
+        return out;
+    };
+    auto is_local_player = [&](const std::string& tok) {
+        const std::string l = lower_copy(tok);
+        if (l == "me" || l == "self" || l == "local" || l == "localplayer" || l == "player" ||
+            l == "players.localplayer") return true;
+        if (session && !tok.empty() && tok.find_first_not_of("0123456789") == std::string::npos) {
+            try {
+                return static_cast<uint32_t>(std::stoul(tok)) == session->my_avatar_id;
+            } catch (...) {
+                return false;
+            }
+        }
+        return false;
+    };
+    if (args.size() < 2) {
+        error("Usage: gui <tree|inspect|dump|click|type|validate> ...");
+        return;
+    }
+    const std::string sub = lower_copy(args[1]);
+    const bool playing = session && session->is_playing && session->client_scripts;
+    if (!playing && !project) {
+        error("gui: no project or Play session available.");
+        return;
+    }
+    auto active_runtime = [&]() -> GuiRuntime* {
+        if (playing) {
+            play_set_gui_view(*session, session->gui_view_w, session->gui_view_h);
+            return &session->client_scripts->gui_runtime();
+        }
+        if (!project) return nullptr;
+        GuiRuntime& rt = ensure_gui_preview_runtime(*project);
+        rt.set_viewport(1600.0f, 900.0f, 1.0f);
+        return &rt;
+    };
+
+    if (sub == "tree") {
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (playing && !is_local_player(args[i])) {
+                error("Player not found: " + args[i] + " (Studio Play has only the local player).");
+                return;
+            }
+            if (!playing) {
+                const std::string l = lower_copy(args[i]);
+                if (!is_local_player(args[i]) && l != "editor" && l != "starter" && l != "startergui" &&
+                    l != "playergui") {
+                    error("gui tree: not in Play Mode, so only the edit StarterGui is available (got '" +
+                          args[i] + "').");
+                    return;
+                }
+            }
+        }
+        GuiRuntime* rt = active_runtime();
+        const GuiDocument& doc = rt->document();
+        if (json_mode) {
+            output(doc.to_json());
+            return;
+        }
+        info(std::string(playing ? "PlayerGui" : "StarterGui (edit preview)") + ": " +
+             std::to_string(doc.node_count()) + " node(s)");
+        for (uint32_t id : doc.preorder()) {
+            const GuiNode* n = doc.find(id);
+            if (!n) continue;
+            std::string name = doc.get_string(id, "Name");
+            if (name.empty()) name = gui_class_name(n->cls);
+            std::string line(static_cast<size_t>(doc.depth_of(id)) * 2, ' ');
+            line += name + " [" + gui_class_name(n->cls) + " #" + std::to_string(id) + "]";
+            if (n->owner_script != 0) line += " owner=" + std::to_string(n->owner_script);
+            output(line);
+        }
+        return;
+    }
+
+    if (sub == "inspect") {
+        if (args.size() < 3) { error("Usage: gui inspect <path>"); return; }
+        size_t pi = 2;
+        if (args.size() >= 4 && is_local_player(args[2])) pi = 3;
+        const std::string path = join_from(pi);
+        GuiRuntime* rt = active_runtime();
+        const GuiDocument& doc = rt->document();
+        const uint32_t id = gui_resolve_path(doc, path);
+        const GuiNode* n = doc.find(id);
+        if (id == 0 || !n) {
+            error("GUI node not found: " + path);
+            return;
+        }
+        if (json_mode) {
+            std::string j = "{\"id\":" + std::to_string(id) + ",\"class\":\"" +
+                json_escape(gui_class_name(n->cls)) + "\",\"path\":\"" +
+                json_escape(gui_node_path(doc, id)) + "\",\"owner\":" +
+                std::to_string(n->owner_script) + ",\"parent\":" + std::to_string(n->parent) +
+                ",\"children\":" + std::to_string(n->children.size()) + ",\"properties\":{";
+            bool first = true;
+            for (const auto& kv : n->props) {
+                if (!first) j += ",";
+                first = false;
+                j += "\"" + json_escape(kv.first) + "\":\"" + json_escape(gui_value_text(kv.second)) + "\"";
+            }
+            j += "}}";
+            output(j);
+            return;
+        }
+        info("Node: " + gui_node_path(doc, id));
+        info("  Class: " + std::string(gui_class_name(n->cls)) + " (id " + std::to_string(id) + ")");
+        info("  Owner: " + (n->owner_script == 0
+                               ? std::string("room/authoring")
+                               : ("script " + std::to_string(n->owner_script))));
+        info("  Parent: " + std::to_string(n->parent) + "  Children: " + std::to_string(n->children.size()));
+        if (n->props.empty()) info("  Properties: (all defaults)");
+        for (const auto& kv : n->props) info("  " + kv.first + " = " + gui_value_text(kv.second));
+        return;
+    }
+
+    if (sub == "dump") {
+        GuiRuntime* rt = active_runtime();
+        const GuiDisplayList list = build_gui_display_list(*rt);
+        output(list.to_json());
+        if (!json_mode) {
+            info("Display list: primitives=" + std::to_string(list.primitives.size()) +
+                 " drawn=" + std::to_string(list.stats.elements_drawn) +
+                 " glyphs=" + std::to_string(list.stats.glyphs) +
+                 " images=" + std::to_string(list.stats.images) +
+                 " draw_calls=" + std::to_string(count_gui_draw_calls(list)));
+        }
+        return;
+    }
+
+    if (sub == "click") {
+        size_t pi = 2;
+        if (playing) {
+            if (args.size() < 4) { error("Usage: gui click <player> <path>"); return; }
+            if (!is_local_player(args[2])) {
+                error("Player not found: " + args[2] + " (Studio Play has only the local player).");
+                return;
+            }
+            pi = 3;
+        } else if (args.size() >= 4 && is_local_player(args[2])) {
+            pi = 3;
+        }
+        if (pi >= args.size()) { error("Usage: gui click <player> <path>"); return; }
+        const std::string path = join_from(pi);
+        GuiRuntime* rt = active_runtime();
+        GuiDocument& doc = rt->document();
+        const uint32_t id = gui_resolve_path(doc, path);
+        if (id == 0) { error("GUI node not found: " + path); return; }
+        const GuiLayout& ly = rt->layout();
+        const GuiLayoutEntry* e = ly.find(id);
+        if (!e || !e->visible || e->rect.w <= 0.0f || e->rect.h <= 0.0f) {
+            error("GUI node is hidden or has zero size: " + path);
+            return;
+        }
+        const float cx = e->rect.x + e->rect.w * 0.5f;
+        const float cy = e->rect.y + e->rect.h * 0.5f;
+        const std::string node_desc = gui_node_path(doc, id);
+        rt->pointer_down(1, cx, cy);
+        const uint32_t hit = rt->pressed();
+        rt->pointer_up(1, cx, cy);
+        if (playing) tick_play_client_scripts(*session, 0.0);
+        const std::string hit_desc = hit != 0 ? gui_node_path(doc, hit) : std::string("(none)");
+        info("Clicked " + node_desc + " at (" + fmt_float(cx, 1) + ", " + fmt_float(cy, 1) +
+             "); hit=" + hit_desc);
+        return;
+    }
+
+    if (sub == "type") {
+        size_t pi = 2;
+        if (playing) {
+            if (args.size() < 5) { error("Usage: gui type <player> <path> <text>"); return; }
+            if (!is_local_player(args[2])) {
+                error("Player not found: " + args[2] + " (Studio Play has only the local player).");
+                return;
+            }
+            pi = 3;
+        } else if (args.size() >= 4 && is_local_player(args[2])) {
+            pi = 3;
+        }
+        if (pi + 2 > args.size()) { error("Usage: gui type <player> <path> <text>"); return; }
+        const std::string path = args[pi];
+        const std::string text = join_from(pi + 1);
+        GuiRuntime* rt = active_runtime();
+        GuiDocument& doc = rt->document();
+        const uint32_t id = gui_resolve_path(doc, path);
+        if (id == 0) { error("GUI node not found: " + path); return; }
+        const GuiNode* n = doc.find(id);
+        if (!n || n->cls != GuiClass::TextBox) {
+            error("gui type requires a TextBox node: " + path);
+            return;
+        }
+        const std::string node_desc = gui_node_path(doc, id);
+        rt->focus_node(id);
+        rt->key_text(text);
+        const std::string new_text = rt->text_box_text(id);
+        if (playing) {
+            tick_play_client_scripts(*session, 0.0);
+        } else if (project) {
+            const uint32_t sid = gui_resolve_path(project->starter_gui, path);
+            std::string set_err;
+            if (sid != 0 && project->starter_gui.set_string(sid, "Text", new_text, &set_err)) {
+                project->dirty = true;
+                invalidate_gui_preview(*project);
+            } else if (sid == 0) {
+                warn("gui type: node not found in the authored StarterGui: " + path);
+            } else if (!set_err.empty()) {
+                warn("gui type: could not update StarterGui Text: " + set_err);
+            }
+        }
+        info("Typed into " + node_desc + ": Text=\"" + new_text + "\"");
+        return;
+    }
+
+    if (sub == "validate") {
+        bool ok = true;
+        auto validate_doc = [&](const GuiDocument& doc, const std::string& label) {
+            bool doc_ok = true;
+            std::string err;
+            if (!doc.validate(&err)) {
+                error("gui validate: " + label + ": " +
+                      (err.empty() ? std::string("invalid document") : err));
+                doc_ok = false;
+            }
+            size_t screens = 0;
+            size_t images = 0;
+            for (uint32_t id : doc.preorder()) {
+                const GuiNode* n = doc.find(id);
+                if (!n) continue;
+                if (n->cls == GuiClass::ScreenGui) ++screens;
+                const auto kind = gui_property_kind(n->cls, "Image");
+                if (kind && *kind == PropKind::String) {
+                    const std::string img = doc.get_string(id, "Image");
+                    if (!img.empty()) {
+                        std::string ierr;
+                        if (gui_validate_image_path(img, &ierr)) {
+                            ++images;
+                        } else {
+                            error("gui validate: " + label + ": " + gui_node_path(doc, id) +
+                                  ": image rejected: " +
+                                  (ierr.empty() ? std::string("invalid path") : ierr));
+                            doc_ok = false;
+                        }
+                    }
+                }
+            }
+            if (doc.node_count() > doc.limits.max_elements + 1) {
+                error("gui validate: " + label + ": node count exceeds max_elements (" +
+                      std::to_string(doc.limits.max_elements) + ")");
+                doc_ok = false;
+            }
+            if (doc_ok) {
+                info("gui validate: " + label + " OK (" + std::to_string(doc.node_count()) +
+                     " nodes, " + std::to_string(screens) + " ScreenGui(s), " +
+                     std::to_string(images) + " image asset(s))");
+            }
+            return doc_ok;
+        };
+        if (project) ok = validate_doc(project->starter_gui, "StarterGui") && ok;
+        if (playing) ok = validate_doc(session->client_scripts->gui_runtime().document(), "PlayerGui") && ok;
+        if (!ok) error("gui validate: validation failed.");
+        return;
+    }
+
+    error("Unknown gui subcommand '" + args[1] + "'. Use tree/inspect/dump/click/type/validate.");
+}
 
 std::string DeveloperConsole::complete(const std::string& line) const {
     const size_t last_space = line.find_last_of(" \t");

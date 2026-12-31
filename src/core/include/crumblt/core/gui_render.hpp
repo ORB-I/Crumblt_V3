@@ -138,9 +138,19 @@ public:
     // and leaves GL state restored. Returns the number of GL draw batches.
     size_t draw(const GuiDisplayList& list, int width, int height);
 
+    // Draws the list into a sub-rectangle of the current target: (offset_x,
+    // offset_y) is the top-left origin of the GUI viewport inside a
+    // target_width x target_height framebuffer (device pixels). Used by hosts
+    // that render the GUI inside a viewport widget or dock region.
+    size_t draw_in_rect(const GuiDisplayList& list, int width, int height,
+                        int offset_x, int offset_y, int target_width, int target_height);
+
     // Convenience: build the display list from the runtime and draw it.
     size_t draw_runtime(const GuiRuntime& runtime, int width, int height,
                         const GuiRenderOptions& options = {});
+    size_t draw_runtime_in_rect(const GuiRuntime& runtime, int width, int height,
+                                int offset_x, int offset_y, int target_width, int target_height,
+                                const GuiRenderOptions& options = {});
 
     // Frees cached GPU textures (font atlas + images). Safe to call anytime.
     void release();

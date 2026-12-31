@@ -2403,6 +2403,211 @@ call $set_transform))
                   << ", package/upload=" << (avatar_package_ok ? "ok" : "FAIL")
                   << " (pkg=" << pkg_ok << " mismatch=" << pkg_mismatch_ok << " upload=" << upload_rejected << ").\n";
 
+        // --- M5 GUI console commands + Play Mode GUI wiring ----------------
+        {
+            namespace gui = crumblt::gui;
+            bool gui_apply_ok = false, gui_apply_bad_rejected = false;
+            bool gui_validate_ok = false, gui_tree_ok = false, gui_inspect_ok = false;
+            bool gui_dump_ok = false, gui_tree_json_ok = false, gui_type_edit_ok = false;
+            bool gui_type_edit_persist_ok = false, gui_click_edit_ok = false, gui_image_reject_ok = false;
+            bool gui_script_validate_ok = false;
+            bool gui_play_tree_ok = false, gui_play_click_ok = false, gui_play_type_ok = false;
+            bool gui_play_script_ok = false, gui_play_hot_reload_ok = false, gui_play_stop_ok = false;
+
+            gui::GuiDocument ui_doc;
+            ui_doc.reset(gui::GuiClass::StarterGui);
+            std::string gerr;
+            const uint32_t screen = ui_doc.create(gui::GuiClass::ScreenGui, ui_doc.root(), 0, &gerr);
+            ui_doc.set_string(screen, "Name", "Hud");
+            ui_doc.set_bool(screen, "ResetOnSpawn", false);
+            const uint32_t panel = ui_doc.create(gui::GuiClass::Frame, screen, 0, &gerr);
+            ui_doc.set_string(panel, "Name", "Panel");
+            ui_doc.set_udim2(panel, "Position", gui::GuiUDim2{{0.0f, 100.0f}, {0.0f, 100.0f}});
+            ui_doc.set_udim2(panel, "Size", gui::GuiUDim2{{0.0f, 300.0f}, {0.0f, 200.0f}});
+            ui_doc.set_color(panel, "BackgroundColor3", gui::GuiColor3{0.2f, 0.3f, 0.4f});
+            const uint32_t btn = ui_doc.create(gui::GuiClass::TextButton, screen, 0, &gerr);
+            ui_doc.set_string(btn, "Name", "Go");
+            ui_doc.set_udim2(btn, "Position", gui::GuiUDim2{{0.0f, 500.0f}, {0.0f, 100.0f}});
+            ui_doc.set_udim2(btn, "Size", gui::GuiUDim2{{0.0f, 200.0f}, {0.0f, 80.0f}});
+            ui_doc.set_string(btn, "Text", "Go");
+            const uint32_t box = ui_doc.create(gui::GuiClass::TextBox, screen, 0, &gerr);
+            ui_doc.set_string(box, "Name", "Input");
+            ui_doc.set_udim2(box, "Position", gui::GuiUDim2{{0.0f, 100.0f}, {0.0f, 400.0f}});
+            ui_doc.set_udim2(box, "Size", gui::GuiUDim2{{0.0f, 400.0f}, {0.0f, 50.0f}});
+            const uint32_t img = ui_doc.create(gui::GuiClass::ImageLabel, screen, 0, &gerr);
+            ui_doc.set_string(img, "Name", "Badge");
+            ui_doc.set_string(img, "Image", "assets/textures/does_not_exist.png");
+            ui_doc.set_udim2(img, "Position", gui::GuiUDim2{{0.0f, 1000.0f}, {0.0f, 100.0f}});
+            ui_doc.set_udim2(img, "Size", gui::GuiUDim2{{0.0f, 64.0f}, {0.0f, 64.0f}});
+            const std::string ui_json = ui_doc.to_json();
+            std::string ui_err;
+            gui_apply_ok = crumblt::studio_play::apply_starter_gui_json(con_project, ui_json, ui_err) &&
+                con_project.starter_gui.node_count() == ui_doc.node_count();
+            gui_apply_bad_rejected =
+                !crumblt::studio_play::apply_starter_gui_json(con_project, "{not json", ui_err) &&
+                con_project.starter_gui.node_count() == ui_doc.node_count();
+            gui_image_reject_ok =
+                !gui::gui_validate_image_path("../secret.png") &&
+                !gui::gui_validate_image_path("https://evil.example/x.png") &&
+                gui::gui_validate_image_path("assets/textures/ok.png");
+
+            console_clear();
+            con.execute("gui validate");
+            gui_validate_ok = console_has("StarterGui OK") && !console_has("validation failed");
+            console_clear();
+            con.execute("gui tree");
+            gui_tree_ok = console_has("Hud [ScreenGui") && console_has("Panel [Frame") &&
+                console_has("Go [TextButton") && console_has("Input [TextBox") &&
+                console_has("Badge [ImageLabel");
+            console_clear();
+            con.execute("gui inspect StarterGui.Hud.Panel");
+            // The edit preview renders a PlayerGui built from StarterGui, so
+            // inspect reports the runtime path under PlayerGui.
+            gui_inspect_ok = console_has("Node: PlayerGui.Hud.Panel") &&
+                console_has("Class: Frame") && console_has("Size = {{0, 300}, {0, 200}}");
+            console_clear();
+            con.execute("gui dump");
+            gui_dump_ok = console_has("primitives") && console_has("Display list: primitives=");
+            console_clear();
+            con.execute("gui tree --json");
+            gui_tree_json_ok = console_has("command") && console_has("ScreenGui") && console_has("Hud");
+            console_clear();
+            con.execute("gui type StarterGui.Hud.Input hello");
+            const uint32_t sbox = crumblt::studio_play::gui_resolve_path(
+                con_project.starter_gui, "StarterGui.Hud.Input");
+            gui_type_edit_ok = console_has("Typed into") && console_has("hello") && sbox != 0 &&
+                con_project.starter_gui.get_string(sbox, "Text") == "hello";
+            console_clear();
+            con.execute("gui type StarterGui.Hud.Input again");
+            gui_type_edit_persist_ok = sbox != 0 &&
+                con_project.starter_gui.get_string(sbox, "Text") == "again" && console_has("again");
+            console_clear();
+            con.execute("gui click StarterGui.Hud.Input");
+            gui_click_edit_ok = console_has("Clicked") && console_has("Hud.Input") &&
+                console_has("hit=PlayerGui.Hud.Input");
+
+            // Luau GUI scripts compile/validate through script validate.
+            {
+                const fs::path gui_luau_path = fs::temp_directory_path() / "crumblt_console_gui_test.luau";
+                {
+                    std::ofstream gf(gui_luau_path, std::ios::binary | std::ios::trunc);
+                    gf << "local pg = gui.get_player_gui()\n"
+                          "local screen = Instance.new('ScreenGui', pg)\n"
+                          "screen.Name = 'Scripted'\n"
+                          "local btn = Instance.new('TextButton', screen)\n"
+                          "btn.Size = UDim2.new(0, 100, 0, 40)\n"
+                          "btn.Activated:Connect(function() print('ok') end)\n"
+                          "local input = Instance.new('TextBox', screen)\n"
+                          "input.TextChanged:Connect(function(t) print(t) end)\n"
+                          "function on_tick(dt) end\n";
+                }
+                console_clear();
+                con.execute("script validate \"" + gui_luau_path.generic_string() + "\"");
+                gui_script_validate_ok = console_has("Validated module crumblt_console_gui_test");
+                con.execute("script unload crumblt_console_gui_test");
+                fs::remove(gui_luau_path, ec);
+            }
+
+            // --- Play Mode: room StarterGui -> PlayerGui + client script ---
+            const auto gui_script_ent = crumblt::studio_scene::create_script_entity(
+                con_reg, "GuiConsoleHud", "Workspace", "luau", "Client", false);
+            con_reg.get<crumblt::ecs::Script>(gui_script_ent).script_source =
+                "local pg = gui.get_player_gui()\n"
+                "local hud = pg:WaitForChild('Hud')\n"
+                "local go = hud:WaitForChild('Go')\n"
+                "go.Activated:Connect(function() print('gui:clicked') end)\n"
+                "local input = hud:WaitForChild('Input')\n"
+                "input.TextChanged:Connect(function(text) print('gui:text:' .. tostring(text)) end)\n"
+                "function on_tick(dt) end\n";
+            if (sbox != 0) con_project.starter_gui.set_string(sbox, "Text", "");
+            con_project.dirty = false;
+            console_clear();
+            con.execute("play");
+            const bool play_started = con_session.is_playing.load() &&
+                !con_session.starter_gui_json.empty() &&
+                con_session.starter_gui_revision == con_project.gui_revision;
+            // Feed the initial snapshot (normally received over loopback) so
+            // the Play client runtime exists and loads the client script.
+            if (play_started) {
+                crumblt::WorldSnapshot incoming = crumblt::WorldSnapshot::capture(
+                    con_reg, 0, con_project.room_name);
+                crumblt::studio_play::sync_play_client_scripts(con_session, con_reg, incoming);
+            }
+            auto queue_has = [&](const std::string& needle) {
+                std::lock_guard<std::mutex> lock(con_session.luau_output_mutex);
+                for (const auto& item : con_session.luau_output_queue) {
+                    if (item.second.text.find(needle) != std::string::npos) return true;
+                }
+                return false;
+            };
+            console_clear();
+            con.execute("gui tree me");
+            gui_play_tree_ok = console_has("PlayerGui:") && console_has("Hud [ScreenGui") &&
+                console_has("Go [TextButton") && console_has("Input [TextBox");
+            console_clear();
+            con.execute("gui click me PlayerGui.Hud.Go");
+            gui_play_click_ok = console_has("Clicked") && console_has("hit=PlayerGui.Hud.Go") &&
+                queue_has("gui:clicked");
+            console_clear();
+            con.execute("gui type me PlayerGui.Hud.Input abc");
+            gui_play_type_ok = console_has("Typed into") && console_has("abc") &&
+                queue_has("gui:text:abc");
+            gui_play_script_ok = gui_play_click_ok && gui_play_type_ok;
+
+            // Live edit while playing: a new room ScreenGui hot-syncs into
+            // PlayerGui while the existing room screens persist.
+            {
+                const uint32_t toast = con_project.starter_gui.create(
+                    gui::GuiClass::ScreenGui, con_project.starter_gui.root(), 0, &gerr);
+                con_project.starter_gui.set_string(toast, "Name", "Toast");
+                const uint32_t msg = con_project.starter_gui.create(
+                    gui::GuiClass::TextLabel, toast, 0, &gerr);
+                con_project.starter_gui.set_string(msg, "Name", "Msg");
+                con_project.starter_gui.set_string(msg, "Text", "Hot");
+                con_project.starter_gui.set_udim2(msg, "Position", gui::GuiUDim2{{0.0f, 700.0f}, {0.0f, 600.0f}});
+                con_project.starter_gui.set_udim2(msg, "Size", gui::GuiUDim2{{0.0f, 200.0f}, {0.0f, 40.0f}});
+                crumblt::studio_play::invalidate_gui_preview(con_project);
+                if (con_session.starter_gui_revision != con_project.gui_revision) {
+                    con_session.starter_gui_json = crumblt::studio_play::serialize_starter_gui(con_project);
+                    con_session.starter_gui_revision = con_project.gui_revision;
+                }
+                crumblt::studio_play::tick_play_client_scripts(con_session, 0.0);
+                console_clear();
+                con.execute("gui tree me");
+                gui_play_hot_reload_ok = console_has("Toast [ScreenGui") &&
+                    console_has("Msg [TextLabel") && console_has("Hud [ScreenGui") &&
+                    console_has("Go [TextButton");
+                console_clear();
+                con.execute("gui validate");
+                gui_validate_ok = gui_validate_ok && console_has("PlayerGui OK") &&
+                    console_has("StarterGui OK");
+            }
+
+            console_clear();
+            con.execute("stop");
+            gui_play_stop_ok = !con_session.is_playing.load() && !con_session.client_scripts &&
+                console_has("Play Mode stopped");
+
+            const bool gui_commands_ok = gui_apply_ok && gui_apply_bad_rejected &&
+                gui_validate_ok && gui_tree_ok && gui_inspect_ok && gui_dump_ok &&
+                gui_tree_json_ok && gui_type_edit_ok && gui_type_edit_persist_ok &&
+                gui_click_edit_ok && gui_image_reject_ok && gui_script_validate_ok;
+            const bool gui_play_ok = play_started && gui_play_tree_ok && gui_play_script_ok &&
+                gui_play_hot_reload_ok && gui_play_stop_ok;
+            std::cout << "[Studio] GUI console/Play: commands=" << (gui_commands_ok ? "ok" : "FAIL")
+                      << ", play=" << (gui_play_ok ? "ok" : "FAIL")
+                      << " (apply=" << gui_apply_ok << " bad=" << gui_apply_bad_rejected
+                      << " validate=" << gui_validate_ok << " tree=" << gui_tree_ok
+                      << " inspect=" << gui_inspect_ok << " dump=" << gui_dump_ok
+                      << " tree_json=" << gui_tree_json_ok << " type=" << gui_type_edit_ok
+                      << " type_persist=" << gui_type_edit_persist_ok
+                      << " click=" << gui_click_edit_ok << " image=" << gui_image_reject_ok
+                      << " script_validate=" << gui_script_validate_ok
+                      << " | play_started=" << play_started << " play_tree=" << gui_play_tree_ok
+                      << " click=" << gui_play_click_ok << " type=" << gui_play_type_ok
+                      << " hot=" << gui_play_hot_reload_ok << " stop=" << gui_play_stop_ok << ").\n";
+        }
+
         const bool inspection_ok = space_ok && entities_ok && inspect_ok && select_ok && focus_ok && gizmo_ok;
         const bool editing_ok = spawn_ok && move_ok && rotate_ok && scale_ok && rename_ok &&
             attach_ok && detach_ok && confirm_required && delete_ok;
