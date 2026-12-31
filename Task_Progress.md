@@ -13,9 +13,9 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 | M0 Foundations | DONE | capabilities table/contexts, manifest v1, ABI v2, errors, structured logs, limits, tests, docs |
 | M1 Runtime/scheduling | DONE | clock, Luau stdlib/JSON/RNG/task scheduler/signals/bindables/TweenService/services/child events, shared-world raycast, WASM parity imports; tests + docs |
 | M2 Remote/event hardening | DONE | RemoteEvent/RemoteFunction entities, payload validation, rate limits, reliable/unreliable hints, Luau + WASM remote APIs, server/client/Studio Play wiring, tests 8a–8i, API docs §9 |
-| M3 Animated avatar loader + core math | pending | |
-| M4 Avatar rendering + replication + state machine + Studio inspector | pending | |
-| M5 GUI core + renderer + input | pending | |
+| M3 Animated avatar loader + core math | DONE | rig loader/import/hash/cache, skinning + animation sampling, 12-joint rig, tests 9a–9i, API §10 |
+| M4 Avatar rendering + replication + state machine + Studio inspector | DONE | ECS/snapshot/replication, state machine, GL skinning renderer, Luau+WASM APIs, Studio inspector/console/package, tests 10–11, API §11 |
+| M5 GUI core + renderer + input | IN PROGRESS | core (docs/layout/hit-test/runtime/JSON) done in 8d06655 with tests 12a–12g; renderer, ScreenGui host wiring, Luau/WASM API, room `ui` section, Studio console/editor, perf benchmark still to do |
 | M6 GUI world-space + Studio editor | pending | |
 | M7 Polish/stretch/docs/release prep | pending | |
 | M8 Studio plugins | planned (post-M7) | fleshed out 2026-12-31 as Task.md Addendum D + C8 bullet; depends on M0 manifests/capabilities + M1 scheduler/signals |
@@ -220,6 +220,49 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Avatar rendering/interaction visuals were verified by build + headless self-tests and the CPU skin benchmark; interactive GL frames (client/Studio window) were not manually inspected in this run - verify visually when launching client/Studio.
 - Task.md B11 clip-duration claim still inaccurate (actual durations from M3 docs).
 
+## M5 GUI core + renderer + input (in progress)
+
+### Shipped (stage 1: core — 8d06655)
+- `crumblt::gui` core in `src/core/include/crumblt/core/gui.hpp` + `src/core/src/gui.cpp` (no GL dependencies):
+  - UI document/model: `GuiClass` enum (PlayerGui, StarterGui, ScreenGui, Frame, ScrollingFrame, CanvasGroup, ViewportFrame, TextLabel, TextButton, TextBox, ImageLabel, ImageButton, UIListLayout, UIGridLayout, UIPadding, UIAspectRatioConstraint, UISizeConstraint, UIScale), ~90 properties in a shared master table (`gui_property_id`/`gui_property_name_by_id`), typed `GuiValue` (Bool/Number/String/UDim/UDim2/Vector2/Color3), stable enum ints.
+  - Validation/normalisation: non-finite values rejected `ERR_NON_FINITE`; enums range-checked `ERR_RANGE`; FontSize clamped ≤256 (>0); transparency/colour clamped [0,1]; UDim scale ±1000 / offset ±1e6; Vector2 ±1e6; per-element and total text caps (`ERR_TEXT_TOTAL`); image path whitelist (no URL scheme, no traversal, no leading slash, charset `[A-Za-z0-9_./-]`, ≤512 bytes → `ERR_INVALID_IMAGE`); per-ScreenGui distinct image asset cap (`ERR_LIMIT`); text sanitised (C0/C1 stripped, invalid UTF-8 → '?', truncated to max text bytes with truncated flag).
+  - Parenting rules: ScreenGui only under root (PlayerGui/StarterGui), elements under ScreenGui/elements, layout modifiers under elements only; roots protected (`ERR_PROTECTED`); cycle/depth/limits checks; `destroy_owned_by` removes owned subtrees and returns removed node count; ids never reused (`next_id` persisted).
+  - Layout engine: base virtual 1600×900 scaled uniformly `min(w/1600,h/900)*clamp(ui_scale,0.25,8)` and letterboxed/centred; deterministic pre-order entries; UDim2 Position/Size, AnchorPoint, PivotOffset + rotation hit-test (clockwise about absolute pivot); ScreenGui `ScreenPadding`; ClipsDescendants nested clip rects; `MouseFilter` (Stop/Pass/Ignore); draw order stable-sorted by DisplayOrder, ZIndex, pre-order index; negative sizes clamp to 0, >100% sizes allowed, huge offsets clamp to ±1e6; `UIPadding`; `UISizeConstraint` (MaxSize wins when MinSize > MaxSize); `UIAspectRatioConstraint` (FitWithinMaxSize / ScaleWithParentSize + DominantAxis); `UIScale` compounding; text `AutomaticSize` (X/Y/XY); `UIListLayout` (vertical/horizontal, Padding, alignment relative to container, SortOrder LayoutOrder/Name/Index, Wraps, LayoutOrder); `UIGridLayout` (CellSize/CellPadding, FillDirection, alignment, SortOrder, MaxEntries); `ScrollingFrame` (CanvasSize, AutomaticCanvasSize stored, CanvasPosition clamped to content extent, children shifted by -canvas); container `AutomaticSize` post-pass.
+  - Text helpers: `sanitize_gui_text`, `utf8_codepoints`, `truncate_text_graphemes`, `measure_text_size` (deterministic 0.55em ASCII / 1.0em non-ASCII advance, 1.2em line height × LineHeight, word-aware wrap), `parse_hex_color`, `parse_gui_color_name`, `parse_rich_text` (`<b>/<i>/<u>/<color=#hex|name>/<br/>/<font=…>`; strict rejects malformed/unclosed/unmatched, non-strict keeps literal + first error; '<' followed by whitespace is literal text).
+  - `GuiRuntime`: 4096-event bounded queue (oldest dropped, `dropped_events()`), tick stamping; pointer move hover transitions (mouse_left/mouse_entered); pointer_down/up → mouse_down/mouse_up + activated for TextButton/ImageButton only when released on same node+button and Interactable; wheel → nearest enabled ScrollingFrame ancestor, canvas move clamped, canvas_position_changed + scroll; TextBox focus (click or focus_node), key_char/key_backspace/key_text (sanitised, single-line strips newlines, TextEditable respected, max bytes), key_submit (text_submitted + focus_lost), key_escape, ClearTextOnFocus, placeholder/selection state stored; viewport clamp [1,16384].
+  - JSON serialization: `{"version":1,"next_id":N,"root_class":…,"root":{id,class,owner_script?,props,children}}`, typed by schema, deterministic (sorted object keys, exact float round-trip), validation on load, caps via `GuiLimits` (defaults 2000 elements, depth 32, 4096 text bytes/element, 64 KiB total text, 64 image assets, 32 ScreenGuis, 256 per-script elements, 2 MiB document).
+- Tests 12a–12g in `tests/tests.cpp` (schema/properties/validation, parenting/ownership, limits/adversarial, text/rich-text, layout/hit-test/clip/z-order/list/grid/padding/constraints/scale/autosize/deep nesting, runtime events/focus/typing/scrolling/queue/viewport, JSON round-trip/error cases).
+
+### Decisions (M5 core)
+- `set_parent` checks cycles before parent-kind rules (so reparenting a ScreenGui under its own descendant reports `ERR_CYCLE`).
+- ScreenGui counts as a GUI element toward `max_elements`; the root does not.
+- `destroy_owned_by(script)` returns the number of nodes removed (whole subtrees).
+- `GuiDocument::from_json` uses the target document's limits (caller can lower `max_document_bytes`).
+- `from_json` on missing/invalid `version` reports `ERR_UNSUPPORTED_VERSION`.
+- `UISizeConstraint` with MinSize > MaxSize clamps to MaxSize (deterministic upper bound).
+- `UIListLayout` cross-axis alignment is relative to the container (per column/row when Wraps is on).
+- Rich text: '<' followed by whitespace is treated as literal text (not a tag).
+- Deterministic text metrics use a built-in metric heuristic instead of font glyph metrics so layout is identical headless and on every platform.
+
+### Remaining M5 stages (not started)
+1. 2D GL renderer after world pass: batched quads, scissor clipping, rounded corners/borders (SDF or 9-slice), gradients, text via a bundled bitmap/cached font atlas + redistributable licence notice (no font asset or stb_truetype in repo yet — decision needed), images through the asset pipeline whitelist, TextBox caret/selection, offscreen FBO path for world-space (M6), host overlays above ScreenGui, perf target 500 elements + 50 texts ≤ 2 ms CPU and ≤64 draw calls typical.
+2. ScreenGui/PlayerGui/StarterGui wiring: room `ui` section (StarterGui) in room document/package + `gui_v1` capability gating; per-client PlayerGui cloned from StarterGui; client input routed to runtime; existing overlays unaffected.
+3. Luau GUI API: `Instance.new` for GUI classes, property proxies (UDim/UDim2/Vector2/Color3/Enum/TweenInfo), signals (Connect/Disconnect/Once, event names from A4), `:Destroy/:IsA/:FindFirstChild/:GetChildren/:GetDescendants/:SetAttribute/:GetAttribute/:Clone/:GetPropertyChangedSignal`, `Players.LocalPlayer`/PlayerGui/`gui.get_player_gui()`, TweenService on GUI props, TextBox `:CaptureFocus/:ReleaseFocus/:IsFocused`, script ownership/cleanup, caps gui_create/read/write/events/focus/tween, 128 mutations + 64 events + 16 tweens per script/tick.
+4. WASM ABI parity: `env.gui_*` (opaque i32 handles + generation, `ERR_INVALID_HANDLE`, `gui_abi_version()`, create/destroy/clone/set_parent/set_*/get_*/child queries/connect_event/disconnect_event/capture_focus/release_focus/tween/on_gui_event or gui_poll_event), `.wat` fixtures.
+5. Studio integration: insert palette, Explorer entries, visual editor, property inspector, live preview, console `gui tree|inspect|dump|click|type|validate`, Play hot reload; headless integration tests.
+6. Renderer golden/manual checklist, perf benchmark (500 elements + 50 texts ≤ 2 ms), docs (`Specifications/Scripting_API.md` GUI section, `Spike_Findings.md` §27+).
+
+### Tests run / results (stage 1)
+- `cmake --build build --target crumblt-tests -j 4` succeeded (only pre-existing warnings).
+- `crumblt-tests.exe` full suite: no `FAIL line` in stdout/stderr, stdout ends `all tests passed`; `ctest --test-dir build --output-on-failure`: 1/1 passed.
+- Not yet re-run for M5 stage 1: Studio headless, client gravity self-test, tunnel/handshake scripts (no host changes yet; rerun after host integration).
+
+### Open issues / notes (M5)
+- Test files must `#undef near` / avoid identifiers `near`/`far` because Windows headers define them as empty macros (caused compile failures in the first M5 test build).
+- No font asset or TrueType decoder in repo (`assets/` has models/textures only; `third_party/stb` only has `stb_image.h`). Renderer stage must either bundle a redistributable TTF + decoder or embed a bitmap font; the rig licence issue is separate (see M3).
+- `GuiRuntime` currently stores TextBox text in the document `Text` property (placeholder/selection state not yet separately modelled for the renderer).
+- Interactive GL/input rendering not implemented yet.
+
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
 - M1: lead implemented stage 1 (clock, WASM parity, raycast, stdlib/JSON/RNG/task scheduler) + all tests; stage-2 sub-agent (implement signals/bindables/TweenService/services/WaitForChild/child events on the 4 Luau files) completed; lead integrated, built, tested and documented. M2 scout report already completed (server/client/studio transport touchpoints).
@@ -235,6 +278,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
 - M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
+- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
