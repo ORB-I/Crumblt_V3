@@ -367,7 +367,7 @@ is destroyed.
 Icons/images: only files inside the plugin package (PNG/SVG) with the
 `icon` manifest field (512 KiB cap). There is no arbitrary host image path.
 
-## 8. Host integration (Qt, legacy, headless)
+## 8. Host integration (Qt, headless)
 
 - **Core:** `studio_plugin_package.cpp` (manifest, path rules, hash, zip
   read/write), `studio_plugins.cpp` (`PluginManager`: discovery, state,
@@ -380,10 +380,6 @@ Icons/images: only files inside the plugin package (PNG/SVG) with the
   drag-drop, consent dialogs, docked panels and widget renderer, toolbar/menu
   contributions, prompt/confirm/file dialogs, clipboard, WinHTTP GET (loaded
   at runtime), console wiring, project reconfigure, Play/selection sync.
-- **Legacy ImGui Studio (`studio_ui.cpp`, `main.cpp`):** only a **Plugins**
-  list window (status, capabilities, last error, Enable/Disable/Reload) and
-  the same console commands. Panels, menus and toolbar contributions are not
-  rendered there; the window says so.
 - **Configuration:** `CRUMBLT_STUDIO_CONFIG_DIR` overrides the user config
   directory for tests/portable runs. Plugin state is `plugin_state.json` and
   packages live under `plugins/`; project plugins live under
@@ -452,8 +448,6 @@ Each example has its own `plugin.json`, `main.luau` and README; see
   plugin-rendered custom viewport or 3D overlays, inter-plugin dependencies or
   shared modules, per-project plugin data inside room packages. `studio_api`
   is versioned so these can be added later.
-- Legacy ImGui Studio only lists plugins; panels/menus/toolbars render only
-  in Qt Studio.
 - `HttpGet` is GET-only, does not follow redirects, and sends no custom
   headers (no auth/cookie forwarding).
 - Scene undo snapshots do not include ScriptAttributes.

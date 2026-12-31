@@ -6,26 +6,19 @@
 # this to re-zip. Same-version re-publish is fine for content fixes:
 # the launcher re-downloads when latest.json's sha256 differs.
 #
-# Studio: when build\qt\src\studio\crumblt-studio.exe exists (the Qt UI build),
-# the Studio zip bundles that build instead of the legacy one:
-#   crumblt-studio.exe        - Qt 6 Widgets shell (editor UI + viewport)
-#   crumblt-studio-legacy.exe - ImGui editor; owns --headless/--capture-quality/--capture-rt
-#                               and is launched by crumblt-studio.exe to forward those flags
+# Studio: bundles the Qt 6 Widgets build from build\qt\src\studio\crumblt-studio.exe:
+#   crumblt-studio.exe        - Qt 6 Widgets shell (editor UI + viewport) and the native
+#                               --headless/--capture-quality/--capture-rt entry points
 #   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
-# Pass -LegacyStudio to keep bundling build\src\studio (pre-Qt editor).
 #
-# Client: when build\qt\src\client\crumblt-client.exe exists (the Qt UI build),
-# the Client zip bundles that build instead of the legacy one:
-#   crumblt-client.exe        - Qt 6 Widgets shell (login/rooms/handshake/world)
-#   crumblt-client-legacy.exe - ImGui/SDL client; owns --headless/--capture-quality/
-#                               --capture-rt/--self-test-gravity/--play-local and is
-#                               launched by crumblt-client.exe to forward those flags
+# Client: bundles the Qt 6 Widgets build from build\qt\src\client\crumblt-client.exe:
+#   crumblt-client.exe        - Qt 6 Widgets shell (login/rooms/handshake/world) and the
+#                               native --headless/--capture-quality/--capture-rt/
+#                               --self-test-gravity/--play-local entry points
 #   Qt 6 runtime + plugins    - staged with windeployqt from the Qt kit
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
-# Pass -LegacyClient to keep bundling build\src\client (pre-Qt client).
-#
-# Avatar rig (M4): both zips include assets\models\avatar\avatar_animated_v3.glb
+## Avatar rig (M4): both zips include assets\models\avatar\avatar_animated_v3.glb
 # plus its NOTICE file; the SHA-256 is verified before staging.
 #
 # Launcher setup zip: both launcher exes plus the MinGW runtime DLLs they
@@ -34,8 +27,6 @@
 # Without those DLLs the launcher fails to start on machines without MinGW.
 param(
   [string]$Version = '1.5.0',
-  [switch]$LegacyStudio,
-  [switch]$LegacyClient,
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
   [string]$QtCompilerBin = 'C:\Qt\Tools\mingw1510_64\bin',
   [string]$LauncherCompilerBin = 'C:\mingw64\bin',
@@ -50,12 +41,11 @@ function Zip-Stage($srcDir,$zipPath,$exeSrc){
   $stage=Join-Path $env:TEMP ('crumblt-stage-'+[guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Path $stage | Out-Null
   if (Test-Path $srcDir) {
-    Get-ChildItem $srcDir -Force | Where-Object { $_.Name -ne 'imgui.ini' } | ForEach-Object {
+    Get-ChildItem $srcDir -Force | ForEach-Object {
       Copy-Item $_.FullName (Join-Path $stage $_.Name) -Recurse -Force
     }
   }
   if ($exeSrc) { Copy-Item $exeSrc (Join-Path $stage (Split-Path $exeSrc -Leaf)) -Force }
-  Remove-Item (Join-Path $stage 'imgui.ini') -ErrorAction SilentlyContinue
   if (Test-Path $zipPath) { Remove-Item $zipPath }
   [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zipPath)
   Remove-Item $stage -Recurse
@@ -63,82 +53,73 @@ function Zip-Stage($srcDir,$zipPath,$exeSrc){
 $clientStage=Join-Path $outRoot 'crumblt-client'
 $studioStage=Join-Path $outRoot 'crumblt-studio'
 
-# ---- Studio: pick the Qt build when present -------------------------------
+# ---- Studio (Qt 6 Widgets build, required) -------------------------------
 $qtStudioDir = Join-Path $root 'build\qt\src\studio'
 $qtStudioExe = Join-Path $qtStudioDir 'crumblt-studio.exe'
-$useQtStudio = (-not $LegacyStudio) -and (Test-Path $qtStudioExe)
-if ($useQtStudio) {
-  if (-not (Test-Path $studioStage)) { New-Item -ItemType Directory -Path $studioStage | Out-Null }
-  $wd = Join-Path $QtBin 'windeployqt.exe'
-  if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>, or -LegacyStudio)" }
-  foreach ($f in @('crumblt-studio.exe','crumblt-studio-legacy.exe','wasmtime.dll','SDL3.dll')) {
-    $src = Join-Path $qtStudioDir $f
-    if (-not (Test-Path $src)) { throw "missing $src - build the Qt studio first (cmake --build build/qt)" }
-    Copy-Item $src (Join-Path $studioStage $f) -Force
-  }
-  # Drop old Qt plugin folders so windeployqt stages a clean set.
-  foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
-    $dst = Join-Path $studioStage $d
-    if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-  }
-  # The staging folder persists between runs; Studio writes project scripts
-  # (scripts*.luau) next to its exe when launched from the staged folder.
-  # Those are user project data, not part of the editor install.
-  if (Test-Path (Join-Path $studioStage 'scripts')) { Remove-Item (Join-Path $studioStage 'scripts') -Recurse -Force }
-  # Account login config next to the exe (URL + publishable anon key).
-  $supa = Join-Path $root 'supabase.json'
-  if (Test-Path $supa) { Copy-Item $supa (Join-Path $studioStage 'supabase.json') -Force }
-  & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $studioStage (Join-Path $studioStage 'crumblt-studio.exe') | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
-  foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
-    Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $studioStage $f) -Force
-  }
-  $licDir = Join-Path $root 'third_party\licenses'
-  Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-LGPLv3.txt') -Force
-  Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-GPLv3.txt') -Force
-  Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $studioStage 'QT-NOTICE.txt') -Force
-  Set-Content (Join-Path $studioStage 'README.txt') ("Crumblt Studio (Qt UI)`r`nRun crumblt-studio.exe.`r`n`r`nThe editor UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`ncrumblt-studio-legacy.exe is the previous ImGui editor. It is kept beside the Qt exe for`r`nheadless/automation flags (--headless, --capture-quality, --capture-rt), which`r`ncrumblt-studio.exe forwards to it automatically.`r`n")
-  $studioExeSrc = Join-Path $studioStage 'crumblt-studio.exe'
-} else {
-  $studioExeSrc = Join-Path $root 'build\src\studio\crumblt-studio.exe'
+if (-not (Test-Path $qtStudioExe)) { throw "missing $qtStudioExe - build the Qt Studio first (cmake --build build/qt --target crumblt-studio)" }
+if (-not (Test-Path $studioStage)) { New-Item -ItemType Directory -Path $studioStage | Out-Null }
+$wd = Join-Path $QtBin 'windeployqt.exe'
+if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>)" }
+foreach ($f in @('crumblt-studio.exe','wasmtime.dll','SDL3.dll')) {
+  $src = Join-Path $qtStudioDir $f
+  if (-not (Test-Path $src)) { throw "missing $src - build the Qt Studio first (cmake --build build/qt --target crumblt-studio)" }
+  Copy-Item $src (Join-Path $studioStage $f) -Force
 }
+# Drop stale legacy exe and old Qt plugin folders so the package is clean.
+Remove-Item (Join-Path $studioStage 'crumblt-studio-legacy.exe') -ErrorAction SilentlyContinue
+foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
+  $dst = Join-Path $studioStage $d
+  if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+}
+# The staging folder persists between runs; Studio writes project scripts
+# (scripts*.luau) next to its exe when launched from the staged folder.
+# Those are user project data, not part of the editor install.
+if (Test-Path (Join-Path $studioStage 'scripts')) { Remove-Item (Join-Path $studioStage 'scripts') -Recurse -Force }
+# Account login config next to the exe (URL + publishable anon key).
+$supa = Join-Path $root 'supabase.json'
+if (Test-Path $supa) { Copy-Item $supa (Join-Path $studioStage 'supabase.json') -Force }
+& $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $studioStage (Join-Path $studioStage 'crumblt-studio.exe') | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
+foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+  Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $studioStage $f) -Force
+}
+$licDir = Join-Path $root 'third_party\licenses'
+Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-LGPLv3.txt') -Force
+Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-GPLv3.txt') -Force
+Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $studioStage 'QT-NOTICE.txt') -Force
+Set-Content (Join-Path $studioStage 'README.txt') ("Crumblt Studio`r`nRun crumblt-studio.exe.`r`n`r`nThe editor UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`nAutomation flags (--headless, --capture-quality, --capture-rt) are handled by the same exe.`r`n")
 
-# ---- Client: pick the Qt build when present -------------------------------
+# ---- Client (Qt 6 Widgets build, required) -------------------------------
 $qtClientDir = Join-Path $root 'build\qt\src\client'
 $qtClientExe = Join-Path $qtClientDir 'crumblt-client.exe'
-$useQtClient = (-not $LegacyClient) -and (Test-Path $qtClientExe)
-if ($useQtClient) {
-  if (-not (Test-Path $clientStage)) { New-Item -ItemType Directory -Path $clientStage | Out-Null }
-  $wd = Join-Path $QtBin 'windeployqt.exe'
-  if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>, or -LegacyClient)" }
-  foreach ($f in @('crumblt-client.exe','crumblt-client-legacy.exe','wasmtime.dll','SDL3.dll')) {
-    $src = Join-Path $qtClientDir $f
-    if (-not (Test-Path $src)) { throw "missing $src - build the Qt client first (cmake --build build/qt)" }
-    Copy-Item $src (Join-Path $clientStage $f) -Force
-  }
-  # Drop old Qt plugin folders so windeployqt stages a clean set.
-  foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
-    $dst = Join-Path $clientStage $d
-    if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
-  }
-  # Account login config next to the exe (URL + publishable anon key).
-  $supa = Join-Path $root 'supabase.json'
-  if (Test-Path $supa) { Copy-Item $supa (Join-Path $clientStage 'supabase.json') -Force }
-  & $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $clientStage (Join-Path $clientStage 'crumblt-client.exe') | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
-  foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
-    Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $clientStage $f) -Force
-  }
-  $licDir = Join-Path $root 'third_party\licenses'
-  Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-LGPLv3.txt') -Force
-  Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-GPLv3.txt') -Force
-  Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $clientStage 'QT-NOTICE.txt') -Force
-  Set-Content (Join-Path $clientStage 'README.txt') ("Crumblt Client (Qt UI)`r`nRun crumblt-client.exe.`r`n`r`nThe game client UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`ncrumblt-client-legacy.exe is the previous ImGui/SDL client. It is kept beside the Qt exe for`r`nheadless/automation flags (--headless, --capture-quality, --capture-rt, --self-test-gravity,`r`n--play-local, --latency-probe, --simulate-wasd, --duration, --max-packets, --drop-rate),`r`nwhich crumblt-client.exe forwards to it automatically.`r`n")
-  $clientExeSrc = Join-Path $clientStage 'crumblt-client.exe'
-} else {
-  $clientExeSrc = Join-Path $root 'build\src\client\crumblt-client.exe'
+if (-not (Test-Path $qtClientExe)) { throw "missing $qtClientExe - build the Qt Client first (cmake --build build/qt --target crumblt-client)" }
+if (-not (Test-Path $clientStage)) { New-Item -ItemType Directory -Path $clientStage | Out-Null }
+$wd = Join-Path $QtBin 'windeployqt.exe'
+if (-not (Test-Path $wd)) { throw "windeployqt.exe not found at $wd (pass -QtBin <dir>)" }
+foreach ($f in @('crumblt-client.exe','wasmtime.dll','SDL3.dll')) {
+  $src = Join-Path $qtClientDir $f
+  if (-not (Test-Path $src)) { throw "missing $src - build the Qt Client first (cmake --build build/qt --target crumblt-client)" }
+  Copy-Item $src (Join-Path $clientStage $f) -Force
 }
-
+# Drop stale legacy exe and old Qt plugin folders so the package is clean.
+Remove-Item (Join-Path $clientStage 'crumblt-client-legacy.exe') -ErrorAction SilentlyContinue
+foreach ($d in @('platforms','styles','imageformats','tls','networkinformation','generic','iconengines','platforminputcontexts')) {
+  $dst = Join-Path $clientStage $d
+  if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+}
+# Account login config next to the exe (URL + publishable anon key).
+$supa = Join-Path $root 'supabase.json'
+if (Test-Path $supa) { Copy-Item $supa (Join-Path $clientStage 'supabase.json') -Force }
+& $wd --release --no-translations --no-system-d3d-compiler --no-opengl-sw --dir $clientStage (Join-Path $clientStage 'crumblt-client.exe') | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "windeployqt failed (exit $LASTEXITCODE)" }
+foreach ($f in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+  Copy-Item (Join-Path $QtCompilerBin $f) (Join-Path $clientStage $f) -Force
+}
+$licDir = Join-Path $root 'third_party\licenses'
+Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-LGPLv3.txt') -Force
+Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-GPLv3.txt') -Force
+Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $clientStage 'QT-NOTICE.txt') -Force
+Set-Content (Join-Path $clientStage 'README.txt') ("Crumblt Client`r`nRun crumblt-client.exe.`r`n`r`nThe game client UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`nAutomation flags (--headless, --capture-quality, --capture-rt, --self-test-gravity, --play-local,`r`n--latency-probe, --simulate-wasd, --duration, --max-packets, --drop-rate, --verbose-network)`r`nare handled by the same exe.`r`n")
 # ---- Avatar rig assets (M4) ---------------------------------------------
 # Client/Studio packages ship the animated avatar rig + notice under
 # assets\models\avatar next to the exes so the runtime resolves
@@ -158,8 +139,8 @@ foreach ($stageDir in @($clientStage, $studioStage)) {
   foreach ($f in $avatarFiles) { Copy-Item (Join-Path $avatarSrc $f) (Join-Path $dst $f) -Force }
 }
 
-Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") $clientExeSrc
-Zip-Stage $studioStage (Join-Path $outRoot "crumblt-studio-v$Version-win64.zip") $studioExeSrc
+Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") $null
+Zip-Stage $studioStage (Join-Path $outRoot "crumblt-studio-v$Version-win64.zip") $null
 
 # Stable launcher setup zip (never versioned - website links here forever)
 $setupZip=Join-Path $outRoot 'crumblt-launcher-setup.zip'

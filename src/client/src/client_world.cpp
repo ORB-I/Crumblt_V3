@@ -33,9 +33,6 @@
 #include <GL/gl.h>
 #include <GL/glu.h>
 
-#include "imgui.h"
-#include "imgui_impl_sdl3.h"
-#include "imgui_impl_opengl3.h"
 
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/ecs.hpp"
@@ -53,7 +50,6 @@
 #include "crumblt/core/client_script_runtime.hpp"
 #include "crumblt/core/gui_render.hpp"
 
-#include "join_menu.hpp"
 #include "client_world.hpp"
 #include "client_render.hpp"
 #include "client_session.hpp"
@@ -183,7 +179,7 @@ static void send_resync_request(ENetPeer* peer, ENetHost* client, uint32_t entit
 }
 
 // ============================================================================
-// Stepwise runtime (shared by Qt client and the legacy SDL/ImGui + headless loop)
+// Stepwise runtime (shared by the Qt client and the headless loop)
 // ============================================================================
 struct WorldRuntime::Impl {
     struct PendingInput {
@@ -1425,7 +1421,7 @@ void WorldRuntime::Impl::render(int width, int height) {
     crumblt::client_render::draw_post_process(0, 0, width, height, aspect);
 
     // M5: per-client PlayerGui drawn above the world and its post-process.
-    // Host overlays (ImGui / Qt widgets) are drawn after render() returns.
+    // Host overlays (Qt widgets) are drawn after render() returns.
     if (client_scripts) {
         gui_set_view_size(width, height);
         gui_renderer.draw_runtime(client_scripts->gui_runtime(), width, height);
@@ -1624,191 +1620,14 @@ bool WorldRuntime::leave_requested() const { return impl_->leave_to_menu; }
 WorldExit WorldRuntime::exit_reason() const { return impl_->stop_and_exit(); }
 
 // ============================================================================
-// Legacy SDL + Dear ImGui / headless loop (drives the same WorldRuntime)
+// Headless automation loop (drives the same WorldRuntime without a window).
+// Interactive Qt hosts step WorldRuntime directly from their own timer.
 // ============================================================================
 WorldExit run_world_loop(crumblt::client_session::SessionState& session, WorldParams& params) {
     WorldRuntime rt(session, params);
-    const bool gui = !params.headless && params.window && params.gl_context;
-    bool in_chat_mode = false;
-    bool show_session_menu = false;
-    std::string chat_input_buffer;
-    bool gui_text_active = false;
-
     while (g_running && rt.running()) {
         WorldInput in;
-        if (gui) {
-            SDL_Event sdl_event;
-            while (SDL_PollEvent(&sdl_event)) {
-                ImGui_ImplSDL3_ProcessEvent(&sdl_event);
-                if (sdl_event.type == SDL_EVENT_QUIT) {
-                    rt.request_quit();
-                } else if (sdl_event.type == SDL_EVENT_WINDOW_RESIZED) {
-                    params.win_width = sdl_event.window.data1;
-                    params.win_height = sdl_event.window.data2;
-                } else if (sdl_event.type == SDL_EVENT_MOUSE_MOTION) {
-                    if (!in_chat_mode && !show_session_menu)
-                        rt.gui_pointer_move(sdl_event.motion.x, sdl_event.motion.y);
-                } else if (sdl_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                    if (sdl_event.button.button == SDL_BUTTON_LEFT && !in_chat_mode && !show_session_menu)
-                        rt.gui_pointer_down(1, sdl_event.button.x, sdl_event.button.y);
-                } else if (sdl_event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-                    if (sdl_event.button.button == SDL_BUTTON_LEFT && !in_chat_mode && !show_session_menu)
-                        rt.gui_pointer_up(1, sdl_event.button.x, sdl_event.button.y);
-                } else if (sdl_event.type == SDL_EVENT_MOUSE_WHEEL) {
-                    if (!in_chat_mode && !show_session_menu)
-                        rt.gui_pointer_wheel(sdl_event.wheel.mouse_x, sdl_event.wheel.mouse_y,
-                                             sdl_event.wheel.y);
-                } else if (sdl_event.type == SDL_EVENT_KEY_DOWN) {
-                    if (!in_chat_mode && !show_session_menu && rt.gui_keyboard_captured()) {
-                        // A focused TextBox owns the keyboard: host shortcuts
-                        // (Esc menu, Slash/Enter chat) and WASD wait.
-                        if (!sdl_event.key.repeat) {
-                            switch (sdl_event.key.key) {
-                                case SDLK_ESCAPE: rt.gui_escape(); break;
-                                case SDLK_RETURN:
-                                case SDLK_KP_ENTER: rt.gui_submit(); break;
-                                case SDLK_BACKSPACE: rt.gui_backspace(); break;
-                                case SDLK_TAB:
-                                    rt.gui_tab_focus((sdl_event.key.mod & SDL_KMOD_SHIFT) != 0);
-                                    break;
-                                default: break;
-                            }
-                        }
-                    } else if (!in_chat_mode) {
-                        if (!sdl_event.key.repeat && sdl_event.key.key == SDLK_ESCAPE) {
-                            show_session_menu = !show_session_menu;
-                        } else if (sdl_event.key.key == SDLK_SLASH || sdl_event.key.key == SDLK_RETURN) {
-                            in_chat_mode = true;
-                            chat_input_buffer.clear();
-                            SDL_StartTextInput(params.window);
-                            std::cout << "[Chat] Type your message (press ENTER to send, ESC to cancel):\n> ";
-                            std::cout.flush();
-                        } else if (!sdl_event.key.repeat && sdl_event.key.key == SDLK_TAB) {
-                            // Tab moves focus into the first PlayerGui TextBox,
-                            // if the room has one (Shift+Tab: last one).
-                            rt.gui_tab_focus((sdl_event.key.mod & SDL_KMOD_SHIFT) != 0);
-                        }
-                    } else {
-                        if (sdl_event.key.key == SDLK_RETURN || sdl_event.key.key == SDLK_KP_ENTER) {
-                            if (!chat_input_buffer.empty()) rt.send_chat(chat_input_buffer);
-                            chat_input_buffer.clear();
-                            in_chat_mode = false;
-                            SDL_StopTextInput(params.window);
-                        } else if (sdl_event.key.key == SDLK_ESCAPE) {
-                            chat_input_buffer.clear();
-                            in_chat_mode = false;
-                            SDL_StopTextInput(params.window);
-                            std::cout << "[Chat] Cancelled.\n";
-                        } else if (sdl_event.key.key == SDLK_BACKSPACE) {
-                            if (!chat_input_buffer.empty()) {
-                                chat_input_buffer.pop_back();
-                                std::cout << "\b \b";
-                                std::cout.flush();
-                            }
-                        }
-                    }
-                } else if (sdl_event.type == SDL_EVENT_TEXT_INPUT) {
-                    if (in_chat_mode) {
-                        chat_input_buffer += sdl_event.text.text;
-                        std::cout << sdl_event.text.text;
-                        std::cout.flush();
-                    } else if (!show_session_menu && rt.gui_keyboard_captured()) {
-                        rt.gui_char(sdl_event.text.text);
-                    }
-                }
-            }
-            // Text input is enabled only while a GUI TextBox owns focus (chat
-            // mode manages its own start/stop).
-            const bool want_gui_text = !in_chat_mode && rt.gui_keyboard_captured();
-            if (want_gui_text && !gui_text_active) {
-                SDL_StartTextInput(params.window);
-                gui_text_active = true;
-            } else if (!want_gui_text && gui_text_active) {
-                if (!in_chat_mode) SDL_StopTextInput(params.window);
-                gui_text_active = false;
-            }
-            ImGui_ImplOpenGL3_NewFrame();
-            ImGui_ImplSDL3_NewFrame();
-            ImGui::NewFrame();
-
-            if (!in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured()) {
-                ImGuiIO& io = ImGui::GetIO();
-                if (io.MouseDown[ImGuiMouseButton_Right]) {
-                    in.orbit_dx = io.MouseDelta.x;
-                    in.orbit_dy = io.MouseDelta.y;
-                }
-            }
-
-            if (!in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured() &&
-                !ImGui::GetIO().WantCaptureKeyboard) {
-                const bool* key_state = SDL_GetKeyboardState(nullptr);
-                if (key_state) {
-                    in.forward = key_state[SDL_SCANCODE_W] || key_state[SDL_SCANCODE_UP];
-                    in.backward = key_state[SDL_SCANCODE_S] || key_state[SDL_SCANCODE_DOWN];
-                    in.left = key_state[SDL_SCANCODE_A] || key_state[SDL_SCANCODE_LEFT];
-                    in.right = key_state[SDL_SCANCODE_D] || key_state[SDL_SCANCODE_RIGHT];
-                    in.jump_held = key_state[SDL_SCANCODE_SPACE];
-                }
-            }
-        }
-
-        const bool allow_gameplay = !in_chat_mode && !show_session_menu && !rt.gui_keyboard_captured();
-        if (!rt.step(in, allow_gameplay)) {
-            if (gui) ImGui::Render();
-            break;
-        }
-
-        if (gui) {
-            const auto& ov = rt.overlay();
-            rt.render(params.win_width, params.win_height);
-
-            if (show_session_menu) {
-                ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
-                ImGui::SetNextWindowSize(ImVec2(330, 0), ImGuiCond_FirstUseEver);
-                ImGui::Begin("Session");
-                ImGui::Text("Room: %s", ov.room_label.c_str());
-                ImGui::Text("User: %s", ov.face_label.c_str());
-                ImGui::Text("Entity: %u", ov.entity_id);
-                ImGui::Text("Joined space: %zu entities (%d avatars)", ov.entity_count, ov.avatar_count);
-                { const auto cur_tier = crumblt::client_render::quality_tier();
-                  int qt = cur_tier == crumblt::render::QualityTier::RayTraced ? 2 : (cur_tier == crumblt::render::QualityTier::Standard ? 1 : 0);
-                  if (ImGui::Combo("Quality", &qt, "Primitive\0Standard\0Ray Traced\0"))
-                      crumblt::client_render::set_quality_tier(qt == 2 ? crumblt::render::QualityTier::RayTraced : (qt == 1 ? crumblt::render::QualityTier::Standard : crumblt::render::QualityTier::Primitive)); }
-                { const auto cur_aa = crumblt::render::aa_mode();
-                  int am = cur_aa == crumblt::render::AntiAliasingMode::Dynamic ? 2 : (cur_aa == crumblt::render::AntiAliasingMode::FXAA ? 1 : 0);
-                  if (ImGui::Combo("Anti-Aliasing", &am, "Off\0FXAA\0Dynamic\0"))
-                      crumblt::render::set_aa_mode(am == 2 ? crumblt::render::AntiAliasingMode::Dynamic : (am == 1 ? crumblt::render::AntiAliasingMode::FXAA : crumblt::render::AntiAliasingMode::Off)); }
-                ImGui::Separator();
-                if (ImGui::Button("Resume")) {
-                    show_session_menu = false;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Leave Room")) {
-                    rt.request_leave();
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Quit")) {
-                    rt.request_quit();
-                }
-                ImGui::TextDisabled("Press Esc to close this menu.");
-                ImGui::End();
-            }
-
-            if (ov.since_join_seconds < 4.0 && !rt.leave_requested() && !rt.quit_requested()) {
-                ImGui::SetNextWindowPos(
-                    ImVec2(params.win_width * 0.5f, 70.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-                ImGui::Begin("JoinBanner", nullptr,
-                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs);
-                ImGui::Text("Joined space: %s (%zu entities)",
-                            ov.room_label.c_str(), ov.entity_count);
-                ImGui::End();
-            }
-
-            ImGui::Render();
-            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-            SDL_GL_SwapWindow(params.window);
-        }
+        if (!rt.step(in, true)) break;
         rt.finish_frame(true);
     }
     return rt.stop_and_exit();

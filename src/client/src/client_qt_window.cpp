@@ -1348,7 +1348,12 @@ void ClientQtWindow::enterWorld() {
     launch.client_name = join_request_.username.empty() ? uploaderName() : join_request_.username;
     launch.face_name = join_request_.face_name;
     launch.initial_chat = options_.initial_chat;
+    launch.simulate_wasd = options_.simulate_wasd;
     launch.duration_seconds = options_.duration_seconds;
+    launch.max_packets = options_.max_packets;
+    launch.simulated_loss_rate = options_.simulated_loss_rate;
+    launch.verbose_network = options_.verbose_network;
+    launch.latency_probe = options_.latency_probe;
     stack_->setCurrentWidget(world_page_);
     world_page_->start(session_, launch);
 }

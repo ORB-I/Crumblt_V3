@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 #include <vector>
-#include "join_menu.hpp"
+#include "join_types.hpp"
 namespace crumblt::supervisor_client {
 bool token_is_valid(const std::string& token);
 

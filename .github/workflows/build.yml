@@ -7,6 +7,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: 'win64_msvc2022_64'
+          cache: true
       - name: Configure (MSVC, warnings-as-errors)
         run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCRUMBLT_WARNINGS_AS_ERRORS=ON
       - name: Build

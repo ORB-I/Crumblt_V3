@@ -26,7 +26,12 @@ struct WorldLaunch {
     std::string client_name;
     std::string face_name;
     std::string initial_chat;
+    bool simulate_wasd{false};
     int duration_seconds{-1};
+    int max_packets{-1};
+    float simulated_loss_rate{0.0f};
+    bool verbose_network{false};
+    bool latency_probe{false};
 };
 
 class WorldPage;
@@ -63,7 +68,7 @@ private:
 
 // In-world page: the OpenGL viewport plus the Qt overlay (chat log, chat
 // input, session menu, join banner), driven by a 60 Hz step timer that calls
-// the same stepwise WorldRuntime as the legacy SDL/ImGui loop.
+// the same stepwise WorldRuntime as the headless loop.
 class WorldPage : public QWidget {
     Q_OBJECT
 public:

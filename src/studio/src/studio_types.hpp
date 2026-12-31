@@ -19,9 +19,8 @@
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/room_state.hpp"
 #include <GL/gl.h>
-#ifdef CRUMBLT_UI_QT
-// Qt builds use the same GizmoState values as the legacy ImGuizmo path, but
-// do not compile or link Dear ImGui. The Qt viewport draws its own gizmo.
+// GizmoState uses the same values as the editor gizmo; the Qt viewport draws
+// its own OpenGL gizmo, so no ImGui headers are involved.
 struct ImVec2 {
     float x{0.0f};
     float y{0.0f};
@@ -32,10 +31,6 @@ namespace ImGuizmo {
 enum OPERATION { TRANSLATE = 0, ROTATE = 1, SCALE = 2 };
 enum MODE { LOCAL = 0, WORLD = 1 };
 } // namespace ImGuizmo
-#else
-#include "imgui.h"
-#include "ImGuizmo.h"
-#endif
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/client_script_runtime.hpp"
@@ -839,12 +834,8 @@ struct DeveloperConsole {
         custom_help[key] = help;
     }
 
-    // Defined below: execute() dispatch, command implementations, and ImGui rendering.
+    // Defined below: execute() dispatch and command implementations.
     void execute(const std::string& raw_line);
-#ifndef CRUMBLT_UI_QT
-    void render();
-    static int input_callback(ImGuiInputTextCallbackData* data);
-#endif
     std::string complete(const std::string& line) const;
     void emit_help(const std::string& topic);
     void cmd_script(const std::vector<std::string>& args, bool force, const std::string& raw_line);

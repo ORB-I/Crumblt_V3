@@ -5,7 +5,11 @@
 #   $env:LLVM_MINGW_ROOT = 'C:/path/to/llvm-mingw'
 #   cmake -S . -B build/arm64 -G Ninja \
 #     "-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/llvm-mingw-aarch64.cmake" \
-#     "-DCMAKE_BUILD_TYPE=Release" "-DCRUMBLT_UI_QT=OFF" "-DCRUMBLT_BUILD_TESTS=OFF"
+#     "-DCMAKE_BUILD_TYPE=Release" "-DCRUMBLT_BUILD_TESTS=OFF"
+#
+# NOTE: Qt 6 is required; point CMAKE_PREFIX_PATH at an aarch64 Qt 6 kit for
+# the target platform (or configure with CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH
+# and an x64 kit for testing only).
 #
 # LLVM_MINGW_ROOT must point at the unpacked x86_64-host llvm-mingw directory
 # that contains bin/, include/ and the aarch64-w64-mingw32 sysroot. Use the

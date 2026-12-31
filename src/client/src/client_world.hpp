@@ -33,7 +33,7 @@ enum class WorldExit {
     LeaveToMenu
 };
 
-// Per-frame input supplied by the host (SDL/ImGui or Qt).
+// Per-frame input supplied by the host (Qt or headless).
 struct WorldInput {
     bool forward{false};
     bool backward{false};
@@ -58,9 +58,9 @@ struct WorldOverlayState {
     double since_join_seconds{0.0};
 };
 
-// Stepwise world runtime shared by the Qt client and the legacy/headless
-// SDL+ImGui loop. Call step() each frame; call render() with a current GL
-// context (Qt paintGL, or after SDL_GL_MakeCurrent) to draw the 3D scene.
+// Stepwise world runtime shared by the Qt client and the headless
+// automation loop. Call step() each frame; call render() with a current GL
+// context (Qt paintGL) to draw the 3D scene.
 class WorldRuntime {
 public:
     WorldRuntime(crumblt::client_session::SessionState& session, const WorldParams& params);

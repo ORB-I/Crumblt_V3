@@ -26,61 +26,35 @@ set(STUDIO_COMMON_LIBS
     shell32
 )
 
-# The legacy Dear ImGui editor. It still owns every console/CLI entry point
-# (--headless, --capture-quality, --capture-rt) and is the fallback UI when
-# Qt is not installed.
-add_executable(crumblt-studio-legacy
-    src/main.cpp
-    ${STUDIO_CORE_SOURCES}
-    src/studio_ui.cpp
+# Qt 6 Widgets Studio. The interactive editor and the CLI/automation entry
+# points (--headless, --capture-quality, --capture-rt) live in this binary.
+add_executable(crumblt-studio
+    src/main_qt.cpp
+    src/studio_qt_window.cpp
+    src/studio_qt_viewport.cpp
+    src/studio_qt_panels.cpp
+    src/studio_qt_plugins.cpp
     src/studio_headless.cpp
+    ${STUDIO_CORE_SOURCES}
 )
-target_link_libraries(crumblt-studio-legacy PRIVATE crumblt-core imgui ${STUDIO_COMMON_LIBS})
-target_compile_features(crumblt-studio-legacy PRIVATE cxx_std_20)
-if(WIN32)
-    set_target_properties(crumblt-studio-legacy PROPERTIES WIN32_EXECUTABLE TRUE)
-endif()
+set_target_properties(crumblt-studio PROPERTIES
+    AUTOMOC ON
+    WIN32_EXECUTABLE TRUE
+)
+target_include_directories(crumblt-studio PRIVATE ${CMAKE_SOURCE_DIR}/src/qt_common)
+target_link_libraries(crumblt-studio PRIVATE
+    crumblt-core
+    Qt6::Widgets
+    Qt6::OpenGLWidgets
+    Qt6::OpenGL
+    ${STUDIO_COMMON_LIBS}
+)
+target_compile_features(crumblt-studio PRIVATE cxx_std_20)
 if(TARGET SDL3-shared)
-    add_custom_command(TARGET crumblt-studio-legacy POST_BUILD
+    add_custom_command(TARGET crumblt-studio POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:SDL3-shared>
-            $<TARGET_FILE_DIR:crumblt-studio-legacy>
+            $<TARGET_FILE_DIR:crumblt-studio>
     )
 endif()
-crumblt_apply_warnings(crumblt-studio-legacy)
-
-if(CRUMBLT_UI_QT_ENABLED)
-    add_executable(crumblt-studio
-        src/main_qt.cpp
-        src/studio_qt_window.cpp
-        src/studio_qt_viewport.cpp
-        src/studio_qt_panels.cpp
-        src/studio_qt_plugins.cpp
-        ${STUDIO_CORE_SOURCES}
-    )
-    set_target_properties(crumblt-studio PROPERTIES
-        AUTOMOC ON
-        WIN32_EXECUTABLE TRUE
-    )
-    target_compile_definitions(crumblt-studio PRIVATE CRUMBLT_UI_QT=1)
-    target_include_directories(crumblt-studio PRIVATE ${CMAKE_SOURCE_DIR}/src/qt_common)
-    target_link_libraries(crumblt-studio PRIVATE
-        crumblt-core
-        Qt6::Widgets
-        Qt6::OpenGLWidgets
-        Qt6::OpenGL
-        ${STUDIO_COMMON_LIBS}
-    )
-    target_compile_features(crumblt-studio PRIVATE cxx_std_20)
-    if(TARGET SDL3-shared)
-        add_custom_command(TARGET crumblt-studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                $<TARGET_FILE:SDL3-shared>
-                $<TARGET_FILE_DIR:crumblt-studio>
-        )
-    endif()
-    crumblt_apply_warnings(crumblt-studio)
-else()
-    # No Qt available: the ImGui editor keeps the familiar executable name.
-    set_target_properties(crumblt-studio-legacy PROPERTIES OUTPUT_NAME crumblt-studio)
-endif()
+crumblt_apply_warnings(crumblt-studio)

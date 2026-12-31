@@ -1,7 +1,4 @@
 #include "studio_all.hpp"
-#ifndef CRUMBLT_UI_QT
-#include "ImGuizmo.h"
-#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -171,47 +168,10 @@ void assign_model_to_entity(crumblt::Registry& registry, AssetCache& assets,
 void draw_transform_gizmo(crumblt::Registry& registry, entt::entity selected_entity,
                           const Camera& camera, const ViewportRect& viewport,
                           GizmoState& gizmo, bool playing, ProjectState& project) {
-#if defined(CRUMBLT_UI_QT)
     // The Qt viewport renders and manipulates its own OpenGL gizmo.
     (void)registry; (void)selected_entity; (void)camera; (void)viewport;
     (void)gizmo; (void)playing; (void)project;
     return;
-#else
-    if (playing || !gizmo.enabled) return;
-    if (!viewport.valid || viewport.width < 1.0f || viewport.height < 1.0f) return;
-    if (selected_entity == entt::null || !registry.valid(selected_entity)) return;
-
-    auto* transform = registry.try_get<crumblt::ecs::Transform>(selected_entity);
-    if (!transform) return;
-
-    const Mat4 view = mat4_look_at(camera.pos, camera.target, crumblt::math::Vec3(0.0f, 1.0f, 0.0f));
-    const Mat4 projection = mat4_perspective(
-        60.0f, viewport.width / std::max(1.0f, viewport.height), 0.1f, 1000.0f);
-    Mat4 object = mat4_from_trs(transform->position, transform->rotation, transform->scale);
-
-    ImGuizmo::SetOrthographic(false);
-    ImGuizmo::AllowAxisFlip(false);
-    ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
-    ImGuizmo::SetRect(viewport.x, viewport.y, viewport.width, viewport.height);
-
-    float snap_values[3] = {0.5f, 0.5f, 0.5f};
-    if (gizmo.operation == ImGuizmo::ROTATE) {
-        snap_values[0] = snap_values[1] = snap_values[2] = 15.0f;
-    }
-    const bool snap_active = gizmo.snap || ImGui::GetIO().KeyCtrl;
-    const float* snap = snap_active ? snap_values : nullptr;
-
-    if (ImGuizmo::Manipulate(view.m, projection.m, gizmo.operation, gizmo.mode,
-                             object.m, nullptr, snap)) {
-        crumblt::math::Vec3 position, scale;
-        crumblt::math::Quat rotation;
-        mat4_to_trs(object, position, rotation, scale);
-        transform->position = position;
-        transform->rotation = rotation;
-        transform->scale = scale;
-        project.dirty = true;
-    }
-#endif
 }
 
 std::string sanitize_file_stem(const std::string& raw) {

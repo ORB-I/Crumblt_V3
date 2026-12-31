@@ -143,41 +143,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(SDL3)
 
-# 6. Dear ImGui (Docking Branch)
-FetchContent_Declare(
-    imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG b8287e786bd5003f5c9f6e41949a2bf9f66ed819
-    GIT_SHALLOW TRUE
-    GIT_PROGRESS TRUE
-)
-FetchContent_MakeAvailable(imgui)
-
-# Dear ImGui static library shared by Studio and the Client join menu.
 find_package(OpenGL REQUIRED)
-if(NOT TARGET imgui)
-    add_library(imgui STATIC
-        ${imgui_SOURCE_DIR}/imgui.cpp
-        ${imgui_SOURCE_DIR}/imgui_demo.cpp
-        ${imgui_SOURCE_DIR}/imgui_draw.cpp
-        ${imgui_SOURCE_DIR}/imgui_tables.cpp
-        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
-        ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
-        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
-        ${imgui_SOURCE_DIR}/misc/cpp/imgui_stdlib.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imguizmo/ImGuizmo.cpp
-    )
-    target_include_directories(imgui PUBLIC
-        ${imgui_SOURCE_DIR}
-        ${imgui_SOURCE_DIR}/backends
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imguizmo
-    )
-    target_link_libraries(imgui PUBLIC
-        SDL3::SDL3
-        OpenGL::GL
-    )
-    target_compile_features(imgui PUBLIC cxx_std_20)
-endif()
 
 # Copy wasmtime.dll to binary output directory on build
 if(WIN32)
@@ -200,20 +166,9 @@ option(CRUMBLT_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(CRUMBLT_SANITIZERS "Enable ASan+UBSan (GNU/Clang Debug)" OFF)
 option(CRUMBLT_ALLOW_PLAINTEXT_REMOTE "Allow http/ws to non-loopback hosts (dev only)" OFF)
 option(CRUMBLT_BUILD_TESTS "Build unit tests" ON)
-# Qt 6 Widgets UI for Studio. When Qt 6 is not found the build falls back to
-# the legacy Dear ImGui editor (output name crumblt-studio) so CI and fresh
-# clones still work. The client UI is still the ImGui/SDL build.
-option(CRUMBLT_UI_QT "Build Studio with the Qt 6 Widgets UI when Qt 6 is available" ON)
-set(CRUMBLT_UI_QT_ENABLED OFF)
-if(CRUMBLT_UI_QT)
-    find_package(Qt6 6.5 QUIET COMPONENTS Widgets OpenGLWidgets OpenGL)
-    if(Qt6_FOUND)
-        set(CRUMBLT_UI_QT_ENABLED ON)
-        message(STATUS "Crumblt UI: Qt ${Qt6_VERSION} Widgets (${Qt6_DIR})")
-    else()
-        message(STATUS "Crumblt UI: Qt 6 not found; building the legacy ImGui UI. Point CMAKE_PREFIX_PATH at a Qt 6 kit to enable Qt.")
-    endif()
-endif()
+# Qt 6 Widgets is required for the Studio and Client UIs.
+find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets OpenGLWidgets OpenGL)
+message(STATUS "Crumblt UI: Qt ${Qt6_VERSION} Widgets (${Qt6_DIR})")
 
 function(crumblt_apply_warnings target)
     if(MSVC)
@@ -262,10 +217,6 @@ endif()
 include(GNUInstallDirs)
 if(TARGET crumblt-client)
     install(TARGETS crumblt-server crumblt-supervisor crumblt-client
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-elseif(TARGET crumblt-client-legacy)
-    # Non-Qt fallback: the legacy client is built with OUTPUT_NAME crumblt-client.
-    install(TARGETS crumblt-server crumblt-supervisor crumblt-client-legacy
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 if(TARGET crumblt-studio)

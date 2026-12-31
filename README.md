@@ -6,17 +6,18 @@ WASM scripts run in a fuel- and memory-limited Wasmtime sandbox.
 
 ## Layout
 
-- `src/studio` — editor (Qt 6 Widgets shell + GL viewport, Play Mode; ImGui fallback)
+- `src/studio` — editor (Qt 6 Widgets shell + GL viewport, Play Mode)
 - `src/server` — room server (ENet/WebSocket, ECS, WASM scripts)
 - `src/supervisor` — HTTP API + `/room/<id>` tunnel proxy; owns rooms, tokens, audit log
-- `src/client` — game client (Qt 6 Widgets shell + GL viewport for login/rooms/handshake/in-world overlays; ImGui/SDL fallback)
+- `src/client` — game client (Qt 6 Widgets shell + GL viewport for login/rooms/handshake/in-world overlays)
 - `src/core` — shared math/ECS/JSON/IO/identity/crypto/WASM sandbox
 - `tests` — unit tests (`ctest`)
 
 ## Build (Windows, primary target)
 
-Requires CMake 3.20+, a C++20 compiler (MinGW-w64 or MSVC), and network access
-on first configure (dependencies are fetched and pinned in the root
+Requires CMake 3.20+, a C++20 compiler (MinGW-w64 or MSVC), Qt 6.5+ (Widgets,
+OpenGLWidgets, OpenGL; point `CMAKE_PREFIX_PATH` at the Qt kit), and network
+access on first configure (dependencies are fetched and pinned in the root
 `CMakeLists.txt`). TLS (`https`/`wss`) uses Windows SChannel, and the Wasmtime
 binary download is Windows-only, so **Windows is the supported platform**;
 Linux/macOS builds are not currently supported.
@@ -38,24 +39,17 @@ Avoid spaces in the build path — SDL's `windres` step breaks on them.
 
 Options: `CRUMBLT_WARNINGS_AS_ERRORS=ON`, `CRUMBLT_SANITIZERS=ON` (GCC/Clang
 Debug), `CRUMBLT_BUILD_TESTS=OFF`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE=ON` (dev
-only; normally plaintext `http`/`ws` to non-loopback hosts is refused),
-`CRUMBLT_UI_QT=ON/OFF` (default ON; Qt 6 Studio and Client UIs when Qt 6 is found).
+only; normally plaintext `http`/`ws` to non-loopback hosts is refused).
 
 ## Studio UI (Qt 6)
 
-With Qt 6 installed, CMake builds the Studio editor as two executables:
-
-- `crumblt-studio` — Qt 6 Widgets shell (menus, docks, Hierarchy, Assets,
-  Inspector, Developer Console, Script Editor) with a `QOpenGLWidget` viewport.
-  Close to the website theme: near-black surfaces, red accents, thin seams.
-- `crumblt-studio-legacy` — the previous Dear ImGui editor. It still owns the
-  automation/console entry points (`--headless`, `--capture-quality`,
-  `--capture-rt`); `crumblt-studio` forwards those flags to it and returns its
-  exit code.
-
-When Qt 6 is not found, or `-DCRUMBLT_UI_QT=OFF`, only the legacy editor is
-built and keeps the name `crumblt-studio`.
-
+CMake requires Qt 6 and builds the Studio editor as a single executable,
+`crumblt-studio`: a Qt 6 Widgets shell (menus, docks, Hierarchy, Assets,
+Inspector, Developer Console, Script Editor) with a `QOpenGLWidget` viewport,
+styled close to the website theme (near-black surfaces, red accents, thin
+seams). The automation/console entry points (`--headless`, `--capture-quality`,
+`--capture-rt`, `--duration`, `--frames`, `--aa`) are handled natively by the
+same executable.
 Reference build with Qt 6.12.1 + MinGW 15.1 (Release only; Debug CRT mismatch
 with Qt's release DLLs causes `0xC0000139` entry-point errors):
 
@@ -91,8 +85,7 @@ fails.
 
 The same operations are available from the Developer Console:
 `plugins list|enable <id>|disable <id>|reload <id>|consent <id>|install <path> [--project]|package <dir>|remove <id>|undo|notifications|logs`.
-The legacy ImGui Studio shows only the plugin list and console commands (no
-plugin panels). Plugin packages, settings and state live in Studio user
+Plugin packages, settings and state live in Studio user
 config (`%APPDATA%/Crumblt/Studio`, override with `CRUMBLT_STUDIO_CONFIG_DIR`)
 and project `plugins/`; nothing is written into rooms or snapshots.
 
@@ -130,25 +123,17 @@ Insert combo and sized in the GUI Inspector.
 
 ## Client UI (Qt 6)
 
-With Qt 6 installed, CMake builds the game client as two executables:
-
-- `crumblt-client` — Qt 6 Widgets shell (login / Continue as Guest, room
-  browser + upload, join handshake screens) with a `QOpenGLWidget` world
-  viewport. Chat log/input, the join banner, and the in-game session menu are
-  Qt widgets layered over the viewport. It shares the website V1 theme
-  (`src/qt_common/crumblt_qt_theme.hpp`) with Studio.
-- `crumblt-client-legacy` — the previous Dear ImGui/SDL client. It still owns
-  the automation/headless flags (`--headless`, `--capture-quality`,
-  `--capture-rt`, `--self-test-gravity`, `--play-local`, `--latency-probe`,
-  `--simulate-wasd`, `--duration`, `--max-packets`, `--drop-rate`,
-  `--verbose-network`); `crumblt-client` forwards those flags to it and
-  returns its exit code.
-
-The stepwise world loop lives in the shared `WorldRuntime`
-(`client_world.*`), driven by either shell. When Qt 6 is not found, or
-`-DCRUMBLT_UI_QT=OFF`, only the legacy client is built and keeps the name
-`crumblt-client`.
-
+CMake requires Qt 6 and builds the game client as a single executable,
+`crumblt-client`: a Qt 6 Widgets shell (login / Continue as Guest, room browser
++ upload, join handshake screens) with a `QOpenGLWidget` world viewport. Chat
+log/input, the join banner, and the in-game session menu are Qt widgets layered
+over the viewport. It shares the website V1 theme
+(`src/qt_common/crumblt_qt_theme.hpp`) with Studio. The automation/headless
+flags (`--headless`, `--capture-quality`, `--capture-rt`, `--self-test-gravity`,
+`--play-local`, `--latency-probe`, `--simulate-wasd`, `--duration`,
+`--max-packets`, `--drop-rate`, `--verbose-network`) are handled natively by
+the same executable. The stepwise world loop lives in the shared `WorldRuntime`
+(`client_world.*`).
 Run `build\qt\src\client\crumblt-client.exe` with Qt's `bin` and the MinGW
 `bin` on `PATH` (or after `package_release.ps1`, which stages the Qt runtime
 and LGPLv3 notices into the Client zip).

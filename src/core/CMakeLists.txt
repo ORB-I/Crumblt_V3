@@ -82,7 +82,6 @@ add_library(crumblt-core STATIC
     include/crumblt/core/auth.hpp
     include/crumblt/core/sha256.hpp
     include/crumblt/core/tokens.hpp
-    include/crumblt/core/imgui_style.hpp
 )
 
 target_link_libraries(crumblt-core

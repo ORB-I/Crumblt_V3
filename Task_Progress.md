@@ -499,3 +499,41 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - **Files:** `src/core/include/crumblt/core/avatar_render.hpp`, `src/core/src/avatar_render.cpp`, `src/core/include/crumblt/core/raytrace_gl.hpp`, `src/studio/src/studio_play.cpp`, `src/studio/src/studio_headless.cpp`, `src/client/src/client_world.cpp`, `src/studio/src/studio_qt_panels.cpp`, `tests/tests.cpp`, `README.md`, `Task_Progress.md`, `Spike_Findings.md`.
 - **Verification:** legacy and Qt targets link clean; `crumblt-tests` exit 0 ending `all tests passed` with 0 `FAIL line` (new block 11d2); `ctest` 1/1; Studio `--headless` exit 0 (`Linked player avatar: ok`, GUI line ok, Plugins ok, Headless verification complete); gravity self-test all ok. No destructive operations; no backups needed.
 
+
+## Qt-only UI refactor (legacy Dear ImGui path removed)
+
+- **Shipped**: Qt 6 Widgets is now the only UI build. Removed Dear ImGui
+  (FetchContent, `imgui` target, `imgui_style.hpp`, `third_party/imguizmo`),
+  the legacy Studio (`src/studio/src/main.cpp`, `studio_ui.cpp/.hpp`) and
+  legacy Client (`src/client/src/main.cpp`, `join_menu.cpp/.hpp`; join structs
+  moved to `join_types.hpp`). `CRUMBLT_UI_QT` option and all `-legacy`/
+  forwarding branches are gone. CMake requires Qt 6.5+ (`find_package(Qt6 6.5
+  REQUIRED COMPONENTS Widgets OpenGLWidgets OpenGL)`).
+- **Native entry points**: `crumblt-studio` (`src/studio/src/main_qt.cpp`) owns
+  `--headless`, `--capture-quality`, `--capture-rt`, `--duration`, `--frames`,
+  `--aa`; `crumblt-client` (`src/client/src/main_qt.cpp`) owns `--headless`,
+  `--capture-quality`, `--capture-rt`, `--self-test-gravity`, `--play-local`,
+  `--studio`, `--latency-probe`, `--simulate-wasd`, `--duration`,
+  `--max-packets`, `--drop-rate`, `--verbose-network`, plus the full
+  token/bearer/upload/join paths. `client_world.cpp` `run_world_loop` is now
+  the headless loop; the interactive client path is unchanged. Studio keeps a
+  local `ImVec2` / `ImGuizmo` enum stub in `studio_types.hpp` for its scene
+  data structures; ImGui headers and rendering are gone.
+- **Packaging/CI/toolchain**: `package_release.ps1` requires the `build/qt`
+  Studio and Client exes (no `-LegacyStudio`/`-LegacyClient`, no legacy exe in
+  zips); `.github/workflows/build.yml` installs Qt 6 via `install-qt-action`;
+  `cmake/toolchains/llvm-mingw-aarch64.cmake` no longer passes
+  `-DCRUMBLT_UI_QT=OFF`.
+- **Docs**: updated `README.md`, `Specifications/Crumblt_Platform_Architecture.md`,
+  `docs/studio-plugins.md` and stale `studio_headless.cpp` comments.
+- **Verification (Qt-only `build/qt`, Ninja + Qt 6.12.1 + MinGW 15.1)**:
+  configure reports `Crumblt UI: Qt 6.12.1 Widgets`;
+  `cmake --build build/qt --target crumblt-studio crumblt-client crumblt-tests -j 4`
+  exit 0; `crumblt-tests` exit 0 with `all tests passed` (0 `FAIL line`);
+  `ctest --test-dir build/qt --output-on-failure` 1/1 passed; Studio `--headless`
+  exit 0 with Linked player avatar/GUI console/Plugins (25 flags)/Developer
+  console/Headless verification complete; Client `--self-test-gravity` all ok;
+  Client `--help` exit 0. Releases were not published.
+- **Open / manual**: windowed visual inspection of the Qt Studio/Client (GL
+  viewport, panels, plugin docks/dialogs) still needs a desktop GPU session;
+  packaging script not executed (as requested, repo-only change).

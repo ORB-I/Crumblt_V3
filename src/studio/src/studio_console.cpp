@@ -9,9 +9,6 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
-#ifndef CRUMBLT_UI_QT
-#include "ImGuizmo.h"
-#endif
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -2010,101 +2007,7 @@ std::string DeveloperConsole::complete(const std::string& line) const {
     return {};
 }
 
-#ifndef CRUMBLT_UI_QT
-int DeveloperConsole::input_callback(ImGuiInputTextCallbackData* data) {
-    auto* self = static_cast<DeveloperConsole*>(data->UserData);
-    if (!self) return 0;
-    if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory) {
-        if (self->history.empty()) return 0;
-        if (data->EventKey == ImGuiKey_UpArrow) {
-            if (self->history_pos < 0) self->history_pos = static_cast<int>(self->history.size()) - 1;
-            else if (self->history_pos > 0) --self->history_pos;
-        } else if (data->EventKey == ImGuiKey_DownArrow) {
-            if (self->history_pos >= 0) {
-                ++self->history_pos;
-                if (self->history_pos >= static_cast<int>(self->history.size())) self->history_pos = -1;
-            }
-        } else {
-            return 0;
-        }
-        const char* text = (self->history_pos >= 0)
-            ? self->history[self->history_pos].c_str() : "";
-        data->DeleteChars(0, data->BufTextLen);
-        data->InsertChars(0, text);
-    } else if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
-        const std::string line(data->Buf, static_cast<size_t>(data->BufTextLen));
-        const std::string completed = self->complete(line);
-        if (!completed.empty() && completed != line) {
-            data->DeleteChars(0, data->BufTextLen);
-            data->InsertChars(0, completed.c_str());
-        }
-    }
-    return 0;
-}
 
-void DeveloperConsole::render() {
-    // Pull any Luau output queued by the Play Mode server thread into
-    // the console (also runs while the window is hidden, so lines are
-    // waiting when it is opened).
-    drain_play_luau_output();
-    if (!open) return;
-    ImGui::SetNextWindowBgAlpha(0.97f);
-    if (!ImGui::Begin("Developer Console", &open, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-
-    if (ImGui::SmallButton("Clear")) execute("clear");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Help")) execute("help");
-    ImGui::SameLine();
-    ImGui::TextDisabled("| ~ toggles console | Up/Down history | Tab completes");
-    if (!pending_command.empty()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f),
-                           "Pending confirmation: %s (type 'confirm', 'cancel', or use --force)",
-                           pending_command.c_str());
-    }
-
-    const float footer_height = ImGui::GetFrameHeightWithSpacing() + 4.0f;
-    if (ImGui::BeginChild("##ConsoleOutput", ImVec2(0.0f, -footer_height), true,
-                          ImGuiWindowFlags_HorizontalScrollbar)) {
-        for (const auto& line : lines) {
-            ImVec4 color(0.86f, 0.89f, 0.94f, 1.0f);
-            const char* tag = "[info] ";
-            switch (line.level) {
-                case ConsoleLevel::Info: color = ImVec4(0.72f, 0.80f, 0.92f, 1.0f); tag = "[info] "; break;
-                case ConsoleLevel::Output: color = ImVec4(0.94f, 0.95f, 0.97f, 1.0f); tag = "[out]  "; break;
-                case ConsoleLevel::Warn: color = ImVec4(1.0f, 0.80f, 0.30f, 1.0f); tag = "[warn] "; break;
-                case ConsoleLevel::Error: color = ImVec4(1.0f, 0.42f, 0.42f, 1.0f); tag = "[error]"; break;
-            }
-            ImGui::PushStyleColor(ImGuiCol_Text, color);
-            ImGui::TextUnformatted((std::string(tag) + " " + line.text).c_str());
-            ImGui::PopStyleColor();
-        }
-        if (scroll_to_bottom) {
-            ImGui::SetScrollHereY(1.0f);
-            scroll_to_bottom = false;
-        }
-    }
-    ImGui::EndChild();
-
-    if (focus_requested) {
-        ImGui::SetKeyboardFocusHere();
-        focus_requested = false;
-    }
-    ImGui::SetNextItemWidth(-1.0f);
-    const ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue |
-        ImGuiInputTextFlags_CallbackHistory | ImGuiInputTextFlags_CallbackCompletion;
-    if (ImGui::InputText("##ConsoleInput", input_buffer, sizeof(input_buffer), flags,
-                         &DeveloperConsole::input_callback, this)) {
-        const std::string command = input_buffer;
-        input_buffer[0] = '\0';
-        submit(command);
-        focus_requested = true;
-    }
-    ImGui::End();
-}
-#endif // !CRUMBLT_UI_QT
 
 
 

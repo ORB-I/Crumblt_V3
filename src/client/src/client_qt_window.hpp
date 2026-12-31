@@ -11,7 +11,7 @@
 
 #include "client_qt_world.hpp"
 #include "client_session.hpp"
-#include "join_menu.hpp"
+#include "join_types.hpp"
 
 class QCheckBox;
 class QCloseEvent;
@@ -37,12 +37,17 @@ struct ClientQtOptions {
     std::string upload_path;
     std::string selected_room;
     std::string initial_chat;
+    bool simulate_wasd{false};
     int duration_seconds{-1};
+    int max_packets{-1};
+    float simulated_loss_rate{0.0f};
+    bool verbose_network{false};
+    bool latency_probe{false};
 };
 
 // Qt 6 Widgets client shell: login page -> room browser -> handshake page ->
 // in-world WorldPage (OpenGL viewport + Qt overlays). Networking, login and
-// room logic reuse the same helpers as the legacy ImGui client.
+// room logic reuse the same helpers as the headless client path.
 class ClientQtWindow : public QMainWindow {
     Q_OBJECT
 public:

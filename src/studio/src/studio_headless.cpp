@@ -1,8 +1,6 @@
 #include "studio_headless.hpp"
 #include "studio_all.hpp"
-#include <imgui.h>
 #include <cstring>
-#include "ImGuizmo.h"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/sha256.hpp"
@@ -22,57 +20,10 @@
 namespace crumblt::studio_headless {
 namespace {
 using namespace crumblt::studio_types;
-using crumblt::studio_ui::render_ui;
 }
 int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache, entt::entity& selected_entity) {
     std::cout << "[Studio] Running in headless test mode.\n";
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO();
-    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
-    // Headless verification must not overwrite the creator's saved window layout.
-    io.IniFilename = nullptr;
-    io.DisplaySize = ImVec2(1280.0f, 720.0f);
-    io.DeltaTime = 1.0f / 60.0f;
-
-    unsigned char* pixels = nullptr;
-    int width = 0, height = 0;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-
-    // Select first entity with transform
-    auto view = registry.view<crumblt::ecs::Transform>();
-    for (auto entity : view) {
-        selected_entity = entity;
-        break;
-    }
-
-    if (selected_entity != entt::null) {
-        auto& tf = registry.get<crumblt::ecs::Transform>(selected_entity);
-        std::cout << "[Studio] Initial Entity #" << static_cast<uint32_t>(selected_entity)
-                  << " Transform: [" << tf.position.x << ", " << tf.position.y << ", " << tf.position.z << "]\n";
-
-        // Mutate position
-        tf.position.x += 5.0f;
-        tf.position.y += 2.5f;
-        tf.position.z -= 1.0f;
-
-        std::cout << "[Studio] Mutated Entity #" << static_cast<uint32_t>(selected_entity)
-                  << " Transform: [" << tf.position.x << ", " << tf.position.y << ", " << tf.position.z << "]\n";
-    }
-
-    ImGui::NewFrame();
-    ImGuizmo::BeginFrame();
     PlaySession test_session;
-    Camera test_camera;
-    ViewportRect test_viewport;
-    ProjectState test_project;
-    GizmoState test_gizmo;
-    entt::entity test_hovered = entt::null;
-    DeveloperConsole test_console(registry, asset_cache, selected_entity, test_session, test_camera,
-                                  test_viewport, test_project, test_gizmo, test_hovered);
-    render_ui(registry, asset_cache, selected_entity, test_session, test_camera, 1.0f / 60.0f,
-              test_viewport, test_project, test_gizmo, test_hovered, test_console);
-    ImGui::Render();
 
     // Verify Play Mode lifecycle in headless mode
     start_play_mode(test_session, registry);
@@ -161,7 +112,7 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
             play_session.preserved_play_entity_ids.count(play_luau_id) != 0;
         // Jump rubber-band regression: predicted camera arc must survive
         // authoritative snapshots. Drive the REAL reconcile helper against
-        // snapshots pumped over the wire: predict a jump locally (studio_ui
+        // snapshots pumped over the wire: predict a jump locally (Play Mode
         // path), send sequenced delta inputs, then for ~1s of snapshots
         // assert camera Y never snaps back toward the server arc (the old
         // bug: apply_to wrote server Y straight into the avatar/camera).
@@ -2033,7 +1984,7 @@ drop
 
     // Verify editor-camera Play Mode step: the GUI controller steps
     // camera.pos with session.player_body against the EDIT registry
-    // colliders (studio_ui.cpp). Camera starts at the default orbit
+    // colliders (Play Mode). Camera starts at the default orbit
     // (0,7,14) - above the baseplate top (y=0) - so it must fall and land
     // at capsule ground height, never through the floor. This is the user
     // reported fall-through path the embedded-server test does not cover.
@@ -3035,11 +2986,7 @@ end
                   << ", safety/tools=" << (safety_ok ? "ok" : "FAIL") << ".\n";
     }
 
-    std::cout << "[Studio] Viewport, Hierarchy & Inspector UI rendered successfully in headless mode.\n";
-    ImGui::DestroyContext();
     std::cout << "[Studio] Headless verification complete.\n";
-    return 0;
-
     return 0;
 }
 } // namespace crumblt::studio_headless

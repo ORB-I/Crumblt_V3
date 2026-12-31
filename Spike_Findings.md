@@ -1580,3 +1580,21 @@ existing `load_runtime`/tick loop.
 - **GUI outline removed:** the edit-mode viewport overlay no longer draws the device-aspect frame (blue) or 5% safe-area inset (green); only the selected element's bounds + anchor cross remain, still toggled by the Guides checkbox. Device preset combo still controls the virtual viewport aspect for layout.
 - **Verification:** legacy and Qt targets link clean; `crumblt-tests` exit 0 ending `all tests passed` with 0 `FAIL line`; `ctest` 1/1; Studio `--headless` exit 0 (`Linked player avatar: ok`, GUI line ok, Plugins ok, Headless verification complete); gravity self-test all ok.
 
+
+## Qt-only UI refactor (legacy path removed)
+
+- Qt 6 is now a hard configure dependency; CMake fails with a clear
+  `find_package(Qt6 6.5 REQUIRED ...)` error if no kit is on `CMAKE_PREFIX_PATH`.
+- The Qt binaries must be launched with the Qt `bin` and MinGW runtime `bin`
+  on `PATH`; `crumblt-tests.exe` also needs `wasmtime.dll` (present beside the
+  server/client/studio exes; add `build/qt/src/client` to `PATH` if tests are
+  run without it copied next to the test exe).
+- Client uses the `net_ws` ENet-compatible shim and no longer includes
+  `<enet/enet.h>`; `enet_initialize`/`enet_deinitialize` come from
+  `net_ws.hpp`. Studio Play Mode still uses real ENet on loopback.
+- The old `join_menu.hpp` mixed structs and helpers; helpers remain in
+  `supervisor_client.cpp` and only the structs/declarations live in
+  `src/client/src/join_types.hpp`.
+- Capture paths (`--capture-quality`, `--capture-rt`) keep the hidden SDL
+  640x480 GL context and `std::_Exit` behavior; they run headlessly with no Qt
+  window shown.

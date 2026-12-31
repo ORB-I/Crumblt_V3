@@ -354,7 +354,12 @@ void WorldPage::start(crumblt::client_session::SessionState& session, const Worl
     wp.client_name = launch.client_name;
     wp.face_name = launch.face_name;
     wp.initial_chat = launch.initial_chat;
+    wp.simulate_wasd = launch.simulate_wasd;
     wp.duration_seconds = launch.duration_seconds;
+    wp.max_packets = launch.max_packets;
+    wp.simulated_loss_rate = launch.simulated_loss_rate;
+    wp.verbose_network = launch.verbose_network;
+    wp.latency_probe = launch.latency_probe;
     runtime_ = std::make_unique<crumblt::client_world::WorldRuntime>(session, wp);
 
     finishing_ = false;
