@@ -6,6 +6,7 @@
 #include "crumblt/core/sha256.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -366,18 +367,58 @@ bool lookup_contact_email(const Config& cfg, const std::string& username, std::s
     return !out.empty() && out.find('@') != std::string::npos;
 }
 
+// Password-gated username login. Returns true when the RPC responded
+// (out is the real login email, or empty when the username is unknown,
+// the password is wrong, or it is a username-only account). Returns
+// false only when the RPC is not deployed yet so sign_in can use the
+// legacy contact_email lookup as a pre-migration fallback.
+bool resolve_login_email_rpc(const Config& cfg, const std::string& username,
+                             const std::string& password, std::string& out) {
+    out.clear();
+    std::string u = crumblt::io::trim_copy(username);
+    for (char& c : u) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    Value body = Value::make_object();
+    body["p_username"] = Value::make_string(u);
+    body["p_password"] = Value::make_string(password);
+    http::Options opts;
+    opts.timeout_ms = 15000;
+    auto resp = http::request("POST",
+        http::join_url(base_url(cfg), "/rest/v1/rpc/resolve_login_email"),
+        body.dump(), auth_headers(cfg), opts);
+    if (!resp.ok()) return false;
+    Value root;
+    std::string pe;
+    if (!Value::parse(resp.body, root, pe)) return false;
+    const std::string email = root.is_string() ? crumblt::io::trim_copy(root.as_string()) : std::string{};
+    if (!email.empty() && email.find('@') != std::string::npos && !is_synthetic_email(email)) {
+        std::string low;
+        for (char c : email) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        out = low;
+    }
+    return true;
+}
+
 } // namespace
 
 bool sign_in(const Config& cfg, const std::string& email, const std::string& password,
              LoginResult& out) {
     out = LoginResult{};
     std::string login_email = resolve_login_email(email);
-    // Accounts created with a real email use it as the Auth identity, so
-    // a bare username resolves through profiles.contact_email first;
-    // username-only accounts fall back to the synthetic address.
+    // Accounts created with a real email use it as the Auth identity, so a
+    // bare username must resolve to it first. The RPC only returns the
+    // address after checking the password; it is deployed with
+    // security_hardening_patch.sql. Until then fall back to the old
+    // profiles.contact_email lookup. If the RPC responds with null we do NOT
+    // fall back: that means wrong password, unknown username, or a
+    // username-only account (which uses the synthetic address above).
     if (is_username_identifier(email)) {
-        std::string contact;
-        if (lookup_contact_email(cfg, email, contact)) login_email = contact;
+        std::string rpc_email;
+        if (resolve_login_email_rpc(cfg, email, password, rpc_email)) {
+            if (!rpc_email.empty()) login_email = rpc_email;
+        } else {
+            std::string contact;
+            if (lookup_contact_email(cfg, email, contact)) login_email = contact;
+        }
     }
     return auth_with_password(cfg, "/auth/v1/token?grant_type=password", login_email, password, out);
 }

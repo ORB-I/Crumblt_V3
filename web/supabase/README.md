@@ -7,19 +7,95 @@ the public **anon** key only - Row Level Security does the protecting.
 ## One-time setup (your steps, ~5 minutes)
 
 1. Create a project at https://supabase.com
-2. Dashboard -> **SQL Editor** -> paste all of `phase3_schema.sql` -> Run.
-   Then run `username_email_patch.sql` the same way (username + optional
-   email sign-up; adds `profiles.contact_email` / `email_verified` -
-   benefits such as Crumbl Coins require `email_verified = true`).
+2. Dashboard -> **SQL Editor** -> run the patches in this order (each
+   file is idempotent, run the whole file as a new query):
+
+   1. `phase3_schema.sql` - tables, base RLS, profile trigger.
+   2. `username_email_patch.sql` - username + optional email sign-up,
+      `profiles.contact_email` / `email_verified`, the
+      `sync_profile_email_verified` trigger.
+   3. `admin_patch.sql` - `role` column and role guard.
+   4. `moderator_patch.sql` - moderator rank, punishments, `set_role`,
+      `is_moderator_or_admin()`.
+   5. `tester_patch.sql` - tester rank, `my_site_role()`.
+   6. `age_gate_patch.sql` - `age_range` + 13+ validation.
+   7. `dashboard_patch.sql` - dashboard RPCs.
+   8. `coins_patch.sql` - daily Crumbl Coins RPCs.
+   9. `punishments_patch.sql` - punishment RPCs.
+   10. `termination_patch.sql` - permanent termination RPCs.
+   11. `play_history_patch.sql` - play history + count RPCs.
+   12. `badges_patch.sql` - badges tables and RPCs.
+   13. `avatar_patch.sql` - avatars storage bucket and policies.
+   14. `security_hardening_patch.sql` - **must be last**. Column-level
+       profile grants, guarded privileged columns, `get_my_profile()`,
+       `admin_list_profiles()`, `resolve_login_email()`, verified-email
+       profile creation and the synthetic-address confirm trigger.
+       (It replaces `handle_new_user()`, so it must run after
+       `username_email_patch.sql` and `age_gate_patch.sql`.)
 3. Dashboard -> **Authentication -> Providers** -> enable **Email**.
-4. Dashboard -> **Authentication -> URL Configuration** -> add your site
+4. Dashboard -> **Authentication -> Providers -> Email** (or
+   **Authentication -> Sign In / Providers** depending on dashboard
+   version) -> turn ON **Confirm email** so
+   `mailer_autoconfirm` is **false**. Configure **SMTP** (Authentication
+   -> SMTP Settings or Project Settings -> Auth) so confirmation links
+   are actually delivered. This is a dashboard-only setting; SQL cannot
+   change it. Do this in the **same maintenance window** as running
+   `security_hardening_patch.sql`: after the SQL runs, new real-email
+   accounts start with `profiles.email_verified = false` and only
+   unlock benefits after the Auth email confirmation flips it. If
+   autoconfirm is still on, those accounts are still locked unverified;
+   if autoconfirm is turned off before the SQL, username-only accounts
+   cannot log in until the synthetic-confirm trigger is installed.
+5. Dashboard -> **Authentication -> URL Configuration** -> add your site
    URL to Site URL / Redirect URLs, e.g. `https://crumblt.com/**`
    (and `http://127.0.0.1:3000/**` for local dev).
-5. Dashboard -> **Project Settings -> API** -> copy the **Project URL**
+6. Dashboard -> **Project Settings -> API** -> copy the **Project URL**
    and the **anon public** key.
-6. Put them in `web/public/config.js` (copy from `config.example.js`)
+7. Put them in `web/public/config.js` (copy from `config.example.js`)
    and mirror the same values into `web/.env` for local tooling.
    **Never** put the `service_role` key in the website or this repo.
+
+## Security hardening notes
+
+- **Public profile reads**: `anon` / `authenticated` can SELECT only
+  `id, username, display_name, avatar_url, bio, created_at, updated_at`.
+  Terminated profiles are hidden from everyone except the owner and
+  moderators/admins (checked through the SECURITY DEFINER helper
+  `profile_is_public`, so the private column is not granted).
+- **Own profile**: signed-in pages call `get_my_profile()` to get the
+  caller's full row (role, email_verified, contact_email, age_range,
+  wallet columns, terminated_at). Do not re-add direct selects of those
+  columns to public pages.
+- **Staff list**: the Admin user list calls `admin_list_profiles()`
+  (moderator rank and above). It returns moderation columns but never
+  `contact_email`.
+- **Profile writes**: authenticated users may directly UPDATE only
+  `display_name, bio, avatar_url, username, age_range`. Role, email
+  verification/contact, wallet, streak and termination columns can only
+  be changed by SECURITY DEFINER RPCs or SQL Editor / service_role; a
+  trigger (`guard_profile_privileged`) also rejects direct changes.
+- **Email verification at signup**: new profiles always start with
+  `email_verified = false`; only `sync_profile_email_verified()`
+  flips it after Supabase Auth confirms the address. Username-only
+  accounts use `@users.crumblt.com` synthetic addresses; the
+  `confirm_synthetic_auth_email` trigger confirms only those Auth
+  addresses at insert so they still work with **Confirm email** on,
+  while their `profiles.email_verified` stays false (benefits stay
+  locked).
+- **Username login**: the website and native client call
+  `resolve_login_email(username, password)`, which returns the login
+  email only after the password matches the Auth bcrypt hash. Failed
+  attempts are throttled in `crumblt_private.login_lookup_attempts`.
+  Anon no longer needs to read `profiles.contact_email`. Older
+  frontends/clients keep a legacy `contact_email` fallback until the
+  RPC exists.
+- **Existing accounts**: accounts created while auto-confirm was on and
+  given a real email already have `profiles.email_verified = true`
+  even though their address was never clicked/confirmed. Reset those
+  rows to `email_verified = false` (or re-verify them) if you want the
+  stricter behaviour for accounts created before this patch. Remove or
+  review any test/probe accounts (for example the finding's
+  `ptprobe_a47bdc`) manually in the dashboard/SQL Editor.
 
 ## Tables
 

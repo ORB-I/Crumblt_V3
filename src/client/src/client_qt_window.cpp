@@ -896,7 +896,9 @@ void ClientQtWindow::startAccountLogin() {
         login_error_ = "enter your email or username, and your password";
         return;
     }
-    const std::string email = crumblt::supabase::resolve_login_email(raw_email);
+    // Pass the raw identifier through: sign_in resolves bare usernames
+    // through the password-gated RPC (with a legacy fallback).
+    const std::string email = raw_email;
     if (worker_.joinable()) worker_.join();
     logging_in_ = true;
     login_error_.clear();

@@ -232,8 +232,10 @@ void JoinMenu::start_take_down(const std::string& room_id, const std::string& ac
 
 void JoinMenu::start_account_login() {
     if (logging_in_ || fetching_ || uploading_ || spawning_) return;
-    const std::string email = crumblt::supabase::resolve_login_email(crumblt::io::trim_copy(email_buf_));
-    if (crumblt::io::trim_copy(email_buf_).empty() || password_buf_.empty()) { login_error_ = "enter your email or username, and your password"; return; }
+    // Pass the raw identifier through: sign_in resolves bare usernames
+    // through the password-gated RPC (with a legacy fallback).
+    const std::string email = crumblt::io::trim_copy(email_buf_);
+    if (email.empty() || password_buf_.empty()) { login_error_ = "enter your email or username, and your password"; return; }
     if (worker_.joinable()) worker_.join();
     logging_in_ = true;
     login_error_.clear();
