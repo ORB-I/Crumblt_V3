@@ -16,7 +16,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 | M3 Animated avatar loader + core math | DONE | rig loader/import/hash/cache, skinning + animation sampling, 12-joint rig, tests 9a–9i, API §10 |
 | M4 Avatar rendering + replication + state machine + Studio inspector | DONE | ECS/snapshot/replication, state machine, GL skinning renderer, Luau+WASM APIs, Studio inspector/console/package, tests 10–11, API §11 |
 | M5 GUI core + renderer + input | DONE | core 8d06655 + tests 12a–12g; scripting host ca56587 + 12h; WASM ABI 04d9fab + 13a; Luau API d97ce53 + 13b; room `ui`/PlayerGui + renderer/input b46a8d2; Studio console/Play da13d4f; Qt GUI Editor dock/preview/Play input 4c9dfd1; remaining full-A8 polish + visual inspection tracked in M5 notes |
-| M6 GUI world-space + Studio editor | pending | |
+| M6 GUI world-space + Studio editor | DONE | BillboardGui/SurfaceGui model + props + layout/canvas + FBO world pass + Luau enums + client/Studio passes + editor palette/inspector/Adornee picker + console validation + tests 15a–15d + docs; display-only (no world input), no FBO caching yet |
 | M7 Polish/stretch/docs/release prep | pending | |
 | M8 Studio plugins | planned (post-M7) | fleshed out 2026-12-31 as Task.md Addendum D + C8 bullet; depends on M0 manifests/capabilities + M1 scheduler/signals |
 
@@ -353,10 +353,63 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
 - M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
+- M6: 9f279af world-space GUI (BillboardGui/SurfaceGui model, props, canvas/layout, FBO renderer refactor + draw_world, Luau enums/sandbox, client/Studio passes, Qt palette/inspector/Adornee picker, console validation, tests 15a–15d); docs commit follows (see git log).
 - M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h; 04d9fab WASM env.gui_* ABI (opaque handles, props, queries, events, focus, tweens) + HostContext/WasmSandbox GUI binding + tests 13a; d97ce53 Luau GUI API (Instance.new, properties/enums, signals, focus, TweenService, PlayerGui) + tests 13b; 1a5cab7 docs stages 3–4 (Scripting_API §12); a1917e5 room ui helpers/schema + tests 12i; a1bdf04 room publish/serve/ui_sync + PlayerGui binding (gui_v1); 634dac6 2D GUI renderer + golden + tests 14a + perf; db93dd6 client GUI input routing/drawing, Tab focus, multi-script event fanout; b46a8d2 tests 14b + test fixes; da13d4f Studio GUI console/Play/preview/validation + renderer sub-rect offsets + headless GUI tests; 4c9dfd1 Qt Studio GUI Editor dock, preview guides, Play GUI input routing.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
 - M3: rig provenance/license unverified (confirm before public release or replace `avatar_animated_v3.glb`).
-- M5: windowed visual inspection of GUI renderer/guide overlay still pending; full A8 visual-editor polish and TextBox caret/selection/IME gaps tracked in the M5 follow-ups section; world-space GUI (BillboardGui/SurfaceGui offscreen FBO) is M6.
+- M5: windowed visual inspection of GUI renderer/guide overlay still pending; full A8 visual-editor polish and TextBox caret/selection/IME gaps tracked in the M5 follow-ups section.
+- M6: windowed visual inspection of world-space FBO path pending; world GUI input/hit-testing, FBO caching and LightInfluence lighting are follow-ups (see M6 section).
 - M5: client gravity self-test, tunnel/handshake/limits scripts not rerun since pre-M5 (M7 regression).
+
+## M6 GUI world-space + Studio editor (done)
+
+### Shipped
+- Core model (`gui.hpp`/`gui.cpp`): `GuiClass::BillboardGui` (19) and `SurfaceGui` (20) appended after `UIScale`; `gui_class_is_world()`; world classes allowed only as direct PlayerGui/StarterGui children; elements + layout modifiers allowed under them; nested world GUI / world-under-element rejected on create, set_parent, JSON load and validate; world count has its own counter against `max_screen_guis` (`ERR_LIMIT: maximum world GUI count exceeded`); image-limit walk stops at world containers; `gui_apply_starter_gui` clones/removes/keeps world containers under the same ResetOnSpawn/owner rules; `gui_room_ui_embed`/`gui_room_ui_from_json` carry them unchanged (no schema change).
+- World properties: `Adornee` (256 B), `AdorneeBone` (128 B), `AlwaysOnTop`, `MaxDistance` (>=0, default 1000, 0 unlimited, clamp 1e6), `LightInfluence` (0..1), `StudsOffset` + `ExtentsOffsetWorldSpace` (Vector2, Billboard), `Face` (0..5, Surface), `SizingMode` (0..1, Surface), `PixelsPerStud` (>0, 1..256, Surface); `Enabled`/`ResetOnSpawn`/`DisplayOrder` on world classes; class-specific defaults: Billboard `Size` `{0,256}x{0,128}`, Surface `CanvasSize` `{0,400}x{0,300}`. `Face`/`SizingMode` round to nearest enum and reject out-of-range.
+- Layout/sizing: `compute_world_layout(doc, world_id, cw, ch)` (scale 1, no letterbox, world root entry always emitted with `is_world_gui=true`, children only when `Enabled`, container always clips); `gui_world_canvas_size` (Billboard scale vs 256x128 + px offsets; Surface FixedSize scale vs 1024 + px offsets, or face studs * PixelsPerStud; clamp 1..4096).
+- Renderer (`gui_render.hpp`/`.cpp`): display-list builder refactored so Screen and world paths share the layout->primitives code; `build_world_gui_display_list` (no runtime hover/focus/caret state); `GuiWorldEntity`/`GuiWorldCamera`/`GuiWorldStats`; `GuiRenderer::draw_world` renders each enabled world GUI with a resolved adornee into its own RGBA FBO (premultiplied blend, FBO dims clamped to 2048) then maps it to camera-facing billboard quads (canvas_px/64 studs; StudsOffset along camera right/up; ExtentsOffsetWorldSpace as world XZ) or adornee face quads (face frame normal/right/up, +0.002 stud offset, extents from box size); MaxDistance culling with linear fade over the last 10% (Billboard `AlwaysOnTop` skips culling/fade; `MaxDistance=0` = unlimited for both); normal quads depth-tested back-to-front, `AlwaysOnTop` after with depth test off ordered by DisplayOrder; GL state (attributes, matrices, FBO binding, viewport) saved/restored. FBO entry points are loaded at runtime under `_WIN32`; non-Windows `draw_world` returns 0.
+- Adornee anchoring: `Name`, `#id` / numeric id, optional `Name:Bone` or `AdorneeBone`; entity transforms are capsule centres; `Head` ≈ +0.35*avatar_height, torso/root at the transform, other bones ignored; avatar box `{0.8sx, 2sy, 0.8sz}`, collider boxes `half_extents*2*abs(scale)` (collider centre ignored), others `abs(scale)`.
+- Luau: `Enum.Face` + `Enum.SizingMode` globals; sandbox enum metadata added for both (enum-typed assignment validation/round-trip); `IsA("GuiBase2d")`/`IsA("LayerCollector")` include world classes, `IsA("GuiObject")` is false; `Instance.new("BillboardGui"/"SurfaceGui")` defaults to the PlayerGui root when parentless.
+- Client (`client_world.cpp`): world GUI pass before `draw_post_process`, entities built from snapshot Transform/BoxCollider/Avatar, camera basis from pos/target/fov. Studio (`studio_play.cpp`): `render_scene_3d` world pass before post-process using the Play client's PlayerGui document (Play) or `project->starter_gui` (edit); batches counted in `g_last_draw_calls`.
+- Studio Qt dock: palette inserts BillboardGui/SurfaceGui at the StarterGui root; inspector world group with Face/SizingMode combos, Adornee line edit + entity picker menu (unique `Name`, else `#id`), AdorneeBone field.
+- Console: `gui validate` warns on missing Adornee, empty canvas (<2 px on a 1x1 stud face) and depth > 16; OK line now includes `N world GUI(s)`; `gui tree/inspect/dump` already enumerate world nodes.
+- Tests 15a–15d: class names/ids/parenting/reparent rules, property defaults/validation/truncation, independent ScreenGui vs world count limits, world layout/clipping/disabled, canvas sizing/clamping, display list node ids/clipping/glyphs, JSON round-trip + tampered nesting rejection, room `ui` embed/parse/strip, StarterGui apply + respawn + script-owned survival, Luau script (enums, defaults, properties, error paths) with document assertions.
+- Docs: `Specifications/Scripting_API.md` §13 (classes, properties, canvas/face conventions, Adornee anchoring, pipeline/limitations, Luau nameplate + surface sign examples, Studio), `Spike_Findings.md` §31, `docs/gui-renderer-checklist.md` M6 section.
+
+### Decisions (M6)
+- World classes appended after UIScale (ids 19/20) so old numeric ids are stable; property masks `A_World`, `A_Billboard`, `A_Surface` (bits 14–16).
+- World containers can hold elements/layout modifiers but are not GuiObjects/elements and are never hit-tested.
+- World GUIs are display-only in M6 (no canvas input/hit-testing); documented.
+- No FBO caching yet (re-rendered per frame); `LightInfluence` is stored/clamped only. Both are listed as follow-ups.
+- Canvas pixels: Billboard 64 px per stud; Surface FixedSize scale basis 1024; PixelsPerStud uses adornee face stud extents.
+- Entity transforms treated as capsule centres for the bone approximation; collider centre ignored.
+- `AlwaysOnTop` ordering by ascending DisplayOrder (creation order tie-break); MaxDistance fade over the last 10%.
+- `draw_world` is Windows-only (runtime FBO proc loading); other platforms return 0 without drawing.
+
+### Files
+- `src/core/include/crumblt/core/gui.hpp`, `src/core/src/gui.cpp` — model, props, canvas/layout helpers.
+- `src/core/include/crumblt/core/gui_render.hpp`, `src/core/src/gui_render.cpp` — display-list refactor, world FBO pass.
+- `src/core/src/luau_stdlib.cpp`, `src/core/src/luau_sandbox.cpp` — Enum.Face/SizingMode, sandbox enum metadata, IsA, Instance.new root default.
+- `src/client/src/client_world.cpp`; `src/studio/src/studio_play.cpp`; `src/studio/src/studio_console.cpp`; `src/studio/src/studio_qt_panels.cpp`.
+- `tests/tests.cpp` (blocks 15a–15d); docs listed above.
+
+### Tests run / results (M6)
+- **Build:** legacy `build` (`crumblt-core`, `crumblt-tests`, `crumblt-client-legacy`, `crumblt-studio-legacy`) link clean; Qt `build/qt` (`crumblt-studio`, `crumblt-client`) rebuilt after the viewport fix and link clean (only pre-existing warnings).
+- **crumblt-tests:** full suite green — 0 `FAIL line` in stdout/stderr, stdout ends `all tests passed`; `ctest --test-dir build --output-on-failure` 1/1 passed. Covers existing blocks plus 15a–15d.
+- **Studio `--headless`:** `[Studio] Headless verification complete.`; GUI line `[Studio] GUI console/Play: commands=ok, play=ok (apply=1 bad=1 validate=1 tree=1 inspect=1 dump=1 tree_json=1 type=1 type_persist=1 click=1 image=1 script_validate=1 | play_started=1 play_tree=1 click=1 type=1 hot=1 stop=1).`; `scripts/script_manifest.json` SHA256 unchanged (`291493DA9E01A5F4AA08E7DD161F2D233F1D758C068CB8C9661F1392CEF76700`).
+- **Not run:** windowed/visual check of the FBO world path (headless environment); client gravity self-test, tunnel/handshake/limits scripts (M7 regression); no GL FBO unit test (requires a GL context; the CPU display-list/layout/canvas paths are covered headlessly).
+
+### Follow-ups / known gaps (M6)
+- World GUI input/hit testing and interaction (buttons/TextBoxes inside Billboard/Surface canvases) not implemented (display-only).
+- FBO caching while unchanged (invalidate on property/asset change) not implemented; one FBO+texture create/delete per GUI per frame.
+- `LightInfluence` does not modulate the canvas by scene lighting; AlwaysOnTop Billboards bypass depth/fade entirely.
+- Visual inspection of billboard scale/orientation, all six SurfaceGui face orientations and depth/z-fighting in a real window still pending (`docs/gui-renderer-checklist.md`).
+- Studio world-GUI authoring is palette + property/picker based; no viewport gizmo/manipulator for world containers.
+- Non-Windows `draw_world` is a stub returning 0.
+
+### Open issues / notes (M6)
+- Headers/tests must avoid identifiers `near`/`far` (Windows macros).
+- The Adornee picker chooses unique `Name`, else `#id`; bone selection is typed (`AdorneeBone` or `Name:Bone`).
+- Pre-existing Wasmtime `--run-self-tests` panic still deferred to M7.

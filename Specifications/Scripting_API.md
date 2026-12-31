@@ -1237,3 +1237,273 @@ In Play Mode the GUI editor's StarterGui is pushed to the client PlayerGui
 before client scripts initialise, and the six `gui_*` capabilities are
 merged into Play client scripts when the project has script capabilities.
 
+## 13. World-space GUI — BillboardGui / SurfaceGui (M6)
+
+M6 adds world-anchored GUI containers: `BillboardGui` (camera-facing plaque
+anchored to an entity, e.g. a nameplate) and `SurfaceGui` (canvas mapped onto
+one face of an adornee part, e.g. a sign). ScreenGui/PlayerGui behaviour from
+§12 is unchanged; world GUIs are additive and are gated on the wire by the
+existing `gui_v1` room-UI mechanism (the StarterGui document carries them, so
+older clients without `gui_v1` never receive them and newer clients loading
+older rooms simply find none).
+
+### 13.1 Classes, tree rules and enums
+
+- `GuiClass::BillboardGui = 19`, `GuiClass::SurfaceGui = 20` (appended after
+  `UIScale = 18`; existing numeric ids are unchanged).
+- `gui_class_is_world()` is true for exactly these two classes. They are
+  **containers**, not `GuiObject`s: they hold elements and layout modifiers
+  (`UIListLayout`, `UIPadding`, ...) just like a ScreenGui, but they are not
+  hit-testable and have no element geometry of their own (Billboard `Size` is
+  the canvas size, see 13.3).
+- Like `ScreenGui`, a world container may only be a **direct child of
+  `PlayerGui`/`StarterGui`**. Nesting a world GUI under a ScreenGui, Frame or
+  another world GUI is rejected (`ERR_INVALID_PARENT`) by create, reparent,
+  JSON load and validation. Elements/layout modifiers cannot be parented
+  directly under the root.
+- World GUI count is capped independently by `GuiLimits::max_screen_guis`
+  (`ERR_LIMIT: maximum world GUI count exceeded`); ScreenGui has its own
+  counter with the existing message.
+- New enums (both Luau `Enum.*` and numeric property values):
+
+| Enum | Values |
+|---|---|
+| `Enum.Face` | `Front=0`, `Back=1`, `Left=2`, `Right=3`, `Top=4`, `Bottom=5` |
+| `Enum.SizingMode` | `FixedSize=0`, `PixelsPerStud=1` |
+
+### 13.2 Properties
+
+All world properties are validated/normalized by `GuiDocument::set_property`
+and serialized in the room package `ui` document like any other GUI node.
+
+| Property | Classes | Kind | Default | Rules |
+|---|---|---|---|---|
+| `Adornee` | both | String | `""` | Entity reference, sanitized/truncated to 256 bytes (see 13.4) |
+| `AdorneeBone` | both | String | `""` | Optional bone/joint name, sanitized/truncated to 128 bytes |
+| `AlwaysOnTop` | both | Bool | `false` | Draw without depth test (Billboard depth/fade skipped) |
+| `MaxDistance` | both | Number | `1000` | Studs; `0` = unlimited; negative rejected (`ERR_RANGE`); clamped to `1e6` |
+| `LightInfluence` | both | Number | `0` | Clamped to `0..1` (stored; see 13.5 limitation) |
+| `StudsOffset` | BillboardGui | Vector2 | `(0, 0)` | Offset in camera right/up directions, studs |
+| `ExtentsOffsetWorldSpace` | BillboardGui | Vector2 | `(0, 0)` | Offset `(x, 0, z)` in world axes, studs |
+| `Face` | SurfaceGui | Number (Enum.Face) | `0` (Front) | Rounded to an integer, `0..5`; out of range rejected |
+| `SizingMode` | SurfaceGui | Number (Enum.SizingMode) | `0` (FixedSize) | Rounded to `0` or `1`; out of range rejected |
+| `PixelsPerStud` | SurfaceGui | Number | `50` | Must be `> 0`; clamped to `1..256` |
+| `Size` | BillboardGui (plus all elements) | UDim2 | `{0,256},{0,128}` | Billboard canvas size (see 13.3) |
+| `CanvasSize` | SurfaceGui (plus ScrollingFrame) | UDim2 | `{0,400},{0,300}` | Surface FixedSize canvas (see 13.3) |
+| `Enabled` | both (plus ScreenGui) | Bool | `true` | `false` skips layout/rendering of the whole canvas |
+| `ResetOnSpawn` | both (plus ScreenGui) | Bool | `true` | Governs StarterGui→PlayerGui re-cloning on respawn |
+| `DisplayOrder` | both (plus ScreenGui) | Number | `0` | Integer; orders `AlwaysOnTop` world quads |
+
+`StudsOffset`/`ExtentsOffsetWorldSpace` are BillboardGui-only and `Face`,
+`SizingMode`, `PixelsPerStud`, `CanvasSize` are SurfaceGui-only; assigning
+them on the other class fails (unknown property). `Face` and `SizingMode` are
+also surfaced in Luau as `EnumItem` values (reading returns the enum item,
+assigning requires the matching enum type or a number).
+
+### 13.3 Canvas sizing and face mapping
+
+**BillboardGui canvas.** `Size` is a UDim2 where offsets are canvas pixels and
+scale is relative to `256 x 128`:
+`canvas_w = Size.X.Scale*256 + Size.X.Offset`, `canvas_h = Size.Y.Scale*128 + Size.Y.Offset`
+(default `256 x 128`). The canvas is laid out like a screen viewport of
+`canvas_w x canvas_h` with scale 1 and no letterboxing (`compute_world_layout`).
+On screen, 64 canvas pixels = 1 stud, so the billboard's world size is
+`(canvas_w/64, canvas_h/64)` studs; it always faces the camera (camera
+right/up basis). `StudsOffset` shifts the anchor along camera right/up;
+`ExtentsOffsetWorldSpace` shifts it by `(x, 0, z)` in world axes.
+
+**SurfaceGui canvas.** Two sizing modes:
+
+| SizingMode | Canvas size |
+|---|---|
+| `FixedSize` (0) | `CanvasSize.X.Scale*1024 + CanvasSize.X.Offset` by `CanvasSize.Y.Scale*1024 + CanvasSize.Y.Offset` (default `400 x 300`) |
+| `PixelsPerStud` (1) | `face_width_studs * PixelsPerStud` by `face_height_studs * PixelsPerStud` |
+
+The face's stud dimensions come from the adornee's box size (for avatars the
+approximate box in 13.4). Canvas dimensions are clamped to `1..4096` on each
+axis. GPU rendering clamps each FBO dimension to 2048 texels (the 3D quad
+still maps the whole canvas, so only resolution is reduced beyond 2048).
+
+**Face local frames.** Each face has a normal, a canvas-right and a
+canvas-up axis in the part's local space (canvas top-left maps to up, U grows
+along right). The quad sits at the face centre
+`base + rot * (normal * half_extent_along_normal)`, offset `0.002` studs
+outward along the rotated normal to avoid z-fighting, and spans the face's two
+in-plane stud extents:
+
+| Face | Id | Normal | Canvas right (+U) | Canvas up (-V) |
+|---|---|---|---|---|
+| Front | 0 | `+Z` | `+X` | `+Y` |
+| Back | 1 | `-Z` | `-X` | `+Y` |
+| Left | 2 | `-X` | `+Z` | `+Y` |
+| Right | 3 | `+X` | `-Z` | `+Y` |
+| Top | 4 | `+Y` | `+X` | `-Z` |
+| Bottom | 5 | `-Y` | `+X` | `+Z` |
+
+World GUI layout uses the same layout engine as ScreenGui (scale/offset,
+anchors, UDim2, AutomaticSize, list/grid layouts, padding, aspect/size
+constraints, UIScale, clipping, ZIndex ordering). The world container itself
+is the first layout entry (`is_world_gui = true`, rect `0,0,canvas_w,canvas_h`,
+always clipping); children are emitted in document pre-order and only when
+`Enabled` is true. `draw_order` contains visible element nodes only (no
+container entries).
+
+### 13.4 Adornee anchoring
+
+`Adornee` resolves against the host's entity snapshot/registry in this order:
+1. exact entity `Name`;
+2. `#<id>` or a bare numeric string → entity id;
+3. an optional `:<Bone>` suffix is split off and used as the bone name when
+   `AdorneeBone` is empty (e.g. `"Player:Head"` or `Adornee="Player"`,
+   `AdorneeBone="Head"`).
+
+Empty or unresolved references are counted as `skipped_no_adornee` and draw
+nothing (`gui validate` warns about an empty Adornee).
+
+Entity transforms are treated as the entity's centre (for avatars this is the
+capsule centre). Adornee box sizes used for SurfaceGui faces are:
+- entities with a `BoxCollider`: `half_extents * 2 * abs(scale)`;
+- avatars: `{0.8*abs(scale.x), 2.0*abs(scale.y), 0.8*abs(scale.z)}` with
+  `avatar_height = 2.0*abs(scale.y)`;
+- other entities: `abs(scale)`.
+Collider centre offsets are not applied. Bone anchoring is an approximation:
+`Head` offsets the anchor `+0.35 * avatar_height` along local/world Y from the
+centre; torso/root-style names anchor at the transform; any other bone name is
+ignored (anchor at the transform). Non-avatar entities ignore the bone name.
+
+`MaxDistance` is measured from the camera to the anchor/face centre in studs.
+Beyond it the GUI is skipped (`skipped_too_far`); between 90% and 100% of
+`MaxDistance` it fades linearly to transparent. `AlwaysOnTop` Billboards skip
+distance culling/fade; `MaxDistance = 0` disables both for either class.
+
+### 13.5 Rendering pipeline and limitations
+
+`GuiRenderer::draw_world(doc, entities, camera, target_width, target_height, options, stats)`
+runs before post-processing in both the client (`client_world.cpp`) and Studio
+(`studio_play.cpp`, using `project->starter_gui` in edit mode and the Play
+client's PlayerGui document in Play Mode):
+
+1. For every enabled world GUI with a resolved adornee, build its display list
+   with `build_world_gui_display_list` (`compute_world_layout` in canvas
+   pixels; no hover/pressed/focus/caret runtime state) and draw it into a
+   dedicated RGBA offscreen framebuffer (premultiplied-alpha blending).
+2. Draw the resulting textures as 3D quads with the caller's camera basis:
+   normal quads are depth-tested (`GL_LEQUAL`, depth writes off) and sorted
+   back-to-front by distance; `AlwaysOnTop` quads are drawn afterwards with
+   depth test disabled, ordered by ascending `DisplayOrder` then creation
+   order. The FBO objects/textures are deleted after the pass.
+
+GL state (attributes, matrices, framebuffer binding, viewport) is saved and
+restored; viewport size is restored even when no quad is drawn. The Windows
+build loads the FBO entry points at runtime; on non-Windows `draw_world`
+returns `0` (nothing drawn). `GuiWorldStats` reports `world_guis`, `drawn`,
+`skipped_disabled`, `skipped_no_adornee`, `skipped_too_far`, `canvases` and
+`display_primitives`.
+
+Known M6 limitations (tracked for M7/follow-up):
+- World GUIs are **display-only**: there is no pointer/wheel input routing or
+  hit testing into BillboardGui/SurfaceGui canvases (buttons/textboxes inside
+  them do not receive input).
+- Canvases are re-rendered into fresh FBOs every frame; there is no
+  "cache while unchanged" yet (Task.md Addendum A wording). Each GUI costs one
+  FBO + texture creation per frame.
+- `LightInfluence` is validated and stored but does not modulate the canvas
+  by scene lighting.
+- Windowed/visual verification of the FBO path is still pending (headless
+  environment; see `docs/gui-renderer-checklist.md`).
+
+### 13.6 Luau API
+
+`Enum.Face` and `Enum.SizingMode` are available in the Luau global `Enum`
+table. `Instance.new("BillboardGui")` / `Instance.new("SurfaceGui")` with no
+parent default to the script's PlayerGui root, like `ScreenGui`.
+`IsA("GuiBase2d")` and `IsA("LayerCollector")` are true for both world
+classes; `IsA("GuiObject")` is false. Property reads/writes use the normal
+instance property path (capabilities `gui_create`, `gui_read`, `gui_write`
+as for ScreenGui; the same per-tick mutation limits and ownership rules
+apply). Wrong enum type, out-of-range enum numbers and invalid parenting throw
+script errors (wrap in `pcall` if probing).
+
+Example — nameplate above a player head (client script):
+
+~~~lua
+local pg = gui.get_player_gui()
+local plate = Instance.new("BillboardGui", pg)
+plate.Name = "Nameplate"
+plate.Adornee = "Player"          -- entity name in the room snapshot
+plate.AdorneeBone = "Head"        -- or set Adornee = "Player:Head"
+plate.AlwaysOnTop = true
+plate.MaxDistance = 80            -- studs; 0 = unlimited
+plate.StudsOffset = Vector2.new(0, 0.6)
+plate.Size = UDim2.new(0, 240, 0, 64)   -- canvas pixels
+
+local bg = Instance.new("Frame", plate)
+bg.Size = UDim2.new(1, 0, 1, 0)
+bg.BackgroundColor3 = Color3.new(0.08, 0.09, 0.12)
+bg.BackgroundTransparency = 0.25
+
+local label = Instance.new("TextLabel", bg)
+label.Position = UDim2.new(0, 6, 0, 4)
+label.Size = UDim2.new(1, -12, 1, -8)
+label.BackgroundTransparency = 1
+label.Text = "Player"
+label.FontSize = 22
+label.TextXAlignment = Enum.TextXAlignment.Center
+~~~
+
+Example — sign painted on a part face (client script or authored in Studio):
+
+~~~lua
+local pg = gui.get_player_gui()
+local sign = Instance.new("SurfaceGui", pg)
+sign.Name = "WelcomeSign"
+sign.Adornee = "WelcomeBoard"     -- entity name, or "#<id>"
+sign.Face = Enum.Face.Front
+sign.SizingMode = Enum.SizingMode.FixedSize
+sign.CanvasSize = UDim2.new(0, 512, 0, 256)   -- pixels
+
+local title = Instance.new("TextLabel", sign)
+title.Size = UDim2.new(1, 0, 1, 0)
+title.BackgroundColor3 = Color3.new(0.1, 0.12, 0.16)
+title.Text = "Welcome!"
+title.TextColor3 = Color3.new(1, 0.86, 0.35)
+title.FontSize = 48
+title.TextXAlignment = Enum.TextXAlignment.Center
+title.TextYAlignment = Enum.TextYAlignment.Center
+
+-- Alternative: size the canvas from the face's stud extents.
+-- sign.SizingMode = Enum.SizingMode.PixelsPerStud
+-- sign.PixelsPerStud = 40
+~~~
+
+### 13.7 Studio
+
+- **Palette / insert:** the GUI dock palette lists `BillboardGui` and
+  `SurfaceGui`; inserting either adds it directly under StarterGui (root
+  candidate), along with all elements/layout classes.
+- **Inspector:** world properties are grouped together in the GUI inspector
+  (`Adornee`, `AdorneeBone`, `AlwaysOnTop`, `MaxDistance`, `LightInfluence`,
+  `StudsOffset`, `ExtentsOffsetWorldSpace`, `Face`, `SizingMode`,
+  `PixelsPerStud`, `Enabled`, `ResetOnSpawn`, `DisplayOrder`). `Face` and
+  `SizingMode` use combo boxes; `Adornee` has a text field and a `...` picker
+  menu listing scene entities (unique `Name` is used, otherwise `#id`);
+  `AdorneeBone` is a free-text field (`Head` / `Torso`).
+- **Viewport:** `render_scene_3d` draws world GUIs over the 3D scene in edit
+  mode (from the project's StarterGui) and in Play Mode (from the Play
+  client's PlayerGui document) before post-processing; the world draw batches
+  are added to the Studio draw-call counter.
+- **Console:** `gui tree`, `gui inspect`, `gui dump`, `gui click`, `gui type`
+  and `gui validate` operate on documents containing world nodes.
+  `gui validate` additionally warns when a world GUI has no Adornee, has an
+  empty canvas (`gui_world_canvas_size` < 2 px on either axis using a 1x1
+  stud face) or sits deeper than 16 levels; its OK line reports
+  `N world GUI(s)`.
+- **Serialization:** world nodes live in the ordinary StarterGui JSON, so the
+  room `ui` section (`gui_room_ui_embed` / `gui_room_ui_from_json`) and the
+  StarterGui→PlayerGui apply/respawn path carry them with no schema change.
+
+Example room authoring: insert a `SurfaceGui` into StarterGui, add a
+`TextLabel` child, set `Adornee` to the sign part's name, choose `Face` and
+canvas sizing, then validate with `gui validate` and publish the room; the
+room package embeds the world GUI automatically.
+
