@@ -13,6 +13,7 @@
 #include "crumblt/core/ecs/components.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/remotes.hpp"
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
 
@@ -31,7 +32,7 @@ struct Options {
     bool allow_editor{false};
     std::unordered_set<std::string> capabilities{
         "spawn_prop", "set_transform", "identity", "read_transform",
-        "hierarchy_read", "hierarchy_write", "call_scripts"};
+        "hierarchy_read", "hierarchy_write", "call_scripts", "remotes"};
     // Runtime limits (manifest "limits"; defaults match v1.5 behavior).
     crumblt::capabilities::ScriptLimits limits{};
     // Optional host relay for script output (print=0, warn=1, error=2).
@@ -71,6 +72,16 @@ public:
 
     // Local bridge for direct calls between scripts on this client.
     crumblt::luau::ScriptBridge& bridge() { return bridge_; }
+
+    // M2 remotes: transport and incoming packet interface for client scripts.
+    // The host sends packets from the callback (reliable hint true/false),
+    // feeds remote_* packets into on_remote_packet, and calls on_disconnect
+    // when the session ends so pending invokes fail with ERR_DISCONNECT.
+    void set_remote_transport(std::function<void(const std::string& json, bool reliable)> cb);
+    void on_remote_packet(const std::string& json);
+    void on_disconnect(const std::string& reason = "disconnected");
+    crumblt::remotes::RemoteRuntime& remotes() { return remotes_; }
+    const crumblt::remotes::RemoteRuntime& remotes() const { return remotes_; }
 
     // Shared Jolt prediction world for Workspace:Raycast / env.raycast.
     void set_physics_world(crumblt::physics::PhysicsWorld* world) { physics_world_ = world; }
@@ -151,6 +162,7 @@ private:
     uint64_t generation_counter_{0};
     crumblt::physics::PhysicsWorld* physics_world_{nullptr};
     double clock_seconds_{0.0};
+    crumblt::remotes::RemoteRuntime remotes_;
 };
 
 } // namespace crumblt::client_script

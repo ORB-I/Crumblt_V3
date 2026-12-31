@@ -25,7 +25,7 @@ constexpr char kMagic[4] = {'C','R','W','B'};
 constexpr uint8_t kKindSnapshot = 1, kKindDelta = 2, kKindDeltaCompact = 3;
 constexpr size_t kMaxBytes = 16u*1024u*1024u;
 constexpr uint32_t kMaxEntities = 100000;
-constexpr size_t kMaxStr = 512, kMaxAsset = 1024, kMaxScript = 512u*1024u, kMaxServiceStr = 128;
+constexpr size_t kMaxStr = 512, kMaxAsset = 1024, kMaxScript = 512u*1024u, kMaxServiceStr = 128, kMaxClassStr = 64;
 
 struct Writer {
     std::string buf;
@@ -71,17 +71,19 @@ bool get_settings(Reader& r, RoomSettings& rs){
     rs.lighting_ambient=r.vec3(); rs.lighting_key_ambient=r.vec3(); rs.lighting_sky=r.vec3();
     return r.ok && r.fin(rs.interest_radius);
 }
-void put_entity(Writer& w, const EntitySnapshot& e){
+void put_entity(Writer& w, const EntitySnapshot& e, bool include_class){
     w.u32(e.id);
     uint8_t flags=0;
     if(e.has_parent) flags|=1<<0; if(e.has_name) flags|=1<<1; if(e.has_transform) flags|=1<<2;
     if(e.has_mesh) flags|=1<<3; if(e.has_collider) flags|=1<<4; if(e.has_avatar) flags|=1<<5;
     if(e.has_script) flags|=1<<6; if(e.has_space) flags|=1<<7;
     // ugc_owner needs a 9th bit: separate byte after flags byte 0.
-    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0) | (e.has_light ? 16 : 0) | ((e.has_script && e.script.is_module) ? 32 : 0);
+    // flags2 bit 6: optional replicated class_name string after service.
+    uint8_t flags2 = (e.has_ugc_owner ? 1 : 0) | (e.has_sun ? 2 : 0) | (e.has_post ? 4 : 0) | (e.has_sun ? 8 : 0) | (e.has_light ? 16 : 0) | ((e.has_script && e.script.is_module) ? 32 : 0) | ((include_class && e.has_class) ? 64 : 0);
     w.u8(flags); w.u8(flags2);
     if(e.has_parent) w.u32(e.parent_id);
     w.str(canonical_service_name(e.service.empty() ? std::string{"Workspace"} : e.service));
+    if(include_class && e.has_class) w.str(e.class_tag.name);
     if(e.has_name) w.str(e.name.value);
     if(e.has_transform){ w.vec3(e.transform.position); w.quat(e.transform.rotation); w.vec3(e.transform.scale); }
     if(e.has_mesh){ w.str(e.mesh.mesh_asset); w.str(e.mesh.material_id); w.vec3(e.mesh.tint_color); w.u8(e.mesh.is_visible?1:0); w.u8(e.mesh.cast_shadows?1:0); }
@@ -104,10 +106,12 @@ bool get_entity(Reader& r, EntitySnapshot& e, bool sv3=true){ // sv3 schemas car
     // (old payloads: sun/post absent; dir absent defaults to the standard sun).
     bool has_sun = (f2 & 2) != 0; bool has_post = (f2 & 4) != 0; bool has_sun_dir = (f2 & 8) != 0; bool has_light = (f2 & 16) != 0;
     const bool script_is_module = (f2 & 32) != 0;
+    const bool has_class = (f2 & 64) != 0;
     e.has_ugc_owner=f2&1;
     if(e.has_parent) e.parent_id=r.u32();
     if(!r.str(e.service,kMaxServiceStr)) return false;
     e.service=canonical_service_name(e.service);
+    if(has_class){ if(!r.str(e.class_tag.name,kMaxClassStr)) return false; e.has_class=true; }
     if(e.has_name && !r.str(e.name.value,kMaxStr)) return false;
     if(e.has_transform){ e.transform.position=r.vec3(); e.transform.rotation=r.quat(); e.transform.scale=r.vec3(); }
     if(e.has_mesh){ if(!r.str(e.mesh.mesh_asset,kMaxAsset)||!r.str(e.mesh.material_id,1024)) return false; e.mesh.tint_color=r.vec3(); e.mesh.is_visible=r.u8()!=0; e.mesh.cast_shadows=r.u8()!=0; }
@@ -139,6 +143,7 @@ void put_compact_entity(Writer& w, const EntitySnapshot& e, uint16_t mask){
     if(mask & kEntityFieldSun){ w.u8(e.has_sun?1:0); if(e.has_sun){ w.f32(e.sun.intensity); w.vec3(e.sun.color); w.u8(e.sun.cast_shadows?1:0); w.vec3(e.sun.direction); } }
     if(mask & kEntityFieldPost){ w.u8(e.has_post?1:0); if(e.has_post){ w.str(e.post.kind); w.u8(e.post.enabled?1:0); w.f32(e.post.strength); w.vec3(e.post.color); w.i64(e.post.priority); } }
     if(mask & kEntityFieldLight){ w.u8(e.has_light?1:0); if(e.has_light){ w.u8(e.light.enabled?1:0); w.f32(e.light.intensity); w.vec3(e.light.color); w.f32(e.light.range); w.f32(e.light.cone_angle); } }
+    if(mask & kEntityFieldClass){ w.u8(e.has_class?1:0); if(e.has_class) w.str(e.class_tag.name); }
 }
 bool get_compact_entity(Reader& r, EntitySnapshot& e, uint16_t& mask){
     e = EntitySnapshot{};
@@ -158,6 +163,7 @@ bool get_compact_entity(Reader& r, EntitySnapshot& e, uint16_t& mask){
     if(mask & kEntityFieldSun){ if(pres(e.has_sun)){ e.sun.intensity=r.f32(); e.sun.color=r.vec3(); e.sun.cast_shadows=r.u8()!=0; e.sun.direction=r.vec3(); if(!r.fin(e.sun.intensity)) return false; } }
     if(mask & kEntityFieldPost){ if(pres(e.has_post)){ if(!r.str(e.post.kind,64)) return false; e.post.enabled=r.u8()!=0; e.post.strength=r.f32(); e.post.color=r.vec3(); e.post.priority=static_cast<int>(r.i64()); if(!r.fin(e.post.strength)) return false; } }
     if(mask & kEntityFieldLight){ if(pres(e.has_light)){ e.light.enabled=r.u8()!=0; e.light.intensity=r.f32(); e.light.color=r.vec3(); e.light.range=r.f32(); e.light.cone_angle=r.f32(); if(!r.fin(e.light.intensity)||!r.fin(e.light.range)||!r.fin(e.light.cone_angle)) return false; } }
+    if(mask & kEntityFieldClass){ if(pres(e.has_class) && !r.str(e.class_tag.name,kMaxClassStr)) return false; }
     return r.ok;
 }
 bool header(Reader& r, uint8_t want_kind){
@@ -172,11 +178,11 @@ bool is_binary_snapshot_payload(const std::string& payload){
     return payload.size()>=4 && std::memcmp(payload.data(),kMagic,4)==0;
 }
 
-std::string WorldSnapshot::to_binary() const {
+std::string WorldSnapshot::to_binary(bool include_class) const {
     Writer w; w.buf.append(kMagic,4); w.u8(kKindSnapshot); w.u32(schema_version);
     w.u64(tick); w.str(room_name); put_settings(w,room_settings);
     w.u32(static_cast<uint32_t>(entities.size()));
-    for(const auto& e: entities) put_entity(w,e);
+    for(const auto& e: entities) put_entity(w,e,include_class);
     return w.buf;
 }
 bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
@@ -198,15 +204,15 @@ bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     out=std::move(s); return true;
 }
 
-std::string WorldDelta::to_binary() const {
+std::string WorldDelta::to_binary(bool include_class) const {
     const bool compact = !changed_fields.empty() && changed_fields.size() == entities.size();
     Writer w; w.buf.append(kMagic,4); w.u8(compact ? kKindDeltaCompact : kKindDelta); w.u32(schema_version);
     w.u64(base_tick); w.u64(tick); w.str(room_name); put_settings(w,room_settings);
     w.u32(static_cast<uint32_t>(removed_ids.size()));
     for(uint32_t id: removed_ids) w.u32(id);
     w.u32(static_cast<uint32_t>(entities.size()));
-    if(compact){ for(size_t i=0;i<entities.size();++i) put_compact_entity(w,entities[i],changed_fields[i]); }
-    else { for(const auto& e: entities) put_entity(w,e); }
+    if(compact){ for(size_t i=0;i<entities.size();++i) { uint16_t mask = changed_fields[i]; if(!include_class) mask &= static_cast<uint16_t>(~kEntityFieldClass); put_compact_entity(w,entities[i],mask); } }
+    else { for(const auto& e: entities) put_entity(w,e,include_class); }
     return w.buf;
 }
 bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){

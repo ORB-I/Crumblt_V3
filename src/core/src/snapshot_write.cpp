@@ -35,10 +35,13 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
         a.has_collider != b.has_collider || a.has_avatar != b.has_avatar ||
         a.has_script != b.has_script || a.has_space != b.has_space ||
         a.has_ugc_owner != b.has_ugc_owner || a.has_sun != b.has_sun || a.has_post != b.has_post ||
-        a.has_light != b.has_light) {
+        a.has_light != b.has_light || a.has_class != b.has_class) {
         return false;
     }
     if (a.has_name && a.name.value != b.name.value) {
+        return false;
+    }
+    if (a.has_class && a.class_tag.name != b.class_tag.name) {
         return false;
     }
     if (a.has_transform) {
@@ -116,6 +119,7 @@ bool entity_snapshot_equal(const EntitySnapshot& a, const EntitySnapshot& b) {
 uint16_t entity_changed_fields(const EntitySnapshot& a, const EntitySnapshot& b) {
     uint16_t m = 0;
     if (a.service != b.service) m |= kEntityFieldService;
+    if (a.has_class != b.has_class || (a.has_class && a.class_tag.name != b.class_tag.name)) m |= kEntityFieldClass;
     if (a.has_parent != b.has_parent || (a.has_parent && a.parent_id != b.parent_id)) m |= kEntityFieldParent;
     if (a.has_name != b.has_name || (a.has_name && a.name.value != b.name.value)) m |= kEntityFieldName;
     if (a.has_transform != b.has_transform ||
@@ -210,6 +214,10 @@ void append_entity_json(std::ostringstream& ss, const EntitySnapshot& e) {
 
     if (e.has_name) {
         ss << ",\n      \"entity_name\": \"" << json_escape(e.name.value) << "\"";
+    }
+
+    if (e.has_class) {
+        ss << ",\n      \"class_name\": \"" << json_escape(e.class_tag.name) << "\"";
     }
 
     if (e.has_transform) {

@@ -137,6 +137,11 @@ struct EntitySnapshot {
     uint32_t parent_id{0};
     bool has_parent{false};
     std::string service{"Workspace"};
+    // Optional ClassTag replication for runtime-only class tags such as
+    // Folder/Model/RemoteEvent/RemoteFunction. JSON "class_name"; binary
+    // flags2 bit 6 behind peer opt-in so legacy decoders stay compatible.
+    bool has_class{false};
+    ClassTag class_tag;
 };
 
 // Atmosphere/Lighting (amendment A1/A10, slice 4): RoomSettings is the
@@ -166,7 +171,7 @@ struct WorldSnapshot {
     std::string to_json() const;
     static bool from_json(const std::string& json_str, WorldSnapshot& out_snapshot);
     // Binary wire form (item 2); JSON remains persistence/debug format.
-    std::string to_binary() const;
+    std::string to_binary(bool include_class = true) const;
     static bool from_binary(const std::string& payload, WorldSnapshot& out_snapshot);
 
     // Captures all entities in the registry that have Transform (and Mesh if present)
@@ -210,6 +215,7 @@ inline constexpr uint16_t kEntityFieldSun       = 1u << 9;
 inline constexpr uint16_t kEntityFieldPost      = 1u << 10;
 inline constexpr uint16_t kEntityFieldLight     = 1u << 11;
 inline constexpr uint16_t kEntityFieldService   = 1u << 12;
+inline constexpr uint16_t kEntityFieldClass     = 1u << 13;
 
 // Authoritative state delta relative to a previous baseline snapshot.
 struct WorldDelta {
@@ -232,7 +238,7 @@ struct WorldDelta {
 
     std::string to_json() const;
     static bool from_json(const std::string& json_str, WorldDelta& out_delta);
-    std::string to_binary() const;
+    std::string to_binary(bool include_class = true) const;
     static bool from_binary(const std::string& payload, WorldDelta& out_delta);
     static WorldDelta capture_delta(const WorldSnapshot& baseline, const WorldSnapshot& current);
 

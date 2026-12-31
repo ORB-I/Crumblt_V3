@@ -3,6 +3,7 @@
 #include "crumblt/core/wasm_host_abi.hpp"
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/capabilities.hpp"
+#include "crumblt/core/remotes.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -42,6 +43,29 @@ bool lifecycle_signature_ok(wasmtime_context_t* context, const wasmtime_func_t& 
               results->size == expected_results;
     if (ok && expected_params == 1 && param_i32) {
         ok = params->data[0] && wasm_valtype_kind(params->data[0]) == WASM_I32;
+    }
+    wasm_functype_delete(ft);
+    return ok;
+}
+
+bool all_i32_signature_ok(wasmtime_context_t* context, const wasmtime_func_t& fn,
+                          size_t expected_params, size_t expected_results) {
+    if (!context) return false;
+    wasm_functype_t* ft = wasmtime_func_type(context, &fn);
+    if (!ft) return false;
+    const wasm_valtype_vec_t* params = wasm_functype_params(ft);
+    const wasm_valtype_vec_t* results = wasm_functype_results(ft);
+    bool ok = params && results && params->size == expected_params &&
+              results->size == expected_results;
+    if (ok) {
+        for (size_t i = 0; i < params->size; ++i) {
+            if (!params->data[i] || wasm_valtype_kind(params->data[i]) != WASM_I32) { ok = false; break; }
+        }
+    }
+    if (ok) {
+        for (size_t i = 0; i < results->size; ++i) {
+            if (!results->data[i] || wasm_valtype_kind(results->data[i]) != WASM_I32) { ok = false; break; }
+        }
     }
     wasm_functype_delete(ft);
     return ok;
@@ -143,6 +167,7 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
         cleanup();
         has_on_tick = has_on_user_enter = has_on_user_leave = has_init = false;
         has_on_serialize = has_on_deserialize = has_memory = false;
+        has_on_remote_event = has_on_remote_invoke = has_on_remote_result = false;
         last_error.clear();
         loaded_path.clear();
         module_name.clear();
@@ -153,6 +178,8 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
         this->memory_limit = max_memory_bytes;
         this->spawn_limit = spawn_limit;
         owned_entity_ids.clear();
+        pending_remote_invokes.clear();
+        host_ctx.pending_remote_invokes = &pending_remote_invokes;
 
         host_ctx.room = room;
         host_ctx.registry = registry;
@@ -507,6 +534,36 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
                 return false;
             }
         }
+        // M2 remotes imports: connect, disconnect, fire, invoke, invoke_server,
+        // invoke_client. Payloads/blobs are JSON text in guest memory; all
+        // errors trap with an ERR_* message.
+        {
+            auto bind_fn = [&](const char* name, const std::vector<wasm_valtype_t*>& p_types,
+                               wasmtime_func_callback_t cb) -> bool {
+                wasm_valtype_vec_t p_vec;
+                wasm_valtype_vec_new(&p_vec, p_types.size(), p_types.empty() ? nullptr : p_types.data());
+                wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+                wasm_valtype_vec_t r_vec;
+                wasm_valtype_vec_new(&r_vec, 1, r_types);
+                wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+                error = wasmtime_linker_define_func(linker, "env", 3, name, std::strlen(name), ft, cb, &host_ctx, nullptr);
+                wasm_functype_delete(ft);
+                if (error) {
+                    last_error = format_error(error, (std::string("wasmtime_linker_define_func ") + name).c_str());
+                    std::cout << last_error << "\n";
+                    return false;
+                }
+                return true;
+            };
+            if (!bind_fn("connect", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_connect)) return false;
+            if (!bind_fn("disconnect", { wasm_valtype_new_i32() }, host_abi::host_remote_disconnect)) return false;
+            if (!bind_fn("fire", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                   wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                                   wasm_valtype_new_f32(), wasm_valtype_new_i32() }, host_abi::host_remote_fire)) return false;
+            if (!bind_fn("invoke", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke)) return false;
+            if (!bind_fn("invoke_server", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke_server)) return false;
+            if (!bind_fn("invoke_client", { wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32() }, host_abi::host_remote_invoke_client)) return false;
+        }
 
         return true;
     }
@@ -556,6 +613,8 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
         }
         has_init = has_on_tick = has_on_user_enter = has_on_user_leave = false;
         has_on_serialize = has_on_deserialize = has_memory = false;
+        has_on_remote_event = has_on_remote_invoke = has_on_remote_result = false;
+        deferred_remote_calls.clear();
 
         wasmtime_module_t* module = nullptr;
         wasmtime_error_t* error = wasmtime_module_new(engine, wasm_data, wasm_size, &module);
@@ -717,6 +776,29 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
             has_on_deserialize = true;
         }
 
+        // M2 remote lifecycle exports (all-i32 signatures):
+        // on_remote_event(name_ptr, name_len, payload_ptr, payload_len, caller_id)
+        // on_remote_invoke(name_ptr, name_len, payload_ptr, payload_len, caller_id) -> (ptr, len)
+        // on_remote_result(cid, ok, ptr, len)
+        if (wasmtime_instance_export_get(context, &instance, "on_remote_event", 15, &item) &&
+            item.kind == WASMTIME_EXTERN_FUNC &&
+            all_i32_signature_ok(context, item.of.func, 5, 0)) {
+            on_remote_event_fn = item.of.func;
+            has_on_remote_event = true;
+        }
+        if (wasmtime_instance_export_get(context, &instance, "on_remote_invoke", 16, &item) &&
+            item.kind == WASMTIME_EXTERN_FUNC &&
+            all_i32_signature_ok(context, item.of.func, 5, 2)) {
+            on_remote_invoke_fn = item.of.func;
+            has_on_remote_invoke = true;
+        }
+        if (wasmtime_instance_export_get(context, &instance, "on_remote_result", 16, &item) &&
+            item.kind == WASMTIME_EXTERN_FUNC &&
+            all_i32_signature_ok(context, item.of.func, 4, 0)) {
+            on_remote_result_fn = item.of.func;
+            has_on_remote_result = true;
+        }
+
         this->module_name = module_name;
         module_byte_size = wasm_size;
         return true;
@@ -752,6 +834,12 @@ bool WasmSandbox::load_file(const std::string& path, const std::string& module_n
     }
 
 bool WasmSandbox::call_export(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs, uint64_t fuel_to_grant, const char* label) {
+        return call_export_with_results(fn, args, nargs, fuel_to_grant, label, nullptr, 0);
+    }
+
+bool WasmSandbox::call_export_with_results(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs,
+                                           uint64_t fuel_to_grant, const char* label,
+                                           wasmtime_val_t* out_results, size_t nresults) {
         if (!context) {
             last_error = "sandbox context is unavailable";
             return false;
@@ -772,17 +860,23 @@ bool WasmSandbox::call_export(wasmtime_func_t fn, const wasmtime_val_t* args, si
         size_t num_results = fn_results ? fn_results->size : 0;
         wasm_functype_delete(fn_type);
 
-        std::vector<wasmtime_val_t> results(num_results > 0 ? num_results : 1);
+        std::vector<wasmtime_val_t> local_results(num_results > 0 ? num_results : 1);
+        wasmtime_val_t* dest = nullptr;
+        if (num_results > 0) {
+            dest = (out_results && nresults >= num_results) ? out_results : local_results.data();
+        }
         wasm_trap_t* trap = nullptr;
+        ++guest_call_depth;
         wasmtime_error_t* error = wasmtime_func_call(
             context,
             &fn,
             args,
             nargs,
-            num_results > 0 ? results.data() : nullptr,
+            dest,
             num_results,
             &trap
         );
+        --guest_call_depth;
 
         if (error) {
             last_error = format_error(error, "wasmtime_func_call");
@@ -796,6 +890,189 @@ bool WasmSandbox::call_export(wasmtime_func_t fn, const wasmtime_val_t* args, si
         }
         return true;
     }
+
+namespace {
+bool remote_write_guest_blob(wasmtime_context_t* context, const wasmtime_memory_t& memory,
+                             size_t offset, const char* data, size_t len) {
+    if (!context) return false;
+    uint8_t* base = wasmtime_memory_data(context, &memory);
+    const size_t size = wasmtime_memory_data_size(context, &memory);
+    if (!base || static_cast<uint64_t>(offset) + static_cast<uint64_t>(len) > size) return false;
+    if (len > 0) std::memcpy(base + offset, data, len);
+    return true;
+}
+
+bool remote_read_guest_blob(wasmtime_context_t* context, const wasmtime_memory_t& memory,
+                            uint32_t offset, uint32_t len, std::string& out) {
+    out.clear();
+    if (!context || len > 65536) return false;
+    const uint8_t* base = wasmtime_memory_data(context, &memory);
+    const size_t size = wasmtime_memory_data_size(context, &memory);
+    if (!base || static_cast<uint64_t>(offset) + static_cast<uint64_t>(len) > size) return false;
+    out.assign(reinterpret_cast<const char*>(base + offset), len);
+    return true;
+}
+} // namespace
+
+// M2 remotes: write name + payload (JSON text) into guest memory at offset 0
+// and a 4-byte aligned offset after the name, then invoke the optional export.
+bool WasmSandbox::dispatch_remote_event(const std::string& name, const std::string& payload_json,
+                                        uint32_t caller_id, bool include_caller) {
+    if (!has_on_remote_event || !context || !has_memory) return false;
+    if (guest_call_depth > 0) {
+        if (deferred_remote_calls.size() < 256) {
+            DeferredRemoteCall call;
+            call.kind = DeferredRemoteCall::Kind::Event;
+            call.name = name;
+            call.payload_json = payload_json;
+            call.caller_id = caller_id;
+            call.include_caller = include_caller;
+            deferred_remote_calls.push_back(std::move(call));
+        }
+        return true;
+    }
+    const std::string payload = payload_json.empty() ? std::string("null") : payload_json;
+    if (name.size() > 128 || payload.size() > 65536) return false;
+    const size_t payload_offset = (name.size() + 3u) & ~size_t(3u);
+    if (!remote_write_guest_blob(context, memory, 0, name.data(), name.size()) ||
+        !remote_write_guest_blob(context, memory, payload_offset, payload.data(), payload.size())) {
+        last_error = "ERR_SERIALIZE remote event does not fit in guest memory";
+        return false;
+    }
+    wasmtime_val_t args[5]{};
+    for (int i = 0; i < 5; ++i) args[i].kind = WASMTIME_I32;
+    args[0].of.i32 = 0;
+    args[1].of.i32 = static_cast<int32_t>(name.size());
+    args[2].of.i32 = static_cast<int32_t>(payload_offset);
+    args[3].of.i32 = static_cast<int32_t>(payload.size());
+    args[4].of.i32 = static_cast<int32_t>(caller_id);
+    const bool ok = call_export_with_results(on_remote_event_fn, args, 5, fuel_limit,
+                                             "on_remote_event", nullptr, 0);
+    if (!flushing_deferred_remote) flush_deferred_remote_calls();
+    return ok;
+}
+
+bool WasmSandbox::dispatch_remote_invoke(const std::string& name, const std::string& payload_json,
+                                         uint32_t caller_id, bool include_caller,
+                                         std::string& result_json, std::string& error) {
+    (void)include_caller;
+    result_json.clear();
+    error.clear();
+    if (!has_on_remote_invoke || !context || !has_memory) {
+        error = "ERR_NO_HANDLER no remote invoke handler";
+        return false;
+    }
+    if (guest_call_depth > 0) {
+        error = "ERR_SCRIPT remote invoke re-entry";
+        return false;
+    }
+    const std::string payload = payload_json.empty() ? std::string("null") : payload_json;
+    if (name.size() > 128 || payload.size() > 65536) {
+        error = "ERR_SERIALIZE remote invoke request exceeds byte cap";
+        return false;
+    }
+    const size_t payload_offset = (name.size() + 3u) & ~size_t(3u);
+    if (!remote_write_guest_blob(context, memory, 0, name.data(), name.size()) ||
+        !remote_write_guest_blob(context, memory, payload_offset, payload.data(), payload.size())) {
+        error = "ERR_SERIALIZE remote invoke request does not fit in guest memory";
+        return false;
+    }
+    wasmtime_val_t args[5]{};
+    for (int i = 0; i < 5; ++i) args[i].kind = WASMTIME_I32;
+    args[0].of.i32 = 0;
+    args[1].of.i32 = static_cast<int32_t>(name.size());
+    args[2].of.i32 = static_cast<int32_t>(payload_offset);
+    args[3].of.i32 = static_cast<int32_t>(payload.size());
+    args[4].of.i32 = static_cast<int32_t>(caller_id);
+    wasmtime_val_t results[2]{};
+    const bool ok = call_export_with_results(on_remote_invoke_fn, args, 5, fuel_limit,
+                                             "on_remote_invoke", results, 2);
+    if (!ok) {
+        error = (last_error.rfind("ERR_", 0) == 0) ? last_error : ("ERR_SCRIPT " + last_error);
+        if (!flushing_deferred_remote) flush_deferred_remote_calls();
+        return false;
+    }
+    if (results[0].kind != WASMTIME_I32 || results[1].kind != WASMTIME_I32) {
+        error = "ERR_SCRIPT on_remote_invoke returned an invalid signature result";
+        if (!flushing_deferred_remote) flush_deferred_remote_calls();
+        return false;
+    }
+    const uint32_t ptr = static_cast<uint32_t>(results[0].of.i32);
+    const uint32_t len = static_cast<uint32_t>(results[1].of.i32);
+    if (len > 65536) {
+        error = "ERR_SERIALIZE remote invoke result exceeds byte cap";
+    } else if (len == 0) {
+        result_json = "null";
+    } else {
+        std::string text;
+        if (!remote_read_guest_blob(context, memory, ptr, len, text)) {
+            error = "ERR_SERIALIZE remote invoke result pointer out of bounds";
+        } else {
+            crumblt::json::Value value;
+            std::string parse_error;
+            if (!crumblt::json::Value::parse(text, value, parse_error)) {
+                error = "ERR_SERIALIZE remote invoke result is not valid JSON";
+            } else {
+                result_json = value.dump(0);
+            }
+        }
+    }
+    if (!flushing_deferred_remote) flush_deferred_remote_calls();
+    return error.empty();
+}
+
+void WasmSandbox::resolve_remote_invoke(uint32_t cid, bool ok, const std::string& result_json,
+                                        const std::string& error) {
+    if (cid == 0) return;
+    if (host_ctx.pending_remote_invokes && pending_remote_invokes.count(cid) == 0) return;
+    if (!has_on_remote_result || !context || !has_memory) {
+        pending_remote_invokes.erase(cid);
+        return;
+    }
+    if (guest_call_depth > 0) {
+        if (deferred_remote_calls.size() < 256) {
+            DeferredRemoteCall call;
+            call.kind = DeferredRemoteCall::Kind::Result;
+            call.cid = cid;
+            call.ok = ok;
+            call.payload_json = result_json;
+            call.error = error;
+            deferred_remote_calls.push_back(std::move(call));
+        }
+        return;
+    }
+    pending_remote_invokes.erase(cid);
+    std::string blob = ok ? (result_json.empty() ? std::string("null") : result_json) : error;
+    if (blob.size() > 65536) {
+        if (ok) return;
+        blob.resize(65536);
+    }
+    if (!remote_write_guest_blob(context, memory, 0, blob.data(), blob.size())) return;
+    wasmtime_val_t args[4]{};
+    for (int i = 0; i < 4; ++i) args[i].kind = WASMTIME_I32;
+    args[0].of.i32 = static_cast<int32_t>(cid);
+    args[1].of.i32 = ok ? 1 : 0;
+    args[2].of.i32 = 0;
+    args[3].of.i32 = static_cast<int32_t>(blob.size());
+    (void)call_export_with_results(on_remote_result_fn, args, 4, fuel_limit,
+                                   "on_remote_result", nullptr, 0);
+    if (!flushing_deferred_remote) flush_deferred_remote_calls();
+}
+
+void WasmSandbox::flush_deferred_remote_calls() {
+    if (flushing_deferred_remote) return;
+    flushing_deferred_remote = true;
+    while (!deferred_remote_calls.empty() && guest_call_depth == 0) {
+        DeferredRemoteCall call = std::move(deferred_remote_calls.front());
+        deferred_remote_calls.erase(deferred_remote_calls.begin());
+        if (call.kind == DeferredRemoteCall::Kind::Event) {
+            dispatch_remote_event(call.name, call.payload_json, call.caller_id, call.include_caller);
+        } else {
+            resolve_remote_invoke(call.cid, call.ok, call.payload_json, call.error);
+        }
+    }
+    flushing_deferred_remote = false;
+}
 
 bool WasmSandbox::execute_on_tick(uint64_t fuel_to_grant) {
         if (!has_on_tick) return false;
@@ -945,6 +1222,11 @@ void WasmSandbox::cleanup() {
         if (linker) { wasmtime_linker_delete(linker); linker = nullptr; }
         if (store) { wasmtime_store_delete(store); store = nullptr; context = nullptr; }
         if (engine) { wasm_engine_delete(engine); engine = nullptr; }
+        host_ctx.connected_remotes.clear();
+        pending_remote_invokes.clear();
+        deferred_remote_calls.clear();
+        guest_call_depth = 0;
+        flushing_deferred_remote = false;
     }
 
 void WasmSandbox::print_and_free_error(wasmtime_error_t* error, const char* context_name) {

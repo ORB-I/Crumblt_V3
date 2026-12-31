@@ -27,4 +27,12 @@ wasm_trap_t* host_clock_seconds(void* env, wasmtime_caller_t* caller, const wasm
 wasm_trap_t* host_json_encode(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_json_decode(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_raycast(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+// M2 remotes: subject to the "remotes" capability. Handles are remote entity
+// ids returned by connect(); payloads are JSON text in guest memory.
+wasm_trap_t* host_remote_connect(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_remote_disconnect(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_remote_fire(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_remote_invoke(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_remote_invoke_server(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_remote_invoke_client(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 } // namespace crumblt::wasm::host_abi

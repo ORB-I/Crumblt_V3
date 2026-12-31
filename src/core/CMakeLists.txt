@@ -18,6 +18,7 @@ add_library(crumblt-core STATIC
     src/luau_sandbox.cpp
     src/luau_stdlib.cpp
     src/client_script_runtime.cpp
+    src/remotes.cpp
     src/physics.cpp
     src/json.cpp
     src/io.cpp
@@ -49,6 +50,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/luau_sandbox.hpp
     include/crumblt/core/luau_stdlib.hpp
     include/crumblt/core/client_script_runtime.hpp
+    include/crumblt/core/remotes.hpp
     include/crumblt/core/physics.hpp
     include/crumblt/core/json.hpp
     include/crumblt/core/io.hpp

@@ -49,6 +49,10 @@ struct PeerSession {
     bool binary_wire{false};
     bool joined{false};
     bool legacy{false};
+    // M2 remotes opt-in: client advertised "remotes":1 in join_request.
+    // Legacy clients keep remotes off and never receive ClassTag in binary
+    // snapshots (their binary parser predates the class field).
+    bool remotes{false};
     bool join_rejected{false};
     std::string token;
     std::string token_tag;

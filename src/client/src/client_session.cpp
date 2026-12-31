@@ -126,6 +126,7 @@ void send_join_request(ENetPeer* peer, ENetHost* host,
     if (!g_join_bearer.empty()) req["bearer_token"] = Value::make_string(g_join_bearer);
     req["username"] = Value::make_string(username);
     req["binary_wire"] = Value::make_integer(1);
+    req["remotes"] = Value::make_integer(1);
     const std::string out = req.dump();
     ENetPacket* packet = enet_packet_create(out.data(), out.size() + 1, ENET_PACKET_FLAG_RELIABLE);
     enet_peer_send(peer, 0, packet);

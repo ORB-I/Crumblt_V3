@@ -1,4 +1,5 @@
 #include "studio_all.hpp"
+#include "crumblt/core/remotes.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include <GL/gl.h>
 #include <GL/glu.h>
@@ -61,6 +62,20 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
         // Prediction world backs client-side Workspace:Raycast/env.raycast.
         session.client_scripts->set_physics_world(&session.play_world);
     }
+    // M2 remotes transport for Studio Play: only install while Play Mode has
+    // a live ENet loopback peer; editor-preview mode stays unconnected so
+    // FireServer/InvokeServer fail with ERR_NOT_CONNECTED instead of hanging.
+    if (session.is_playing) {
+        session.client_scripts->set_remote_transport([&session](const std::string& json, bool reliable) {
+            if (!session.server_peer || !session.client_host) return;
+            ENetPacket* pkt = enet_packet_create(json.data(), json.size() + 1,
+                reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+            enet_peer_send(session.server_peer, reliable ? 0 : 1, pkt);
+            enet_host_flush(session.client_host);
+        });
+    } else {
+        session.client_scripts->set_remote_transport(nullptr);
+    }
     // Wire snapshots only carry replicated services. Studio Play runs on the
     // edit machine, so merge any active client-runnable script
     // (Client/Replicated/Editor context) or ModuleScript from the local
@@ -110,9 +125,22 @@ void tick_play_client_scripts(PlaySession& session, double dt_seconds) {
 
 void stop_play_client_scripts(PlaySession& session) {
     if (session.client_scripts) {
+        session.client_scripts->on_disconnect("play stopped");
         session.client_scripts->stop();
         session.client_scripts.reset();
     }
+}
+
+bool route_play_client_remote_packet(PlaySession& session, const std::string& payload) {
+    if (!session.client_scripts) return false;
+    if (payload.find("\"remote_") == std::string::npos) return false;
+    crumblt::json::Value root;
+    std::string err;
+    if (!crumblt::json::Value::parse(payload, root, err) || !root.is_object()) return false;
+    const std::string type = root["type"].as_string();
+    if (type.rfind("remote_", 0) != 0) return false;
+    session.client_scripts->on_remote_packet(payload);
+    return true;
 }
 
 void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry) {
@@ -819,6 +847,108 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         for (auto& line : lines) session.luau_output_queue.emplace_back(rt.module_name, std::move(line));
     };
 
+    // M2 remotes (Studio Play loopback): server-side runtime shared by the
+    // embedded server's scripts. The single Play peer maps to avatar_id.
+    ENetPeer* authorized_peer = nullptr;
+    crumblt::remotes::RemoteRuntime srv_remotes(crumblt::remotes::RemoteSide::Server);
+    srv_remotes.set_remote_resolver([&](const std::string& name, crumblt::remotes::RemoteKind kind, uint32_t& out_id) {
+        return crumblt::remotes::find_remote_entity_in_registry(srv_reg, &id_to_entity, name, kind, out_id);
+    });
+    srv_remotes.set_send_to_client([&](uint32_t peer_id, const std::string& json, bool reliable) {
+        if (!authorized_peer || peer_id != avatar_id) return;
+        ENetPacket* pkt = enet_packet_create(json.data(), json.size() + 1,
+            reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+        enet_peer_send(authorized_peer, reliable ? 0 : 1, pkt);
+        enet_host_flush(srv);
+    });
+    srv_remotes.set_peer_provider([&]() {
+        std::vector<uint32_t> ids;
+        if (authorized_peer) ids.push_back(avatar_id);
+        return ids;
+    });
+    srv_remotes.set_peer_position([&](uint32_t peer_id, crumblt::math::Vec3& out) -> bool {
+        auto it = id_to_entity.find(peer_id);
+        if (it == id_to_entity.end() || !srv_reg.valid(it->second)) return false;
+        const auto* tf = srv_reg.try_get<crumblt::ecs::Transform>(it->second);
+        if (!tf) return false;
+        out = tf->position;
+        return true;
+    });
+    {
+        crumblt::remotes::RemoteHooks rh;
+        auto prepare_ctx = [&](PlayScriptRuntime& rt) {
+            const uint64_t t = session.server_tick.load();
+            if (rt.luau_sandbox) {
+                rt.luau_sandbox->host_ctx.current_tick = t;
+                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(t) / 20.0;
+                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+            } else if (rt.sandbox) {
+                rt.sandbox->host_ctx.current_tick = t;
+                rt.sandbox->host_ctx.clock_seconds = static_cast<double>(t) / 20.0;
+                rt.sandbox->host_ctx.physics_world = &physics_world;
+            }
+        };
+        rh.on_event = [&](const std::string& name, const std::string& payload_json, uint32_t caller_id) {
+            for (auto& rt : scripts) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                if (rt.luau_sandbox) {
+                    (void)rt.luau_sandbox->dispatch_remote_event(name, payload_json, caller_id, true);
+                    relay_luau_output(rt, *rt.luau_sandbox);
+                } else if (rt.sandbox) {
+                    (void)rt.sandbox->dispatch_remote_event(name, payload_json, caller_id, true);
+                }
+            }
+        };
+        rh.on_invoke = [&](const std::string& name, const std::string& payload_json, uint32_t caller_id,
+                           std::string& result_json, std::string& error) -> bool {
+            std::string last_no_handler = "ERR_NO_HANDLER no remote invoke handler";
+            for (auto& rt : scripts) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                std::string res, err;
+                bool handled = false;
+                if (rt.luau_sandbox) {
+                    handled = rt.luau_sandbox->dispatch_remote_invoke(name, payload_json, caller_id, true, res, err);
+                    relay_luau_output(rt, *rt.luau_sandbox);
+                } else if (rt.sandbox) {
+                    handled = rt.sandbox->dispatch_remote_invoke(name, payload_json, caller_id, true, res, err);
+                }
+                if (handled) {
+                    result_json = res.empty() ? std::string("null") : res;
+                    return true;
+                }
+                if (!err.empty() && err.rfind("ERR_NO_HANDLER", 0) != 0) {
+                    error = err;
+                    return false;
+                }
+                if (!err.empty()) last_no_handler = err;
+            }
+            error = last_no_handler;
+            return false;
+        };
+        rh.on_result = [&](uint32_t cid, bool ok, const std::string& result_json, const std::string& error) {
+            for (auto& rt : scripts) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                if (rt.luau_sandbox) {
+                    if (rt.luau_sandbox->pending_remote_invokes.count(cid) == 0) continue;
+                    rt.luau_sandbox->resolve_remote_invoke(cid, ok, result_json, error);
+                    relay_luau_output(rt, *rt.luau_sandbox);
+                } else if (rt.sandbox) {
+                    rt.sandbox->resolve_remote_invoke(cid, ok, result_json, error);
+                }
+            }
+        };
+        rh.on_error = [&](uint32_t cid, const std::string& error) {
+            std::lock_guard<std::mutex> lock(session.luau_output_mutex);
+            session.luau_output_queue.emplace_back("Remote",
+                crumblt::luau::LuauSandbox::OutputLine{1,
+                    "remote error (cid=" + std::to_string(cid) + "): " + error});
+        };
+        srv_remotes.set_hooks(std::move(rh));
+    }
+
     auto load_script_runtime = [&](PlayScriptRuntime& rt, bool initial_load) -> bool {
         if (rt.inline_script ? rt.inline_source.empty() : rt.resolved_path.empty()) {
             return false;
@@ -873,6 +1003,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
             candidate->host_ctx.physics_world = &physics_world;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            candidate->set_remote_runtime(&srv_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require().
@@ -966,6 +1097,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
         candidate->host_ctx.physics_world = &physics_world;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+        candidate->host_ctx.remote_runtime = &srv_remotes;
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         candidate->host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn_name,
                                                    const std::string& args_json) -> bool {
@@ -1042,8 +1174,6 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                      "(scripts/ folder empty and no active Script components).\n";
     }
 
-    ENetPeer* authorized_peer = nullptr;
-
     while (should_run) {
         auto t0 = std::chrono::steady_clock::now();
         ENetEvent ev;
@@ -1064,16 +1194,29 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 enet_host_flush(srv);
             }
             else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
-                if (ev.peer == authorized_peer) authorized_peer = nullptr;
+                if (ev.peer == authorized_peer) {
+                    authorized_peer = nullptr;
+                    srv_remotes.on_peer_disconnect(avatar_id);
+                }
             }
             else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
-                if (ev.peer != authorized_peer || ev.packet->dataLength > 4096) {
+                const size_t raw_len = ev.packet->dataLength;
+                if (ev.peer != authorized_peer || raw_len > 65536u + 512u) {
                     enet_packet_destroy(ev.packet);
                     continue;
                 }
-                std::string payload(reinterpret_cast<char*>(ev.packet->data), ev.packet->dataLength);
+                std::string payload(reinterpret_cast<char*>(ev.packet->data), raw_len);
                 while (!payload.empty() && payload.back() == '\0') payload.pop_back();
                 enet_packet_destroy(ev.packet);
+                const bool is_remote_packet = payload.find("\"remote_") != std::string::npos;
+                if (raw_len > (is_remote_packet ? 65536u + 512u : 4096u)) continue;
+                if (is_remote_packet) {
+                    // M2 remotes: loopback remote_call / remote_result /
+                    // remote_error from the Studio client script runtime.
+                    srv_remotes.set_time(static_cast<double>(tick) / 20.0);
+                    srv_remotes.on_client_packet(avatar_id, payload);
+                    continue;
+                }
                 if (payload.find("\"player_input\"") != std::string::npos) {
                     size_t p_pos = payload.find("\"position\"");
                     if (p_pos != std::string::npos) {
@@ -1358,6 +1501,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             }
         }
 
+        srv_remotes.set_time(static_cast<double>(tick) / 20.0);
         for (auto& rt : scripts) {
             if (!rt.loaded) continue;
             if (rt.tick_interval > 1 && (tick % rt.tick_interval != 0)) continue;

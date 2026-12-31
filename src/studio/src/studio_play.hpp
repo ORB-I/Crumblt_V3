@@ -36,6 +36,9 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
                               const crumblt::WorldSnapshot& applied_snapshot);
 void tick_play_client_scripts(PlaySession& session, double dt_seconds);
 void stop_play_client_scripts(PlaySession& session);
+// M2 remotes: route a remote_* packet from the embedded Play server to the
+// Studio client RemoteRuntime. Returns true when consumed.
+bool route_play_client_remote_packet(PlaySession& session, const std::string& payload);
 // Studio Play camera reconciliation (mirrors the standalone client
 // correct_local_toward_server): rewind the predicted camera to the
 // authoritative avatar transform in the snapshot, replay still-unacked

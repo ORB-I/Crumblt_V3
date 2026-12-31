@@ -437,6 +437,15 @@ bool WorldRuntime::Impl::init() {
 
     client_scripts = std::make_unique<client_script::ClientScriptRuntime>(client_registry, my_entity_id);
     client_scripts->set_physics_world(&client_physics);
+    // M2 remotes transport: reliable hint -> control channel 0, unreliable ->
+    // channel 1 (same split as snapshot deltas).
+    client_scripts->set_remote_transport([this](const std::string& json, bool reliable) {
+        if (!peer || !client) return;
+        ENetPacket* pkt = enet_packet_create(json.data(), json.size() + 1,
+            reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+        enet_peer_send(peer, reliable ? 0 : 1, pkt);
+        enet_host_flush(client);
+    });
 
     // Start the local capsule from the authoritative avatar position carried in
     // the post-join snapshot so client prediction and server physics agree.
@@ -721,6 +730,11 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
                     if (!event_name.empty()) {
                         client_scripts->dispatch_event(event_name, event_payload_json);
                     }
+                } else if (ptype.rfind("remote_", 0) == 0) {
+                    // M2 remotes: remote_fire / remote_invoke / remote_result /
+                    // remote_error packets are validated and routed by the
+                    // client RemoteRuntime (correlation ids, payload caps).
+                    if (client_scripts) client_scripts->on_remote_packet(payload);
                 } else if (ptype == "join_accepted" || ptype == "join_rejected") {
                     // Handshake control message; already handled before the world loop.
                 } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && (payload[4] == 2 || payload[4] == 3))) {
@@ -887,6 +901,7 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
                 std::cout << "[" << client_name << "] Disconnected from server.\n";
                 crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
                     "ClientNetwork", "Disconnected from server");
+                if (client_scripts) client_scripts->on_disconnect("server disconnected");
                 session.disconnected = true;
                 leave_to_menu = true;
                 break;
@@ -1220,7 +1235,10 @@ void WorldRuntime::Impl::finish_frame(bool pace) {
 WorldExit WorldRuntime::Impl::stop_and_exit() {
     if (!stopped) {
         stopped = true;
-        if (client_scripts) client_scripts->stop();
+        if (client_scripts) {
+            client_scripts->on_disconnect("client stopped");
+            client_scripts->stop();
+        }
         std::cout << "========================================\n";
         std::cout << "[" << client_name << "] Summary: Total Packets: " << received_count
                   << ", Processed: " << processed_count

@@ -827,6 +827,9 @@ call $set_transform
                                     handled_script_event = true;
                                 }
                             }
+                            if (!handled_script_event && crumblt::studio_play::route_play_client_remote_packet(ps, payload)) {
+                                handled_script_event = true;
+                            }
                             crumblt::WorldSnapshot incoming;
                             if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming)) {
                                 std::unordered_set<uint32_t> preserved = ps.preserved_play_entity_ids;
@@ -1849,6 +1852,9 @@ drop
                                 }
                                 handled_script_event = true;
                             }
+                        }
+                        if (!handled_script_event && crumblt::studio_play::route_play_client_remote_packet(ps_session, payload)) {
+                            handled_script_event = true;
                         }
                         crumblt::WorldSnapshot incoming;
                         if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming)) {

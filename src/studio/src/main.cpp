@@ -488,6 +488,9 @@ while (g_running) {
                         handled_script_event = true;
                     }
                 }
+                if (!handled_script_event && crumblt::studio_play::route_play_client_remote_packet(session, payload)) {
+                    handled_script_event = true;
+                }
                 crumblt::WorldSnapshot incoming_snap;
                 if (!handled_script_event && crumblt::WorldSnapshot::from_json(payload, incoming_snap)) {
                     // Capture authoritative + grounded BEFORE apply writes

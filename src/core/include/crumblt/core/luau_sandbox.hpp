@@ -13,6 +13,8 @@
 
 struct lua_State;
 
+namespace crumblt::remotes { class RemoteRuntime; }
+
 namespace crumblt::luau {
 
 // Luau is additive: it reuses crumblt::wasm::HostContext (capabilities,
@@ -143,8 +145,27 @@ struct LuauSandbox {
     int child_events_this_tick{0};
     bool child_event_warned{false};
     std::unordered_map<uint32_t, int> script_require_refs;
+    // M2 remotes: runtime link, per-remote invoke callbacks keyed
+    // "<entity id>:OnServerInvoke"/":OnClientInvoke", and pending RPC invokes
+    // keyed by correlation id (cid -> scheduler entry id). A result that arrives
+    // synchronously during send is parked in resolved_remote_invokes until the
+    // caller registers its pending entry.
+    crumblt::remotes::RemoteRuntime* remote_runtime{nullptr};
+    std::unordered_map<std::string, int> remote_callbacks;
+    std::unordered_map<uint32_t, int> pending_remote_invokes;
+    struct ResolvedRemoteInvoke { bool ok{false}; std::string result_json; std::string error; };
+    std::unordered_map<uint32_t, ResolvedRemoteInvoke> resolved_remote_invokes;
 
     bool has_object_capability(const char* cap) const;
+    void set_remote_runtime(crumblt::remotes::RemoteRuntime* runtime) { remote_runtime = runtime; }
+    bool dispatch_remote_event(const std::string& name, const std::string& payload_json,
+                               uint32_t caller_id, bool include_caller);
+    bool dispatch_remote_invoke(const std::string& name, const std::string& payload_json,
+                                uint32_t caller_id, bool include_caller,
+                                std::string& result_json, std::string& error);
+    void resolve_remote_invoke(uint32_t cid, bool ok, const std::string& result_json,
+                               const std::string& error);
+    void cancel_pending_remote_invokes();
     void bind_bridge(ScriptBridge* b, uint32_t entity_id, std::string service, bool server_instance);
     void unbind_bridge();
     void dispatch_event(const std::string& name, const ScriptValue& payload);

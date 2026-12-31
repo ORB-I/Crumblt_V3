@@ -90,6 +90,26 @@ Host imports (all under `env`):
 | `json_encode` | `(param i32 i32 i32 i32) (result i32)` (ptr, len, out_ptr, out_cap) | Validate UTF-8 JSON in linear memory and write compact canonical JSON; returns the byte count required, or `-1` if invalid/too large. Input/output capped at 64 KiB, nesting depth 32 |
 | `json_decode` | same signature as `json_encode` | Same canonicalise/validate operation (JSON text in, canonical JSON out) |
 | `raycast` | `(param i32 i32 f32 i32 i32) (result i32)` (origin_ptr, dir_ptr, max_distance, ignore_entity, out_ptr) | `1` on hit, `0` on miss/invalid. Writes 32 bytes at `out_ptr`: position xyz, normal xyz, distance (7 × f32), then hit entity id (i32 at offset 28). Requires capability `raycast`; max distance 1000 |
+| `connect` | `(param i32 i32 i32) (result i32)` (name_ptr, name_len, kind) | Handle (entity id). `kind` 0 = RemoteEvent, 1 = RemoteFunction. Requires `remotes`. Names are 1..128 bytes. On the server, creates the entity under ReplicatedStorage (owned by the script) if it does not exist; on the client, resolves the replicated entity and traps `ERR_OWNERSHIP` if absent. A name that already exists with the other kind traps `ERR_INVALID_ARG` |
+| `disconnect` | `(param i32) (result i32)` (handle) | `1` when a connected handle was removed, else `0`. Other remote calls on an unconnected handle trap `ERR_OWNERSHIP` |
+| `fire` | `(param i32 i32 i32 i32 i32 i32 f32 i32) (result i32)` (handle, payload_ptr, payload_len, target_kind, target_id, center_ptr, radius, reliable) | `1` on success, else traps `ERR_*`. `target_kind`: 0 = server (client only), 1 = all clients, 2 = one client (`target_id`), 3 = clients in radius (`center_ptr` = 3×f32, radius finite and > 0, server only). `reliable` 0 = unreliable channel hint, non-zero = reliable |
+| `invoke` | `(param i32 i32 i32 i32) (result i32)` (handle, payload_ptr, payload_len, target_id) | Correlation id (`cid`) of the pending invoke, or a trap on failure. Side-aware: clients invoke the server (`target_id` ignored), servers invoke the client `target_id`. Requires a RemoteFunction |
+| `invoke_server` | `(param i32 i32 i32) (result i32)` (handle, payload_ptr, payload_len) | Client-only; returns the cid (traps `ERR_OWNERSHIP` on the server) |
+| `invoke_client` | `(param i32 i32 i32 i32) (result i32)` (handle, payload_ptr, payload_len, target_id) | Server-only; returns the cid (traps `ERR_OWNERSHIP` on a client) |
+
+Payloads in guest memory: `payload_ptr`/`payload_len` point at a JSON value
+(4-byte-aligned data is recommended); length `0` means `null`; entries are
+capped at the hard 64 KiB limit. Failure traps carry the stable error prefix
+(`ERR_CAPABILITY`, `ERR_NOT_CONNECTED`, `ERR_INVALID_ARG`, `ERR_OWNERSHIP`,
+`ERR_SERIALIZE`, `ERR_LIMIT_RATE`, `ERR_DISCONNECT`, ...).
+
+M2 remote lifecycle exports (all optional, all-i32 signatures):
+
+| Export | Signature | Notes |
+|---|---|---|
+| `on_remote_event` | `(i32 name_ptr, i32 name_len, i32 payload_ptr, i32 payload_len, i32 caller_id) -> ()` | Incoming RemoteEvent fired by the other side; `caller_id` is the server-side player id (0 when not applicable) |
+| `on_remote_invoke` | `(i32 name_ptr, i32 name_len, i32 payload_ptr, i32 payload_len, i32 caller_id) -> (i32 result_ptr, i32 result_len)` | Incoming RemoteFunction invoke; the returned bytes must be valid JSON (`len == 0` means `null`); invalid JSON traps `ERR_SERIALIZE remote invoke result is not valid JSON` |
+| `on_remote_result` | `(i32 cid, i32 ok, i32 result_ptr, i32 result_len) -> ()` | Result of an earlier `invoke*` call (`cid`); `ok` is 1 for success, 0 for error. The result JSON is written at guest offset `0` before the call (`len == 0` means `null`) |
 
 `env.log` levels are `0=debug, 1=info, 2=warn, 3=error` (out-of-range
 values clamp). Both runtimes emit the same log line shape:
@@ -243,6 +263,7 @@ fixed order (deny-wins) and filtered by script context.
 | `read_transform` | `get_entity_x/y/z` | any |
 | `log` | `env.log` output | any |
 | `instance_events`, `attributes`, `hierarchy_read`, `hierarchy_write`, `call_scripts`, `clone_entity`, `module_require`, `raycast` | scene/object model, cross-script calls, cloning, modules, rays | any |
+| `remotes` | `RemoteEvent`/`RemoteFunction` entities: `CreateChild` of those classes, Luau `Fire*`/`Invoke*` methods, WASM `connect`/`disconnect`/`fire`/`invoke*` | any |
 | `avatar_read`, `avatar_write`, `avatar_animate`, `avatar_events` | avatar appearance, joint state and animation | any |
 | `audio` | play/stop sounds | any |
 | `gui_create`, `gui_read`, `gui_write`, `gui_events`, `gui_focus`, `gui_tween` | in-game GUI documents/elements/events | Client, Editor locally; Replicated/Module only on a client machine |
@@ -254,7 +275,9 @@ The seven legacy defaults are `spawn_prop`, `set_transform`, `identity`,
 `read_transform`, `hierarchy_read`, `hierarchy_write`, `call_scripts`.
 Scripts marked `untrusted` start from a restrictive baseline instead:
 `identity`, `log`, `read_transform`, `hierarchy_read`, `scene_query`,
-`attributes`.
+`attributes`. `remotes` is opt-in: it is not part of either default set
+and must be granted explicitly (the built-in `ClientScriptRuntime`
+default options do include it).
 
 ### Manifest (`scripts/script_manifest.json`)
 
@@ -327,11 +350,15 @@ log line and surfaced as Luau errors / WASM traps:
 | `ERR_PARSE` | Source syntactically invalid |
 | `ERR_LOAD` | Module load/instantiation/ABI rejection |
 | `ERR_CAPABILITY` | Capability denied |
-| `ERR_LIMIT_MEMORY`, `ERR_LIMIT_FUEL`, `ERR_LIMIT_RATE`, `ERR_LIMIT_SPAWN` | Runtime limits exceeded |
-| `ERR_INVALID_ARG`, `ERR_INVALID_HANDLE` | Bad argument or stale/unknown entity handle |
-| `ERR_OWNERSHIP` | `set_transform` on an entity not owned by this script instance |
+| `ERR_INVALID_ARG`, `ERR_INVALID_HANDLE` | Bad argument, stale/unknown entity handle, or remote argument/side misuse (wrong remote class, bad radius/target player, remote name/kind conflict) |
+| `ERR_OWNERSHIP` | `set_transform` on an entity not owned by this script instance; remote side/handle misuse (e.g. `FireServer` on the server, calling a disconnected remote handle) |
+| `ERR_LIMIT_MEMORY`, `ERR_LIMIT_FUEL`, `ERR_LIMIT_RATE`, `ERR_LIMIT_SPAWN` | Runtime limits exceeded; `ERR_LIMIT_RATE` also covers remote rate limits (30 calls/s per player, 10/s per entity), the 64 pending-invoke cap and the spawn limit when creating a remote |
+| `ERR_SERIALIZE` | JSON/remote payload or result is not a valid JSON value, contains a non-finite number, exceeds the byte/depth/entry limits, or fails to decode |
+| `ERR_NO_HANDLER` | No invoke handler (`OnServerInvoke`, `OnClientInvoke`, `on_remote_invoke`) is registered for the RemoteFunction |
+| `ERR_DISCONNECT` | A pending invoke failed because the peer/session disconnected; the remote error message is `ERR_DISCONNECT <reason>` |
+| `ERR_NOT_CONNECTED` | No remote transport is attached (e.g. Studio edit preview) or the target remote does not exist yet |
 | `ERR_NOT_FOUND`, `ERR_CYCLE` | Missing module/entity, cyclic require |
-| `ERR_TIMEOUT`, `ERR_TRAP`, `ERR_SERIALIZE`, `ERR_INTERNAL` | Other runtime failures |
+| `ERR_TIMEOUT`, `ERR_TRAP`, `ERR_INTERNAL` | Other runtime failures |
 
 ---
 
@@ -578,5 +605,129 @@ tw:Play()
   (see §2).
 
 ---
+
+## 9. Remotes (M2)
+
+`RemoteEvent` and `RemoteFunction` are replicated entities (ClassTag
+`RemoteEvent` / `RemoteFunction`, `Name`, Placement under
+`ReplicatedStorage`). Snapshots and deltas carry an entity's class name in a
+dedicated field (`class_name` JSON / class mask bit in binary) that is only
+sent to peers that negotiated `remotes` (`"remotes": 1` in the join
+request); legacy peers never receive the new mask bit, and v1.5.0 rooms and
+snapshots without class tags load unchanged.
+
+### 9.1 Luau API
+
+Requires the `remotes` capability (grant it in the manifest; it is not a
+legacy default).
+
+Creating remotes (server):
+
+`@luau
+local rs = services.ReplicatedStorage
+local ping = rs:CreateChild("RemoteEvent", {Name = "Ping"})
+local calc = rs:CreateChild("RemoteFunction", {Name = "Calc"})
+`@
+
+`CreateChild` of a `RemoteEvent`/`RemoteFunction` checks only `remotes`
+(not `hierarchy_write`), creates the entity under the target parent with
+`Name`, registers it with the room remote runtime and marks it owned by the
+script instance (spawn limits apply). On a real client these classes cannot
+be created; the replicated entities are found with `FindFirstChild`.
+
+Events:
+
+`@luau
+-- server
+ping.OnServerEvent:Connect(function(player, payload) ... end)
+ping:FireAllClients(payload [, reliable])
+ping:FireClient(player, payload [, reliable])
+ping:FireClientsInRadius(center, radius, payload [, reliable])
+
+-- client
+ping.OnClientEvent:Connect(function(payload) ... end)
+ping:FireServer(payload [, reliable])
+`@
+
+Functions:
+
+`@luau
+-- server
+calc.OnServerInvoke = function(player, payload) return result end
+local result = ask:InvokeClient(player, payload)   -- yields
+
+-- client
+calc.OnClientInvoke = function(payload) return result end
+local result = calc:InvokeServer(payload)          -- yields
+`@
+
+- A payload is a single Luau value serialized to JSON (`nil` becomes
+  `null`); results come back decoded to Luau values. Payloads must be JSON
+  serializable with finite numbers and fit the payload limits (below);
+  failures raise `ERR_SERIALIZE` / `ERR_INVALID_ARG`.
+- Side/class checks: `FireServer`/`InvokeServer` on the server and
+  `FireClient`/`FireAllClients`/`FireClientsInRadius`/`InvokeClient` on a
+  client raise `ERR_OWNERSHIP <method> can only be called ...`. Event methods
+  on a `RemoteFunction` (or invoke methods on a `RemoteEvent`) raise
+  `ERR_INVALID_ARG <method> requires a RemoteEvent|RemoteFunction`. Missing
+  capability raises `ERR_CAPABILITY capability denied: remotes`; a missing
+  transport raises `ERR_NOT_CONNECTED no remote transport`.
+- `reliable` is an optional boolean, default `true`. `false` is an
+  unreliable-channel hint (ENet channel 1); `true` uses the reliable channel
+  (channel 0). Ordering of client-to-server calls is preserved on the
+  reliable channel.
+- `FireClientsInRadius(center, radius, payload [, reliable])` needs a finite
+  positive radius (`ERR_INVALID_ARG FireClientsInRadius: radius must be a
+  finite positive number`) and a `Vector3` (or `{x,y,z}`) center; recipients
+  are connected peers with `remotes` whose entity Transform is within the
+  radius.
+- `InvokeServer`/`InvokeClient` yield the calling script coroutine until the
+  correlated result arrives (on a later tick when it comes from the network);
+  if the peer disconnects first the invoke fails with `ERR_DISCONNECT` and
+  the coroutine resumes with `nil`. Invokes are tracked by correlation id
+  (`cid`) and at most 64 may be pending per sandbox.
+- An incoming event is delivered to every loaded server/client script on
+  that side that listens on the remote; an incoming invoke is offered to
+  each loaded script until one returns a result. With no handler at all the
+  caller receives `ERR_NO_HANDLER`.
+- Global handlers `on_remote_event(name, payload, caller_id)` and
+  `on_remote_invoke(name, payload, caller_id) -> payload` remain supported
+  as fallbacks when no per-remote signal/callback is registered.
+
+### 9.2 WASM parity
+
+WASM modules use the host imports `connect`, `disconnect`, `fire`, `invoke`,
+`invoke_server`, `invoke_client` and the optional exports `on_remote_event`,
+`on_remote_invoke`, `on_remote_result` (signatures, memory layout and trap
+strings are in §2). On the server `connect` creates the entity under
+ReplicatedStorage when missing (name `1..128` bytes, kind `0` event / `1`
+function); on the client it resolves the replicated entity. Handles not
+returned by `connect` in the current script instance trap with
+`ERR_OWNERSHIP remote handle is not connected`. `invoke*` results arrive in
+`on_remote_result` with the result JSON written at guest offset 0.
+
+### 9.3 Transport, validation and limits
+
+- Client-to-server calls travel as `remote_call` packets
+  (`{action:"fire"|"invoke", cid, name, kind, payload, reliable}`); replies
+  and server-to-client calls use `remote_fire`, `remote_invoke`,
+  `remote_result` (`{cid, ok, payload|error}`) and `remote_error`
+  (`{cid, error}`). Every remote error string starts with a stable `ERR_*`
+  code and keeps the correlation id where one applies.
+- Payload validation (shared by Luau, WASM and the core runtime): compact
+  canonical JSON, default soft cap 16 KiB, hard cap 64 KiB including the
+  packet envelope, nesting depth 8, at most 256 object entries / array
+  items and 16 KiB per string; non-finite numbers are rejected.
+- Rate limits (token buckets per room runtime): 30 calls/s per player with
+  burst 60, and 10 calls/s per remote entity with burst 20; excess calls
+  fail with `ERR_LIMIT_RATE`. Packets larger than the hard cap are dropped
+  before parsing.
+- Loopback: Studio Play runs the same remote runtime in its embedded server
+  and routes `remote_*` packets between the local client scripts and the
+  server scripts; outside Play mode the client transport is detached and
+  calls fail with `ERR_NOT_CONNECTED`.
+
+---
+
 See also `scripts/demo_ugc.wat` and `scripts/demo_ugc.luau` for complete
 examples, and `Spike_Findings.md` §12–§17 for implementation notes.

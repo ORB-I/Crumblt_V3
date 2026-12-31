@@ -10,6 +10,7 @@
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/script_errors.hpp"
+#include "crumblt/core/remotes.hpp"
 #include "crumblt/core/client_script_runtime.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
@@ -4204,6 +4205,1161 @@ end
             CHECK(sb.last_error.find("ERR_CAPABILITY capability denied: set_transform") != std::string::npos);
             CHECK(sb.host_ctx.logged_capability_denials.size() == 1);
             sb.cleanup();
+        }
+    }
+
+    // --- M2: remotes (typed events/functions, validation, fan-out, hooks) ---
+    {
+        using crumblt::remotes::RemoteRuntime;
+        using crumblt::remotes::RemoteKind;
+        using crumblt::remotes::RemoteSide;
+        using crumblt::remotes::RemoteLimits;
+        using crumblt::remotes::RemoteHooks;
+        using crumblt::remotes::validate_payload;
+        using crumblt::remotes::validate_payload_value;
+        using crumblt::remotes::find_remote_entity_in_registry;
+
+        // 8a. Payload validation: canonical JSON, depth/entry/string/size caps,
+        // non-finite rejection.
+        {
+            const RemoteLimits lim{};
+            std::string canon, err;
+            CHECK(validate_payload(R"({"b":1,"a":[1,2]})", lim, canon, err));
+            CHECK(canon == R"({"a":[1,2],"b":1})");
+            CHECK(validate_payload("null", lim, canon, err));
+            CHECK(canon == "null");
+            CHECK(!validate_payload("not json", lim, canon, err));
+            CHECK(err.rfind("ERR_SERIALIZE", 0) == 0);
+            CHECK(err.find("invalid payload JSON") != std::string::npos);
+            CHECK(!validate_payload("[[[[[[[[[1]]]]]]]]]", lim, canon, err));
+            CHECK(err.find("depth limit") != std::string::npos);
+            CHECK(validate_payload("[[[[[[[[1]]]]]]]]", lim, canon, err));
+            {
+                crumblt::json::Value arr = crumblt::json::Value::make_array();
+                for (int i = 0; i < 257; ++i) arr.push_back(crumblt::json::Value::make_number(i));
+                CHECK(!validate_payload(arr.dump(0), lim, canon, err));
+                CHECK(err.find("entry limit") != std::string::npos);
+            }
+            CHECK(validate_payload("\"" + std::string(16000, 'a') + "\"", lim, canon, err));
+            CHECK(!validate_payload("\"" + std::string(16385, 'a') + "\"", lim, canon, err));
+            CHECK(err.find("payload string exceeds byte limit") != std::string::npos);
+            {
+                crumblt::json::Value obj = crumblt::json::Value::make_object();
+                for (int i = 0; i < 256; ++i) {
+                    char suffix[8];
+                    std::snprintf(suffix, sizeof(suffix), "%04d", i);
+                    obj[std::string(76, 'k') + suffix] = crumblt::json::Value::make_number(0);
+                }
+                CHECK(!validate_payload(obj.dump(0), lim, canon, err));
+                CHECK(err.find("payload exceeds serialized byte limit") != std::string::npos);
+            }
+            CHECK(!validate_payload(std::string(70000, 'x'), lim, canon, err));
+            CHECK(err.find("payload exceeds hard byte cap") != std::string::npos);
+            crumblt::json::Value nf = crumblt::json::Value::make_object();
+            nf["x"] = crumblt::json::Value::make_number(std::nan(""));
+            CHECK(!validate_payload_value(nf, lim, canon, err));
+            CHECK(err.find("non-finite") != std::string::npos);
+        }
+
+        // 8b. Loopback client/server runtime pair: fire/invoke, payload
+        // canonicalization, local argument errors, reliable hint, hook errors.
+        {
+            RemoteRuntime srv(RemoteSide::Server);
+            RemoteRuntime cli(RemoteSide::Client);
+            srv.register_remote(101, "Ping", RemoteKind::Event);
+            srv.register_remote(102, "Calc", RemoteKind::Function);
+            cli.register_remote(101, "Ping", RemoteKind::Event);
+            cli.register_remote(102, "Calc", RemoteKind::Function);
+            std::vector<std::string> srv_events, srv_invokes, cli_results, cli_errors;
+            bool cli_reliable = true;
+            std::string last_sent;
+            cli.set_send_to_server([&](const std::string& j, bool rel) {
+                cli_reliable = rel;
+                last_sent = j;
+                srv.on_client_packet(7, j);
+            });
+            srv.set_send_to_client([&](uint32_t peer, const std::string& j, bool) {
+                CHECK(peer == 7);
+                cli.on_server_packet(j);
+            });
+            RemoteHooks sh;
+            sh.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                srv_events.push_back(name + "|" + payload + "|" + std::to_string(caller));
+            };
+            sh.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                if (name != "Calc") { error = "ERR_NO_HANDLER unknown " + name; return false; }
+                srv_invokes.push_back(name + "|" + payload + "|" + std::to_string(caller));
+                if (payload == R"({"boom":true})") { error = "ERR_SCRIPT boom"; return false; }
+                if (payload == R"({"bad":true})") { result = "not json"; return true; }
+                result = R"({"ok":1})";
+                return true;
+            };
+            srv.set_hooks(sh);
+            RemoteHooks ch;
+            ch.on_result = [&](uint32_t cid, bool ok, const std::string& payload, const std::string& error) {
+                cli_results.push_back(std::to_string(cid) + "|" + (ok ? "1" : "0") + "|" + payload + "|" + error);
+            };
+            ch.on_error = [&](uint32_t cid, const std::string& error) {
+                cli_errors.push_back(std::to_string(cid) + "|" + error);
+            };
+            cli.set_hooks(ch);
+
+            std::string err;
+            CHECK(cli.client_fire_server("Ping", RemoteKind::Event, R"({"b":1,"a":[1,2]})", false, err));
+            CHECK(!cli_reliable);
+            CHECK(last_sent.find(R"("reliable":false)") != std::string::npos);
+            CHECK(srv_events.size() == 1);
+            CHECK(srv_events[0] == R"(Ping|{"a":[1,2],"b":1}|7)");
+            // Local validation errors do not reach the wire.
+            CHECK(!cli.client_fire_server("Ping", RemoteKind::Function, "{}", true, err));
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            CHECK(err.find("FireServer requires a RemoteEvent") != std::string::npos);
+            CHECK(!cli.client_fire_server("Missing", RemoteKind::Event, "{}", true, err));
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            CHECK(!cli.client_fire_server("Calc", RemoteKind::Event, "{}", true, err));
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            CHECK(err.find("kind mismatch") != std::string::npos);
+            CHECK(cli.client_invoke_server("Ping", RemoteKind::Function, "{}", err) == 0);
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            CHECK(cli.client_invoke_server("Calc", RemoteKind::Event, "{}", err) == 0);
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            CHECK(err.find("InvokeServer requires a RemoteFunction") != std::string::npos);
+            // Wrong-side calls are ownership errors.
+            CHECK(!srv.client_fire_server("Ping", RemoteKind::Event, "{}", true, err));
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            CHECK(srv.client_invoke_server("Calc", RemoteKind::Function, "{}", err) == 0);
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            CHECK(!cli.server_fire_clients(7, "Ping", "{}", true, err));
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            CHECK(!cli.server_fire_all("Ping", "{}", true, err));
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            CHECK(cli.server_invoke_client(7, "Calc", "{}", err) == 0);
+            CHECK(err.rfind("ERR_OWNERSHIP", 0) == 0);
+            // Oversized payload is rejected locally and counted.
+            const uint64_t rej_before = cli.rejected_serialize();
+            CHECK(!cli.client_fire_server("Ping", RemoteKind::Event, std::string(70000, 'x'), true, err));
+            CHECK(err.rfind("ERR_SERIALIZE", 0) == 0);
+            CHECK(cli.rejected_serialize() == rej_before + 1);
+            CHECK(srv_events.size() == 1);
+            // Invoke round trip, hook error propagation, invalid hook result.
+            const uint32_t cid1 = cli.client_invoke_server("Calc", RemoteKind::Function, R"({"n":1})", err);
+            CHECK(cid1 != 0);
+            CHECK(cli.pending_invoke_count() == 0);
+            CHECK(srv.pending_invoke_count() == 0);
+            CHECK(cli_results.size() == 1);
+            CHECK(cli_results[0] == std::to_string(cid1) + R"(|1|{"ok":1}|)");
+            const uint32_t cid2 = cli.client_invoke_server("Calc", RemoteKind::Function, R"({"boom":true})", err);
+            CHECK(cid2 == cid1 + 1);
+            CHECK(cli_results.size() == 2);
+            CHECK(cli_results[1] == std::to_string(cid2) + "|0|null|ERR_SCRIPT boom");
+            const uint32_t cid3 = cli.client_invoke_server("Calc", RemoteKind::Function, R"({"bad":true})", err);
+            CHECK(cid3 == cid2 + 1);
+            CHECK(cli_results.size() == 3);
+            CHECK(cli_results[2].rfind(std::to_string(cid3) + "|0|null|ERR_SERIALIZE", 0) == 0);
+            CHECK(srv_invokes.size() == 3);
+            CHECK(srv_invokes[0] == R"(Calc|{"n":1}|7)");
+            CHECK(srv_invokes[1] == R"(Calc|{"boom":true}|7)");
+            CHECK(cli_errors.empty());
+        }
+
+        // 8c. No server hook -> ERR_NO_HANDLER result; unknown server fire ->
+        // async on_error carrying the correlation id.
+        {
+            RemoteRuntime srv(RemoteSide::Server);
+            RemoteRuntime cli(RemoteSide::Client);
+            srv.register_remote(110, "Calc", RemoteKind::Function);
+            cli.register_remote(110, "Calc", RemoteKind::Function);
+            cli.set_send_to_server([&](const std::string& j, bool) { srv.on_client_packet(7, j); });
+            srv.set_send_to_client([&](uint32_t, const std::string& j, bool) { cli.on_server_packet(j); });
+            std::vector<std::string> results, errs;
+            RemoteHooks ch;
+            ch.on_result = [&](uint32_t cid, bool ok, const std::string&, const std::string& error) {
+                results.push_back(std::to_string(cid) + (ok ? "|1|" : "|0|") + error);
+            };
+            ch.on_error = [&](uint32_t cid, const std::string& error) {
+                errs.push_back(std::to_string(cid) + "|" + error);
+            };
+            cli.set_hooks(ch);
+            std::string err;
+            const uint32_t cid = cli.client_invoke_server("Calc", RemoteKind::Function, "{}", err);
+            CHECK(cid != 0);
+            CHECK(results.size() == 1);
+            CHECK(results[0].find("|0|ERR_NO_HANDLER") != std::string::npos);
+            cli.on_server_packet(R"({"type":"remote_fire","cid":91,"name":"Ghost","kind":"event","payload":null})");
+            CHECK(errs.size() == 1);
+            CHECK(errs[0].rfind("91|ERR_OWNERSHIP", 0) == 0);
+            CHECK(errs[0].find("not available here") != std::string::npos);
+        }
+
+        // 8d. Rate limits: per player (30/s, burst 60) and per entity (10/s,
+        // burst 20), with token recovery after time advances.
+        {
+            RemoteRuntime srv(RemoteSide::Server);
+            RemoteRuntime cli(RemoteSide::Client);
+            for (int i = 0; i < 6; ++i) {
+                const std::string n = "S" + std::to_string(i);
+                srv.register_remote(50 + i, n, RemoteKind::Event);
+                cli.register_remote(50 + i, n, RemoteKind::Event);
+            }
+            srv.register_remote(56, "Fresh", RemoteKind::Event);
+            cli.register_remote(56, "Fresh", RemoteKind::Event);
+            int received = 0;
+            std::vector<std::string> errs;
+            cli.set_send_to_server([&](const std::string& j, bool) { srv.on_client_packet(7, j); });
+            srv.set_send_to_client([&](uint32_t, const std::string& j, bool) { cli.on_server_packet(j); });
+            RemoteHooks sh;
+            sh.on_event = [&](const std::string&, const std::string&, uint32_t) { ++received; };
+            srv.set_hooks(sh);
+            RemoteHooks ch;
+            ch.on_error = [&](uint32_t cid, const std::string& error) {
+                errs.push_back(std::to_string(cid) + "|" + error);
+            };
+            cli.set_hooks(ch);
+            std::string err;
+            for (int i = 0; i < 60; ++i) {
+                CHECK(cli.client_fire_server("S" + std::to_string(i % 6), RemoteKind::Event, "{}", true, err));
+            }
+            CHECK(received == 60);
+            CHECK(errs.empty());
+            CHECK(cli.client_fire_server("Fresh", RemoteKind::Event, "{}", true, err));
+            CHECK(received == 60);
+            CHECK(errs.size() == 1);
+            CHECK(errs[0].find("ERR_LIMIT_RATE") != std::string::npos);
+            CHECK(errs[0].find("player remote rate limit exceeded") != std::string::npos);
+            srv.advance(1.0);
+            CHECK(cli.client_fire_server("Fresh", RemoteKind::Event, "{}", true, err));
+            CHECK(received == 61);
+            CHECK(errs.size() == 1);
+        }
+        {
+            RemoteRuntime srv(RemoteSide::Server);
+            RemoteRuntime cli(RemoteSide::Client);
+            srv.register_remote(70, "One", RemoteKind::Event);
+            cli.register_remote(70, "One", RemoteKind::Event);
+            int received = 0;
+            std::vector<std::string> errs;
+            cli.set_send_to_server([&](const std::string& j, bool) { srv.on_client_packet(7, j); });
+            srv.set_send_to_client([&](uint32_t, const std::string& j, bool) { cli.on_server_packet(j); });
+            RemoteHooks sh;
+            sh.on_event = [&](const std::string&, const std::string&, uint32_t) { ++received; };
+            srv.set_hooks(sh);
+            RemoteHooks ch;
+            ch.on_error = [&](uint32_t, const std::string& error) { errs.push_back(error); };
+            cli.set_hooks(ch);
+            std::string err;
+            for (int i = 0; i < 20; ++i) {
+                CHECK(cli.client_fire_server("One", RemoteKind::Event, "{}", true, err));
+            }
+            CHECK(received == 20);
+            CHECK(errs.empty());
+            CHECK(cli.client_fire_server("One", RemoteKind::Event, "{}", true, err));
+            CHECK(received == 20);
+            CHECK(errs.size() == 1);
+            CHECK(errs[0].rfind("ERR_LIMIT_RATE", 0) == 0);
+            CHECK(errs[0].find("remote entity rate limit exceeded") != std::string::npos);
+            srv.advance(1.0);
+            for (int i = 0; i < 10; ++i) {
+                CHECK(cli.client_fire_server("One", RemoteKind::Event, "{}", true, err));
+            }
+            CHECK(received == 30);
+            CHECK(cli.client_fire_server("One", RemoteKind::Event, "{}", true, err));
+            CHECK(received == 30);
+            CHECK(errs.size() == 2);
+            // Packets over the hard byte cap are rejected before parsing.
+            const uint64_t rej = srv.stats().rejected_payload;
+            srv.on_client_packet(7, std::string(70000, 'x'));
+            CHECK(srv.stats().rejected_payload == rej + 1);
+        }
+
+        // 8e. Server fan-out: FireAllClients / FireClient / FireClientsInRadius,
+        // server->client invoke, and disconnect failure of pending invokes.
+        {
+            RemoteRuntime srv(RemoteSide::Server);
+            RemoteRuntime cli(RemoteSide::Client);
+            srv.register_remote(200, "Ping", RemoteKind::Event);
+            srv.register_remote(201, "Ask", RemoteKind::Function);
+            cli.register_remote(200, "Ping", RemoteKind::Event);
+            cli.register_remote(201, "Ask", RemoteKind::Function);
+            struct Sent { uint32_t peer; bool reliable; std::string json; };
+            std::vector<Sent> sent;
+            std::vector<std::string> cli_events, srv_results, cli_results;
+            RemoteHooks ch;
+            ch.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                cli_events.push_back(name + ":" + payload + ":caller=" + std::to_string(caller));
+            };
+            ch.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                if (name == "Ask" && caller == 0) {
+                    result = "{\"echo\":" + payload + "}";
+                    return true;
+                }
+                error = "ERR_NO_HANDLER no client handler";
+                return false;
+            };
+            ch.on_result = [&](uint32_t cid, bool ok, const std::string& payload, const std::string& error) {
+                cli_results.push_back(std::to_string(cid) + "|" + (ok ? "1" : "0") + "|" + payload + "|" + error);
+            };
+            cli.set_hooks(ch);
+            RemoteHooks sh;
+            sh.on_result = [&](uint32_t cid, bool ok, const std::string& payload, const std::string& error) {
+                srv_results.push_back(std::to_string(cid) + "|" + (ok ? "1" : "0") + "|" + payload + "|" + error);
+            };
+            srv.set_hooks(sh);
+            srv.set_peer_provider([]() { return std::vector<uint32_t>{7, 8, 9}; });
+            srv.set_peer_position([](uint32_t peer, crumblt::math::Vec3& out) -> bool {
+                if (peer == 7) { out = crumblt::math::Vec3(0.0f, 0.0f, 0.0f); return true; }
+                if (peer == 8) { out = crumblt::math::Vec3(2.0f, 0.0f, 0.0f); return true; }
+                if (peer == 9) { out = crumblt::math::Vec3(10.0f, 0.0f, 0.0f); return true; }
+                return false;
+            });
+            auto flush = [&]() {
+                std::vector<Sent> batch;
+                batch.swap(sent);
+                for (const auto& s : batch) cli.on_server_packet(s.json);
+            };
+            srv.set_send_to_client([&](uint32_t peer, const std::string& j, bool rel) {
+                sent.push_back(Sent{peer, rel, j});
+            });
+            cli.set_send_to_server([&](const std::string& j, bool) { srv.on_client_packet(7, j); });
+            std::string err;
+            CHECK(srv.server_fire_all("Ping", R"({"all":1})", false, err));
+            CHECK(sent.size() == 3);
+            CHECK(sent[0].peer == 7 && sent[1].peer == 8 && sent[2].peer == 9);
+            CHECK(!sent[0].reliable && !sent[1].reliable && !sent[2].reliable);
+            flush();
+            CHECK(cli_events.size() == 3);
+            CHECK(cli_events[0] == R"(Ping:{"all":1}:caller=0)");
+            CHECK(cli_events[2] == R"(Ping:{"all":1}:caller=0)");
+            CHECK(srv.server_fire_clients(8, "Ping", R"({"one":1})", true, err));
+            CHECK(sent.size() == 1);
+            CHECK(sent[0].peer == 8 && sent[0].reliable);
+            flush();
+            CHECK(cli_events.size() == 4);
+            CHECK(cli_events[3] == R"(Ping:{"one":1}:caller=0)");
+            CHECK(srv.server_fire_radius(crumblt::math::Vec3(0.0f, 0.0f, 0.0f), 3.0f, "Ping", "2", true, err));
+            CHECK(sent.size() == 2);
+            CHECK(sent[0].peer == 7 && sent[1].peer == 8);
+            flush();
+            CHECK(srv.server_fire_radius(crumblt::math::Vec3(0.0f, 0.0f, 0.0f), 0.0f, "Ping", "3", true, err));
+            CHECK(sent.size() == 1 && sent[0].peer == 7);
+            flush();
+            CHECK(!srv.server_fire_radius(crumblt::math::Vec3(0.0f, 0.0f, 0.0f), -1.0f, "Ping", "4", true, err));
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            CHECK(sent.empty());
+            CHECK(!srv.server_fire_clients(0, "Ping", "5", true, err));
+            CHECK(err.rfind("ERR_INVALID_ARG", 0) == 0);
+            // server -> client invoke round trip
+            const uint32_t scid = srv.server_invoke_client(7, "Ask", R"({"q":9})", err);
+            CHECK(scid != 0);
+            CHECK(srv.pending_invoke_count() == 1);
+            flush();
+            CHECK(srv.pending_invoke_count() == 0);
+            CHECK(srv_results.size() == 1);
+            CHECK(srv_results[0] == std::to_string(scid) + R"(|1|{"echo":{"q":9}}|)");
+            // Peer disconnect fails pending server->client invokes for that peer only.
+            srv.set_send_to_client([](uint32_t, const std::string&, bool) {});
+            const uint32_t scid2 = srv.server_invoke_client(7, "Ask", "1", err);
+            CHECK(scid2 != 0);
+            CHECK(srv.pending_invoke_count() == 1);
+            srv.on_peer_disconnect(8);
+            CHECK(srv.pending_invoke_count() == 1);
+            srv.on_peer_disconnect(7);
+            CHECK(srv.pending_invoke_count() == 0);
+            CHECK(srv_results.size() == 2);
+            CHECK(srv_results[1] == std::to_string(scid2) + "|0|null|ERR_DISCONNECT: peer disconnected");
+            // Client pending fails on disconnect with the supplied reason.
+            const uint32_t ccid = cli.client_invoke_server("Ask", RemoteKind::Function, "1", err);
+            CHECK(ccid != 0);
+            CHECK(cli.pending_invoke_count() == 1);
+            cli.on_disconnect("server went away");
+            CHECK(cli.pending_invoke_count() == 0);
+            CHECK(cli_results.size() == 1);
+            CHECK(cli_results[0].rfind(std::to_string(ccid) + "|0|null|ERR_DISCONNECT", 0) == 0);
+            CHECK(cli_results[0].find("server went away") != std::string::npos);
+        }
+
+        // 8f. Snapshot ClassTag replication: RemoteEvent/RemoteFunction class
+        // names survive JSON, binary, deltas, and legacy peers.
+        {
+            using namespace crumblt::ecs;
+            Registry rb;
+            {
+                const entt::entity e = rb.create(static_cast<entt::entity>(4242));
+                rb.emplace<Name>(e, "Ping");
+                rb.emplace<Placement>(e, Placement{0, false, "ReplicatedStorage"});
+                const entt::entity extra = rb.create(static_cast<entt::entity>(4300));
+                rb.emplace<Name>(extra, "Dummy");
+                rb.emplace<Placement>(extra, Placement{0, false, "Workspace"});
+                rb.emplace<Transform>(extra, crumblt::math::Vec3(1.0f, 2.0f, 3.0f), crumblt::math::Quat::identity(), crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+            }
+            Registry rc;
+            {
+                const entt::entity e = rc.create(static_cast<entt::entity>(4242));
+                rc.emplace<Name>(e, "Ping");
+                rc.emplace<Placement>(e, Placement{0, false, "ReplicatedStorage"});
+                rc.emplace<ClassTag>(e, "RemoteEvent");
+                const entt::entity extra = rc.create(static_cast<entt::entity>(4300));
+                rc.emplace<Name>(extra, "Dummy");
+                rc.emplace<Placement>(extra, Placement{0, false, "Workspace"});
+                rc.emplace<Transform>(extra, crumblt::math::Vec3(1.0f, 2.0f, 3.0f), crumblt::math::Quat::identity(), crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+            }
+            WorldSnapshot snap = WorldSnapshot::capture(rc, 7, "RemoteRoom");
+            const EntitySnapshot* re = nullptr;
+            for (const auto& e : snap.entities) if (e.id == 4242) re = &e;
+            CHECK(re != nullptr);
+            if (re) {
+                CHECK(re->has_class);
+                CHECK(re->class_tag.name == "RemoteEvent");
+                CHECK(re->has_name && re->name.value == "Ping");
+            }
+            const std::string json_text = snap.to_json();
+            CHECK(json_text.find(R"("class_name": "RemoteEvent")") != std::string::npos);
+            WorldSnapshot parsed;
+            CHECK(WorldSnapshot::from_json(json_text, parsed));
+            const EntitySnapshot* pe = nullptr;
+            for (const auto& e : parsed.entities) if (e.id == 4242) pe = &e;
+            CHECK(pe != nullptr && pe->has_class && pe->class_tag.name == "RemoteEvent");
+            // Legacy JSON without class_name still loads (no class).
+            WorldSnapshot legacy;
+            CHECK(WorldSnapshot::from_json(R"({"type":"snapshot","tick":0,"room_name":"Legacy","entities":[{"id":7,"entity_name":"Old","service":"Workspace"}]})", legacy));
+            CHECK(legacy.entities.size() == 1);
+            if (!legacy.entities.empty()) {
+                CHECK(!legacy.entities[0].has_class);
+                CHECK(legacy.entities[0].has_name && legacy.entities[0].name.value == "Old");
+            }
+            // apply_to restores the ClassTag in a fresh registry.
+            Registry applied;
+            snap.apply_to(applied);
+            const entt::entity ae = static_cast<entt::entity>(4242);
+            CHECK(applied.valid(ae));
+            const auto* atag = applied.try_get<ClassTag>(ae);
+            CHECK(atag != nullptr && atag->name == "RemoteEvent");
+            // Binary: opted-in peers get the class; legacy peers do not.
+            const std::string bin = snap.to_binary(true);
+            WorldSnapshot bout;
+            CHECK(WorldSnapshot::from_binary(bin, bout));
+            const EntitySnapshot* be = nullptr;
+            for (const auto& e : bout.entities) if (e.id == 4242) be = &e;
+            CHECK(be != nullptr && be->has_class && be->class_tag.name == "RemoteEvent");
+            const std::string bin_legacy = snap.to_binary(false);
+            CHECK(bin_legacy.size() < bin.size());
+            WorldSnapshot lout;
+            CHECK(WorldSnapshot::from_binary(bin_legacy, lout));
+            const EntitySnapshot* le = nullptr;
+            for (const auto& e : lout.entities) if (e.id == 4242) le = &e;
+            CHECK(le != nullptr && !le->has_class);
+            // Delta: adding a ClassTag to an existing entity is encoded in the
+            // change mask and replicated by JSON and binary forms.
+            const WorldSnapshot base = WorldSnapshot::capture(rb, 1, "DeltaRoom");
+            const WorldSnapshot cur = WorldSnapshot::capture(rc, 2, "DeltaRoom");
+            WorldDelta delta = WorldDelta::capture_delta(base, cur);
+            CHECK(delta.entities.size() == 1);
+            CHECK(delta.changed_fields.size() == 1);
+            if (!delta.changed_fields.empty()) CHECK((delta.changed_fields[0] & kEntityFieldClass) != 0);
+            if (!delta.entities.empty()) {
+                CHECK(delta.entities[0].id == 4242);
+                CHECK(delta.entities[0].has_class && delta.entities[0].class_tag.name == "RemoteEvent");
+            }
+            const std::string djson = delta.to_json();
+            CHECK(djson.find(R"("class_name": "RemoteEvent")") != std::string::npos);
+            WorldDelta dp;
+            CHECK(WorldDelta::from_json(djson, dp));
+            CHECK(dp.entities.size() == 1);
+            if (!dp.entities.empty()) CHECK(dp.entities[0].has_class && dp.entities[0].class_tag.name == "RemoteEvent");
+            WorldDelta db;
+            CHECK(WorldDelta::from_binary(delta.to_binary(true), db));
+            CHECK(db.entities.size() == 1);
+            if (!db.entities.empty()) CHECK(db.entities[0].has_class && db.entities[0].class_tag.name == "RemoteEvent");
+            WorldDelta dl;
+            CHECK(WorldDelta::from_binary(delta.to_binary(false), dl));
+            CHECK(dl.entities.size() == 1);
+            if (!dl.entities.empty()) CHECK(!dl.entities[0].has_class);
+            WorldSnapshot merged = base;
+            delta.apply_to_snapshot(merged);
+            const EntitySnapshot* me = nullptr;
+            for (const auto& e : merged.entities) if (e.id == 4242) me = &e;
+            CHECK(me != nullptr && me->has_class && me->class_tag.name == "RemoteEvent");
+        }
+
+        // 8g. Luau two-sandbox loopback: server creates RemoteEvent/RemoteFunction
+        // under ReplicatedStorage, client fires/invokes; server replies via
+        // FireAllClients and the invoke callback; capability gating.
+        {
+            using crumblt::luau::LuauSandbox;
+            std::unordered_set<std::string> caps{"remotes", "hierarchy_read"};
+            std::vector<uint32_t> users{7};
+
+            crumblt::Registry srv_reg;
+            std::unordered_map<uint32_t, entt::entity> srv_idmap;
+            uint32_t srv_next = 700;
+            crumblt::Registry cli_reg;
+            std::unordered_map<uint32_t, entt::entity> cli_idmap;
+            uint32_t cli_next = 800;
+            {
+                const entt::entity pe = cli_reg.create(static_cast<entt::entity>(700));
+                cli_idmap[700] = pe;
+                cli_reg.emplace<crumblt::ecs::Name>(pe, "Ping");
+                cli_reg.emplace<crumblt::ecs::Placement>(pe, crumblt::ecs::Placement{0, false, "ReplicatedStorage"});
+                cli_reg.emplace<crumblt::ecs::ClassTag>(pe, "RemoteEvent");
+                const entt::entity fe = cli_reg.create(static_cast<entt::entity>(701));
+                cli_idmap[701] = fe;
+                cli_reg.emplace<crumblt::ecs::Name>(fe, "Calc");
+                cli_reg.emplace<crumblt::ecs::Placement>(fe, crumblt::ecs::Placement{0, false, "ReplicatedStorage"});
+                cli_reg.emplace<crumblt::ecs::ClassTag>(fe, "RemoteFunction");
+            }
+
+            RemoteRuntime srv_rt(RemoteSide::Server);
+            RemoteRuntime cli_rt(RemoteSide::Client);
+            std::vector<std::string> to_server, to_client;
+            srv_rt.set_remote_resolver([&](const std::string& name, RemoteKind kind, uint32_t& out) {
+                return find_remote_entity_in_registry(srv_reg, &srv_idmap, name, kind, out);
+            });
+            srv_rt.set_peer_provider([]() { return std::vector<uint32_t>{7}; });
+            srv_rt.set_send_to_client([&](uint32_t peer, const std::string& j, bool) {
+                CHECK(peer == 7);
+                to_client.push_back(j);
+            });
+            cli_rt.set_remote_resolver([&](const std::string& name, RemoteKind kind, uint32_t& out) {
+                return find_remote_entity_in_registry(cli_reg, &cli_idmap, name, kind, out);
+            });
+            cli_rt.register_remote(700, "Ping", RemoteKind::Event);
+            cli_rt.register_remote(701, "Calc", RemoteKind::Function);
+            cli_rt.set_send_to_server([&](const std::string& j, bool) { to_server.push_back(j); });
+
+            LuauSandbox srv;
+            LuauSandbox cli;
+            RemoteHooks sh;
+            sh.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                srv.dispatch_remote_event(name, payload, caller, true);
+            };
+            sh.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                return srv.dispatch_remote_invoke(name, payload, caller, true, result, error);
+            };
+            srv_rt.set_hooks(sh);
+            RemoteHooks ch;
+            ch.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                cli.dispatch_remote_event(name, payload, caller, false);
+            };
+            ch.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                return cli.dispatch_remote_invoke(name, payload, caller, false, result, error);
+            };
+            ch.on_result = [&](uint32_t cid, bool ok, const std::string& result_json, const std::string& error) {
+                if (cli.pending_remote_invokes.count(cid)) {
+                    cli.resolve_remote_invoke(cid, ok, result_json, error);
+                }
+            };
+            cli_rt.set_hooks(ch);
+
+            CHECK(srv.init(nullptr, 400000, 16u * 1024u * 1024u, &srv_reg, &srv_idmap, &srv_next,
+                           &caps, &users, "scripts/m2_srv.luau", 1, false, 0, 32));
+            srv.set_remote_runtime(&srv_rt);
+            const bool srv_loaded = srv.load_source(R"LUAU(
+local rs = services.ReplicatedStorage
+local ping = rs:CreateChild("RemoteEvent", {Name = "Ping"})
+local calc = rs:CreateChild("RemoteFunction", {Name = "Calc"})
+ping.OnServerEvent:Connect(function(player, payload)
+  print("srv-evt:" .. payload.n .. ":" .. player)
+  ping:FireAllClients({reply = payload.n + 1})
+end)
+calc.OnServerInvoke = function(player, payload)
+  print("srv-invoke:" .. player .. ":" .. payload.x)
+  return {y = payload.x * 2}
+end
+function on_tick(dt)
+end
+)LUAU", "m2_srv");
+            if (!srv_loaded) std::cerr << "[test] m2_srv load failed: " << srv.last_error << "\n";
+            CHECK(srv_loaded);
+            CHECK(srv_rt.has_registered_remote("Ping", RemoteKind::Event));
+            CHECK(srv_rt.registered_remote_id("Ping", RemoteKind::Event) == 700);
+            CHECK(srv_rt.has_registered_remote("Calc", RemoteKind::Function));
+            CHECK(srv_rt.registered_remote_id("Calc", RemoteKind::Function) == 701);
+            CHECK(srv_reg.try_get<crumblt::ecs::ClassTag>(srv_idmap[700]) != nullptr &&
+                  srv_reg.try_get<crumblt::ecs::ClassTag>(srv_idmap[700])->name == "RemoteEvent");
+            CHECK(srv_reg.try_get<crumblt::ecs::ClassTag>(srv_idmap[701]) != nullptr &&
+                  srv_reg.try_get<crumblt::ecs::ClassTag>(srv_idmap[701])->name == "RemoteFunction");
+
+            CHECK(cli.init(nullptr, 400000, 16u * 1024u * 1024u, &cli_reg, &cli_idmap, &cli_next,
+                           &caps, &users, "scripts/m2_cli.luau", 1, false, 0, 32));
+            cli.caller_context = "Client";
+            cli.allow_server_services = false;
+            cli.set_remote_runtime(&cli_rt);
+            const bool cli_loaded = cli.load_source(R"LUAU(
+local rs = services.ReplicatedStorage
+local ping = rs:FindFirstChild("Ping")
+local calc = rs:FindFirstChild("Calc")
+print("cli-names:" .. ping.Name .. ":" .. calc.Name)
+ping.OnClientEvent:Connect(function(p)
+  print("cli-evt:" .. p.reply)
+end)
+local done = false
+function on_tick(dt)
+  if done then return end
+  done = true
+  ping:FireServer({n = 5})
+  local r = calc:InvokeServer({x = 21})
+  print("cli-invoke:" .. r.y)
+end
+)LUAU", "m2_cli");
+            if (!cli_loaded) std::cerr << "[test] m2_cli load failed: " << cli.last_error << "\n";
+            CHECK(cli_loaded);
+
+            auto drain = [](LuauSandbox& sb) {
+                std::vector<LuauSandbox::OutputLine> out;
+                sb.drain_output(out);
+                return out;
+            };
+            auto has_line = [](const std::vector<LuauSandbox::OutputLine>& out, const std::string& want) {
+                for (const auto& l : out) if (l.text == want) return true;
+                return false;
+            };
+            auto dump_lines = [](const char* tag, const std::vector<LuauSandbox::OutputLine>& out) {
+                for (const auto& l : out) std::cerr << "[test] " << tag << " line: " << l.text << "\n";
+            };
+
+            {
+                const auto load_lines = drain(cli);
+                if (!has_line(load_lines, "cli-names:Ping:Calc")) dump_lines("m2_cli load", load_lines);
+                CHECK(has_line(load_lines, "cli-names:Ping:Calc"));
+            }
+            CHECK(cli.execute_on_tick(0.05));
+            CHECK(to_server.size() == 2);
+            CHECK(cli.pending_remote_invokes.size() == 1);
+            CHECK(cli_rt.pending_invoke_count() == 1);
+
+            auto pump = [&]() {
+                for (int round = 0; round < 32; ++round) {
+                    std::vector<std::string> batch_s;
+                    batch_s.swap(to_server);
+                    for (const auto& p : batch_s) srv_rt.on_client_packet(7, p);
+                    std::vector<std::string> batch_c;
+                    batch_c.swap(to_client);
+                    for (const auto& p : batch_c) cli_rt.on_server_packet(p);
+                    if (batch_s.empty() && batch_c.empty()) break;
+                }
+            };
+            pump();
+            CHECK(to_server.empty());
+            CHECK(to_client.empty());
+            CHECK(cli_rt.pending_invoke_count() == 0);
+            CHECK(cli.pending_remote_invokes.empty());
+            {
+                const auto srv_lines = drain(srv);
+                if (!has_line(srv_lines, "srv-evt:5:7") || !has_line(srv_lines, "srv-invoke:7:21")) dump_lines("m2_srv", srv_lines);
+                CHECK(has_line(srv_lines, "srv-evt:5:7"));
+                CHECK(has_line(srv_lines, "srv-invoke:7:21"));
+                const auto cli_lines = drain(cli);
+                if (!has_line(cli_lines, "cli-evt:6")) dump_lines("m2_cli", cli_lines);
+                CHECK(has_line(cli_lines, "cli-evt:6"));
+            }
+            // The invoke coroutine resumes on the next tick pump.
+            CHECK(cli.execute_on_tick(0.05));
+            {
+                const auto cli_lines = drain(cli);
+                if (!has_line(cli_lines, "cli-invoke:42")) dump_lines("m2_cli resume", cli_lines);
+                CHECK(has_line(cli_lines, "cli-invoke:42"));
+            }
+            srv.cleanup();
+            cli.cleanup();
+
+            // Capability denial: without "remotes" the FireServer call fails
+            // with ERR_CAPABILITY.
+            {
+                std::unordered_set<std::string> deny_caps{"hierarchy_read"};
+                LuauSandbox denied;
+                CHECK(denied.init(nullptr, 400000, 16u * 1024u * 1024u, &cli_reg, &cli_idmap, &cli_next,
+                                  &deny_caps, &users, "scripts/m2_noremotes.luau", 1, false, 0, 32));
+                denied.caller_context = "Client";
+                denied.allow_server_services = false;
+                denied.set_remote_runtime(&cli_rt);
+                const bool dloaded = denied.load_source(R"LUAU(
+local rs = services.ReplicatedStorage
+local ping = rs:FindFirstChild("Ping")
+function on_tick(dt)
+  ping:FireServer({n = 1})
+end
+)LUAU", "m2_noremotes");
+                if (!dloaded) std::cerr << "[test] m2_noremotes load failed: " << denied.last_error << "\n";
+                CHECK(dloaded);
+                CHECK(!denied.execute_on_tick(0.05));
+                CHECK(denied.last_error.find("ERR_CAPABILITY capability denied: remotes") != std::string::npos);
+                denied.cleanup();
+            }
+        }
+
+        // 8h. WASM remotes: host imports connect/disconnect/fire/invoke/
+        // invoke_server, lifecycle exports on_remote_event/invoke/result,
+        // ownership and capability traps.
+        {
+            using crumblt::wasm::WasmSandbox;
+            crumblt::Registry wreg;
+            std::unordered_map<uint32_t, entt::entity> widmap;
+            uint32_t wnext = 900;
+            std::unordered_set<std::string> wcaps{"remotes"};
+
+            RemoteRuntime srv_rt(RemoteSide::Server);
+            std::vector<std::string> to_server, to_client;
+            srv_rt.set_peer_provider([]() { return std::vector<uint32_t>{9}; });
+            srv_rt.set_send_to_client([&](uint32_t peer, const std::string& j, bool) {
+                CHECK(peer == 9);
+                to_client.push_back(j);
+            });
+            RemoteRuntime cli_rt(RemoteSide::Client);
+            cli_rt.register_remote(900, "WasmPing", RemoteKind::Event);
+            cli_rt.register_remote(901, "WasmAsk", RemoteKind::Function);
+            cli_rt.set_send_to_server([&](const std::string& j, bool) { to_server.push_back(j); });
+            std::vector<std::string> cli_events, cli_invokes;
+            RemoteHooks ch;
+            ch.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                cli_events.push_back(name + "|" + payload + "|" + std::to_string(caller));
+            };
+            ch.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                cli_invokes.push_back(name + "|" + payload + "|" + std::to_string(caller));
+                if (name == "WasmAsk") { result = R"({"answer":42})"; return true; }
+                error = "ERR_NO_HANDLER unknown " + name;
+                return false;
+            };
+            cli_rt.set_hooks(ch);
+
+            WasmSandbox ws;
+            std::vector<std::string> srv_results, srv_errors;
+            RemoteHooks sh;
+            sh.on_result = [&](uint32_t cid, bool ok, const std::string& payload, const std::string& error) {
+                srv_results.push_back(std::to_string(cid) + "|" + (ok ? "1" : "0") + "|" + payload + "|" + error);
+                ws.resolve_remote_invoke(cid, ok, payload, error);
+            };
+            sh.on_error = [&](uint32_t cid, const std::string& error) {
+                srv_errors.push_back(std::to_string(cid) + "|" + error);
+            };
+            srv_rt.set_hooks(sh);
+
+            CHECK(ws.init(nullptr, 500000, 16u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                          &wcaps, nullptr, "scripts/wasm_m2_server.wat", 1, false, 0, 8));
+            ws.host_ctx.remote_runtime = &srv_rt;
+            const char* wat_server = R"WAT((module
+  (import "env" "connect" (func $connect (param i32 i32 i32) (result i32)))
+  (import "env" "fire" (func $fire (param i32 i32 i32 i32 i32 i32 f32 i32) (result i32)))
+  (import "env" "invoke" (func $invoke (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "WasmPing")
+  (data (i32.const 16) "WasmAsk")
+  (data (i32.const 32) "{\22v\22:7}")
+  (func (export "init")
+    (local $he i32)
+    (local $hf i32)
+    (local.set $he (call $connect (i32.const 0) (i32.const 8) (i32.const 0)))
+    (local.set $hf (call $connect (i32.const 16) (i32.const 7) (i32.const 1)))
+    (drop (call $fire (local.get $he) (i32.const 32) (i32.const 7) (i32.const 1) (i32.const 0) (i32.const 0) (f32.const 0.0) (i32.const 1)))
+    (i32.store (i32.const 76) (call $invoke (local.get $hf) (i32.const 32) (i32.const 7) (i32.const 9)))
+  )
+  (func (export "on_remote_result") (param i32 i32 i32 i32)
+    (i32.store (i32.const 80) (local.get 0))
+    (i32.store (i32.const 84) (local.get 1))
+    (i32.store (i32.const 88) (local.get 2))
+    (i32.store (i32.const 92) (local.get 3))
+  )
+)
+)WAT";
+            const bool srv_ok = ws.load_wat(wat_server, "WasmM2Server");
+            if (!srv_ok) std::cerr << "[test] wasm m2 server load failed: " << ws.last_error << "\n";
+            CHECK(srv_ok);
+            auto pump = [&]() {
+                for (int round = 0; round < 32; ++round) {
+                    std::vector<std::string> batch_s;
+                    batch_s.swap(to_server);
+                    for (const auto& p : batch_s) srv_rt.on_client_packet(9, p);
+                    std::vector<std::string> batch_c;
+                    batch_c.swap(to_client);
+                    for (const auto& p : batch_c) cli_rt.on_server_packet(p);
+                    if (batch_s.empty() && batch_c.empty()) break;
+                }
+            };
+            pump();
+            CHECK(to_server.empty());
+            CHECK(to_client.empty());
+            CHECK(srv_errors.empty());
+            CHECK(ws.last_error.empty());
+            CHECK(ws.pending_remote_invokes.empty());
+            CHECK(widmap.count(900) == 1 && widmap.count(901) == 1);
+            if (widmap.count(900) && widmap.count(901)) {
+                const entt::entity e900 = widmap[900];
+                const entt::entity e901 = widmap[901];
+                const auto* n900 = wreg.try_get<crumblt::ecs::Name>(e900);
+                const auto* t900 = wreg.try_get<crumblt::ecs::ClassTag>(e900);
+                const auto* p900 = wreg.try_get<crumblt::ecs::Placement>(e900);
+                const auto* o900 = wreg.try_get<crumblt::ecs::UgcOwner>(e900);
+                const auto* n901 = wreg.try_get<crumblt::ecs::Name>(e901);
+                const auto* t901 = wreg.try_get<crumblt::ecs::ClassTag>(e901);
+                CHECK(n900 && n900->value == "WasmPing");
+                CHECK(t900 && t900->name == "RemoteEvent");
+                CHECK(p900 && p900->service == "ReplicatedStorage" && !p900->has_parent);
+                CHECK(o900 && o900->script_id == "scripts/wasm_m2_server.wat");
+                CHECK(n901 && n901->value == "WasmAsk");
+                CHECK(t901 && t901->name == "RemoteFunction");
+            }
+            CHECK(cli_events.size() == 1);
+            if (!cli_events.empty() && cli_events[0] != R"(WasmPing|{"v":7}|0)") {
+                std::cerr << "[test] wasm cli event: " << cli_events[0] << "\n";
+            }
+            if (!cli_events.empty()) CHECK(cli_events[0] == R"(WasmPing|{"v":7}|0)");
+            CHECK(cli_invokes.size() == 1);
+            if (!cli_invokes.empty()) CHECK(cli_invokes[0] == R"(WasmAsk|{"v":7}|0)");
+            {
+                const uint8_t* wdata = ws.has_memory ? wasmtime_memory_data(ws.context, &ws.memory) : nullptr;
+                CHECK(wdata != nullptr);
+                if (wdata) {
+                    auto rd32 = [&](size_t off) {
+                        int32_t v = 0;
+                        std::memcpy(&v, wdata + off, 4);
+                        return v;
+                    };
+                    const int32_t cid = rd32(76);
+                    CHECK(cid > 0);
+                    CHECK(srv_results.size() == 1);
+                    if (!srv_results.empty()) {
+                        CHECK(srv_results[0] == std::to_string(cid) + R"(|1|{"answer":42}|)");
+                    }
+                    CHECK(rd32(80) == cid);
+                    CHECK(rd32(84) == 1);
+                    CHECK(rd32(88) == 0);
+                    CHECK(rd32(92) == 13);
+                    CHECK(std::string(reinterpret_cast<const char*>(wdata), 13) == R"({"answer":42})");
+                }
+            }
+            ws.cleanup();
+
+            // Server ownership: fire on a disconnected handle traps.
+            {
+                crumblt::Registry greg;
+                std::unordered_map<uint32_t, entt::entity> gidmap;
+                uint32_t gnext = 950;
+                RemoteRuntime grt(RemoteSide::Server);
+                WasmSandbox gone;
+                CHECK(gone.init(nullptr, 500000, 16u * 1024u * 1024u, &greg, &gidmap, &gnext,
+                                &wcaps, nullptr, "scripts/wasm_m2_gone.wat", 1, false, 0, 8));
+                gone.host_ctx.remote_runtime = &grt;
+                const char* wat_gone = R"WAT((module
+  (import "env" "connect" (func $connect (param i32 i32 i32) (result i32)))
+  (import "env" "disconnect" (func $disconnect (param i32) (result i32)))
+  (import "env" "fire" (func $fire (param i32 i32 i32 i32 i32 i32 f32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "WasmGone")
+  (data (i32.const 16) "{}")
+  (func (export "init")
+    (local $h i32)
+    (local.set $h (call $connect (i32.const 0) (i32.const 8) (i32.const 0)))
+    (drop (call $disconnect (local.get $h)))
+    (drop (call $fire (local.get $h) (i32.const 16) (i32.const 2) (i32.const 1) (i32.const 0) (i32.const 0) (f32.const 0.0) (i32.const 1)))
+  )
+)
+)WAT";
+                CHECK(!gone.load_wat(wat_gone, "WasmM2Gone"));
+                if (gone.last_error.find("ERR_OWNERSHIP remote handle is not connected") == std::string::npos) {
+                    std::cerr << "[test] wasm m2 gone last_error: " << gone.last_error << "\n";
+                }
+                CHECK(gone.last_error.find("ERR_OWNERSHIP remote handle is not connected") != std::string::npos);
+                gone.cleanup();
+            }
+            // Capability denial: connect without the "remotes" capability traps.
+            {
+                crumblt::Registry nreg;
+                std::unordered_map<uint32_t, entt::entity> nidmap;
+                uint32_t nnext = 980;
+                std::unordered_set<std::string> nocaps;
+                RemoteRuntime nrt(RemoteSide::Server);
+                WasmSandbox ncap;
+                CHECK(ncap.init(nullptr, 500000, 16u * 1024u * 1024u, &nreg, &nidmap, &nnext,
+                                &nocaps, nullptr, "scripts/wasm_m2_nocap.wat", 1, false, 0, 8));
+                ncap.host_ctx.remote_runtime = &nrt;
+                const char* wat_nocap = R"WAT((module
+  (import "env" "connect" (func $connect (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "NoCap")
+  (func (export "init")
+    (drop (call $connect (i32.const 0) (i32.const 5) (i32.const 0)))
+  )
+)
+)WAT";
+                CHECK(!ncap.load_wat(wat_nocap, "WasmM2NoCap"));
+                if (ncap.last_error.find("ERR_CAPABILITY capability denied: remotes") == std::string::npos) {
+                    std::cerr << "[test] wasm m2 nocap last_error: " << ncap.last_error << "\n";
+                }
+                CHECK(ncap.last_error.find("ERR_CAPABILITY capability denied: remotes") != std::string::npos);
+                ncap.cleanup();
+            }
+
+            // Client WASM: connect finds the replicated remote, invoke_server
+            // sends to the server, and lifecycle exports receive arguments.
+            {
+                RemoteRuntime cli2_rt(RemoteSide::Client);
+                cli2_rt.register_remote(900, "WasmPing", RemoteKind::Event);
+                cli2_rt.register_remote(901, "WasmAsk", RemoteKind::Function);
+                std::vector<std::string> c_to_server;
+                cli2_rt.set_send_to_server([&](const std::string& j, bool) { c_to_server.push_back(j); });
+                WasmSandbox cws;
+                CHECK(cws.init(nullptr, 500000, 16u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                               &wcaps, nullptr, "scripts/wasm_m2_client.wat", 1, false, 0, 8));
+                cws.host_ctx.remote_runtime = &cli2_rt;
+                const char* wat_client = R"WAT((module
+  (import "env" "connect" (func $connect (param i32 i32 i32) (result i32)))
+  (import "env" "invoke_server" (func $invoke_server (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "WasmAsk")
+  (data (i32.const 16) "{}")
+  (data (i32.const 200) "{\22pong\22:1}")
+  (func (export "init")
+    (local $h i32)
+    (local.set $h (call $connect (i32.const 0) (i32.const 7) (i32.const 1)))
+    (i32.store (i32.const 68) (local.get $h))
+    (i32.store (i32.const 72) (call $invoke_server (local.get $h) (i32.const 16) (i32.const 2)))
+  )
+  (func (export "on_remote_event") (param i32 i32 i32 i32 i32)
+    (i32.store (i32.const 100) (local.get 0))
+    (i32.store (i32.const 104) (local.get 1))
+    (i32.store (i32.const 108) (local.get 2))
+    (i32.store (i32.const 112) (local.get 3))
+    (i32.store (i32.const 116) (local.get 4))
+  )
+  (func (export "on_remote_invoke") (param i32 i32 i32 i32 i32) (result i32 i32)
+    (i32.store (i32.const 120) (local.get 0))
+    (i32.store (i32.const 124) (local.get 1))
+    (i32.const 200)
+    (i32.const 10)
+  )
+  (func (export "on_remote_result") (param i32 i32 i32 i32)
+    (i32.store (i32.const 130) (local.get 0))
+    (i32.store (i32.const 134) (local.get 1))
+    (i32.store (i32.const 138) (local.get 2))
+    (i32.store (i32.const 142) (local.get 3))
+  )
+)
+)WAT";
+                const bool cli_ok = cws.load_wat(wat_client, "WasmM2Client");
+                if (!cli_ok) std::cerr << "[test] wasm m2 client load failed: " << cws.last_error << "\n";
+                CHECK(cli_ok);
+                CHECK(cws.last_error.empty());
+                CHECK(c_to_server.size() == 1);
+                if (!c_to_server.empty()) {
+                    CHECK(c_to_server[0].find(R"("type":"remote_call")") != std::string::npos);
+                    CHECK(c_to_server[0].find(R"("action":"invoke")") != std::string::npos);
+                    CHECK(c_to_server[0].find(R"("name":"WasmAsk")") != std::string::npos);
+                }
+                CHECK(cli2_rt.pending_invoke_count() == 1);
+                auto cmem = [&]() -> uint8_t* {
+                    return cws.has_memory ? wasmtime_memory_data(cws.context, &cws.memory) : nullptr;
+                };
+                auto rdc = [&](size_t off) {
+                    int32_t v = 0;
+                    const uint8_t* p = cmem();
+                    if (p) std::memcpy(&v, p + off, 4);
+                    return v;
+                };
+                CHECK(cmem() != nullptr);
+                CHECK(rdc(68) == 901);
+                const int32_t ccid = rdc(72);
+                CHECK(ccid > 0);
+                CHECK(cws.pending_remote_invokes.count(static_cast<uint32_t>(ccid)) == 1);
+
+                CHECK(cws.dispatch_remote_event("WasmPong", R"({"p":2})", 3, false));
+                CHECK(rdc(100) == 0);
+                CHECK(rdc(104) == 8);
+                CHECK(rdc(108) == 8);
+                CHECK(rdc(112) == 7);
+                CHECK(rdc(116) == 3);
+                if (const uint8_t* p = cmem()) {
+                    CHECK(std::string(reinterpret_cast<const char*>(p), 8) == "WasmPong");
+                    CHECK(std::string(reinterpret_cast<const char*>(p + 8), 7) == R"({"p":2})");
+                }
+
+                std::string inv_res, inv_err;
+                CHECK(cws.dispatch_remote_invoke("WasmAsk", R"({"q":1})", 0, false, inv_res, inv_err));
+                CHECK(inv_err.empty());
+                CHECK(inv_res == R"({"pong":1})");
+                CHECK(rdc(120) == 0);
+                CHECK(rdc(124) == 7);
+
+                cws.resolve_remote_invoke(static_cast<uint32_t>(ccid), true, R"({"r":1})", "");
+                CHECK(cws.pending_remote_invokes.empty());
+                CHECK(rdc(130) == ccid);
+                CHECK(rdc(134) == 1);
+                CHECK(rdc(138) == 0);
+                CHECK(rdc(142) == 7);
+                if (const uint8_t* p = cmem()) {
+                    CHECK(std::string(reinterpret_cast<const char*>(p), 7) == R"({"r":1})");
+                }
+                cws.cleanup();
+            }
+        }
+
+        // 8i. ClientScriptRuntime wiring: default "remotes" capability, transport
+        // callback, on_remote_packet delivery, pending invoke resolution and
+        // on_disconnect failing pending invokes with ERR_DISCONNECT.
+        {
+            using crumblt::client_script::ClientScriptRuntime;
+            using crumblt::client_script::Options;
+            crumblt::Registry creg;
+            {
+                const entt::entity pe = creg.create(static_cast<entt::entity>(700));
+                (void)pe;
+                const auto e700 = static_cast<entt::entity>(700);
+                if (!creg.valid(e700)) (void)creg.create(e700);
+                creg.emplace<crumblt::ecs::Name>(e700, "CliPing");
+                creg.emplace<crumblt::ecs::Placement>(e700, crumblt::ecs::Placement{0, false, "ReplicatedStorage"});
+                creg.emplace<crumblt::ecs::ClassTag>(e700, "RemoteEvent");
+                const auto e701 = static_cast<entt::entity>(701);
+                if (!creg.valid(e701)) (void)creg.create(e701);
+                creg.emplace<crumblt::ecs::Name>(e701, "CliAsk");
+                creg.emplace<crumblt::ecs::Placement>(e701, crumblt::ecs::Placement{0, false, "ReplicatedStorage"});
+                creg.emplace<crumblt::ecs::ClassTag>(e701, "RemoteFunction");
+            }
+            crumblt::ecs::WorldSnapshot snap;
+            snap.room_name = "WiredRoom"; snap.tick = 1;
+            {
+                crumblt::ecs::EntitySnapshot me;
+                me.id = 1; me.has_name = true; me.name = crumblt::ecs::Name("Me");
+                me.service = "Workspace"; me.has_avatar = true;
+                me.avatar = crumblt::ecs::Avatar("u1", "Me", 1);
+                snap.entities.push_back(me);
+
+                crumblt::ecs::EntitySnapshot rp;
+                rp.id = 700; rp.has_name = true; rp.name = crumblt::ecs::Name("CliPing");
+                rp.service = "ReplicatedStorage";
+                rp.has_class = true; rp.class_tag = crumblt::ecs::ClassTag("RemoteEvent");
+                snap.entities.push_back(rp);
+                crumblt::ecs::EntitySnapshot ra;
+                ra.id = 701; ra.has_name = true; ra.name = crumblt::ecs::Name("CliAsk");
+                ra.service = "ReplicatedStorage";
+                ra.has_class = true; ra.class_tag = crumblt::ecs::ClassTag("RemoteFunction");
+                snap.entities.push_back(ra);
+
+                crumblt::ecs::EntitySnapshot sc;
+                sc.id = 30; sc.has_name = true; sc.name = crumblt::ecs::Name("CliRemote");
+                sc.service = "Workspace";
+                sc.has_script = true;
+                sc.script.module_path = "scripts/CliRemote.luau";
+                sc.script.runtime = "luau";
+                sc.script.script_context = "Client";
+                sc.script.is_active = true;
+                sc.script.script_source = R"LUAU(local rs = services.ReplicatedStorage
+local ping = rs:FindFirstChild("CliPing")
+local ask = rs:FindFirstChild("CliAsk")
+local n = 0
+function init()
+  ping.OnClientEvent:Connect(function(p) print("cli-evt:" .. p.reply) end)
+end
+function on_tick(dt)
+  n = n + 1
+  if n == 1 then
+    ping:FireServer({k = 3})
+    local r = ask:InvokeServer({x = 21})
+    print("cli-invoke:" .. r.y)
+  elseif n == 2 then
+    local r = ask:InvokeServer({x = 5})
+    print("cli-disc:" .. tostring(r == nil))
+  end
+end
+)LUAU";
+                snap.entities.push_back(sc);
+            }
+
+            std::vector<std::string> sink;
+            Options opt;
+            opt.output_sink = [&](int, const std::string&, const std::string& text) {
+                sink.push_back(text);
+            };
+            ClientScriptRuntime rt(creg, 1, opt);
+            CHECK(rt.remotes().side() == RemoteSide::Client);
+
+            std::vector<std::string> to_server, to_client;
+            rt.set_remote_transport([&](const std::string& j, bool) { to_server.push_back(j); });
+
+            RemoteRuntime srv(RemoteSide::Server);
+            srv.register_remote(700, "CliPing", RemoteKind::Event);
+            srv.register_remote(701, "CliAsk", RemoteKind::Function);
+            srv.set_peer_provider([]() { return std::vector<uint32_t>{1}; });
+            srv.set_send_to_client([&](uint32_t peer, const std::string& j, bool) {
+                CHECK(peer == 1);
+                to_client.push_back(j);
+            });
+            std::vector<std::string> srv_events;
+            RemoteHooks sh;
+            sh.on_event = [&](const std::string& name, const std::string& payload, uint32_t caller) {
+                srv_events.push_back(name + "|" + payload + "|" + std::to_string(caller));
+                std::string ferr;
+                if (!srv.server_fire_all(name, R"({"reply":9})", true, ferr)) {
+                    std::cerr << "[test] server_fire_all failed: " << ferr << "\n";
+                }
+            };
+            sh.on_invoke = [&](const std::string& name, const std::string& payload, uint32_t caller,
+                               std::string& result, std::string& error) -> bool {
+                srv_events.push_back("invoke:" + name + "|" + payload + "|" + std::to_string(caller));
+                if (name == "CliAsk") { result = R"({"y":42})"; return true; }
+                error = "ERR_NO_HANDLER unknown " + name;
+                return false;
+            };
+            srv.set_hooks(sh);
+
+            auto has = [&](const std::string& want) {
+                for (const auto& l : sink) if (l == want) return true;
+                return false;
+            };
+            auto dump_sink = [&](const char* tag) {
+                for (const auto& l : sink) std::cerr << "[test] " << tag << " sink: " << l << "\n";
+            };
+
+            CHECK(rt.sync(snap));
+            CHECK(rt.script_count() == 1);
+            rt.tick(0.016);
+            CHECK(to_server.size() == 2);
+            CHECK(rt.remotes().pending_invoke_count() == 1);
+            auto pump = [&]() {
+                for (int round = 0; round < 16; ++round) {
+                    std::vector<std::string> bs; bs.swap(to_server);
+                    for (const auto& p : bs) srv.on_client_packet(1, p);
+                    std::vector<std::string> bc; bc.swap(to_client);
+                    for (const auto& p : bc) rt.on_remote_packet(p);
+                    if (bs.empty() && bc.empty()) break;
+                }
+            };
+            pump();
+            CHECK(to_server.empty());
+            CHECK(to_client.empty());
+            CHECK(rt.remotes().pending_invoke_count() == 0);
+            CHECK(srv_events.size() == 2);
+            if (srv_events.size() == 2) {
+                CHECK(srv_events[0] == R"(CliPing|{"k":3}|1)");
+                CHECK(srv_events[1] == R"(invoke:CliAsk|{"x":21}|1)");
+            }
+            // Second tick drains the queued event print, resumes the invoke and
+            // issues another invoke.
+            rt.tick(0.016);
+            if (!has("cli-evt:9")) dump_sink("m2_wired evt");
+            CHECK(has("cli-evt:9"));
+            if (!has("cli-invoke:42")) dump_sink("m2_wired inv");
+            CHECK(has("cli-invoke:42"));
+            CHECK(rt.remotes().pending_invoke_count() == 1);
+            CHECK(!to_server.empty());
+
+            // Disconnect fails the pending invoke with ERR_DISCONNECT and resumes
+            // the script with a nil result on the next tick.
+            to_server.clear();
+            rt.on_disconnect("play stopped");
+            CHECK(rt.remotes().pending_invoke_count() == 0);
+            rt.tick(0.016);
+            if (!has("cli-disc:true")) dump_sink("m2_wired disc");
+            CHECK(has("cli-disc:true"));
+            bool saw_disconnect_err = false;
+            for (const auto& l : sink) {
+                if (l.find("ERR_DISCONNECT") != std::string::npos) saw_disconnect_err = true;
+            }
+            CHECK(saw_disconnect_err);
+
+            rt.stop();
+            CHECK(rt.remotes().pending_invoke_count() == 0);
         }
     }
 

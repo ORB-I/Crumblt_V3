@@ -173,6 +173,10 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             e_snap.has_ugc_owner = true;
             e_snap.ugc_owner = *owner;
         }
+        if (auto* tag = registry.try_get<ClassTag>(entity)) {
+            e_snap.has_class = true;
+            e_snap.class_tag = *tag;
+        }
 
         snap.entities.push_back(e_snap);
     }
@@ -204,11 +208,35 @@ WorldSnapshot WorldSnapshot::capture(const entt::registry& registry, uint64_t ti
             if (auto* post = registry.try_get<PostEffect>(entity)) { e_snap.has_post = true; e_snap.post = *post; }
             if (auto* light = registry.try_get<Light>(entity)) { e_snap.has_light = true; e_snap.light = *light; }
             if (auto* owner = registry.try_get<UgcOwner>(entity)) { e_snap.has_ugc_owner = true; e_snap.ugc_owner = *owner; }
+            if (auto* tag = registry.try_get<ClassTag>(entity)) { e_snap.has_class = true; e_snap.class_tag = *tag; }
             snap.entities.push_back(std::move(e_snap));
             have.insert(id);
         }
     }
 
+    // ClassTag-only entities (no Transform and no Placement): replicate the
+    // class name so runtime-created markers are never silently dropped.
+    {
+        std::unordered_set<uint32_t> have;
+        have.reserve(snap.entities.size() * 2);
+        for (const auto& e : snap.entities) have.insert(e.id);
+        for (auto [entity, tag] : registry.view<const ClassTag>().each()) {
+            const uint32_t id = static_cast<uint32_t>(entity);
+            if (have.count(id)) continue;
+            EntitySnapshot e_snap;
+            e_snap.id = id;
+            e_snap.has_class = true;
+            e_snap.class_tag = tag;
+            if (auto* name = registry.try_get<Name>(entity)) { e_snap.has_name = true; e_snap.name = *name; }
+            if (auto* pl = registry.try_get<Placement>(entity)) {
+                e_snap.has_parent = pl->has_parent;
+                e_snap.parent_id = pl->parent_id;
+                if (!pl->service.empty()) e_snap.service = canonical_service_name(pl->service);
+            }
+            snap.entities.push_back(std::move(e_snap));
+            have.insert(id);
+        }
+    }
 
     // Renderer-input components on bare entities (no Transform, no
     // Placement, e.g. a PostEffect created by hand): capture them too so
@@ -374,6 +402,11 @@ void apply_snapshot_impl(const WorldSnapshot& snap, entt::registry& registry,
         } else {
             registry.remove<UgcOwner>(entity);
         }
+        if (e_snap.has_class) {
+            registry.emplace_or_replace<ClassTag>(entity, e_snap.class_tag);
+        } else {
+            registry.remove<ClassTag>(entity);
+        }
         {
             Placement pl; pl.has_parent = e_snap.has_parent; pl.parent_id = e_snap.parent_id; pl.service = canonical_service_name(e_snap.service.empty() ? "Workspace" : e_snap.service);
             registry.emplace_or_replace<Placement>(entity, pl);
@@ -484,6 +517,7 @@ WorldDelta WorldDelta::capture_delta(const WorldSnapshot& baseline, const WorldS
             if (e.has_sun) mask |= kEntityFieldSun;
             if (e.has_post) mask |= kEntityFieldPost;
             if (e.has_light) mask |= kEntityFieldLight;
+            if (e.has_class) mask |= kEntityFieldClass;
             delta.entities.push_back(e);
             delta.changed_fields.push_back(mask);
         } else {
@@ -539,6 +573,7 @@ void WorldDelta::apply_to_snapshot(WorldSnapshot& snapshot) const {
         if (mask & kEntityFieldSun) { dst.has_sun = update.has_sun; dst.sun = update.sun; }
         if (mask & kEntityFieldPost) { dst.has_post = update.has_post; dst.post = update.post; }
         if (mask & kEntityFieldLight) { dst.has_light = update.has_light; dst.light = update.light; }
+        if (mask & kEntityFieldClass) { dst.has_class = update.has_class; dst.class_tag = update.class_tag; }
     }
 
     if (!removed_ids.empty()) {

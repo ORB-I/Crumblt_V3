@@ -13,6 +13,7 @@
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/capabilities.hpp"
+#include "crumblt/core/remotes.hpp"
 
 #include <Luau/Compiler.h>
 #include <lua.h>
@@ -1326,6 +1327,8 @@ int fn_signal_connect(lua_State* L) {
         if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
     } else if (kind == "bindable" || kind == "tween") {
         if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    } else if (kind == "remote") {
+        if (!check_object_cap(L, sb, "remotes")) return 0;
     } else {
         if (!check_object_cap(L, sb, "instance_events")) return 0;
     }
@@ -1360,6 +1363,8 @@ int fn_signal_wait(lua_State* L) {
         if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
     } else if (kind == "bindable" || kind == "tween") {
         if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    } else if (kind == "remote") {
+        if (!check_object_cap(L, sb, "remotes")) return 0;
     } else {
         if (!check_object_cap(L, sb, "instance_events")) return 0;
     }
@@ -2319,11 +2324,143 @@ void push_tween_service(lua_State* L, LuauSandbox* sb) {
     }
 }
 
+// ---- M2 remotes: node helpers, payload marshalling, RPC methods -----------
+
+bool node_remote_class(const LuauSandbox* sb, uint32_t id, std::string& cls) {
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return false;
+    const auto e = node_entity(sb, id);
+    if (e == entt::null) return false;
+    const auto* tag = reg->try_get<crumblt::ecs::ClassTag>(e);
+    if (!tag) return false;
+    if (tag->name == "RemoteEvent" || tag->name == "RemoteFunction") {
+        cls = tag->name;
+        return true;
+    }
+    return false;
+}
+
+bool node_remote_info(const LuauSandbox* sb, const NodeInfo& node, std::string& cls, std::string& name) {
+    if (!sb || node.is_service || node.is_events) return false;
+    if (!node_remote_class(sb, node.id, cls)) return false;
+    const auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, node.id);
+    if (!reg || e == entt::null) return false;
+    name = entity_name_str(*reg, e);
+    return !name.empty();
+}
+
+bool find_remote_entity(const LuauSandbox* sb, const std::string& name, const std::string& want_cls,
+                        uint32_t& out_id) {
+    out_id = 0;
+    const auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return false;
+    std::vector<uint32_t> ids;
+    if (sb->host_ctx.id_to_entity) {
+        ids.reserve(sb->host_ctx.id_to_entity->size());
+        for (const auto& kv : *sb->host_ctx.id_to_entity) ids.push_back(kv.first);
+    }
+    std::sort(ids.begin(), ids.end());
+    for (uint32_t id : ids) {
+        const auto e = node_entity(sb, id);
+        if (e == entt::null) continue;
+        const auto* tag = reg->try_get<crumblt::ecs::ClassTag>(e);
+        if (!tag || tag->name != want_cls) continue;
+        if (entity_name_str(*reg, e) == name) { out_id = id; return true; }
+    }
+    return false;
+}
+
+bool remote_value_from_lua(lua_State* L, int idx, ScriptValue& out, int depth, std::string& error) {
+    const int t = lua_type(L, idx);
+    if (t == LUA_TNIL) { out = ScriptValue::make_nil(); return true; }
+    if (t == LUA_TBOOLEAN) { out = ScriptValue::make_bool(lua_toboolean(L, idx) != 0); return true; }
+    if (t == LUA_TNUMBER) {
+        const double n = static_cast<double>(lua_tonumber(L, idx));
+        if (!std::isfinite(n)) { error = "ERR_SERIALIZE non-finite number in payload"; return false; }
+        out = ScriptValue::make_number(n);
+        return true;
+    }
+    if (t == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, idx, &len);
+        if (len > 65536) { error = "ERR_SERIALIZE payload string exceeds byte limit"; return false; }
+        out = ScriptValue::make_string(std::string(s ? s : "", len));
+        return true;
+    }
+    if (t == LUA_TTABLE) {
+        if (depth >= 8) { error = "ERR_SERIALIZE payload nesting exceeds depth limit"; return false; }
+        out = ScriptValue::make_table();
+        const int abs = idx < 0 ? lua_gettop(L) + idx + 1 : idx;
+        lua_pushnil(L);
+        int count = 0;
+        while (lua_next(L, abs) != 0) {
+            const int kt = lua_type(L, -2);
+            if (kt == LUA_TSTRING || kt == LUA_TNUMBER) {
+                const char* ks = lua_tostring(L, -2);
+                const std::string key = ks ? ks : "";
+                if (!key.empty() && key.rfind("__", 0) != 0) {
+                    if (++count > 256) { error = "ERR_SERIALIZE payload table exceeds entry limit"; return false; }
+                    ScriptValue child;
+                    if (!remote_value_from_lua(L, -1, child, depth + 1, error)) return false;
+                    out.fields[key] = std::move(child);
+                }
+            } else {
+                error = "ERR_SERIALIZE payload table keys must be strings or numbers";
+                return false;
+            }
+            lua_pop(L, 1);
+        }
+        return true;
+    }
+    error = "ERR_SERIALIZE unsupported payload type";
+    return false;
+}
+
+bool lua_payload_to_json(lua_State* L, int idx, std::string& out_json, std::string& error) {
+    out_json = "null";
+    if (idx < 1 || idx > lua_gettop(L) || lua_type(L, idx) == LUA_TNIL) return true;
+    ScriptValue v;
+    if (!remote_value_from_lua(L, idx, v, 0, error)) return false;
+    out_json = script_value_to_json(v);
+    return true;
+}
+
+bool read_reliable_arg(lua_State* L, int idx, bool& out, std::string& error) {
+    out = true;
+    if (idx < 1 || idx > lua_gettop(L) || lua_type(L, idx) == LUA_TNIL) return true;
+    if (lua_type(L, idx) != LUA_TBOOLEAN) {
+        error = "ERR_INVALID_ARG reliable flag must be a boolean";
+        return false;
+    }
+    out = lua_toboolean(L, idx) != 0;
+    return true;
+}
+
+bool read_player_arg(lua_State* L, int idx, uint32_t& out) {
+    out = 0;
+    if (idx < 1 || idx > lua_gettop(L)) return false;
+    if (lua_type(L, idx) == LUA_TNUMBER) {
+        const double n = static_cast<double>(lua_tonumber(L, idx));
+        if (!std::isfinite(n) || n <= 0.0 || n > 9007199254740992.0 || std::floor(n) != n) return false;
+        out = static_cast<uint32_t>(n);
+        return true;
+    }
+    NodeInfo pn;
+    if (read_node(L, idx, pn) && !pn.is_service && !pn.is_events && pn.id != 0) {
+        out = pn.id;
+        return true;
+    }
+    return false;
+}
+
 bool is_node_method(const char* key) {
     static const char* const methods[] = {
         "FindFirstChild", "GetChildren", "GetDescendants", "IsA",
         "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
-        "CreateChild", "Destroy", "Fire", "Raycast", "WaitForChild"
+        "CreateChild", "Destroy", "Fire", "Raycast", "WaitForChild",
+        "FireServer", "InvokeServer", "FireClient", "FireAllClients",
+        "FireClientsInRadius", "InvokeClient"
     };
     for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
     return false;
@@ -2442,6 +2579,35 @@ int fn_node_index(lua_State* L) {
         lua_pushlstring(L, key.data(), key.size());
         lua_pushcclosure(L, fn_node_method, key.c_str(), 2);
         return 1;
+    }
+    if (!node.is_service && !node.is_events) {
+        std::string rcls;
+        if (node_remote_class(sb, node.id, rcls)) {
+            if (key == "OnServerEvent" || key == "OnClientEvent" ||
+                key == "OnServerInvoke" || key == "OnClientInvoke") {
+                if (!sb->has_object_capability("remotes")) return deny_object(L, sb, "remotes");
+                if (rcls == "RemoteEvent") {
+                    if (key == "OnServerEvent" || key == "OnClientEvent") {
+                        const auto* reg = sb->host_ctx.registry;
+                        const auto e = node_entity(sb, node.id);
+                        const std::string rname = (reg && e != entt::null) ? entity_name_str(*reg, e) : std::string();
+                        push_signal_handle(L, sb, "remote:" + std::to_string(node.id) + ":" + key,
+                                           "remote", rname, static_cast<int>(node.id));
+                        return 1;
+                    }
+                    lua_pushnil(L);
+                    return 1;
+                }
+                if (key == "OnServerInvoke" || key == "OnClientInvoke") {
+                    auto it = sb->remote_callbacks.find(std::to_string(node.id) + ":" + key);
+                    if (it != sb->remote_callbacks.end() && it->second != 0) lua_getref(L, it->second);
+                    else lua_pushnil(L);
+                    return 1;
+                }
+                lua_pushnil(L);
+                return 1;
+            }
+        }
     }
     if (!sb->has_object_capability("hierarchy_read")) {
         return deny_object(L, sb, "hierarchy_read");
@@ -2585,6 +2751,32 @@ int fn_node_newindex(lua_State* L) {
     }
     if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "node property name must be a string"); return 0; }
     const std::string key = lua_tostring(L, 2);
+    if (!node.is_service && !node.is_events) {
+        std::string rcls;
+        if (node_remote_class(sb, node.id, rcls) && rcls == "RemoteFunction" &&
+            (key == "OnServerInvoke" || key == "OnClientInvoke")) {
+            if (!sb->has_object_capability("remotes")) return deny_object(L, sb, "remotes");
+            const std::string ckey = std::to_string(node.id) + ":" + key;
+            auto it = sb->remote_callbacks.find(ckey);
+            if (lua_type(L, 3) == LUA_TNIL) {
+                if (it != sb->remote_callbacks.end()) {
+                    if (it->second != 0) lua_unref(L, it->second);
+                    sb->remote_callbacks.erase(it);
+                }
+                return 0;
+            }
+            if (!lua_isfunction(L, 3)) {
+                luaL_error(L, "%s must be a function or nil", key.c_str());
+                return 0;
+            }
+            lua_pushvalue(L, 3);
+            const int ref = lua_ref(L, -1);
+            lua_pop(L, 1);
+            if (it != sb->remote_callbacks.end() && it->second != 0) lua_unref(L, it->second);
+            sb->remote_callbacks[ckey] = ref;
+            return 0;
+        }
+    }
     if (!sb->has_object_capability("hierarchy_read")) return deny_object(L, sb, "hierarchy_read");
     // Top-level component field forwarding.
     if (!node.is_service && !node.is_events) {
@@ -2640,6 +2832,154 @@ int fn_node_method(lua_State* L) {
     NodeInfo node;
     if (!read_node(L, 1, node)) { lua_pushnil(L); return 1; }
 
+    if (method == "FireServer" || method == "InvokeServer" ||
+        method == "FireClient" || method == "FireAllClients" ||
+        method == "FireClientsInRadius" || method == "InvokeClient") {
+        if (!check_object_cap(L, sb, "remotes")) return 0;
+        std::string rcls, rname;
+        if (!node_remote_info(sb, node, rcls, rname)) {
+            luaL_error(L, "ERR_INVALID_ARG %s requires a RemoteEvent or RemoteFunction node", method.c_str());
+            return 0;
+        }
+        auto* rt = sb->remote_runtime;
+        if (!rt) { luaL_error(L, "ERR_NOT_CONNECTED no remote transport"); return 0; }
+        const bool is_server = rt->side() == crumblt::remotes::RemoteSide::Server;
+        const bool is_invoke = (method == "InvokeServer" || method == "InvokeClient");
+        const bool server_to_client = (method == "FireClient" || method == "FireAllClients" ||
+                                       method == "FireClientsInRadius" || method == "InvokeClient");
+        const std::string expect_cls = is_invoke ? "RemoteFunction" : "RemoteEvent";
+        if (rcls != expect_cls) {
+            luaL_error(L, "ERR_INVALID_ARG %s requires a %s", method.c_str(), expect_cls.c_str());
+            return 0;
+        }
+        if (server_to_client && !is_server) {
+            luaL_error(L, "ERR_OWNERSHIP %s can only be called on the server", method.c_str());
+            return 0;
+        }
+        if (!server_to_client && is_server) {
+            luaL_error(L, "ERR_OWNERSHIP %s can only be called from a client", method.c_str());
+            return 0;
+        }
+        auto yield_for_invoke = [&](uint32_t cid, int entry_id) -> int {
+            auto rit = sb->resolved_remote_invokes.find(cid);
+            if (rit != sb->resolved_remote_invokes.end()) {
+                LuauSandbox::ResolvedRemoteInvoke r = std::move(rit->second);
+                sb->resolved_remote_invokes.erase(rit);
+                if (r.ok) {
+                    push_value(L, script_value_from_json(r.result_json));
+                    return 1;
+                }
+                emit_output(sb, 1, "remote invoke error (cid=" + std::to_string(cid) + "): " + r.error);
+                lua_pushnil(L);
+                return 1;
+            }
+            sb->pending_remote_invokes[cid] = entry_id;
+            lua_newtable(L);
+            lua_pushboolean(L, 1);
+            lua_setfield(L, -2, "__signal_wait");
+            lua_pushnumber(L, 1e30);
+            lua_setfield(L, -2, "timeout");
+            return lua_yield(L, 1);
+        };
+
+        if (method == "FireServer") {
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 2, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            bool reliable = true;
+            if (!read_reliable_arg(L, 3, reliable, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            if (!rt->client_fire_server(rname, crumblt::remotes::RemoteKind::Event, payload, reliable, err)) {
+                luaL_error(L, "%s", err.c_str());
+                return 0;
+            }
+            return 0;
+        }
+        if (method == "InvokeServer") {
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 2, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            const int entry_id = scheduler_current_entry(L);
+            if (entry_id == 0) {
+                luaL_error(L, "InvokeServer can only be called from a script coroutine");
+                return 0;
+            }
+            if (!lua_isyieldable(L)) {
+                luaL_error(L, "InvokeServer cannot yield here (called across a C-call boundary)");
+                return 0;
+            }
+            const uint32_t cid = rt->client_invoke_server(rname, crumblt::remotes::RemoteKind::Function,
+                                                         payload, err);
+            if (cid == 0) { luaL_error(L, "%s", err.c_str()); return 0; }
+            return yield_for_invoke(cid, entry_id);
+        }
+        if (method == "FireClient") {
+            uint32_t peer = 0;
+            if (!read_player_arg(L, 2, peer)) {
+                luaL_error(L, "ERR_INVALID_ARG FireClient: expected a player node or id");
+                return 0;
+            }
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 3, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            bool reliable = true;
+            if (!read_reliable_arg(L, 4, reliable, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            if (!rt->server_fire_clients(peer, rname, payload, reliable, err)) {
+                luaL_error(L, "%s", err.c_str());
+                return 0;
+            }
+            return 0;
+        }
+        if (method == "FireAllClients") {
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 2, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            bool reliable = true;
+            if (!read_reliable_arg(L, 3, reliable, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            if (!rt->server_fire_all(rname, payload, reliable, err)) {
+                luaL_error(L, "%s", err.c_str());
+                return 0;
+            }
+            return 0;
+        }
+        if (method == "FireClientsInRadius") {
+            crumblt::math::Vec3 center;
+            if (!read_vec3_table(L, 2, center)) {
+                luaL_error(L, "ERR_INVALID_ARG FireClientsInRadius: center must be a Vector3");
+                return 0;
+            }
+            const double radius_d = (lua_type(L, 3) == LUA_TNUMBER) ? static_cast<double>(lua_tonumber(L, 3)) : -1.0;
+            if (!std::isfinite(radius_d) || radius_d <= 0.0) {
+                luaL_error(L, "ERR_INVALID_ARG FireClientsInRadius: radius must be a finite positive number");
+                return 0;
+            }
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 4, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            bool reliable = true;
+            if (!read_reliable_arg(L, 5, reliable, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            if (!rt->server_fire_radius(center, static_cast<float>(radius_d), rname, payload, reliable, err)) {
+                luaL_error(L, "%s", err.c_str());
+                return 0;
+            }
+            return 0;
+        }
+        if (method == "InvokeClient") {
+            uint32_t peer = 0;
+            if (!read_player_arg(L, 2, peer)) {
+                luaL_error(L, "ERR_INVALID_ARG InvokeClient: expected a player node or id");
+                return 0;
+            }
+            std::string payload, err;
+            if (!lua_payload_to_json(L, 3, payload, err)) { luaL_error(L, "%s", err.c_str()); return 0; }
+            const int entry_id = scheduler_current_entry(L);
+            if (entry_id == 0) {
+                luaL_error(L, "InvokeClient can only be called from a script coroutine");
+                return 0;
+            }
+            if (!lua_isyieldable(L)) {
+                luaL_error(L, "InvokeClient cannot yield here (called across a C-call boundary)");
+                return 0;
+            }
+            const uint32_t cid = rt->server_invoke_client(peer, rname, payload, err);
+            if (cid == 0) { luaL_error(L, "%s", err.c_str()); return 0; }
+            return yield_for_invoke(cid, entry_id);
+        }
+    }
     if (method == "FindFirstChild") {
         if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
         if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
@@ -2881,12 +3221,17 @@ int fn_node_method(lua_State* L) {
         return 1;
     }
     if (method == "CreateChild") {
-        if (!check_object_cap(L, sb, "hierarchy_write")) return 0;
         if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "CreateChild: className must be a string"); return 0; }
         const std::string cls = lua_tostring(L, 2);
-        if (cls != "Part" && cls != "Entity" && cls != "Folder" && cls != "Model" && cls != "Light") {
-            luaL_error(L, "CreateChild: unsupported class '%s'", cls.c_str());
-            return 0;
+        const bool is_remote_class = (cls == "RemoteEvent" || cls == "RemoteFunction");
+        if (is_remote_class) {
+            if (!sb->has_object_capability("remotes")) { deny_object(L, sb, "remotes"); return 0; }
+        } else {
+            if (!check_object_cap(L, sb, "hierarchy_write")) return 0;
+            if (cls != "Part" && cls != "Entity" && cls != "Folder" && cls != "Model" && cls != "Light") {
+                luaL_error(L, "CreateChild: unsupported class '%s'", cls.c_str());
+                return 0;
+            }
         }
         auto* reg = sb->host_ctx.registry;
         auto& ctx = sb->host_ctx;
@@ -2918,6 +3263,10 @@ int fn_node_method(lua_State* L) {
             }
             has_parent = true;
             parent_id = node.id;
+        }
+        if (is_remote_class && entity_service != "ReplicatedStorage") {
+            luaL_error(L, "CreateChild: %s must be created under ReplicatedStorage", cls.c_str());
+            return 0;
         }
         const uint32_t owned_count = ctx.owned_entity_ids ? static_cast<uint32_t>(ctx.owned_entity_ids->size()) : 0u;
         if (ctx.spawn_limit > 0 && owned_count >= ctx.spawn_limit) {
@@ -2951,7 +3300,15 @@ int fn_node_method(lua_State* L) {
         reg->emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{parent_id, has_parent, entity_service});
         reg->emplace<crumblt::ecs::UgcOwner>(entity, ctx.script_id, ctx.instance_generation, ctx.owner_entity_id);
 
-        if (cls == "Folder" || cls == "Model") {
+        if (is_remote_class) {
+            reg->emplace<crumblt::ecs::ClassTag>(entity, cls);
+            if (sb->remote_runtime) {
+                sb->remote_runtime->register_remote(
+                    new_id, name,
+                    cls == "RemoteFunction" ? crumblt::remotes::RemoteKind::Function
+                                            : crumblt::remotes::RemoteKind::Event);
+            }
+        } else if (cls == "Folder" || cls == "Model") {
             reg->emplace<crumblt::ecs::ClassTag>(entity, cls);
         } else {
             if (props && table_get_vec3(L, props, "Position", vec_tmp)) position = vec_tmp;
@@ -4168,7 +4525,8 @@ bool LuauSandbox::has_object_capability(const char* cap) const {
     // into any object capability is enforced exactly.
     const bool any_object_cap = caps->find("hierarchy_read") != caps->end() ||
                                 caps->find("hierarchy_write") != caps->end() ||
-                                caps->find("call_scripts") != caps->end();
+                                caps->find("call_scripts") != caps->end() ||
+                                caps->find("remotes") != caps->end();
     return !any_object_cap;
 }
 
@@ -4226,6 +4584,151 @@ void LuauSandbox::dispatch_event(const std::string& name, const ScriptValue& pay
     lua_settop(L, base);
 }
 
+bool LuauSandbox::dispatch_remote_event(const std::string& name, const std::string& payload_json,
+                                         uint32_t caller_id, bool include_caller) {
+    if (!L) return false;
+    uint32_t rid = 0;
+    find_remote_entity(this, name, "RemoteEvent", rid);
+    if (rid != 0) {
+        const std::string key = "remote:" + std::to_string(rid) + ":" +
+                                (include_caller ? "OnServerEvent" : "OnClientEvent");
+        auto it = signals.find(key);
+        const bool has_listeners = it != signals.end() &&
+            (!it->second.listeners.empty() || !it->second.waiters.empty());
+        if (has_listeners) {
+            const int base = lua_gettop(L);
+            const ScriptValue payload = script_value_from_json(payload_json);
+            if (include_caller) {
+                lua_pushnumber(L, static_cast<double>(caller_id));
+                push_value(L, payload);
+                signal_fire(L, this, key, "remote " + name, base + 1, 2);
+            } else {
+                push_value(L, payload);
+                signal_fire(L, this, key, "remote " + name, base + 1, 1);
+            }
+            lua_settop(L, base);
+            return true;
+        }
+    }
+    const int base = lua_gettop(L);
+    lua_getglobal(L, "on_remote_event");
+    if (!lua_isfunction(L, -1)) { lua_settop(L, base); return false; }
+    lua_pushlstring(L, name.data(), name.size());
+    push_value(L, script_value_from_json(payload_json));
+    lua_pushnumber(L, static_cast<double>(caller_id));
+    instructions_used = 0;
+    std::string perr;
+    if (!safe_pcall(L, 3, 0, 0, perr)) {
+        emit_output(this, 1, "on_remote_event error (cid=0): " + perr);
+    }
+    lua_settop(L, base);
+    return true;
+}
+
+bool LuauSandbox::dispatch_remote_invoke(const std::string& name, const std::string& payload_json,
+                                          uint32_t caller_id, bool include_caller,
+                                          std::string& result_json, std::string& error) {
+    result_json.clear();
+    error.clear();
+    if (!L) { error = "ERR_NO_HANDLER no Luau runtime"; return false; }
+    uint32_t rid = 0;
+    find_remote_entity(this, name, "RemoteFunction", rid);
+    const int base = lua_gettop(L);
+    auto read_return = [&](std::string& out_err) -> bool {
+        ScriptValue val;
+        if (!remote_value_from_lua(L, -1, val, 0, out_err)) return false;
+        result_json = script_value_to_json(val);
+        return true;
+    };
+    if (rid != 0) {
+        const std::string ckey = std::to_string(rid) + (include_caller ? ":OnServerInvoke" : ":OnClientInvoke");
+        auto it = remote_callbacks.find(ckey);
+        if (it != remote_callbacks.end() && it->second != 0) {
+            lua_getref(L, it->second);
+            if (lua_isfunction(L, -1)) {
+                int nargs = 0;
+                if (include_caller) {
+                    lua_pushnumber(L, static_cast<double>(caller_id));
+                    ++nargs;
+                }
+                push_value(L, script_value_from_json(payload_json));
+                ++nargs;
+                instructions_used = 0;
+                std::string perr;
+                if (!safe_pcall(L, nargs, 1, 0, perr)) {
+                    lua_settop(L, base);
+                    error = "ERR_SCRIPT invoke handler failed: " + perr;
+                    return false;
+                }
+                std::string conv_err;
+                if (!read_return(conv_err)) {
+                    lua_settop(L, base);
+                    error = conv_err;
+                    return false;
+                }
+                lua_settop(L, base);
+                return true;
+            }
+            lua_pop(L, 1);
+        }
+    }
+    lua_getglobal(L, "on_remote_invoke");
+    if (!lua_isfunction(L, -1)) {
+        lua_settop(L, base);
+        error = "ERR_NO_HANDLER no remote invoke handler";
+        return false;
+    }
+    lua_pushlstring(L, name.data(), name.size());
+    push_value(L, script_value_from_json(payload_json));
+    lua_pushnumber(L, static_cast<double>(caller_id));
+    instructions_used = 0;
+    std::string perr;
+    if (!safe_pcall(L, 3, 1, 0, perr)) {
+        lua_settop(L, base);
+        error = "ERR_SCRIPT invoke handler failed: " + perr;
+        return false;
+    }
+    std::string conv_err;
+    if (!read_return(conv_err)) {
+        lua_settop(L, base);
+        error = conv_err;
+        return false;
+    }
+    lua_settop(L, base);
+    return true;
+}
+
+void LuauSandbox::resolve_remote_invoke(uint32_t cid, bool ok, const std::string& result_json,
+                                        const std::string& error) {
+    if (cid == 0) return;
+    auto it = pending_remote_invokes.find(cid);
+    if (it == pending_remote_invokes.end()) {
+        if (resolved_remote_invokes.size() > 256) resolved_remote_invokes.clear();
+        ResolvedRemoteInvoke r;
+        r.ok = ok;
+        r.result_json = result_json.empty() ? std::string("null") : result_json;
+        r.error = error;
+        resolved_remote_invokes[cid] = std::move(r);
+        return;
+    }
+    const int entry_id = it->second;
+    pending_remote_invokes.erase(it);
+    if (!L) return;
+    const int base = lua_gettop(L);
+    if (ok) {
+        push_value(L, script_value_from_json(result_json.empty() ? std::string("null") : result_json));
+    } else {
+        emit_output(this, 1, "remote invoke error (cid=" + std::to_string(cid) + "): " + error);
+        lua_pushnil(L);
+    }
+    (void)scheduler_wake_entry(L, entry_id, base + 1, 1);
+    lua_settop(L, base);
+}
+
+void LuauSandbox::cancel_pending_remote_invokes() {
+    pending_remote_invokes.clear();
+    resolved_remote_invokes.clear();
+}
 void LuauSandbox::remove_signal_waiter(int entry_id) {
     if (entry_id == 0) return;
     for (auto& kv : signals) {
@@ -4508,6 +5011,9 @@ void LuauSandbox::cleanup() {
         signals.clear();
         bindable_destroyed.clear();
         tweens.clear();
+        remote_callbacks.clear();
+        pending_remote_invokes.clear();
+        resolved_remote_invokes.clear();
         next_listener_id = 1;
         next_instance_id = 1;
         next_tween_id = 1;
@@ -4537,6 +5043,9 @@ void LuauSandbox::cleanup() {
     child_events_this_tick = 0;
     child_event_warned = false;
     script_require_refs.clear();
+    remote_callbacks.clear();
+    pending_remote_invokes.clear();
+    resolved_remote_invokes.clear();
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }
 

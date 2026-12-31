@@ -2,6 +2,7 @@
 #include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/physics.hpp"
+#include "crumblt/core/remotes.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -628,6 +629,352 @@ wasm_trap_t* host_raycast(void* env, wasmtime_caller_t* caller, const wasmtime_v
     std::memcpy(out + 28, &eid, 4);
     results[0].of.i32 = 1;
     return nullptr;
+}
+
+
+// --- M2 remotes --------------------------------------------------------------
+
+static wasm_trap_t* remote_error_trap(const std::string& message) {
+    return wasmtime_trap_new(message.data(), message.size());
+}
+
+static bool read_remote_name_arg(wasmtime_caller_t* caller, uint32_t ptr, uint32_t len,
+                                 std::string& out, wasm_trap_t*& trap) {
+    trap = nullptr;
+    if (len == 0 || len > 128) {
+        trap = remote_error_trap("ERR_INVALID_ARG remote name must be 1..128 bytes");
+        return false;
+    }
+    if (!read_guest_bytes(caller, ptr, len, out)) {
+        trap = remote_error_trap("ERR_INVALID_ARG remote name pointer out of bounds");
+        return false;
+    }
+    for (unsigned char c : out) {
+        if (c < 0x20 || c == 0x7f) {
+            trap = remote_error_trap("ERR_INVALID_ARG remote name contains control characters");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool read_remote_payload_arg(wasmtime_caller_t* caller, uint32_t ptr, uint32_t len,
+                                    std::string& out, wasm_trap_t*& trap) {
+    trap = nullptr;
+    out = "null";
+    if (len == 0) return true;
+    if (len > 65536) {
+        trap = remote_error_trap("ERR_SERIALIZE payload exceeds hard byte cap");
+        return false;
+    }
+    if (!read_guest_bytes(caller, ptr, len, out)) {
+        trap = remote_error_trap("ERR_SERIALIZE payload pointer out of bounds");
+        return false;
+    }
+    if (out.empty()) out = "null";
+    return true;
+}
+
+static uint32_t wasm_logical_entity_id(HostContext* ctx, entt::entity e) {
+    if (ctx && ctx->id_to_entity) {
+        for (const auto& kv : *ctx->id_to_entity) {
+            if (kv.second == e) return kv.first;
+        }
+    }
+    return static_cast<uint32_t>(e);
+}
+
+struct WasmRemoteInfo {
+    uint32_t id{0};
+    std::string name;
+    std::string cls;
+    crumblt::remotes::RemoteKind kind{crumblt::remotes::RemoteKind::Event};
+};
+
+static bool wasm_remote_info(HostContext* ctx, uint32_t handle, WasmRemoteInfo& out) {
+    if (!ctx || !ctx->registry || handle == 0) return false;
+    const entt::entity e = ctx->resolve_entity(handle);
+    if (e == entt::null) return false;
+    const auto* tag = ctx->registry->try_get<crumblt::ecs::ClassTag>(e);
+    if (!tag) return false;
+    if (tag->name == "RemoteEvent") out.kind = crumblt::remotes::RemoteKind::Event;
+    else if (tag->name == "RemoteFunction") out.kind = crumblt::remotes::RemoteKind::Function;
+    else return false;
+    const auto* nm = ctx->registry->try_get<crumblt::ecs::Name>(e);
+    if (!nm || nm->value.empty()) return false;
+    out.cls = tag->name;
+    out.name = nm->value;
+    out.id = handle;
+    return true;
+}
+
+// Find an existing remote entity under ReplicatedStorage by name. Sets
+// kind_conflict when the name exists with the other remote class.
+static bool wasm_find_remote(HostContext* ctx, const std::string& name, const std::string& want_cls,
+                             uint32_t& out_id, bool& kind_conflict) {
+    out_id = 0;
+    kind_conflict = false;
+    if (!ctx || !ctx->registry) return false;
+    std::vector<std::pair<uint32_t, std::string>> hits;
+    for (auto [e, tag] : ctx->registry->view<const crumblt::ecs::ClassTag>().each()) {
+        if (tag.name != "RemoteEvent" && tag.name != "RemoteFunction") continue;
+        const auto* nm = ctx->registry->try_get<crumblt::ecs::Name>(e);
+        if (!nm || nm->value != name) continue;
+        const auto* pl = ctx->registry->try_get<crumblt::ecs::Placement>(e);
+        if (!pl || crumblt::ecs::canonical_service_name(pl->service) != "ReplicatedStorage") continue;
+        hits.emplace_back(wasm_logical_entity_id(ctx, e), tag.name);
+    }
+    std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& hit : hits) {
+        if (hit.second == want_cls) {
+            out_id = hit.first;
+            return true;
+        }
+        kind_conflict = true;
+    }
+    return false;
+}
+
+static wasm_trap_t* prepare_remote_handle(HostContext* ctx, uint32_t handle, const char* want_cls,
+                                          WasmRemoteInfo& info) {
+    if (!ctx || ctx->connected_remotes.count(handle) == 0) {
+        return remote_error_trap("ERR_OWNERSHIP remote handle is not connected");
+    }
+    if (!wasm_remote_info(ctx, handle, info)) {
+        return remote_error_trap("ERR_INVALID_ARG remote handle no longer exists");
+    }
+    if (info.cls != want_cls) {
+        return remote_error_trap(std::string("ERR_INVALID_ARG operation requires a ") + want_cls);
+    }
+    return nullptr;
+}
+
+// env.connect(name_ptr: i32, name_len: i32, kind: i32) -> handle i32
+// kind 0 = RemoteEvent, 1 = RemoteFunction. Server creates the entity under
+// ReplicatedStorage if absent; clients must already have it replicated.
+wasm_trap_t* host_remote_connect(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                 size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = 0;
+    }
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (!ctx->remote_runtime) return remote_error_trap("ERR_NOT_CONNECTED no remote transport");
+    if (nargs < 3) return remote_error_trap("ERR_INVALID_ARG connect expects (name_ptr, name_len, kind)");
+    const uint32_t nptr = static_cast<uint32_t>(args[0].of.i32);
+    const uint32_t nlen = static_cast<uint32_t>(args[1].of.i32);
+    const int32_t kind_arg = args[2].of.i32;
+    std::string name;
+    wasm_trap_t* trap = nullptr;
+    if (!read_remote_name_arg(caller, nptr, nlen, name, trap)) return trap;
+    if (kind_arg != 0 && kind_arg != 1) {
+        return remote_error_trap("ERR_INVALID_ARG connect kind must be 0 (event) or 1 (function)");
+    }
+    const std::string cls = kind_arg == 1 ? "RemoteFunction" : "RemoteEvent";
+    const crumblt::remotes::RemoteKind kind = kind_arg == 1
+        ? crumblt::remotes::RemoteKind::Function : crumblt::remotes::RemoteKind::Event;
+    const bool is_server = ctx->remote_runtime->side() == crumblt::remotes::RemoteSide::Server;
+
+    uint32_t id = 0;
+    bool conflict = false;
+    const bool exists = wasm_find_remote(ctx, name, cls, id, conflict);
+    if (conflict) {
+        return remote_error_trap("ERR_INVALID_ARG remote name already exists with a different kind");
+    }
+    if (!exists) {
+        if (!is_server) return remote_error_trap("ERR_OWNERSHIP client cannot create remote entities");
+        if (!ctx->registry || !ctx->id_to_entity) return remote_error_trap("ERR_NOT_CONNECTED no host registry");
+        const uint32_t owned_count = ctx->owned_entity_ids
+            ? static_cast<uint32_t>(ctx->owned_entity_ids->size()) : 0u;
+        if (ctx->spawn_limit > 0 && owned_count >= ctx->spawn_limit) {
+            return remote_error_trap("ERR_LIMIT_RATE spawn limit reached");
+        }
+        uint32_t new_id = ctx->next_ugc_id ? *ctx->next_ugc_id : 500;
+        if (new_id < 500) new_id = 500;
+        while (ctx->id_to_entity->count(new_id) != 0 ||
+               ctx->registry->valid(static_cast<entt::entity>(new_id))) {
+            ++new_id;
+        }
+        if (ctx->next_ugc_id) *ctx->next_ugc_id = new_id + 1;
+        const auto entity = ctx->registry->create(static_cast<entt::entity>(new_id));
+        (*ctx->id_to_entity)[new_id] = entity;
+        ctx->registry->emplace<crumblt::ecs::Name>(entity, name);
+        ctx->registry->emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, "ReplicatedStorage"});
+        ctx->registry->emplace<crumblt::ecs::UgcOwner>(entity, ctx->script_id, ctx->instance_generation, ctx->owner_entity_id);
+        ctx->registry->emplace<crumblt::ecs::ClassTag>(entity, cls);
+        if (ctx->owned_entity_ids) ctx->owned_entity_ids->push_back(new_id);
+        id = new_id;
+    }
+    ctx->remote_runtime->register_remote(id, name, kind);
+    ctx->connected_remotes.insert(id);
+    if (nresults >= 1) results[0].of.i32 = static_cast<int32_t>(id);
+    return nullptr;
+}
+
+// env.disconnect(handle: i32) -> i32 (1 when a connected handle was removed)
+wasm_trap_t* host_remote_disconnect(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    (void)caller;
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = 0;
+    }
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (nargs < 1) return nullptr;
+    const uint32_t handle = static_cast<uint32_t>(args[0].of.i32);
+    if (nresults >= 1 && ctx->connected_remotes.erase(handle) != 0) results[0].of.i32 = 1;
+    return nullptr;
+}
+
+// env.fire(handle, payload_ptr, payload_len, target_kind, target_id, center_ptr, radius f32, reliable i32) -> i32
+// target_kind: 0 = server (client-only), 1 = all clients, 2 = one client
+// (target_id), 3 = clients in radius (center_ptr = 3 x f32, server-only).
+wasm_trap_t* host_remote_fire(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                              size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = 0;
+    }
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (!ctx->remote_runtime) return remote_error_trap("ERR_NOT_CONNECTED no remote transport");
+    if (nargs < 8) return remote_error_trap("ERR_INVALID_ARG fire expects 8 arguments");
+    const uint32_t handle = static_cast<uint32_t>(args[0].of.i32);
+    const uint32_t pptr = static_cast<uint32_t>(args[1].of.i32);
+    const uint32_t plen = static_cast<uint32_t>(args[2].of.i32);
+    const int32_t target_kind = args[3].of.i32;
+    const int32_t target_id = args[4].of.i32;
+    const uint32_t center_ptr = static_cast<uint32_t>(args[5].of.i32);
+    const float radius = args[6].of.f32;
+    const bool reliable = args[7].of.i32 != 0;
+
+    WasmRemoteInfo info;
+    if (auto* trap = prepare_remote_handle(ctx, handle, "RemoteEvent", info)) return trap;
+    std::string payload;
+    wasm_trap_t* trap = nullptr;
+    if (!read_remote_payload_arg(caller, pptr, plen, payload, trap)) return trap;
+
+    auto* rt = ctx->remote_runtime;
+    const bool is_server = rt->side() == crumblt::remotes::RemoteSide::Server;
+    std::string err;
+    bool ok = false;
+    if (target_kind == 0) {
+        if (is_server) return remote_error_trap("ERR_OWNERSHIP target server is client-only");
+        ok = rt->client_fire_server(info.name, crumblt::remotes::RemoteKind::Event, payload, reliable, err);
+    } else if (target_kind == 1) {
+        if (!is_server) return remote_error_trap("ERR_OWNERSHIP FireAllClients is server-only");
+        ok = rt->server_fire_all(info.name, payload, reliable, err);
+    } else if (target_kind == 2) {
+        if (!is_server) return remote_error_trap("ERR_OWNERSHIP FireClient is server-only");
+        if (target_id <= 0) return remote_error_trap("ERR_INVALID_ARG invalid target player");
+        ok = rt->server_fire_clients(static_cast<uint32_t>(target_id), info.name, payload, reliable, err);
+    } else if (target_kind == 3) {
+        if (!is_server) return remote_error_trap("ERR_OWNERSHIP FireClientsInRadius is server-only");
+        float c[3] = {0.0f, 0.0f, 0.0f};
+        if (!read_guest_f32(caller, center_ptr, c) ||
+            !std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2])) {
+            return remote_error_trap("ERR_INVALID_ARG invalid radius center");
+        }
+        if (!std::isfinite(radius) || radius <= 0.0f) {
+            return remote_error_trap("ERR_INVALID_ARG radius must be a finite positive number");
+        }
+        ok = rt->server_fire_radius(crumblt::math::Vec3(c[0], c[1], c[2]), radius,
+                                    info.name, payload, reliable, err);
+    } else {
+        return remote_error_trap("ERR_INVALID_ARG unknown fire target kind");
+    }
+    if (!ok) return remote_error_trap(err.empty() ? "ERR_SCRIPT remote fire failed" : err);
+    if (nresults >= 1) results[0].of.i32 = 1;
+    return nullptr;
+}
+
+static wasm_trap_t* remote_invoke_dispatch(HostContext* ctx, wasmtime_caller_t* caller,
+                                           uint32_t handle, uint32_t pptr, uint32_t plen,
+                                           int32_t target_id, int mode,
+                                           wasmtime_val_t* results, size_t nresults) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = 0;
+    }
+    auto* rt = ctx->remote_runtime;
+    WasmRemoteInfo info;
+    if (auto* trap = prepare_remote_handle(ctx, handle, "RemoteFunction", info)) return trap;
+    std::string payload;
+    wasm_trap_t* trap = nullptr;
+    if (!read_remote_payload_arg(caller, pptr, plen, payload, trap)) return trap;
+    const bool is_server = rt->side() == crumblt::remotes::RemoteSide::Server;
+    bool to_server = false;
+    if (mode == 1) {
+        if (is_server) return remote_error_trap("ERR_OWNERSHIP invoke_server is client-only");
+        to_server = true;
+    } else if (mode == 2) {
+        if (!is_server) return remote_error_trap("ERR_OWNERSHIP invoke_client is server-only");
+        to_server = false;
+    } else {
+        to_server = !is_server;
+    }
+    std::string err;
+    uint32_t cid = 0;
+    if (to_server) {
+        cid = rt->client_invoke_server(info.name, crumblt::remotes::RemoteKind::Function, payload, err);
+    } else {
+        if (target_id <= 0) return remote_error_trap("ERR_INVALID_ARG invalid target player");
+        cid = rt->server_invoke_client(static_cast<uint32_t>(target_id), info.name, payload, err);
+    }
+    if (cid == 0) return remote_error_trap(err.empty() ? "ERR_SCRIPT remote invoke failed" : err);
+    if (ctx->pending_remote_invokes) ctx->pending_remote_invokes->insert(cid);
+    if (nresults >= 1) results[0].of.i32 = static_cast<int32_t>(cid);
+    return nullptr;
+}
+
+// env.invoke(handle, payload_ptr, payload_len, target_id) -> cid i32
+// Side-aware: clients invoke the server (target_id ignored); servers invoke
+// the client identified by target_id.
+wasm_trap_t* host_remote_invoke(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (!ctx->remote_runtime) return remote_error_trap("ERR_NOT_CONNECTED no remote transport");
+    if (nargs < 4) return remote_error_trap("ERR_INVALID_ARG invoke expects 4 arguments");
+    return remote_invoke_dispatch(ctx, caller,
+        static_cast<uint32_t>(args[0].of.i32),
+        static_cast<uint32_t>(args[1].of.i32),
+        static_cast<uint32_t>(args[2].of.i32),
+        args[3].of.i32, 0, results, nresults);
+}
+
+wasm_trap_t* host_remote_invoke_server(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (!ctx->remote_runtime) return remote_error_trap("ERR_NOT_CONNECTED no remote transport");
+    if (nargs < 3) return remote_error_trap("ERR_INVALID_ARG invoke_server expects 3 arguments");
+    return remote_invoke_dispatch(ctx, caller,
+        static_cast<uint32_t>(args[0].of.i32),
+        static_cast<uint32_t>(args[1].of.i32),
+        static_cast<uint32_t>(args[2].of.i32),
+        0, 1, results, nresults);
+}
+
+wasm_trap_t* host_remote_invoke_client(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                       size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("remotes")) return capability_denied_trap(ctx, "remotes");
+    if (!ctx->remote_runtime) return remote_error_trap("ERR_NOT_CONNECTED no remote transport");
+    if (nargs < 4) return remote_error_trap("ERR_INVALID_ARG invoke_client expects 4 arguments");
+    return remote_invoke_dispatch(ctx, caller,
+        static_cast<uint32_t>(args[0].of.i32),
+        static_cast<uint32_t>(args[1].of.i32),
+        static_cast<uint32_t>(args[2].of.i32),
+        args[3].of.i32, 2, results, nresults);
 }
 
 } // namespace crumblt::wasm::host_abi

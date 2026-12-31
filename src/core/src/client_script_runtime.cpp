@@ -50,8 +50,102 @@ void append_field(std::string& sig, const std::string& value) {
 
 ClientScriptRuntime::ClientScriptRuntime(crumblt::Registry& registry, uint32_t my_entity_id,
                                          Options options)
-    : registry_(registry), my_entity_id_(my_entity_id), options_(std::move(options)) {
+    : registry_(registry), my_entity_id_(my_entity_id), options_(std::move(options)),
+      remotes_(crumblt::remotes::RemoteSide::Client) {
     if (next_ugc_id_ < kLocalEntityIdBase) next_ugc_id_ = kLocalEntityIdBase;
+
+    remotes_.set_remote_resolver([this](const std::string& name, crumblt::remotes::RemoteKind kind,
+                                        uint32_t& out_id) {
+        return crumblt::remotes::find_remote_entity_in_registry(registry_, &id_to_entity_, name, kind, out_id);
+    });
+
+    crumblt::remotes::RemoteHooks hooks;
+    hooks.on_event = [this](const std::string& name, const std::string& payload_json, uint32_t caller_id) {
+        for (auto& entry : entries_) {
+            if (!entry.loaded) continue;
+            if (entry.luau) {
+                entry.luau->host_ctx.current_tick = room_.tick;
+                entry.luau->host_ctx.clock_seconds = clock_seconds_;
+                entry.luau->host_ctx.physics_world = physics_world_;
+                entry.luau->dispatch_remote_event(name, payload_json, caller_id, false);
+            } else if (entry.wasm) {
+                entry.wasm->host_ctx.current_tick = room_.tick;
+                entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+                entry.wasm->host_ctx.physics_world = physics_world_;
+                entry.wasm->dispatch_remote_event(name, payload_json, caller_id, false);
+            }
+        }
+    };
+    hooks.on_invoke = [this](const std::string& name, const std::string& payload_json,
+                             uint32_t caller_id, std::string& result_json,
+                             std::string& error) -> bool {
+        std::string last_no_handler = "ERR_NO_HANDLER no remote invoke handler";
+        for (auto& entry : entries_) {
+            if (!entry.loaded) continue;
+            std::string res;
+            std::string err;
+            bool handled = false;
+            if (entry.luau) {
+                entry.luau->host_ctx.current_tick = room_.tick;
+                entry.luau->host_ctx.clock_seconds = clock_seconds_;
+                entry.luau->host_ctx.physics_world = physics_world_;
+                handled = entry.luau->dispatch_remote_invoke(name, payload_json, caller_id, false, res, err);
+            } else if (entry.wasm) {
+                entry.wasm->host_ctx.current_tick = room_.tick;
+                entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+                entry.wasm->host_ctx.physics_world = physics_world_;
+                handled = entry.wasm->dispatch_remote_invoke(name, payload_json, caller_id, false, res, err);
+            }
+            if (handled) {
+                result_json = res.empty() ? std::string("null") : res;
+                return true;
+            }
+            if (!err.empty() && err.rfind("ERR_NO_HANDLER", 0) != 0) {
+                error = err;
+                return false;
+            }
+            if (!err.empty()) last_no_handler = err;
+        }
+        error = last_no_handler;
+        return false;
+    };
+    hooks.on_result = [this](uint32_t cid, bool ok, const std::string& result_json,
+                             const std::string& error) {
+        for (auto& entry : entries_) {
+            if (!entry.loaded) continue;
+            if (entry.luau) {
+                if (entry.luau->pending_remote_invokes.count(cid) == 0) continue;
+                entry.luau->host_ctx.current_tick = room_.tick;
+                entry.luau->host_ctx.clock_seconds = clock_seconds_;
+                entry.luau->host_ctx.physics_world = physics_world_;
+                entry.luau->resolve_remote_invoke(cid, ok, result_json, error);
+            } else if (entry.wasm) {
+                entry.wasm->host_ctx.current_tick = room_.tick;
+                entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+                entry.wasm->host_ctx.physics_world = physics_world_;
+                entry.wasm->resolve_remote_invoke(cid, ok, result_json, error);
+            }
+        }
+    };
+    hooks.on_error = [this](uint32_t cid, const std::string& error) {
+        crumblt::log::warn(room_.tick, static_cast<int32_t>(my_entity_id_),
+            static_cast<int32_t>(my_entity_id_), "Remote",
+            "remote error (cid=" + std::to_string(cid) + "): " + error);
+    };
+    remotes_.set_hooks(std::move(hooks));
+}
+
+void ClientScriptRuntime::set_remote_transport(std::function<void(const std::string& json, bool reliable)> cb) {
+    remotes_.set_send_to_server(std::move(cb));
+}
+
+void ClientScriptRuntime::on_remote_packet(const std::string& json) {
+    remotes_.set_time(clock_seconds_);
+    remotes_.on_server_packet(json);
+}
+
+void ClientScriptRuntime::on_disconnect(const std::string& reason) {
+    remotes_.on_disconnect(reason);
 }
 
 ClientScriptRuntime::~ClientScriptRuntime() {
@@ -161,6 +255,9 @@ void ClientScriptRuntime::stop_sandboxes() {
     }
     entries_.clear();
     bridge_.peers.clear();
+    // Fail any pending invokes quietly (no entries remain to wake) and reset
+    // rate-limit buckets so a script rebuild starts clean.
+    remotes_.on_disconnect("client scripts restarted");
 }
 
 void ClientScriptRuntime::dispatch_event(const std::string& name, const std::string& payload_json) {
@@ -346,6 +443,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.clock_seconds = clock_seconds_;
             sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            sb->set_remote_runtime(&remotes_);
             sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
             for (const auto& m : modules_) {
                 crumblt::luau::ModuleSource ms;
@@ -391,6 +489,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.clock_seconds = clock_seconds_;
             sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            sb->host_ctx.remote_runtime = &remotes_;
             const std::string chunk_name = cand.name.empty() ? "ClientScript" : cand.name;
             const bool loaded = cand.binary_wasm
                 ? sb->load_wasm(reinterpret_cast<const uint8_t*>(cand.source.data()),
@@ -418,6 +517,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
 
 void ClientScriptRuntime::tick(double dt_seconds) {
     if (std::isfinite(dt_seconds) && dt_seconds > 0.0) clock_seconds_ += dt_seconds;
+    remotes_.set_time(clock_seconds_);
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         entry.tick_counter++;

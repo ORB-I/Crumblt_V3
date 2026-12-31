@@ -179,6 +179,20 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             e.has_name = true;
         }
 
+        if (ent.find("class_name")) {
+            std::string cls;
+            if (!read_string(ent, "class_name", cls, 64, true)) return false;
+            if (cls.empty() || cls.size() > 64) return false;
+            for (unsigned char c : cls) {
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '_')) {
+                    return false;
+                }
+            }
+            e.has_class = true;
+            e.class_tag.name = cls;
+        }
+
         if (const json::Value* tf = ent.find("transform")) {
             if (!tf->is_object()) return false;
             e.has_transform = true;

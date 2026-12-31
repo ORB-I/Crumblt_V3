@@ -16,6 +16,7 @@
 #include "crumblt/core/script_errors.hpp"
 
 namespace crumblt::physics { class PhysicsWorld; }
+namespace crumblt::remotes { class RemoteRuntime; }
 
 namespace crumblt::wasm {
 inline constexpr uint64_t kDefaultFuelLimit = 10000;
@@ -66,6 +67,14 @@ struct HostContext {
     double clock_seconds{0.0};
     crumblt::physics::PhysicsWorld* physics_world{nullptr};
 
+    // M2 remotes: shared remote runtime for this machine plus the set of
+    // remote entity handles this guest instance has connected to via
+    // env.connect. disconnect() removes the handle here without unregistering
+    // the shared runtime's remote registry.
+    crumblt::remotes::RemoteRuntime* remote_runtime{nullptr};
+    std::unordered_set<uint32_t> connected_remotes;
+    std::unordered_set<uint32_t>* pending_remote_invokes{nullptr};
+
     // True the first time a capability denial is seen for this script
     // instance, so repeated denials of the same capability log only once.
     bool note_capability_denial(const char* cap) const;
@@ -98,6 +107,9 @@ struct WasmSandbox {
     wasmtime_func_t on_user_leave_fn{};
     wasmtime_func_t on_serialize_fn{};
     wasmtime_func_t on_deserialize_fn{};
+    wasmtime_func_t on_remote_event_fn{};
+    wasmtime_func_t on_remote_invoke_fn{};
+    wasmtime_func_t on_remote_result_fn{};
     wasmtime_memory_t memory{};
     bool has_memory{false};
     bool has_on_tick{false};
@@ -105,11 +117,32 @@ struct WasmSandbox {
     bool has_on_user_leave{false};
     bool has_on_serialize{false};
     bool has_on_deserialize{false};
+    bool has_on_remote_event{false};
+    bool has_on_remote_invoke{false};
+    bool has_on_remote_result{false};
     bool has_init{false};
+
+    // M2 remotes: deferred delivery queue so a host callback arriving while
+    // guest code is still on the stack never re-enters the Wasmtime store.
+    struct DeferredRemoteCall {
+        enum class Kind : uint8_t { Event, Result };
+        Kind kind{Kind::Event};
+        std::string name;
+        std::string payload_json;
+        uint32_t caller_id{0};
+        bool include_caller{false};
+        uint32_t cid{0};
+        bool ok{false};
+        std::string error;
+    };
+    std::vector<DeferredRemoteCall> deferred_remote_calls;
+    int guest_call_depth{0};
+    bool flushing_deferred_remote{false};
     HostContext host_ctx;
     // Blob captured by the previous instance, restored before init (item 3).
     std::vector<uint8_t> pending_restore_blob;
     std::vector<uint32_t> owned_entity_ids;
+    std::unordered_set<uint32_t> pending_remote_invokes;
     uint32_t spawn_limit{256};
 
     // Metadata for console inspection / validation.
@@ -142,6 +175,21 @@ struct WasmSandbox {
 
     bool call_export(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs,
                      uint64_t fuel_to_grant, const char* label);
+    bool call_export_with_results(wasmtime_func_t fn, const wasmtime_val_t* args, size_t nargs,
+                                  uint64_t fuel_to_grant, const char* label,
+                                  wasmtime_val_t* results, size_t nresults);
+
+    // M2 remote lifecycle exports. Event/result delivery is deferred while a
+    // guest call is active; invoke returns false with ERR_NO_HANDLER when no
+    // export exists, or ERR_SCRIPT on re-entry/trap.
+    bool dispatch_remote_event(const std::string& name, const std::string& payload_json,
+                               uint32_t caller_id, bool include_caller);
+    bool dispatch_remote_invoke(const std::string& name, const std::string& payload_json,
+                                uint32_t caller_id, bool include_caller,
+                                std::string& result_json, std::string& error);
+    void resolve_remote_invoke(uint32_t cid, bool ok, const std::string& result_json,
+                               const std::string& error);
+    void flush_deferred_remote_calls();
     bool execute_on_tick(uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);

@@ -70,6 +70,7 @@ namespace {
 
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/remotes.hpp"
 #include "crumblt/core/native_plugin.hpp"
 #include "server_helpers.hpp"
 #include "server_peer.hpp"
@@ -733,6 +734,111 @@ int main(int argc, char* argv[]) {
 
 
 
+    auto send_peer_json = [&](ENetPeer* target, const std::string& json, bool reliable, int channel = 0) {
+        ENetPacket* packet = enet_packet_create(json.data(), json.size() + 1,
+            reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
+        enet_peer_send(target, channel, packet);
+    };
+
+    // M2 remotes: server-side RemoteRuntime shared by every script runtime in
+    // this room. peer ids are joined avatar entity ids. Reliable hint maps to
+    // control channel 0; unreliable to channel 1 (same split as replication).
+    crumblt::remotes::RemoteRuntime room_remotes(crumblt::remotes::RemoteSide::Server);
+    room_remotes.set_remote_resolver([&](const std::string& name, crumblt::remotes::RemoteKind kind, uint32_t& out_id) {
+        return crumblt::remotes::find_remote_entity_in_registry(world_registry, &id_to_entity, name, kind, out_id);
+    });
+    room_remotes.set_send_to_client([&](uint32_t peer_id, const std::string& json, bool reliable) {
+        for (size_t i = 0; i < server->peerCount; ++i) {
+            ENetPeer* peer = &server->peers[i];
+            if (peer->state != ENET_PEER_STATE_CONNECTED) continue;
+            auto* ps = static_cast<PeerSession*>(peer->data);
+            if (!ps || !ps->joined || !ps->remotes || ps->entity_id != peer_id) continue;
+            send_peer_json(peer, json, reliable, reliable ? 0 : 1);
+            enet_host_flush(server);
+            return;
+        }
+    });
+    room_remotes.set_peer_provider([&]() {
+        std::vector<uint32_t> ids;
+        for (size_t i = 0; i < server->peerCount; ++i) {
+            ENetPeer* peer = &server->peers[i];
+            if (peer->state != ENET_PEER_STATE_CONNECTED) continue;
+            auto* ps = static_cast<PeerSession*>(peer->data);
+            if (ps && ps->joined && ps->remotes && ps->entity_id != 0) ids.push_back(ps->entity_id);
+        }
+        return ids;
+    });
+    room_remotes.set_peer_position([&](uint32_t peer_id, crumblt::math::Vec3& out) -> bool {
+        auto it = id_to_entity.find(peer_id);
+        if (it == id_to_entity.end() || !world_registry.valid(it->second)) return false;
+        const auto* tf = world_registry.try_get<crumblt::ecs::Transform>(it->second);
+        if (!tf) return false;
+        out = tf->position;
+        return true;
+    });
+    {
+        crumblt::remotes::RemoteHooks rh;
+        auto prepare_ctx = [&](ServerScriptRuntime& rt) {
+            if (rt.luau_sandbox) {
+                rt.luau_sandbox->host_ctx.current_tick = room.tick;
+                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+            } else if (rt.sandbox) {
+                rt.sandbox->host_ctx.current_tick = room.tick;
+                rt.sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                rt.sandbox->host_ctx.physics_world = &physics_world;
+            }
+        };
+        rh.on_event = [&](const std::string& name, const std::string& payload_json, uint32_t caller_id) {
+            for (auto& rt : ugc_runtimes) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                if (rt.luau_sandbox) (void)rt.luau_sandbox->dispatch_remote_event(name, payload_json, caller_id, true);
+                else if (rt.sandbox) (void)rt.sandbox->dispatch_remote_event(name, payload_json, caller_id, true);
+            }
+        };
+        rh.on_invoke = [&](const std::string& name, const std::string& payload_json, uint32_t caller_id,
+                           std::string& result_json, std::string& error) -> bool {
+            std::string last_no_handler = "ERR_NO_HANDLER no remote invoke handler";
+            for (auto& rt : ugc_runtimes) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                std::string res, err;
+                bool handled = false;
+                if (rt.luau_sandbox) handled = rt.luau_sandbox->dispatch_remote_invoke(name, payload_json, caller_id, true, res, err);
+                else if (rt.sandbox) handled = rt.sandbox->dispatch_remote_invoke(name, payload_json, caller_id, true, res, err);
+                if (handled) {
+                    result_json = res.empty() ? std::string("null") : res;
+                    return true;
+                }
+                if (!err.empty() && err.rfind("ERR_NO_HANDLER", 0) != 0) {
+                    error = err;
+                    return false;
+                }
+                if (!err.empty()) last_no_handler = err;
+            }
+            error = last_no_handler;
+            return false;
+        };
+        rh.on_result = [&](uint32_t cid, bool ok, const std::string& result_json, const std::string& error) {
+            for (auto& rt : ugc_runtimes) {
+                if (!rt.loaded) continue;
+                prepare_ctx(rt);
+                if (rt.luau_sandbox) {
+                    if (rt.luau_sandbox->pending_remote_invokes.count(cid) == 0) continue;
+                    rt.luau_sandbox->resolve_remote_invoke(cid, ok, result_json, error);
+                } else if (rt.sandbox) {
+                    rt.sandbox->resolve_remote_invoke(cid, ok, result_json, error);
+                }
+            }
+        };
+        rh.on_error = [&](uint32_t cid, const std::string& error) {
+            crumblt::log::warn(room.tick, -1, -1, "Remote",
+                "remote error (cid=" + std::to_string(cid) + "): " + error);
+        };
+        room_remotes.set_hooks(std::move(rh));
+    }
+
     auto load_runtime = [&](ServerScriptRuntime& rt, bool initial_load) -> bool {
         if (!rt.inline_script) {
             std::error_code ec;
@@ -804,6 +910,7 @@ int main(int argc, char* argv[]) {
             candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
             candidate->host_ctx.physics_world = &physics_world;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            candidate->set_remote_runtime(&room_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require(). Modules
@@ -876,6 +983,7 @@ int main(int argc, char* argv[]) {
         candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
         candidate->host_ctx.physics_world = &physics_world;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+        candidate->host_ctx.remote_runtime = &room_remotes;
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         // Scripting API v2 WASM parity (section 7): WASM stays server-only
         // and reaches Luau server scripts through the same bridge/context
@@ -1061,12 +1169,6 @@ int main(int argc, char* argv[]) {
         }
     };
 
-    auto send_peer_json = [&](ENetPeer* target, const std::string& json, bool reliable, int channel = 0) {
-        ENetPacket* packet = enet_packet_create(json.data(), json.size() + 1,
-            reliable ? ENET_PACKET_FLAG_RELIABLE : ENET_PACKET_FLAG_UNSEQUENCED);
-        enet_peer_send(target, channel, packet);
-    };
-
     // Interest (Phase 2b item 1): recipient avatar position from the
     // authoritative snapshot (registry identity == session entity_id).
     auto interest_pos_for = [&](const crumblt::ecs::WorldSnapshot& snap, PeerSession* session) -> std::optional<crumblt::math::Vec3> {
@@ -1091,7 +1193,7 @@ int main(int argc, char* argv[]) {
         const std::string recipient = session ? session->user_id : std::string{};
         auto raw_snap = crumblt::ecs::WorldSnapshot::capture(world_registry, room.tick, room.room_name);
         auto snap = filtered_for(raw_snap, session);
-        if (session && session->binary_wire) { const std::string bin = snap.to_binary(); ENetPacket* pkt = enet_packet_create(bin.data(), bin.size() + 1, ENET_PACKET_FLAG_RELIABLE); enet_peer_send(target, 0, pkt); }
+        if (session && session->binary_wire) { const std::string bin = snap.to_binary(session->remotes); ENetPacket* pkt = enet_packet_create(bin.data(), bin.size() + 1, ENET_PACKET_FLAG_RELIABLE); enet_peer_send(target, 0, pkt); }
         else send_peer_json(target, snap.to_json(), true, 0);
         if (session) {
             session->rep.has_baseline = true;
@@ -1198,6 +1300,7 @@ int main(int argc, char* argv[]) {
             acc["username"] = crumblt::json::Value::make_string(session->username);
             acc["players"] = crumblt::json::Value::make_integer(joined_player_count);
             acc["max_occupants"] = crumblt::json::Value::make_integer(crumblt::server_peer::world_max_occupants(world_registry));
+            acc["remotes"] = crumblt::json::Value::make_integer(1);
             send_peer_json(target, acc.dump(), true, 0);
             enet_host_flush(server);
             return;
@@ -1234,6 +1337,8 @@ int main(int argc, char* argv[]) {
         // Item 2: binary wire opt-in (new clients send binary_wire=1; older
         // released clients never do and keep JSON).
         session->binary_wire = root["binary_wire"].as_int64(0) != 0;
+        // M2 remotes opt-in (new clients send remotes=1; older clients never do).
+        session->remotes = root["remotes"].as_int64(0) != 0;
         std::string identity_secret = token;
         {
             const std::string bearer = root["bearer_token"].as_string();
@@ -1302,6 +1407,7 @@ int main(int argc, char* argv[]) {
         acc["players"] = crumblt::json::Value::make_integer(joined_player_count);
         acc["max_occupants"] = crumblt::json::Value::make_integer(max_occ > 0 ? max_occ : 64);
         acc["tick"] = crumblt::json::Value::make_integer(static_cast<int64_t>(room.tick));
+        acc["remotes"] = crumblt::json::Value::make_integer(1);
         send_peer_json(target, acc.dump(), true, 0);
         // Follow the acceptance with a fresh snapshot containing this avatar so
         // the client can leave "waiting for snapshot" with a consistent world.
@@ -1669,7 +1775,7 @@ int main(int argc, char* argv[]) {
                                 auto cur_snap = filtered_for(raw_snap, session);
                                 auto resync_delta = crumblt::ecs::WorldDelta::capture_delta(*resync_base, cur_snap);
                                 if (!resync_delta.empty()) {
-                                    const std::string wire = session->binary_wire ? resync_delta.to_binary() : resync_delta.to_json();
+                                    const std::string wire = session->binary_wire ? resync_delta.to_binary(session->remotes) : resync_delta.to_json();
                                     session->rep.sent_packets++;
                                     session->rep.sent_bytes += wire.size() + 1;
                                     ENetPacket* pkt = enet_packet_create(wire.data(), wire.size() + 1, ENET_PACKET_FLAG_RELIABLE);
@@ -1691,6 +1797,12 @@ int main(int argc, char* argv[]) {
                                     "Resync requested; dispatched full snapshot with " + std::to_string(resync_snap.entities.size()) + " entities");
                             }
                         }
+                    } else if (payload.find("\"remote_") != std::string::npos) {
+                        // M2 remotes: only joined, opted-in peers may call remotes.
+                        // Size/rate/payload validation lives in RemoteRuntime.
+                        if (!session || !session->joined || !session->remotes) break;
+                        room_remotes.set_time(static_cast<double>(room.tick) / 20.0);
+                        room_remotes.on_client_packet(session->entity_id, payload);
                     } else if (payload.find("\"chat_message\"") != std::string::npos) {
                         // Chat is only relayed for joined identities; the sender
                         // label always comes from the authenticated session state.
@@ -1825,6 +1937,7 @@ int main(int argc, char* argv[]) {
                     if (auto* session = static_cast<PeerSession*>(event.peer->data)) {
                         session_was_joined = session->joined;
                         leaving_identity = session->user_id;
+                        if (session->entity_id != 0) room_remotes.on_peer_disconnect(session->entity_id);
                         delete session;
                         event.peer->data = nullptr;
                     }
@@ -1983,6 +2096,7 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        room_remotes.set_time(static_cast<double>(room.tick) / 20.0);
         for (auto& rt : ugc_runtimes) {
             if (!rt.loaded) continue;
             const double dt = 1.0 / 20.0; // server tick rate (20 Hz)
@@ -2022,7 +2136,7 @@ int main(int argc, char* argv[]) {
                 // Periodic reliable keyframe (every 5 seconds) to bound delta drift.
                 if (!rep_state->has_baseline || rep_state->sent_history.empty() || (room.tick % 100 == 0)) {
                     const auto ser_t0 = std::chrono::steady_clock::now();
-                    const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary() : recipient_snap.to_json();
+                    const std::string snapshot_wire = session->binary_wire ? recipient_snap.to_binary(session->remotes) : recipient_snap.to_json();
                     tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - ser_t0).count();
                     rep_state->sent_packets++; rep_state->sent_bytes += snapshot_wire.size() + 1;
@@ -2040,7 +2154,7 @@ int main(int argc, char* argv[]) {
                 if (delta.empty()) continue;
 
                 const auto ser_t0 = std::chrono::steady_clock::now();
-                const std::string delta_wire = session->binary_wire ? delta.to_binary() : delta.to_json();
+                const std::string delta_wire = session->binary_wire ? delta.to_binary(session->remotes) : delta.to_json();
                 tick_ser_us += std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - ser_t0).count();
                 rep_state->sent_packets++; rep_state->sent_bytes += delta_wire.size() + 1;
