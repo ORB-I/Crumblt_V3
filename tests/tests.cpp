@@ -3258,6 +3258,135 @@ end
         }
     }
 
+    // --- M1: native shared-world raycast + WASM parity imports ---
+    {
+        using crumblt::physics::PhysicsWorld;
+        crumblt::Registry reg;
+        const entt::entity floor = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            floor, crumblt::math::Vec3(0.0f, -0.5f, 0.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(20.0f, 1.0f, 20.0f));
+        reg.emplace<crumblt::ecs::Mesh>(floor, "models/primitive_cube.obj", "materials/default.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(floor);
+        PhysicsWorld sim;
+        sim.sync(reg);
+
+        const auto down = sim.raycast(crumblt::math::Vec3(0.0f, 5.0f, 0.0f),
+                                      crumblt::math::Vec3(0.0f, -1.0f, 0.0f), 100.0f);
+        CHECK(down.has_value());
+        if (down) {
+            CHECK(down->entity == floor);
+            CHECK(std::fabs(down->position.y) < 0.05f);
+            CHECK(std::fabs(down->distance - 5.0f) < 0.05f);
+            CHECK(down->normal.y > 0.9f);
+        }
+        // Ignore list skips the floor.
+        const auto ignored = sim.raycast(crumblt::math::Vec3(0.0f, 5.0f, 0.0f),
+                                         crumblt::math::Vec3(0.0f, -1.0f, 0.0f), 100.0f,
+                                         {floor});
+        CHECK(!ignored.has_value());
+        // Max distance is honoured (floor is 5 m below).
+        CHECK(!sim.raycast(crumblt::math::Vec3(0.0f, 5.0f, 0.0f),
+                           crumblt::math::Vec3(0.0f, -1.0f, 0.0f), 2.0f).has_value());
+        // Upward ray misses; zero/invalid inputs are rejected.
+        CHECK(!sim.raycast(crumblt::math::Vec3(0.0f, 5.0f, 0.0f),
+                           crumblt::math::Vec3(0.0f, 1.0f, 0.0f), 100.0f).has_value());
+        CHECK(!sim.raycast(crumblt::math::Vec3(0.0f, 5.0f, 0.0f),
+                           crumblt::math::Vec3(0.0f, 0.0f, 0.0f), 100.0f).has_value());
+        CHECK(!sim.raycast(crumblt::math::Vec3(std::nanf(""), 5.0f, 0.0f),
+                           crumblt::math::Vec3(0.0f, -1.0f, 0.0f), 100.0f).has_value());
+
+        // WASM host imports: clock_ms / clock_seconds / json_encode /
+        // json_decode / raycast.
+        std::unordered_map<uint32_t, entt::entity> widmap;
+        uint32_t wnext = 1000;
+        std::unordered_set<std::string> rcaps{"raycast"};
+        {
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 500000, 16u * 1024u * 1024u, &reg, &widmap, &wnext,
+                          &rcaps, nullptr, "scripts/wasm_m1_parity.wat", 1, false, 0, 8));
+            ws.host_ctx.script_name = "wasm_m1_parity";
+            ws.host_ctx.clock_seconds = 12.5;
+            ws.host_ctx.physics_world = &sim;
+            const char* wat = R"WAT((module
+  (import "env" "clock_ms" (func $cms (result i64)))
+  (import "env" "clock_seconds" (func $csec (result f64)))
+  (import "env" "json_encode" (func $jenc (param i32 i32 i32 i32) (result i32)))
+  (import "env" "json_decode" (func $jdec (param i32 i32 i32 i32) (result i32)))
+  (import "env" "raycast" (func $ray (param i32 i32 f32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "{\22b\22: 2, \22a\22: [1, 2]}")
+  (data (i32.const 96) "{\22a\22:")
+  (data (i32.const 48) "\00\00\00\00\00\00\a0\40\00\00\00\00")
+  (data (i32.const 60) "\00\00\00\00\00\00\80\bf\00\00\00\00")
+  (data (i32.const 72) "\00\00\00\00\00\00\a0\40\00\00\48\42")
+  (func (export "init")
+    (i64.store (i32.const 200) (call $cms))
+    (f64.store (i32.const 208) (call $csec))
+    (i32.store (i32.const 216) (call $jenc (i32.const 16) (i32.const 21) (i32.const 400) (i32.const 64)))
+    (i32.store (i32.const 220) (call $jdec (i32.const 16) (i32.const 21) (i32.const 400) (i32.const 64)))
+    (i32.store (i32.const 224) (call $jenc (i32.const 96) (i32.const 5) (i32.const 400) (i32.const 64)))
+    (i32.store (i32.const 288) (call $ray (i32.const 48) (i32.const 60) (f32.const 100.0) (i32.const 0) (i32.const 256)))
+    (i32.store (i32.const 336) (call $ray (i32.const 72) (i32.const 60) (f32.const 100.0) (i32.const 0) (i32.const 304))))
+)
+)WAT";
+            const bool ok = ws.load_wat(wat, "WasmM1Parity");
+            if (!ok) std::cerr << "[test] WASM M1 parity load failed: " << ws.last_error << "\n";
+            CHECK(ok);
+            if (ok && ws.has_memory) {
+                const uint8_t* wdata = wasmtime_memory_data(ws.context, &ws.memory);
+                CHECK(wdata != nullptr);
+                if (wdata) {
+                    int64_t cms = 0;
+                    double csec = 0.0;
+                    std::memcpy(&cms, wdata + 200, 8);
+                    std::memcpy(&csec, wdata + 208, 8);
+                    int32_t jenc = 0, jdec = 0, jbad = 0, hit = 0, miss = 0;
+                    std::memcpy(&jenc, wdata + 216, 4);
+                    std::memcpy(&jdec, wdata + 220, 4);
+                    std::memcpy(&jbad, wdata + 224, 4);
+                    std::memcpy(&hit, wdata + 288, 4);
+                    std::memcpy(&miss, wdata + 336, 4);
+                    CHECK(cms == 12500);
+                    CHECK(std::fabs(csec - 12.5) < 1e-9);
+                    CHECK(jenc == 17 && jdec == 17);
+                    CHECK(jbad == -1);
+                    CHECK(std::string(reinterpret_cast<const char*>(wdata + 400), 17) == R"({"a":[1,2],"b":2})");
+                    CHECK(hit == 1 && miss == 0);
+                    float pos_y = 0.0f, dist = 0.0f;
+                    std::memcpy(&pos_y, wdata + 256 + 4, 4);
+                    std::memcpy(&dist, wdata + 256 + 24, 4);
+                    int32_t hit_eid = 0;
+                    std::memcpy(&hit_eid, wdata + 256 + 28, 4);
+                    CHECK(std::fabs(pos_y) < 0.05f);
+                    CHECK(std::fabs(dist - 5.0f) < 0.05f);
+                    CHECK(hit_eid == static_cast<int32_t>(static_cast<uint32_t>(floor)));
+                }
+            }
+            ws.cleanup();
+        }
+        {
+            // Capability gate: raycast without the capability traps.
+            std::unordered_set<std::string> empty_caps;
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 500000, 16u * 1024u * 1024u, &reg, &widmap, &wnext,
+                          &empty_caps, nullptr, "scripts/wasm_m1_denied.wat", 1, false, 0, 8));
+            ws.host_ctx.script_name = "wasm_m1_denied";
+            ws.host_ctx.script_id = "scripts/wasm_m1_denied.wat";
+            ws.host_ctx.physics_world = &sim;
+            const char* wat = R"WAT((module
+  (import "env" "raycast" (func $ray (param i32 i32 f32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "init")
+    (drop (call $ray (i32.const 0) (i32.const 16) (f32.const 5.0) (i32.const 0) (i32.const 64))))
+)
+)WAT";
+            CHECK(!ws.load_wat(wat, "WasmM1Denied"));
+            CHECK(ws.last_error.find("capability denied: raycast") != std::string::npos);
+            ws.cleanup();
+        }
+    }
+
 std::cout << "all tests passed\n";
     return 0;
 }
