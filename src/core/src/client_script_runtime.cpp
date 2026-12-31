@@ -53,6 +53,9 @@ ClientScriptRuntime::ClientScriptRuntime(crumblt::Registry& registry, uint32_t m
     : registry_(registry), my_entity_id_(my_entity_id), options_(std::move(options)),
       remotes_(crumblt::remotes::RemoteSide::Client) {
     if (next_ugc_id_ < kLocalEntityIdBase) next_ugc_id_ = kLocalEntityIdBase;
+    // Per-client PlayerGui root (never replicated). Room StarterGui templates
+    // are cloned into it via apply_room_ui().
+    gui_runtime_.document().reset(crumblt::gui::GuiClass::PlayerGui);
 
     remotes_.set_remote_resolver([this](const std::string& name, crumblt::remotes::RemoteKind kind,
                                         uint32_t& out_id) {
@@ -242,6 +245,43 @@ void ClientScriptRuntime::notify_leave(uint32_t avatar_id) {
     }
 }
 
+bool ClientScriptRuntime::apply_room_ui(const std::string& starter_gui_json, std::string* error) {
+    crumblt::gui::GuiDocument parsed;
+    if (!starter_gui_json.empty()) {
+        std::string perr;
+        if (!crumblt::gui::GuiDocument::from_json(starter_gui_json, parsed, &perr)) {
+            if (error) *error = perr;
+            return false;
+        }
+        if (parsed.root_class() != crumblt::gui::GuiClass::StarterGui) {
+            if (error) *error = "ERR_INVALID_CLASS: starter GUI document root must be StarterGui";
+            return false;
+        }
+    } else {
+        parsed.reset(crumblt::gui::GuiClass::StarterGui);
+    }
+    std::string aerr;
+    if (!crumblt::gui::gui_apply_starter_gui(parsed, gui_runtime_.document(), false, &aerr) &&
+        !aerr.empty()) {
+        if (error) *error = aerr;
+        return false;
+    }
+    starter_gui_ = std::move(parsed);
+    has_starter_gui_ = true;
+    gui_runtime_.mark_dirty();
+    return true;
+}
+
+size_t ClientScriptRuntime::respawn_player_gui(std::string* error) {
+    if (!has_starter_gui_) return 0;
+    std::string aerr;
+    const size_t n = crumblt::gui::gui_apply_starter_gui(
+        starter_gui_, gui_runtime_.document(), true, &aerr);
+    if (aerr.empty()) gui_runtime_.mark_dirty();
+    else if (error) *error = aerr;
+    return n;
+}
+
 void ClientScriptRuntime::stop_sandboxes() {
     for (auto& entry : entries_) {
         if (entry.luau) {
@@ -252,6 +292,10 @@ void ClientScriptRuntime::stop_sandboxes() {
             entry.wasm->despawn_owned_entities();
             entry.wasm->cleanup();
         }
+        // GUI nodes are owned per script entity; a failed or stopped script
+        // must not leave orphaned elements behind (PlayerGui itself and
+        // room clones owned by 0 persist across rebuilds).
+        if (entry.entity_id != 0) gui_runtime_.document().destroy_owned_by(entry.entity_id);
     }
     entries_.clear();
     bridge_.peers.clear();
@@ -445,6 +489,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             sb->set_remote_runtime(&remotes_);
             sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
+            sb->bind_gui(&gui_runtime_, entry.entity_id);
             for (const auto& m : modules_) {
                 crumblt::luau::ModuleSource ms;
                 ms.name = m.name;
@@ -464,7 +509,9 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "Failed to load Luau client script " + entry.script_id + ": " +
                     (entry.luau ? entry.luau->last_error : std::string("unknown error")));
+                if (entry.luau) entry.luau->cleanup();
                 entry.luau.reset();
+                gui_runtime_.document().destroy_owned_by(entry.entity_id);
                 continue;
             }
             entry.loaded = true;
@@ -490,6 +537,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             sb->host_ctx.remote_runtime = &remotes_;
+            sb->bind_gui(&gui_runtime_, entry.entity_id);
             const std::string chunk_name = cand.name.empty() ? "ClientScript" : cand.name;
             const bool loaded = cand.binary_wasm
                 ? sb->load_wasm(reinterpret_cast<const uint8_t*>(cand.source.data()),
@@ -501,7 +549,9 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "Failed to load WASM client script " + entry.script_id + ": " +
                     entry.wasm->last_error);
+                entry.wasm->cleanup();
                 entry.wasm.reset();
+                gui_runtime_.document().destroy_owned_by(entry.entity_id);
                 continue;
             }
             entry.loaded = true;
@@ -518,34 +568,43 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
 void ClientScriptRuntime::tick(double dt_seconds) {
     if (std::isfinite(dt_seconds) && dt_seconds > 0.0) clock_seconds_ += dt_seconds;
     remotes_.set_time(clock_seconds_);
+    gui_runtime_.set_tick(static_cast<int64_t>(room_.tick));
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         entry.tick_counter++;
-        if (entry.tick_interval > 1 && (entry.tick_counter % entry.tick_interval) != 0) {
-            continue;
-        }
+        const uint64_t tick_value = static_cast<uint64_t>(room_.tick);
+        // M5 GUI pump runs every tick (even on skipped script intervals) so
+        // host tweens and queued input events stay in sync with the frame.
+        const bool run_this_tick = !(entry.tick_interval > 1 &&
+            (entry.tick_counter % entry.tick_interval) != 0);
         if (entry.luau) {
             entry.luau->host_ctx.current_tick = room_.tick;
             entry.luau->host_ctx.clock_seconds = clock_seconds_;
             entry.luau->host_ctx.physics_world = physics_world_;
+            entry.luau->pump_gui(static_cast<int64_t>(tick_value), dt_seconds);
+            if (!run_this_tick) continue;
             // execute_on_tick also pumps the task scheduler when on_tick is absent.
             if (!entry.luau->execute_on_tick(dt_seconds)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(entry.entity_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "on_tick failed for " + entry.script_id + ": " + entry.luau->last_error);
                 entry.luau->despawn_owned_entities();
+                gui_runtime_.document().destroy_owned_by(entry.entity_id);
             }
             drain_output(entry);
         } else if (entry.wasm) {
             entry.wasm->host_ctx.current_tick = room_.tick;
             entry.wasm->host_ctx.clock_seconds = clock_seconds_;
             entry.wasm->host_ctx.physics_world = physics_world_;
+            entry.wasm->pump_gui(static_cast<int64_t>(tick_value), dt_seconds);
+            if (!run_this_tick) continue;
             if (!entry.wasm->has_on_tick) continue;
             if (!entry.wasm->execute_on_tick(entry.fuel_limit)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(entry.entity_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "on_tick failed for " + entry.script_id);
                 entry.wasm->despawn_owned_entities();
+                gui_runtime_.document().destroy_owned_by(entry.entity_id);
             }
         }
     }

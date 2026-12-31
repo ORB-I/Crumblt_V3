@@ -7,6 +7,7 @@
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/assets.hpp"
 #include "crumblt/core/avatar_render.hpp"
+#include "crumblt/core/gui.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -311,18 +312,25 @@ bool validate_room_avatar_assets(const std::string& room_json,
 
 std::string serialize_room_json(const crumblt::Registry& registry,
                                 const std::string& room_name,
-                                const std::string& error_out_unused) {
+                                const std::string& error_out_unused,
+                                const crumblt::gui::GuiDocument* ui) {
     (void)error_out_unused;
     const std::string name = room_name.empty() ? "Room-Alpha" : room_name;
     crumblt::WorldSnapshot snap = crumblt::WorldSnapshot::capture(registry, 0, name);
-    return snap.to_json();
+    std::string room_json = snap.to_json();
+    if (ui) {
+        std::string with_ui = crumblt::gui::gui_room_ui_embed(room_json, ui);
+        if (!with_ui.empty()) room_json = std::move(with_ui);
+    }
+    return room_json;
 }
 
 bool write_room_package(const crumblt::Registry& registry,
                         const std::string& room_name,
                         const std::string& out_dir,
                         std::vector<RoomPackageAsset>* assets_out,
-                        std::string& error) {
+                        std::string& error,
+                        const crumblt::gui::GuiDocument* ui) {
     error.clear();
     if (assets_out) assets_out->clear();
     namespace fs = std::filesystem;
@@ -334,7 +342,7 @@ bool write_room_package(const crumblt::Registry& registry,
     fs::create_directories(dir, ec);
     if (ec) { error = "cannot create package folder: " + out_dir; return false; }
 
-    const std::string room_json = serialize_room_json(registry, name);
+    const std::string room_json = serialize_room_json(registry, name, {}, ui);
     std::vector<std::pair<std::string, std::string>> refs;
     if (!validate_room_avatar_assets(room_json, &refs, error)) return false;
 

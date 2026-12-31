@@ -446,6 +446,15 @@ bool WorldRuntime::Impl::init() {
 
     client_scripts = std::make_unique<client_script::ClientScriptRuntime>(client_registry, my_entity_id);
     client_scripts->set_physics_world(&client_physics);
+    // M5: apply the room StarterGui document received during the handshake
+    // (ui_sync) into the local PlayerGui before client scripts start.
+    if (session.has_starter_gui && !session.starter_gui_json.empty()) {
+        std::string gerr;
+        if (!client_scripts->apply_room_ui(session.starter_gui_json, &gerr)) {
+            crumblt::log::warn(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
+                "ClientGUI", "Room StarterGui rejected: " + gerr);
+        }
+    }
     // M2 remotes transport: reliable hint -> control channel 0, unreliable ->
     // channel 1 (same split as snapshot deltas).
     client_scripts->set_remote_transport([this](const std::string& json, bool reliable) {
@@ -744,6 +753,27 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
                     // remote_error packets are validated and routed by the
                     // client RemoteRuntime (correlation ids, payload caps).
                     if (client_scripts) client_scripts->on_remote_packet(payload);
+                } else if (ptype == "ui_sync") {
+                    // M5: room StarterGui document update (gui_v1 servers only).
+                    if (parsed && root["version"].as_int64(0) == 1) {
+                        const std::string doc_text = root["document"].as_string();
+                        const bool present = root["present"].as_bool(!doc_text.empty());
+                        std::string gerr;
+                        if (present && !doc_text.empty()) {
+                            if (client_scripts && client_scripts->apply_room_ui(doc_text, &gerr)) {
+                                session.starter_gui_json = doc_text;
+                                session.has_starter_gui = true;
+                            } else {
+                                crumblt::log::warn(current_snapshot.tick,
+                                    static_cast<int32_t>(my_entity_id), -1, "ClientGUI",
+                                    "Ignored invalid ui_sync document: " + gerr);
+                            }
+                        } else if (client_scripts) {
+                            client_scripts->apply_room_ui(std::string(), &gerr);
+                            session.starter_gui_json.clear();
+                            session.has_starter_gui = false;
+                        }
+                    }
                 } else if (ptype == "join_accepted" || ptype == "join_rejected") {
                     // Handshake control message; already handled before the world loop.
                 } else if (is_delta || (crumblt::ecs::is_binary_snapshot_payload(payload) && payload.size() > 4 && (payload[4] == 2 || payload[4] == 3))) {

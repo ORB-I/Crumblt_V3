@@ -2,6 +2,7 @@
 #include "crumblt/core/http_client.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/gui.hpp"
 #include "crumblt/core/net_ws.hpp"
 #include <iostream>
 namespace crumblt::client_session {
@@ -199,6 +200,29 @@ void handle_handshake_event(SessionState& session, const ENetEvent& event,
                           << ", room " << session.resolved_room_id
                           << ", players " << session.players << "/" << session.max_occupants
                           << "); waiting for snapshot\n";
+            }
+        } else if (type == "ui_sync") {
+            // M5: room StarterGui document from a gui-capable server. Sent
+            // only to peers that advertised gui_v1; may arrive before the
+            // initial snapshot (handshake) or later (world step).
+            if (root["version"].as_int64(0) == 1) {
+                const std::string doc_text = root["document"].as_string();
+                const bool present = root["present"].as_bool(!doc_text.empty());
+                if (present && !doc_text.empty()) {
+                    crumblt::gui::GuiDocument doc;
+                    std::string derr;
+                    if (crumblt::gui::GuiDocument::from_json(doc_text, doc, &derr) &&
+                        doc.root_class() == crumblt::gui::GuiClass::StarterGui) {
+                        session.starter_gui_json = doc_text;
+                        session.has_starter_gui = true;
+                    } else {
+                        std::cerr << "[" << log_name << "] Ignored invalid ui_sync document: "
+                                  << derr << "\n";
+                    }
+                } else {
+                    session.starter_gui_json.clear();
+                    session.has_starter_gui = false;
+                }
             }
         } else if (type == "join_rejected") {
             session.rejected = true;

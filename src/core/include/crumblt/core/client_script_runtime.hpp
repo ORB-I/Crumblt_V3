@@ -12,6 +12,7 @@
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/components.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "crumblt/core/gui.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
 #include "crumblt/core/remotes.hpp"
 #include "crumblt/core/room_state.hpp"
@@ -33,7 +34,8 @@ struct Options {
     std::unordered_set<std::string> capabilities{
         "spawn_prop", "set_transform", "identity", "read_transform",
         "hierarchy_read", "hierarchy_write", "call_scripts", "remotes",
-        "avatar_read", "avatar_write", "avatar_animate", "avatar_events"};
+        "avatar_read", "avatar_write", "avatar_animate", "avatar_events",
+        "gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween"};
     // Runtime limits (manifest "limits"; defaults match v1.5 behavior).
     crumblt::capabilities::ScriptLimits limits{};
     // Optional host relay for script output (print=0, warn=1, error=2).
@@ -87,6 +89,22 @@ public:
     // Shared Jolt prediction world for Workspace:Raycast / env.raycast.
     void set_physics_world(crumblt::physics::PhysicsWorld* world) { physics_world_ = world; }
     double clock_seconds() const { return clock_seconds_; }
+
+    // M5 GUI: per-client PlayerGui document owned by this runtime. Client
+    // sandboxes bind to it with owner_script = their script entity id, so
+    // each script can only modify the GUI nodes it created; room StarterGui
+    // clones stay owner_script 0 (script-write protected).
+    crumblt::gui::GuiRuntime& gui_runtime() { return gui_runtime_; }
+    const crumblt::gui::GuiRuntime& gui_runtime() const { return gui_runtime_; }
+    // Parses a StarterGui document (JSON text from the room "ui" section /
+    // ui_sync) and replaces the room clones in PlayerGui. An empty string or
+    // present=false clears the room clones. Returns false with *error on an
+    // invalid document (previous room GUI is left untouched).
+    bool apply_room_ui(const std::string& starter_gui_json, std::string* error = nullptr);
+    // Re-applies ResetOnSpawn=true StarterGui screens (respawn / character
+    // reset). Script-owned screens are preserved. Returns screens applied.
+    size_t respawn_player_gui(std::string* error = nullptr);
+    bool has_starter_gui() const { return has_starter_gui_; }
 
     // Stop every sandbox and despawn all locally spawned client entities.
     void stop();
@@ -164,6 +182,9 @@ private:
     crumblt::physics::PhysicsWorld* physics_world_{nullptr};
     double clock_seconds_{0.0};
     crumblt::remotes::RemoteRuntime remotes_;
+    crumblt::gui::GuiRuntime gui_runtime_;
+    crumblt::gui::GuiDocument starter_gui_;
+    bool has_starter_gui_{false};
 };
 
 } // namespace crumblt::client_script

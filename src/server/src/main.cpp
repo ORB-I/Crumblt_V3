@@ -43,6 +43,7 @@
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/room_schema.hpp"
+#include "crumblt/core/gui.hpp"
 #include "self_tests.hpp"
 
 namespace {
@@ -230,11 +231,54 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // M5: room-level StarterGui document lives in the optional top-level "ui"
+    // section of the room/state JSON. It is never part of WorldSnapshot or
+    // the wire snapshot; gui-capable clients receive it once via ui_sync.
+    crumblt::gui::GuiDocument room_ui_doc;
+    bool has_room_ui = false;
+    auto read_room_ui_section = [&](const std::string& path, crumblt::gui::GuiDocument& out, bool& present) -> bool {
+        present = false;
+        std::string raw;
+        std::string rerr;
+        if (!crumblt::io::read_file(path, raw, &rerr, crumblt::server_helpers::kMaxRoomJsonBytes)) return false;
+        std::string uerr;
+        bool p = false;
+        if (!crumblt::gui::gui_room_ui_from_json(raw, out, p, &uerr)) {
+            std::cerr << "[Server] Invalid room ui section in " << crumblt::io::sanitize_log_text(path, 512)
+                      << ": " << crumblt::io::sanitize_log_text(uerr, 512) << "\n";
+            return false;
+        }
+        present = p;
+        return true;
+    };
+    {
+        bool loaded_ok = read_room_ui_section(room_path, room_ui_doc, has_room_ui);
+        // An older state.json may predate the room's ui section; fall back to
+        // room.json (room-id mode) so the authored StarterGui is not lost.
+        if (loaded_ok && !has_room_ui && room_paths.room_mode &&
+            room_paths.state_json.generic_string() == room_path &&
+            std::filesystem::is_regular_file(room_paths.room_json)) {
+            crumblt::gui::GuiDocument from_room;
+            bool p = false;
+            if (read_room_ui_section(room_paths.room_json.generic_string(), from_room, p) && p) {
+                room_ui_doc = std::move(from_room);
+                has_room_ui = true;
+            }
+        }
+    }
+    auto serialize_state_with_ui = [&](const crumblt::ecs::WorldSnapshot& snap) -> std::string {
+        std::string text = snap.to_json();
+        if (has_room_ui) {
+            std::string embedded = crumblt::gui::gui_room_ui_embed(text, &room_ui_doc);
+            if (!embedded.empty()) text = std::move(embedded);
+        }
+        return text;
+    };
     // Atomic state writer: <target>.tmp -> rename so an interrupted autosave
     // never truncates state.json.
     auto atomic_save_snapshot = [&](const crumblt::ecs::WorldSnapshot& snap) -> bool {
         std::string write_error;
-        if (!crumblt::io::atomic_write_file(room_paths.persist_path, snap.to_json(), &write_error)) {
+        if (!crumblt::io::atomic_write_file(room_paths.persist_path, serialize_state_with_ui(snap), &write_error)) {
             std::cerr << "[Server] Failed to persist state to "
                       << room_paths.persist_path.generic_string() << ": " << write_error << "\n";
             return false;
@@ -311,7 +355,7 @@ int main(int argc, char* argv[]) {
         crumblt::log::info(0, -1, -1, "Server", "Existing ECS registry state loaded from " + room_path);
         if (room_paths.room_mode && room_path == room_paths.room_json.generic_string()) {
             std::string write_error;
-            if (!crumblt::io::atomic_write_file(room_paths.state_json, ecs_state.to_json(), &write_error)) {
+            if (!crumblt::io::atomic_write_file(room_paths.state_json, serialize_state_with_ui(ecs_state), &write_error)) {
                 crumblt::log::warn(0, -1, -1, "Persistence",
                     "Could not seed state.json from room.json: " + write_error);
             }
@@ -1240,6 +1284,24 @@ int main(int argc, char* argv[]) {
         return snap;
     };
 
+    // M5: reliable channel-0 JSON carrying the room StarterGui document to
+    // gui-capable peers only (peers that advertised "gui_v1":1). Older
+    // clients never see it; the world snapshot wire format is unchanged.
+    auto send_ui_sync = [&](ENetPeer* target, PeerSession* session) {
+        if (!target || !session || !session->gui) return;
+        crumblt::json::Value msg = crumblt::json::Value::make_object();
+        msg["type"] = crumblt::json::Value::make_string("ui_sync");
+        msg["version"] = crumblt::json::Value::make_integer(1);
+        msg["present"] = crumblt::json::Value::make_bool(has_room_ui);
+        std::string doc_json;
+        if (has_room_ui) {
+            std::string derr;
+            doc_json = room_ui_doc.to_json(&derr);
+        }
+        msg["document"] = crumblt::json::Value::make_string(doc_json);
+        send_peer_json(target, msg.dump(), true, 0);
+    };
+
     auto reject_join = [&](ENetPeer* target, PeerSession* session, const std::string& reason) {
         if (session) session->join_rejected = true;
         crumblt::json::Value rej = crumblt::json::Value::make_object();
@@ -1343,6 +1405,7 @@ int main(int argc, char* argv[]) {
             if (session->avatar_anim) acc["avatar_anim_v1"] = crumblt::json::Value::make_integer(1);
             if (session->gui) acc["gui_v1"] = crumblt::json::Value::make_integer(1);
             send_peer_json(target, acc.dump(), true, 0);
+            send_ui_sync(target, session);
             enet_host_flush(server);
             return;
         }
@@ -1455,6 +1518,7 @@ int main(int argc, char* argv[]) {
         if (session->avatar_anim) acc["avatar_anim_v1"] = crumblt::json::Value::make_integer(1);
         if (session->gui) acc["gui_v1"] = crumblt::json::Value::make_integer(1);
         send_peer_json(target, acc.dump(), true, 0);
+        send_ui_sync(target, session);
         // Follow the acceptance with a fresh snapshot containing this avatar so
         // the client can leave "waiting for snapshot" with a consistent world.
         send_full_snapshot_to(target, session);
@@ -1574,6 +1638,19 @@ int main(int argc, char* argv[]) {
             id_to_entity[id] = entity;
             if (id >= next_ugc_id) next_ugc_id = id + 1;
             ++world_entities;
+        }
+
+        // Room-level StarterGui document follows the loaded room file.
+        {
+            crumblt::gui::GuiDocument loaded_ui;
+            bool loaded_has_ui = false;
+            if (read_room_ui_section(path.generic_string(), loaded_ui, loaded_has_ui) && loaded_has_ui) {
+                room_ui_doc = std::move(loaded_ui);
+                has_room_ui = true;
+            } else {
+                has_room_ui = false;
+                room_ui_doc = crumblt::gui::GuiDocument{};
+            }
         }
 
         ecs_state = loaded;

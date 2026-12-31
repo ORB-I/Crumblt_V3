@@ -3,6 +3,7 @@
 #include <string>
 
 // Studio room upload + choosable local save location (see studio_publish.cpp).
+namespace crumblt::gui { class GuiDocument; }
 namespace crumblt::studio_publish {
 using crumblt::studio_types::ProjectState;
 
@@ -38,18 +39,23 @@ struct RoomPackageAsset {
 //   <out_dir>/package_manifest.json {"room": ..., "assets": [{path, sha256, bytes}]}
 // Fails when a referenced avatar asset is missing, unsafe, unreadable or does
 // not match the model_hash recorded on the avatar.
+// ui (optional) embeds the room's StarterGui document under the room JSON
+// "ui" section (gui_v1); nullptr keeps the room without a ui section.
 bool write_room_package(const crumblt::Registry& registry,
                         const std::string& room_name,
                         const std::string& out_dir,
                         std::vector<RoomPackageAsset>* assets_out,
-                        std::string& error);
+                        std::string& error,
+                        const crumblt::gui::GuiDocument* ui = nullptr);
 
 // Serializes the registry to room JSON under an explicit room name
 // (tick 0, same snapshot the local save writes). The unused parameter is
 // kept for symmetry with future validation hooks.
+// ui (optional) embeds the StarterGui document as the room JSON "ui" section.
 std::string serialize_room_json(const crumblt::Registry& registry,
                                 const std::string& room_name,
-                                const std::string& error_out = {});
+                                const std::string& error_out = {},
+                                const crumblt::gui::GuiDocument* ui = nullptr);
 
 // Validates locally, mints/uses a bearer (override > remembered account >
 // guest device), POSTs /api/v1/rooms/upload, returns the new room id and
