@@ -731,3 +731,97 @@ returned by `connect` in the current script instance trap with
 
 See also `scripts/demo_ugc.wat` and `scripts/demo_ugc.luau` for complete
 examples, and `Spike_Findings.md` §12–§17 for implementation notes.
+
+---
+
+## 10. Animated avatars (M3)
+
+M3 adds the headless skinned-avatar foundation used by the client, Studio and
+tests; rendering/replication of animated avatars arrives in M4.
+
+### 10.1 Supported rig files
+
+- Skinned `.glb` and `.gltf` (local external buffers/images referenced by
+  relative URIs under the asset root; data URIs allowed within caps). Network
+  URLs, absolute paths, `..` escapes, query/fragment URIs and oversized
+  data URIs are rejected. Non-skinned models keep using the legacy static
+  loader unchanged.
+- Supported channels: node TRS translation/rotation/scale; interpolation
+  `LINEAR`, `STEP` and `CUBICSPLINE`. Animations may target any node,
+  including non-joint nodes (ignored by the skeleton).
+- Skinning: `JOINTS_0`/`WEIGHTS_0` only. More than 4 influences
+  (`JOINTS_1`/`WEIGHTS_1`) is rejected with a clear error. Weights must be
+  finite, non-negative and sum to 1 within tolerance (off-sum weights are
+  renormalized with a warning). Joint indices must lie inside the skin.
+- The loader is deterministic and thread-safe; failures return clear error
+  strings and never crash.
+
+### 10.2 Default limits (`SkinnedLoadLimits`)
+
+| Limit | Default |
+|---|---|
+| Model file size | 64 MiB |
+| External buffer total | 128 MiB |
+| Data-URI payload | 16 MiB |
+| Nodes | 1024 |
+| Joints per skin | 64 |
+| Vertices | 50,000 |
+| Triangles | 100,000 |
+| Clips | 32 |
+| Clip duration | 60 s |
+| Channels per clip | 512 |
+| Textures | 16 |
+| Texture dimension | 4096 px |
+| Weight-sum tolerance | 1e-3 |
+| Animator states (crossfade) | 8 |
+
+Non-monotonic keyframe times are stable-sorted (values follow their times);
+zero-length clips, missing animation inputs, negative times and NaNs are
+rejected. Missing normals are generated flat. Textures that fail to decode or
+exceed the dimension cap are skipped with a warning.
+
+### 10.3 Core types
+
+`crumblt::avatar` (`avatar_model.hpp`) provides `Skeleton`, `Pose`,
+`SkinningPalette`, `AnimationClip`, `AnimationState`, `Animator`,
+`SkinnedModelData`, sampling helpers and CPU skinning:
+
+- `evaluate_pose` samples local TRS at a time; `compose_palette` produces
+  `globalJoint * inverseBind`; `skin_model` / `compute_posed_bounds` give a
+  CPU skinning baseline and posed bounding box; `joint_world_position` /
+  `joint_global_transform` query joints by index or name. `Animator`
+  supports play/stop/crossfade/pause, loop wrap and events
+  (started/finished/looped) with fixed tick stepping; render-time sampling
+  between fixed ticks does not extrapolate. Pose storage is fixed-size (no
+  per-frame heap allocation).
+- Root motion policy: the root-motion joint is `Hips` (case-insensitive),
+  else the first child of the skeleton root, else the root. The default
+  `RootMotionPolicy::IgnoreHorizontal` zeroes that joint's local X/Z
+  translation (keeps Y, so jumping still works) while animations are sampled;
+  clip metadata `root_motion` can flag clips and `RootMotionPolicy::Allow`
+  keeps all translation.
+
+### 10.4 Asset import, hashing and cache
+
+- `assets::import_model_to_assets(..., AssetImportInfo*)` detects skinned
+  documents, validates them with the M3 loader, computes a content hash
+  (GLB: SHA-256 of raw bytes; `.gltf`: SHA-256 over framed main JSON plus
+  sorted external buffer/image contents), dedupes identical content already
+  under `<root>/models`, copies dependencies, verifies the copy's hash and
+  reloads it before reporting success. A different asset with a colliding
+  file name is placed in a deterministic `<stem>_<hash12>` folder instead of
+  overwriting the existing file. `AssetImportInfo` reports skinned flag,
+  copy/dedupe status, format version and hash.
+- `assets::compute_model_asset_hash` exposes the same hash independently;
+  `load_texture_from_memory_limited` checks dimensions before decoding.
+- `avatar::ModelCache` is a bounded (default 256 MiB) thread-safe LRU keyed
+  by path plus composite content hash; changing a dependency invalidates the
+  entry; `evict_path`/`clear` support room unload.
+
+### 10.5 Bundled rig
+
+`assets/models/avatar/avatar_animated_v3.glb` (745,192 bytes, SHA-256
+`5ef07510...3e68e9f`) ships with the repo and is covered by tests 9a–9i.
+Provenance/license is recorded in `assets/models/avatar/avatar_animated_v3.NOTICE.txt`
+and `docs/self-hosting-third-party.txt`; the source file carried no license
+metadata, so confirm terms before public release.

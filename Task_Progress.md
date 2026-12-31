@@ -140,16 +140,56 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
 - Luau `OnClientInvoke` handler uses the same callback table as `OnServerInvoke` (tested) but has no dedicated integration test yet; server→client invoke is covered via core/WASM hooks.
 
+## M3 Animated avatar loader + core math (done)
+### Shipped
+- New core module `crumblt::avatar` (`src/core/include/crumblt/core/avatar_model.hpp`, `src/core/src/avatar_model.cpp`): skinned GLB/glTF loader (node hierarchy + local TRS, skins/joints with inverse bind matrices, per-primitive vertex/index buffers with JOINTS_0/WEIGHTS_0, materials/textures reused, animation clips with LINEAR/STEP/CUBICSPLINE channels), skeleton/palette/pose sampling, CPU skinning baseline, posed bounds, joint world queries, root-motion policy, `Animator` state machine with crossfade/loop/events, and bounded thread-safe `ModelCache`.
+- Loader hardening: rejects external URLs/schemes, absolute paths, `..` escapes, query/fragment URIs, oversized data URIs, missing/zero skins, duplicate joint names, JOINTS_1 (>4 influences), non-finite/negative/zero-sum weights (off-sum renormalized with warning), out-of-range joint indices/accessors, non-monotonic times (stable-sorted), zero-length clips, negative times, NaNs, unsupported interpolation; enforces file/buffer/data-URI/node/joint/vertex/triangle/clip/duration/channel/texture caps; never crashes; deterministic and thread-safe.
+- Asset import (`assets.hpp/.cpp`): skinned detection, `compute_model_asset_hash` (GLB raw SHA-256; .gltf framed JSON + sorted external buffer/image contents), `AssetImportInfo`, dedupe under `<root>/models`, dependency copy, copied-hash verification and reload, deterministic `<stem>_<hash12>` folder when a different asset collides by name, `load_texture_from_memory_limited` pre-decode dimension check.
+- Rig asset copied byte-exact to `assets/models/avatar/avatar_animated_v3.glb` (745,192 bytes, SHA-256 `5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f`); provenance/license notice in `assets/models/avatar/avatar_animated_v3.NOTICE.txt` and `docs/self-hosting-third-party.txt`. Runtime does not reference `third_party/assets`.
+- CMake: `src/core/CMakeLists.txt` registers the new module. No rendering/replication changes yet (M4).
+
+### Decisions
+- Provided rig actual clip durations are `Idle` 4.0 s, `Walk` 0.7 s, `Run` 0.6 s, `Jump` 0.9 s, `Fall` 0.9 s (14 channels each); Task.md B11's "each 4.0 s" is inaccurate for this file — loader uses the real max keyframe times.
+- Rig provenance/license unverified (source GLB has no extras/copyright/license file); recorded as an open issue to confirm before public release or replace the rig.
+- Root motion defaults to `IgnoreHorizontal` (Hips local X/Z zeroed, Y kept); `Allow` preserves all translation; `root_motion` clip flag available.
+- Model cache default cap 256 MiB; key = path + composite content hash.
+- New/copied assets never overwrite a different existing asset with the same stem (content-hash folder suffix).
+
+### Files
+- New: src/core/include/crumblt/core/avatar_model.hpp; src/core/src/avatar_model.cpp; assets/models/avatar/avatar_animated_v3.glb; assets/models/avatar/avatar_animated_v3.NOTICE.txt
+- Modified: src/core/CMakeLists.txt; src/core/include/crumblt/core/assets.hpp; src/core/src/assets.cpp; tests/tests.cpp; docs/self-hosting-third-party.txt; Specifications/Scripting_API.md; Task_Progress.md; Spike_Findings.md
+
+### Tests run / results
+- Build (MinGW/Ninja Release, build/): crumblt-core, crumblt-tests, crumblt-server, crumblt-client-legacy, crumblt-studio-legacy all compile and link cleanly (only pre-existing shader_gl/shadow_gl cast warnings and studio_scene unused-function warning).
+- build\tests\crumblt-tests.exe from repo root: exit 0, 0 FAIL (stdout + stderr), "all tests passed". M3 tests: 9a rig structure/joints/clips/durations/weights/IBM inverse/rest skinning/bounds/skin_model/root policy/palette/joint query; 9b synthetic skinning (rotate/blend/unaffected joint); 9c LINEAR/STEP/CUBICSPLINE + rotation slerp sampling; 9d loop wrap vs clamp, root policy, scale, non-joint channel; 9e non-humanoid rig; 9f Animator play/missing/events/crossfade/pause/stop; 9g mini glTF + rejection variants (missing skin, zero joints, duplicate joint names, missing input, zero-length, negative time, NaN, negative weight, JOINTS_1, http URI, `..` escape, data-URI cap, file/joint/vertex/triangle/clip caps, non-skinned file, missing file) + limited texture decode + rig texture-dimension cap warning; 9h hash/copy/dedupe/unique folder/GLB import/in-place/static/invalid import; 9i ModelCache hit/miss/dependency-change invalidation/max-bytes eviction/evict_path/clear/concurrent loads + concurrent loader calls.
+- ctest --test-dir build --output-on-failure: 1/1 passed.
+- Studio headless (crumblt-studio.exe --headless, 8 s then killed): Play Mode started, scripts loaded, Owner trap contained; scripts/script_manifest.json restored to HEAD hash 291493DA9E01A5F4AA08E7DD161F2D233F1D758C068CB8C9661F1392CEF76700.
+- Not rerun: client gravity self-test, tunnel/handshake/limits scripts (no transport/render changes in M3; M7 regression).
+
+### Metrics (M3)
+- Rig: 18 nodes (12 joints, 6 skinned mesh nodes), 1 skin, 6 meshes/primitives, 9,457 vertices, 9,528 triangles, 4 embedded PNG textures (1024x1024 + 3x8x8), 4 materials, 5 clips (Idle 4.0 s, Walk 0.7 s, Run 0.6 s, Jump 0.9 s, Fall 0.9 s), 745,192 bytes.
+- Limits: file 64 MiB, external buffer total 128 MiB, data URI 16 MiB, nodes 1024, joints 64, vertices 50k, triangles 100k, clips 32, clip duration 60 s, channels/clip 512, textures 16, texture dim 4096, weight tolerance 1e-3, max 4 influences, animator states 8, cache 256 MiB default.
+- Pose storage fixed-size (no per-frame heap allocation in sampling/pose evaluation).
+
+### Open issues
+- Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
+- Rig license/provenance unverified — confirm before public release or replace the rig.
+- Task.md B11 clip-duration discrepancy documented above.
+- Rendering, replication, state machine wiring and Studio inspector remain M4.
+
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
 - M1: lead implemented stage 1 (clock, WASM parity, raycast, stdlib/JSON/RNG/task scheduler) + all tests; stage-2 sub-agent (implement signals/bindables/TweenService/services/WaitForChild/child events on the 4 Luau files) completed; lead integrated, built, tested and documented. M2 scout report already completed (server/client/studio transport touchpoints).
 - M2: lead implemented core remotes runtime, snapshot ClassTag replication, Luau/WASM remote APIs, host transport wiring (server, client, Studio Play) and tests 8a–8i using the earlier M2 scout report; no new sub-agents spawned (≤4 concurrent rule respected).
-- M3+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
+- M3: lead implemented the loader, skinning/animation math, asset import/hash/cache, rig copy, notices and tests 9a–9i; no new sub-agents spawned (≤4 concurrent rule respected).
+- M4+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
 
 ## Commits
 - M0: 7672c1d Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
 - M1: 4502326 deterministic script clock, shared-world raycast, WASM parity imports; da08907 tests for shared-world raycast and WASM clock/JSON/raycast imports; 53f9a59 Luau stdlib (Vector/CFrame/Color3/UDim/Enum/JSON/RNG), task scheduler, clock, raycast; 059c37a M1 stage 2: signals, bindables, TweenService, services, WaitForChild/child events, rate limit, tests and docs.
 - M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs; c6e3fd2 docs: Task_Progress M2 section + Spike_Findings §23.
+- M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
+- M3: rig provenance/license unverified (confirm before public release or replace `avatar_animated_v3.glb`).

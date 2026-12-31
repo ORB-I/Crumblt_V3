@@ -1296,3 +1296,81 @@ existing `load_runtime`/tick loop.
 - Details: Specifications/Scripting_API.md §2 (WASM imports/exports), §5
   (capability table, error codes), §9 Remotes; Task_Progress.md M2 section.
 
+---
+
+## 24. M3 — Animated avatar loader + core math
+
+- Bundled rig `assets/models/avatar/avatar_animated_v3.glb` (copied byte-exact
+  from `third_party/assets/avatar_animated_v3.glb`, 745,192 bytes, SHA-256
+  `5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f`).
+  Structure: scene roots [0,12,13,14,15,16,17]; nodes 0–11 are joints
+  (`Root`→`Hips`→`Torso`→`Head`; `LeftUpperArm`/`RightUpperArm`→
+  `LeftLowerArm`/`RightLowerArm`; `LeftUpperLeg`/`RightUpperLeg`→
+  `LeftLowerLeg`/`RightLowerLeg`; arms/legs under `Torso`/`Hips` as usual);
+  nodes 12–17 are six skinned mesh nodes; one skin with joints [0..11],
+  skeleton 0; 9,457 vertices / 9,528 triangles; 4 embedded PNGs (1024x1024 +
+  3×8x8); 4 materials (Face, ClothingTorso, ClothingArm, ClothingLeg).
+- Clip durations from keyframe accessors: `Idle` 4.0 s, `Walk` 0.7 s,
+  `Run` 0.6 s, `Jump` 0.9 s, `Fall` 0.9 s (14 channels each). Task.md B11
+  says each clip is 4.0 s; that is inaccurate for the supplied file, so the
+  loader uses the real max keyframe times. Hips translation is Y-up in the
+  glTF: Idle/Walk animate X ±0.05, Run X ±0.05 with Z −0.03, Jump animates Y
+  1.21–1.75 with Z −0.10..0.03, Fall Y 1.70–1.74. Horizontal root motion
+  (X/Z) is ignored by default (`RootMotionPolicy::IgnoreHorizontal`), Y
+  (vertical/jump) is kept; `RootMotionPolicy::Allow` keeps all channels.
+- The rig asset has no `extras`, copyright or license metadata and no license
+  file existed in the source tree. Recorded as unverified in
+  `assets/models/avatar/avatar_animated_v3.NOTICE.txt` and
+  `docs/self-hosting-third-party.txt`; confirm before public release or
+  replace the rig. Runtime code references only `assets/models/avatar/`.
+- Loader (`src/core/src/avatar_model.cpp`): strict glTF/GLB subset with caps
+  (file 64 MiB, buffers 128 MiB, data URI 16 MiB, nodes 1024, joints 64,
+  vertices 50k, triangles 100k, clips 32, clip 60 s, channels 512/clip,
+  textures 16, texture dim 4096, 4 influences max, 8 animator states).
+  Rejects external URIs/schemes/absolute/`..`/query/fragment, JOINTS_1,
+  missing/zero skins, duplicate joint names, invalid joint indices, bad
+  weights/NaNs, missing inputs, zero-length clips, negative times (non-monotonic
+  times are stable-sorted with paired values), unsupported interpolation and
+  oversized data. Off-sum weights are renormalized with a warning; failed or
+  oversized texture decode is a warning; non-triangle primitives and
+  weights-path channels are skipped with a warning.
+- Root motion: root-motion joint is case-insensitive `Hips`, else the first
+  child of the skeleton root, else the root. `IgnoreHorizontal` resets that
+  joint's local X/Z to the rest value (keeps Y); `Allow` keeps all channels;
+  clip `root_motion` flag marks clips that author root motion.
+- `Animator`: play/stop/crossfade/pause, loop wrap, events
+  (0 started, 1 finished, 2 looped), fixed-tick updates; render interpolation
+  samples the clip at `state_time + alpha` (no extrapolation); fixed-size pose
+  arrays (no per-frame heap allocation).
+- Asset import (`src/core/src/assets.cpp`): skinned detection via
+  `gltf_document_has_skins`; composite hash (GLB = raw SHA-256; `.gltf` =
+  framed main JSON + sorted external buffer/image content, missing optional
+  image framed as `missing:<uri>`); dedupe scan under `<root>/models`;
+  dependency copy; copied-hash verification and reload; deterministic
+  `<stem>_<hash12>` folder (with `_1`… suffix) when a different asset
+  collides by name, avoiding clobbering; `AssetImportInfo` reports
+  `skinned/copied/deduplicated/format_version(1)/sha256`;
+  `load_texture_from_memory_limited` checks `stbi_info_from_memory`
+  dimensions/overflow before decoding.
+- `ModelCache`: mutex-protected LRU keyed by `path + "\n" + composite hash`
+  with shared_ptr models, default cap 256 MiB; `evict_path`/`clear`/`set_max_bytes`;
+  thread-safe under concurrent loads (tested 9i).
+- Bugs found/fixed during M3: `parse_nodes` reset `dst.parent = -1` inside
+  the node loop after earlier nodes had already parented children (caused all
+  joint-parent/IBM/skinning failures); `Animator::evaluate` fade blend used
+  the wrong dirty flags on `math::Transform`; simplified `play` fade and
+  `finished` logic; added accessor index bounds checks before
+  `doc.accessors[joints_index]`; invalid image URI/data URI now fatal instead
+  of warning; removed unused helpers (`jget` etc.) so core builds warning-clean.
+- Test gotchas: `tests/tests.cpp` M3 fixtures live under
+  `C:/Users/User/AppData/Local/Temp/opencode/m3_tests` and are wiped at the
+  start of the M3 block (`m3test::temp_root()`), because stale fixture copies
+  broke import-dedupe assertions on reruns. Rotated/minor-test expectations in
+  9d/9f follow `IgnoreHorizontal` (X=rest, Z dropped, Y kept). Tests rely on
+  running from the repo root for `assets/models/avatar/avatar_animated_v3.glb`
+  and `assets/models/sample_crate/sample_crate.gltf`.
+- Verification (M3): full build (core/tests/server/client-legacy/studio-legacy)
+  clean; `crumblt-tests.exe` exit 0, 0 FAIL, "all tests passed" (blocks
+  9a–9i); `ctest` 1/1 passed; Studio `--headless` 8 s smoke ok with manifest
+  restored (hash 291493DA...F76700). Rendering/replication deferred to M4.
+
