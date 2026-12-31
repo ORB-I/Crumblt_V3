@@ -1,0 +1,313 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  Manage the local Crumblt supervisor as a Task Scheduler background service.
+
+.DESCRIPTION
+  Registers a hidden, at-logon scheduled task for the current (normal, non-admin)
+  user that runs crumblt-supervisor.exe in the foreground of the task and asks
+  Task Scheduler to restart it if it exits. Configuration (Supabase URL/key and
+  owner allowlist) matches start_supervisor.ps1 and is read from supabase.json.
+
+  The supervisor listens on 127.0.0.1:8080 by default and stores its rooms and
+  supervisor.log under build\src\supervisor\rooms.
+
+.EXAMPLES
+  powershell -ExecutionPolicy Bypass -File supervisor_service.ps1 -Action install
+  powershell -ExecutionPolicy Bypass -File supervisor_service.ps1 -Action start
+  powershell -ExecutionPolicy Bypass -File supervisor_service.ps1 -Action restart
+  powershell -ExecutionPolicy Bypass -File supervisor_service.ps1 -Action status
+  powershell -ExecutionPolicy Bypass -File supervisor_service.ps1 -Action uninstall
+#>
+[CmdletBinding()]
+param(
+  [ValidateSet('install', 'uninstall', 'start', 'stop', 'restart', 'status', 'run')]
+  [string]$Action = 'status',
+  [string]$TaskName = 'CrumbltSupervisor',
+  [string]$TaskPath = '\Crumblt\',
+  [string]$Root = '',
+  [int]$Port = 8080,
+  [int]$RestartDelaySeconds = 5,
+  [string]$OwnerAllowlist = 'sb-8a74195c6a003b27'
+)
+
+$ErrorActionPreference = 'Stop'
+$scriptPath = $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($Root)) {
+  $Root = Split-Path -Parent $scriptPath
+}
+$Root = (Resolve-Path -LiteralPath $Root).Path
+$supervisorExe = Join-Path $Root 'build\src\supervisor\crumblt-supervisor.exe'
+$serverExe = Join-Path $Root 'build\src\server\crumblt-server.exe'
+$roomsDir = Join-Path $Root 'build\src\supervisor\rooms'
+$supabaseJson = Join-Path $Root 'supabase.json'
+$serviceLog = Join-Path $roomsDir 'supervisor-service.log'
+$stopFlag = Join-Path $roomsDir 'supervisor-service.stop'
+
+function Get-SupervisorConfig {
+  if (-not (Test-Path -LiteralPath $supabaseJson)) { throw "missing $supabaseJson" }
+  $cfg = Get-Content -LiteralPath $supabaseJson -Raw | ConvertFrom-Json
+  $urlField = if ($cfg.url) { $cfg.url } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.anon_key }
+  $keyField = if ($cfg.anon_key) { $cfg.anon_key } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.key }
+  if ([string]::IsNullOrWhiteSpace($urlField) -or [string]::IsNullOrWhiteSpace($keyField)) {
+    throw 'supabase.json missing url/anon_key'
+  }
+  # Bare project origin only (the supervisor appends /auth/v1, /rest/v1).
+  foreach ($suffix in @('/rest/v1', '/auth/v1')) {
+    if ($urlField.EndsWith($suffix)) {
+      $urlField = $urlField.Substring(0, $urlField.Length - $suffix.Length)
+    }
+  }
+  $urlField = $urlField.TrimEnd('/')
+  return @{ Url = [string]$urlField; Key = [string]$keyField }
+}
+
+function Write-ServiceLog {
+  param([string]$Message)
+  if (-not (Test-Path -LiteralPath $roomsDir)) {
+    New-Item -ItemType Directory -Path $roomsDir -Force | Out-Null
+  }
+  $line = '[{0}] {1}' -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $Message
+  Add-Content -LiteralPath $serviceLog -Value $line -Encoding UTF8
+}
+
+function Get-Health {
+  try {
+    $resp = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/health" -f $Port) -TimeoutSec 2
+    if ($resp.StatusCode -eq 200) { return [string]$resp.Content }
+  } catch {
+  }
+  return $null
+}
+
+function Wait-Health {
+  param([int]$TimeoutSeconds = 20)
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  do {
+    $health = Get-Health
+    if ($null -ne $health) { return $health }
+    Start-Sleep -Milliseconds 250
+  } while ((Get-Date) -lt $deadline)
+  return $null
+}
+
+function Get-ManagedTask {
+  try {
+    return Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction Stop
+  } catch {
+    return $null
+  }
+}
+
+function Get-ManagedSupervisorProcesses {
+  return @(Get-CimInstance Win32_Process -Filter "Name='crumblt-supervisor.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.ExecutablePath -and
+      [string]::Equals([string]$_.ExecutablePath, $supervisorExe, [StringComparison]::OrdinalIgnoreCase)
+    })
+}
+
+function Get-ManagedWrapperProcesses {
+  $scriptName = [System.IO.Path]::GetFileName($scriptPath)
+  return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+      $_.CommandLine -and
+      $_.CommandLine -like ('*' + $scriptName + '*') -and
+      $_.CommandLine -match '-Action +run'
+    })
+}
+
+function Invoke-Run {
+  if (-not (Test-Path -LiteralPath $supervisorExe)) { throw "missing supervisor executable: $supervisorExe" }
+  if (-not (Test-Path -LiteralPath $serverExe)) { throw "missing room server executable: $serverExe" }
+  $cfg = Get-SupervisorConfig
+  if (-not (Test-Path -LiteralPath $roomsDir)) {
+    New-Item -ItemType Directory -Path $roomsDir -Force | Out-Null
+  }
+  $supArgs = @(
+    '--port', "$Port",
+    '--bind', '127.0.0.1',
+    '--rooms-dir', $roomsDir,
+    '--supabase-url', $cfg.Url,
+    '--supabase-anon-key', $cfg.Key,
+    '--owner-allowlist', $OwnerAllowlist
+  )
+  Write-ServiceLog ("wrapper started (pid={0}) on 127.0.0.1:{1}" -f $PID, $Port)
+  while ($true) {
+    if (Test-Path -LiteralPath $stopFlag) {
+      Write-ServiceLog 'stop requested before launch; wrapper exiting'
+      exit 0
+    }
+    if ((Test-Path -LiteralPath $serviceLog) -and ((Get-Item -LiteralPath $serviceLog).Length -gt 5MB)) {
+      Move-Item -LiteralPath $serviceLog -Destination ($serviceLog + '.old') -Force
+    }
+    Write-ServiceLog ("starting supervisor (wrapper pid={0})" -f $PID)
+    $code = 1
+    try {
+      & $supervisorExe @supArgs
+      if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
+    } catch {
+      Write-ServiceLog ('supervisor launch failed: ' + $_.Exception.Message)
+      $code = 1
+    }
+    Write-ServiceLog ("supervisor exited code={0}" -f $code)
+    if (Test-Path -LiteralPath $stopFlag) {
+      Write-ServiceLog 'stop requested; wrapper exiting'
+      exit 0
+    }
+    Write-ServiceLog ("restarting supervisor in {0}s" -f $RestartDelaySeconds)
+    $resume = (Get-Date).AddSeconds($RestartDelaySeconds)
+    while ((Get-Date) -lt $resume) {
+      if (Test-Path -LiteralPath $stopFlag) {
+        Write-ServiceLog 'stop requested during restart delay; wrapper exiting'
+        exit 0
+      }
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+
+function Invoke-Install {
+  if (-not (Test-Path -LiteralPath $supervisorExe)) { throw "missing supervisor executable: $supervisorExe" }
+  if (-not (Test-Path -LiteralPath $serverExe)) { throw "missing room server executable: $serverExe" }
+  $null = Get-SupervisorConfig
+  $uid = "$env:USERDOMAIN\$env:USERNAME"
+  $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action run -Root "{1}" -Port {2}' -f $scriptPath, $Root, $Port
+  $action = New-ScheduledTaskAction -Execute $psExe -Argument $arguments -WorkingDirectory $Root
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $uid
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
+  $principal = New-ScheduledTaskPrincipal -UserId $uid -LogonType Interactive -RunLevel Limited
+  $desc = 'Runs the local Crumblt supervisor in the background on 127.0.0.1:' + $Port + ' and restarts it if it exits.'
+  Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $desc -Force | Out-Null
+  Write-Output ("Installed managed task {0}{1} (user={2}, at logon, restart on failure, hidden window)." -f $TaskPath, $TaskName, $uid)
+}
+
+function Invoke-Stop {
+  if (-not (Test-Path -LiteralPath $roomsDir)) {
+    New-Item -ItemType Directory -Path $roomsDir -Force | Out-Null
+  }
+  # Ask the wrapper loop to exit instead of relaunching, then stop the task
+  # and any leftover processes.
+  Set-Content -LiteralPath $stopFlag -Value 'stop' -Encoding ASCII
+  try {
+    $task = Get-ManagedTask
+    $stoppedTask = $false
+    if ($null -ne $task -and [string]$task.State -eq 'Running') {
+      Stop-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+      $stoppedTask = $true
+      Start-Sleep -Milliseconds 300
+    }
+    $wrappers = @(Get-ManagedWrapperProcesses)
+    foreach ($proc in $wrappers) {
+      Stop-Process -Id ([int]$proc.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+    $procs = @(Get-ManagedSupervisorProcesses)
+    foreach ($proc in $procs) {
+      Stop-Process -Id ([int]$proc.ProcessId) -Force -ErrorAction SilentlyContinue
+    }
+    if ($procs.Count -gt 0) {
+      $deadline = (Get-Date).AddSeconds(10)
+      do {
+        Start-Sleep -Milliseconds 200
+        $left = @(Get-ManagedSupervisorProcesses)
+      } while ($left.Count -gt 0 -and (Get-Date) -lt $deadline)
+      if ($left.Count -gt 0) {
+        throw ('could not stop supervisor pid(s): ' + (($left | ForEach-Object { $_.ProcessId }) -join ','))
+      }
+    }
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+      if ($null -eq (Get-Health)) { break }
+      Start-Sleep -Milliseconds 200
+    }
+    if ($procs.Count -gt 0) {
+      Write-Output ("Stopped supervisor (killed pid(s): {0})." -f (($procs | ForEach-Object { $_.ProcessId }) -join ','))
+    } elseif ($stoppedTask -or $wrappers.Count -gt 0) {
+      Write-Output 'Stopped supervisor (managed task stopped).'
+    } else {
+      Write-Output 'Supervisor was not running.'
+    }
+  } finally {
+    Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Invoke-Start {
+  $task = Get-ManagedTask
+  if ($null -eq $task) {
+    throw ("scheduled task '{0}{1}' is not installed; run this script with -Action install first" -f $TaskPath, $TaskName)
+  }
+  Remove-Item -LiteralPath $stopFlag -Force -ErrorAction SilentlyContinue
+  $existing = @(Get-ManagedSupervisorProcesses) + @(Get-ManagedWrapperProcesses)
+  if ($existing.Count -eq 0) {
+    Start-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+  }
+  $health = Wait-Health -TimeoutSeconds 20
+  if ($null -eq $health) {
+    $info = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
+    $state = (Get-ManagedTask).State
+    throw ("supervisor did not become healthy on 127.0.0.1:{0} within 20s (task state={1}, last result={2}); see {3}" -f $Port, $state, $info.LastTaskResult, $serviceLog)
+  }
+  $procs = @(Get-ManagedSupervisorProcesses)
+  Write-Output ("Started {0}{1} (pid={2})." -f $TaskPath, $TaskName, (($procs | ForEach-Object { $_.ProcessId }) -join ','))
+  Write-Output ("HEALTH:" + $health)
+}
+
+function Invoke-Restart {
+  Invoke-Stop
+  Invoke-Start
+}
+
+function Invoke-Uninstall {
+  Invoke-Stop
+  $task = Get-ManagedTask
+  if ($null -ne $task) {
+    Unregister-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Confirm:$false
+    Write-Output ("Uninstalled managed task {0}{1}." -f $TaskPath, $TaskName)
+  } else {
+    Write-Output ("Managed task {0}{1} was not installed." -f $TaskPath, $TaskName)
+  }
+}
+
+function Invoke-Status {
+  $task = Get-ManagedTask
+  if ($null -eq $task) {
+    Write-Output ("Task {0}{1}: not installed" -f $TaskPath, $TaskName)
+  } else {
+    $info = Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
+    Write-Output ("Task {0}{1}: state={2} lastResult={3} lastRun={4}" -f $TaskPath, $TaskName, $task.State, $info.LastTaskResult, $info.LastRunTime)
+  }
+  $wrappers = @(Get-ManagedWrapperProcesses)
+  if ($wrappers.Count -eq 0) {
+    Write-Output 'Supervisor wrapper: not running'
+  } else {
+    foreach ($proc in $wrappers) {
+      Write-Output ("Supervisor wrapper: pid={0} started={1}" -f $proc.ProcessId, $proc.CreationDate)
+    }
+  }
+  $procs = @(Get-ManagedSupervisorProcesses)
+  if ($procs.Count -eq 0) {
+    Write-Output 'Supervisor process: not running'
+  } else {
+    foreach ($proc in $procs) {
+      Write-Output ("Supervisor process: pid={0} started={1}" -f $proc.ProcessId, $proc.CreationDate)
+    }
+  }
+  $health = Get-Health
+  if ($null -eq $health) {
+    Write-Output ("Health http://127.0.0.1:{0}/health: unavailable" -f $Port)
+  } else {
+    Write-Output ("HEALTH:" + $health)
+  }
+}
+
+switch ($Action) {
+  'install'   { Invoke-Install }
+  'uninstall' { Invoke-Uninstall }
+  'start'     { Invoke-Start }
+  'stop'      { Invoke-Stop }
+  'restart'   { Invoke-Restart }
+  'status'    { Invoke-Status }
+  'run'       { Invoke-Run }
+}
