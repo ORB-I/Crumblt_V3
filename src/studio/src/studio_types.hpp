@@ -13,6 +13,7 @@
 #include <vector>
 #include <enet/enet.h>
 #include "crumblt/core/assets.hpp"
+#include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/room_state.hpp"
@@ -200,8 +201,12 @@ struct GizmoState {
     bool enabled{true};
 };
 struct ScriptManifestInfo {
+    uint32_t version{0};
     std::string script_path;
     std::unordered_set<std::string> capabilities;
+    std::unordered_set<std::string> deny;
+    std::unordered_map<std::string, crumblt::capabilities::CapabilityRule> scripts;
+    crumblt::capabilities::ScriptLimits limits{};
     bool persist_across_reload{false};
     std::unordered_map<std::string, bool> persist_overrides;
     std::vector<std::string> trusted_native;
@@ -249,6 +254,10 @@ struct PlaySession {
         }
     };
     std::vector<PlayScriptSpec> script_specs;
+    // Manifest snapshot captured at Play start; drives per-script effective
+    // capabilities and runtime limits in the embedded server.
+    ScriptManifestInfo manifest_info;
+    crumblt::capabilities::ScriptLimits script_limits{};
     std::mutex inline_update_mutex;
     std::unordered_map<uint32_t, std::string> inline_source_updates;
     uint64_t script_fuel_limit{50000};

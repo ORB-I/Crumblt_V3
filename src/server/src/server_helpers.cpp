@@ -64,11 +64,7 @@ bool path_is_within(const std::filesystem::path& candidate,
 }
 
 bool capability_is_allowed(const std::string& cap) {
-    static const std::unordered_set<std::string> allowed = {
-        "spawn_prop", "set_transform", "identity", "read_transform",
-        "hierarchy_read", "hierarchy_write", "call_scripts"
-    };
-    return allowed.find(cap) != allowed.end();
+    return crumblt::capabilities::is_known_capability(cap);
 }
 std::string resolve_repo_file(const std::string& relative) {
     namespace fs = std::filesystem;
@@ -140,6 +136,22 @@ bool manifest_persist_for(const ScriptManifest& manifest, const std::string& scr
     return manifest.persist_across_reload;
 }
 
+std::unordered_set<std::string> effective_capabilities_for(
+    const ScriptManifest& manifest, const std::string& script_id,
+    const std::string& context, bool on_client_machine) {
+    crumblt::capabilities::CapabilityManifest parsed;
+    parsed.version = manifest.version;
+    parsed.capabilities = manifest.capabilities;
+    parsed.deny = manifest.deny;
+    parsed.scripts = manifest.scripts;
+    parsed.limits = manifest.limits;
+    return crumblt::capabilities::resolve_effective(parsed, script_id, context, on_client_machine);
+}
+
+crumblt::capabilities::ScriptLimits manifest_limits(const ScriptManifest& manifest) {
+    return crumblt::capabilities::clamp_limits(manifest.limits);
+}
+
 ScriptManifest load_script_manifest(const std::string& manifest_path) {
     ScriptManifest manifest;
     std::string json;
@@ -150,68 +162,38 @@ ScriptManifest load_script_manifest(const std::string& manifest_path) {
             read_error + "); all capabilities denied");
         return manifest;
     }
-    crumblt::json::Value root;
+
+    // Shared core parser: legacy manifests (no "version") keep v1.5 leniency;
+    // version 1 manifests are validated strictly (unknown keys/caps rejected).
+    crumblt::capabilities::CapabilityManifest parsed;
     std::string parse_error;
-    if (!crumblt::json::Value::parse(json, root, parse_error) || !root.is_object()) {
+    if (!crumblt::capabilities::parse_manifest_json(json, parsed, parse_error)) {
         crumblt::log::warn(0, -1, -1, "ScriptManifest",
-            "Manifest is not valid JSON (" + parse_error + "); all capabilities denied");
+            "Manifest rejected (" + crumblt::io::sanitize_log_text(parse_error, 200) +
+            "); all capabilities denied");
         return manifest;
     }
 
-    const auto* script = root.find("script");
-    if (script && script->is_string() && script->as_string().size() <= 512) {
-        manifest.script_path = script->as_string();
-        if (!manifest.script_path.empty() && !safe_relative_script_path(manifest.script_path)) {
-            crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                "Manifest script path rejected by path policy");
-            manifest.script_path.clear();
-        }
+    manifest.version = parsed.version;
+    manifest.capabilities = parsed.capabilities;
+    manifest.deny = parsed.deny;
+    manifest.scripts = parsed.scripts;
+    manifest.limits = parsed.limits;
+    manifest.persist_across_reload = parsed.persist_across_reload;
+    manifest.persist_overrides = parsed.persist_overrides;
+
+    manifest.script_path = parsed.script_path;
+    if (!manifest.script_path.empty() && !safe_relative_script_path(manifest.script_path)) {
+        crumblt::log::warn(0, -1, -1, "ScriptManifest",
+            "Manifest script path rejected by path policy");
+        manifest.script_path.clear();
     }
 
-    if (const auto* caps = root.find("capabilities")) {
-        if (caps->is_array()) {
-            const size_t limit = std::min<size_t>(caps->size(), 64);
-            for (size_t i = 0; i < limit; ++i) {
-                const auto& item = caps->as_array()[i];
-                if (!item.is_string()) continue;
-                if (capability_is_allowed(item.as_string())) {
-                    manifest.capabilities.insert(item.as_string());
-                } else {
-                    crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                        "Ignoring unknown capability: " + crumblt::io::sanitize_log_text(item.as_string(), 64));
-                }
-            }
-        }
-    }
-
-    if (const auto* persist = root.find("persist_across_reload")) {
-        if (persist->is_bool()) manifest.persist_across_reload = persist->as_bool();
-    }
-
-    if (const auto* tn = root.find("trusted_native")) {
-        if (tn->is_array()) {
-            const size_t limit = std::min<size_t>(tn->size(), 16);
-            for (size_t i = 0; i < limit; ++i) {
-                const auto& item = tn->as_array()[i];
-                if (!item.is_string()) continue;
-                const std::string& pth = item.as_string();
-                if (pth.size() <= 512 && safe_relative_script_path(pth)) manifest.trusted_native.push_back(pth);
-                else crumblt::log::warn(0, -1, -1, "ScriptManifest", "Ignoring unsafe trusted_native entry");
-            }
-        }
-    }
-    if (const auto* overrides = root.find("persist_overrides")) {
-        if (overrides->is_object()) {
-            size_t count = 0;
-            for (const auto& [key, value] : overrides->as_object()) {
-                if (++count > 128) {
-                    crumblt::log::warn(0, -1, -1, "ScriptManifest",
-                        "Too many persist_overrides entries; extra entries ignored");
-                    break;
-                }
-                if (key.empty() || key.size() > 512) continue;
-                if (value.is_bool()) manifest.persist_overrides[key] = value.as_bool();
-            }
+    for (const auto& pth : parsed.trusted_native) {
+        if (pth.size() <= 512 && safe_relative_script_path(pth)) {
+            manifest.trusted_native.push_back(pth);
+        } else {
+            crumblt::log::warn(0, -1, -1, "ScriptManifest", "Ignoring unsafe trusted_native entry");
         }
     }
     return manifest;

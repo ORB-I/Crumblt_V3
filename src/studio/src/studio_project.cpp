@@ -421,107 +421,45 @@ bool studio_manifest_persist_for(const ScriptManifestInfo& manifest, const std::
     }
     return manifest.persist_across_reload;
 }
-
 bool load_script_manifest_info(const std::string& manifest_path, ScriptManifestInfo& info) {
     info = ScriptManifestInfo{};
-    std::ifstream in(manifest_path);
+    std::ifstream in(manifest_path, std::ios::binary);
     if (!in.is_open()) return false;
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-    // "script" path (optional)
-    {
-        size_t p = json.find("\"script\"");
-        if (p != std::string::npos) {
-            size_t colon = json.find(':', p);
-            size_t q1 = colon == std::string::npos ? std::string::npos : json.find('"', colon + 1);
-            size_t q2 = q1 == std::string::npos ? std::string::npos : json.find('"', q1 + 1);
-            if (q1 != std::string::npos && q2 != std::string::npos) {
-                info.script_path = json.substr(q1 + 1, q2 - q1 - 1);
-            }
-        }
+    // Shared core parser: legacy manifests stay lenient, v1 is validated.
+    crumblt::capabilities::CapabilityManifest parsed;
+    std::string parse_error;
+    if (!crumblt::capabilities::parse_manifest_json(json, parsed, parse_error)) {
+        std::cerr << "[Studio] Script manifest rejected (" << parse_error
+                  << "); all capabilities denied\n";
+        return false;
     }
-
-    size_t cap_pos = json.find("\"capabilities\"");
-    if (cap_pos != std::string::npos) {
-        size_t open = json.find('[', cap_pos);
-        size_t close = json.find(']', open == std::string::npos ? cap_pos : open);
-        if (open != std::string::npos && close != std::string::npos && close > open) {
-            std::string arr = json.substr(open + 1, close - open - 1);
-            size_t cursor = 0;
-            while (true) {
-                size_t q1 = arr.find('"', cursor);
-                if (q1 == std::string::npos) break;
-                size_t q2 = arr.find('"', q1 + 1);
-                if (q2 == std::string::npos) break;
-                info.capabilities.insert(arr.substr(q1 + 1, q2 - q1 - 1));
-                cursor = q2 + 1;
-            }
-        }
-    }
-
-    {
-        size_t tn_pos = json.find("\"trusted_native\"");
-        if (tn_pos != std::string::npos) {
-            size_t open = json.find('[', tn_pos);
-            size_t close = json.find(']', open == std::string::npos ? tn_pos : open);
-            if (open != std::string::npos && close != std::string::npos && close > open) {
-                std::string arr = json.substr(open + 1, close - open - 1);
-                size_t cursor = 0;
-                while (info.trusted_native.size() < 16) {
-                    size_t q1 = arr.find('"', cursor);
-                    if (q1 == std::string::npos) break;
-                    size_t q2 = arr.find('"', q1 + 1);
-                    if (q2 == std::string::npos) break;
-                    info.trusted_native.push_back(arr.substr(q1 + 1, q2 - q1 - 1));
-                    cursor = q2 + 1;
-                }
-            }
-        }
-    }
-    studio_manifest_bool_field(json, "persist_across_reload", info.persist_across_reload);
-
-    size_t ov_pos = json.find("\"persist_overrides\"");
-    if (ov_pos != std::string::npos) {
-        size_t open = json.find('{', ov_pos);
-        if (open != std::string::npos) {
-            int depth = 0;
-            size_t close = std::string::npos;
-            for (size_t i = open; i < json.size(); ++i) {
-                if (json[i] == '{') ++depth;
-                else if (json[i] == '}') {
-                    --depth;
-                    if (depth == 0) { close = i; break; }
-                }
-            }
-            if (close != std::string::npos) {
-                std::string obj = json.substr(open + 1, close - open - 1);
-                size_t cursor = 0;
-                while (true) {
-                    size_t q1 = obj.find('"', cursor);
-                    if (q1 == std::string::npos) break;
-                    size_t q2 = obj.find('"', q1 + 1);
-                    if (q2 == std::string::npos) break;
-                    std::string key = obj.substr(q1 + 1, q2 - q1 - 1);
-                    size_t colon = obj.find(':', q2 + 1);
-                    if (colon == std::string::npos) break;
-                    size_t vstart = obj.find_first_not_of(" \t\r\n", colon + 1);
-                    if (vstart == std::string::npos) break;
-                    if (obj.compare(vstart, 4, "true") == 0) {
-                        info.persist_overrides[key] = true;
-                        cursor = vstart + 4;
-                    } else if (obj.compare(vstart, 5, "false") == 0) {
-                        info.persist_overrides[key] = false;
-                        cursor = vstart + 5;
-                    } else {
-                        size_t next = obj.find(',', vstart);
-                        if (next == std::string::npos) break;
-                        cursor = next + 1;
-                    }
-                }
-            }
-        }
-    }
+    info.version = parsed.version;
+    info.script_path = parsed.script_path;
+    info.capabilities = parsed.capabilities;
+    info.deny = parsed.deny;
+    info.scripts = parsed.scripts;
+    info.limits = parsed.limits;
+    info.persist_across_reload = parsed.persist_across_reload;
+    info.persist_overrides = parsed.persist_overrides;
+    info.trusted_native = parsed.trusted_native;
     return true;
+}
+
+std::unordered_set<std::string> studio_effective_capabilities(
+    const ScriptManifestInfo& manifest, const std::string& script_id,
+    const std::string& context, bool on_client_machine) {
+    crumblt::capabilities::CapabilityManifest parsed;
+    parsed.version = manifest.version;
+    parsed.capabilities = manifest.capabilities;
+    parsed.deny = manifest.deny;
+    parsed.scripts = manifest.scripts;
+    parsed.limits = manifest.limits;
+    return crumblt::capabilities::resolve_effective(parsed, script_id, context, on_client_machine);
+}
+
+crumblt::capabilities::ScriptLimits studio_manifest_limits(const ScriptManifestInfo& manifest) {
+    return crumblt::capabilities::clamp_limits(manifest.limits);
 }
 
 bool load_capability_manifest(const std::string& manifest_path, std::unordered_set<std::string>& caps) {
@@ -531,8 +469,6 @@ bool load_capability_manifest(const std::string& manifest_path, std::unordered_s
     caps = std::move(info.capabilities);
     return true;
 }
-
-
 } // namespace crumblt::studio_project
 namespace crumblt::studio_types { std::string stable_script_id(const std::string& path) { return crumblt::studio_project::stable_script_id(path); } }
 

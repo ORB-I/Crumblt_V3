@@ -94,6 +94,7 @@ void ClientScriptRuntime::notify_enter(uint32_t avatar_id) {
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         if (entry.luau) {
+            entry.luau->host_ctx.current_tick = room_.tick;
             if (entry.luau->has_on_user_enter && !entry.luau->execute_on_user_enter(avatar_id)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
@@ -102,6 +103,7 @@ void ClientScriptRuntime::notify_enter(uint32_t avatar_id) {
             }
             drain_output(entry);
         } else if (entry.wasm) {
+            entry.wasm->host_ctx.current_tick = room_.tick;
             if (entry.wasm->has_on_user_enter &&
                 !entry.wasm->execute_on_user_enter(avatar_id, 25000)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
@@ -117,6 +119,7 @@ void ClientScriptRuntime::notify_leave(uint32_t avatar_id) {
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         if (entry.luau) {
+            entry.luau->host_ctx.current_tick = room_.tick;
             if (entry.luau->has_on_user_leave && !entry.luau->execute_on_user_leave(avatar_id)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
@@ -154,7 +157,9 @@ void ClientScriptRuntime::stop_sandboxes() {
 void ClientScriptRuntime::dispatch_event(const std::string& name, const std::string& payload_json) {
     const crumblt::luau::ScriptValue payload = crumblt::luau::script_value_from_json(payload_json);
     for (auto& entry : entries_) {
-        if (entry.loaded && entry.luau) entry.luau->dispatch_event(name, payload);
+        if (!entry.loaded || !entry.luau) continue;
+        entry.luau->host_ctx.current_tick = room_.tick;
+        entry.luau->dispatch_event(name, payload);
     }
 }
 
@@ -288,6 +293,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
     online_user_ids_.assign(avatars.begin(), avatars.end());
     std::sort(online_user_ids_.begin(), online_user_ids_.end());
 
+    const crumblt::capabilities::ScriptLimits limits =
+        crumblt::capabilities::clamp_limits(options_.limits);
     for (const auto& cand : scripts) {
         Entry entry;
         entry.entity_id = cand.entity_id;
@@ -295,26 +302,37 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         entry.name = cand.name.empty() ? entry.script_id : cand.name;
         entry.runtime = cand.runtime;
         entry.service = cand.service;
-        entry.fuel_limit = cand.fuel_limit;
+        entry.fuel_limit = std::min<uint64_t>(cand.fuel_limit, limits.wasm_tick_fuel);
         entry.tick_interval = cand.tick_interval;
         entry.generation = ++generation_counter_;
+        // Client runtimes always run on the client machine; gui_*/input/camera
+        // and other client-scoped capabilities require Client/Editor contexts.
+        entry.caps = std::make_shared<std::unordered_set<std::string>>(
+            crumblt::capabilities::filter_for_context(
+                options_.capabilities, cand.context, /*on_client_machine=*/true));
 
         if (cand.runtime == "luau") {
             auto sb = std::make_unique<crumblt::luau::LuauSandbox>();
             sb->caller_context = cand.context;
             sb->allow_server_services = options_.allow_editor;
             sb->player_service = player_service_;
-            if (!sb->init(&room_, crumblt::luau::kDefaultInstructionBudget,
-                          crumblt::luau::kDefaultMemoryLimitBytes,
+            if (!sb->init(&room_, limits.luau_instruction_budget,
+                          static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                              crumblt::luau::kMaxMemoryLimitBytes)),
                           &registry_, &id_to_entity_, &next_ugc_id_,
-                          &options_.capabilities, &online_user_ids_,
-                          entry.script_id, entry.generation, false, cand.entity_id, 256)) {
+                          entry.caps.get(), &online_user_ids_,
+                          entry.script_id, entry.generation, false, cand.entity_id,
+                          limits.spawn_limit)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(cand.entity_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "Failed to initialize Luau sandbox for " + entry.script_id + ": " + sb->last_error);
                 continue;
             }
             sb->host_ctx.local_user_entity_id = my_entity_id_;
+            sb->host_ctx.script_name = entry.name;
+            sb->host_ctx.script_context = cand.context;
+            sb->host_ctx.current_tick = room_.tick;
+            sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
             for (const auto& m : modules_) {
                 crumblt::luau::ModuleSource ms;
@@ -341,16 +359,23 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             entry.loaded = true;
         } else {
             auto sb = std::make_unique<crumblt::wasm::WasmSandbox>();
-            if (!sb->init(&room_, cand.fuel_limit, crumblt::wasm::kDefaultMemoryLimitBytes,
+            if (!sb->init(&room_, entry.fuel_limit,
+                          static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                              crumblt::wasm::kMaxMemoryLimitBytes)),
                           &registry_, &id_to_entity_, &next_ugc_id_,
-                          &options_.capabilities, &online_user_ids_,
-                          entry.script_id, entry.generation, false, cand.entity_id, 256)) {
+                          entry.caps.get(), &online_user_ids_,
+                          entry.script_id, entry.generation, false, cand.entity_id,
+                          limits.spawn_limit)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(cand.entity_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
                     "Failed to initialize WASM sandbox for " + entry.script_id + ": " + sb->last_error);
                 continue;
             }
             sb->host_ctx.local_user_entity_id = my_entity_id_;
+            sb->host_ctx.script_name = entry.name;
+            sb->host_ctx.script_context = cand.context;
+            sb->host_ctx.current_tick = room_.tick;
+            sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             const std::string chunk_name = cand.name.empty() ? "ClientScript" : cand.name;
             const bool loaded = cand.binary_wasm
                 ? sb->load_wasm(reinterpret_cast<const uint8_t*>(cand.source.data()),
@@ -384,6 +409,7 @@ void ClientScriptRuntime::tick(double dt_seconds) {
             continue;
         }
         if (entry.luau) {
+            entry.luau->host_ctx.current_tick = room_.tick;
             if (!entry.luau->has_on_tick) {
                 drain_output(entry);
                 continue;
@@ -396,6 +422,7 @@ void ClientScriptRuntime::tick(double dt_seconds) {
             }
             drain_output(entry);
         } else if (entry.wasm) {
+            entry.wasm->host_ctx.current_tick = room_.tick;
             if (!entry.wasm->has_on_tick) continue;
             if (!entry.wasm->execute_on_tick(entry.fuel_limit)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(entry.entity_id),

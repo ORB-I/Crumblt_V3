@@ -49,3 +49,6 @@ rooms/
 tokens.json
 tunnel-*
 quarantine/
+
+# Local backups (may contain secrets/state)
+backups/

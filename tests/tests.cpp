@@ -8,6 +8,8 @@
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/capabilities.hpp"
+#include "crumblt/core/script_errors.hpp"
 #include "crumblt/core/client_script_runtime.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
@@ -2785,6 +2787,475 @@ end
         // floor with its center at y=0.5, so the entity origin settles at -0.5.
         const float off_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
         CHECK(off_y > -0.7f && off_y < -0.3f);
+    }
+
+    // --- M0 foundations: capabilities, manifest v1, limits, errors, ABI v2 ---
+    {
+        using namespace crumblt::capabilities;
+        // Canonical capability table + context rules.
+        CHECK(kScriptAbiVersion == 2);
+        CHECK(kCapabilityManifestVersion == 1);
+        std::unordered_set<std::string> seen;
+        for (const auto& info : all_capabilities()) {
+            CHECK(info.name != nullptr && *info.name != '\0');
+            CHECK(info.description != nullptr && *info.description != '\0');
+            CHECK(seen.insert(info.name).second);
+        }
+        CHECK(seen == legacy_default_capabilities() || seen.size() > legacy_default_capabilities().size());
+        for (const char* cap : {"spawn_prop", "set_transform", "identity", "read_transform",
+                                "hierarchy_read", "hierarchy_write", "call_scripts",
+                                "gui_create", "input", "camera", "datastore", "raycast",
+                                "avatar_read", "avatar_write", "avatar_animate", "audio"}) {
+            CHECK(is_known_capability(cap));
+        }
+        CHECK(!is_known_capability("not_a_real_cap"));
+        CHECK(legacy_default_capabilities().size() == 7);
+        CHECK(legacy_default_capabilities().count("spawn_prop") == 1);
+        CHECK(untrusted_default_capabilities().count("spawn_prop") == 0);
+        CHECK(untrusted_default_capabilities().count("read_transform") == 1);
+
+        // Context rules: client-only caps on client machine, datastore server only.
+        CHECK(context_allows("gui_create", "Client", false));
+        CHECK(context_allows("gui_write", "Editor", false));
+        CHECK(context_allows("gui_create", "Replicated", true));
+        CHECK(!context_allows("gui_create", "Replicated", false));
+        CHECK(context_allows("gui_create", "Module", true));
+        CHECK(!context_allows("gui_create", "Server", true));
+        CHECK(context_allows("input", "Client", false));
+        CHECK(context_allows("camera", "Client", false));
+        CHECK(!context_allows("input", "Server", false));
+        CHECK(context_allows("datastore", "Server", false));
+        CHECK(context_allows("datastore", "Editor", false));
+        CHECK(context_allows("datastore", "Replicated", false));
+        CHECK(!context_allows("datastore", "Replicated", true));
+        CHECK(!context_allows("datastore", "Client", false));
+        CHECK(context_allows("spawn_prop", "Server", false));
+        CHECK(context_allows("spawn_prop", "Client", true));
+        CHECK(!context_allows("spawn_prop", "BogusContext", false));
+        CHECK(!context_allows("not_a_real_cap", "Server", false));
+        CHECK(context_mask_from_name("Server") == kCtxServer);
+        CHECK(context_mask_from_name("Client") == kCtxClient);
+        CHECK(context_mask_from_name("Bogus") == 0);
+        CHECK(canonical_context_name("server") == "Server");
+        {
+            std::unordered_set<std::string> req{"spawn_prop", "gui_create", "datastore", "input"};
+            auto server = filter_for_context(req, "Server", false);
+            CHECK(server.count("spawn_prop") == 1);
+            CHECK(server.count("datastore") == 1);
+            CHECK(server.count("gui_create") == 0);
+            CHECK(server.count("input") == 0);
+            auto client = filter_for_context(req, "Client", false);
+            CHECK(client.count("spawn_prop") == 1);
+            CHECK(client.count("gui_create") == 1);
+            CHECK(client.count("input") == 1);
+            CHECK(client.count("datastore") == 0);
+        }
+
+        // Limits defaults + clamping.
+        {
+            const ScriptLimits def = default_limits();
+            CHECK(def.log_lines_per_sec == 64);
+            CHECK(def.spawn_limit == 256);
+            CHECK(def.memory_limit_bytes == 16u * 1024u * 1024u);
+            CHECK(def.max_payload_bytes == 65536);
+            ScriptLimits lo;
+            lo.luau_instruction_budget = 0;
+            lo.wasm_fuel_limit = 0;
+            lo.wasm_tick_fuel = 0;
+            lo.memory_limit_bytes = 1;
+            lo.spawn_limit = 999999;
+            lo.log_lines_per_sec = 999999;
+            lo.max_module_depth = 0;
+            lo.max_tick_callbacks = 0;
+            lo.max_payload_bytes = 0;
+            lo.max_scripts_per_room = 0;
+            const ScriptLimits clamped = clamp_limits(lo);
+            CHECK(clamped.luau_instruction_budget == kMinLuauInstructionBudget);
+            CHECK(clamped.wasm_fuel_limit == kMinWasmFuel);
+            CHECK(clamped.wasm_tick_fuel == kMinWasmFuel);
+            CHECK(clamped.memory_limit_bytes == kMinMemoryBytes);
+            CHECK(clamped.spawn_limit == kMaxSpawnLimit);
+            CHECK(clamped.log_lines_per_sec == kMaxLogLinesPerSec);
+            CHECK(clamped.max_module_depth == 1);
+            CHECK(clamped.max_tick_callbacks == 1);
+            CHECK(clamped.max_payload_bytes == 256);
+            CHECK(clamped.max_scripts_per_room == 1);
+        }
+
+        // Legacy (v0) manifest: lenient, unknown cap dropped, version 0.
+        {
+            CapabilityManifest m;
+            std::string err;
+            const std::string legacy =
+                R"({"script":"scripts/a.luau","capabilities":["spawn_prop","set_transform","bogus_cap"],"persist_across_reload":true})";
+            CHECK(parse_manifest_json(legacy, m, err));
+            CHECK(m.valid && m.version == 0);
+            CHECK(m.script_path == "scripts/a.luau");
+            CHECK(m.capabilities.size() == 2);
+            CHECK(m.capabilities.count("spawn_prop") == 1);
+            CHECK(m.capabilities.count("bogus_cap") == 0);
+            CHECK(m.persist_across_reload);
+            // Legacy unknown top-level key is tolerated.
+            CapabilityManifest m2;
+            CHECK(parse_manifest_json(R"({"capabilities":["spawn_prop"],"future_key":123})", m2, err));
+            CHECK(m2.capabilities.count("spawn_prop") == 1);
+            // Not valid JSON / not an object.
+            CapabilityManifest bad;
+            CHECK(!parse_manifest_json("not json", bad, err) && !err.empty());
+            CHECK(!parse_manifest_json("[]", bad, err));
+        }
+
+        // Version 1 manifest: strict validation.
+        {
+            CapabilityManifest m;
+            std::string err;
+            const std::string v1 = R"({
+                "version": 1,
+                "capabilities": ["spawn_prop", "set_transform", "gui_create"],
+                "deny": ["set_transform"],
+                "scripts": {
+                    "scripts/main.luau": {"capabilities": ["read_transform", "spawn_prop", "gui_create"], "deny": ["spawn_prop"]},
+                    "scripts/untrusted.luau": {"untrusted": true},
+                    "scripts/extra.luau": {"deny": ["spawn_prop"]},
+                    "main.luau": {"capabilities": ["identity", "datastore"]}
+                },
+                "limits": {"luau_instruction_budget": 50000, "wasm_tick_fuel": 100, "log_lines_per_sec": 99999, "spawn_limit": 8}
+            })";
+            CHECK(parse_manifest_json(v1, m, err));
+            CHECK(m.valid && m.version == 1);
+            CHECK(m.capabilities.size() == 3);
+            CHECK(m.deny.count("set_transform") == 1);
+            CHECK(m.limits.luau_instruction_budget == 50000);
+            CHECK(m.limits.wasm_tick_fuel == 100);
+            CHECK(m.limits.spawn_limit == 8);
+            CHECK(m.limits.log_lines_per_sec == kMaxLogLinesPerSec); // clamped at parse
+            CHECK(m.limits.wasm_fuel_limit == default_limits().wasm_fuel_limit);
+
+            // Manifest default: deny wins + client-only filtered on server.
+            auto def = resolve_effective(m, "scripts/other.luau", "Server", false);
+            CHECK(def.count("spawn_prop") == 1);
+            CHECK(def.count("set_transform") == 0); // denied
+            CHECK(def.count("gui_create") == 0);   // server context
+            auto def_client = resolve_effective(m, "scripts/other.luau", "Client", true);
+            CHECK(def_client.count("gui_create") == 1);
+            CHECK(def_client.count("set_transform") == 0);
+
+            // Per-script allow list replaces defaults; rule deny + manifest deny win.
+            auto per = resolve_effective(m, "scripts/main.luau", "Server", false);
+            CHECK(per.count("read_transform") == 1);
+            CHECK(per.count("spawn_prop") == 0); // rule deny
+            CHECK(per.count("set_transform") == 0);
+            CHECK(per.count("gui_create") == 0); // server context
+            auto per_client = resolve_effective(m, "scripts/main.luau", "Client", true);
+            CHECK(per_client.count("gui_create") == 1);
+            CHECK(per_client.count("read_transform") == 1);
+
+            // Untrusted script gets restrictive baseline; manifest deny still wins.
+            auto un = resolve_effective(m, "scripts/untrusted.luau", "Server", false);
+            CHECK(un == untrusted_default_capabilities());
+            CHECK(un.count("spawn_prop") == 0);
+
+            // Rule without allow list inherits manifest defaults minus rule deny.
+            auto extra = resolve_effective(m, "scripts/extra.luau", "Server", false);
+            CHECK(extra.count("spawn_prop") == 0);
+            CHECK(extra.count("set_transform") == 0);
+
+            // Key normalization + longest suffix match: "main.luau" matches
+            // scripts/.../main.luau unless a longer rule key exists.
+            CHECK(normalize_script_key(".\\Scripts\\Main.luau") == "scripts/main.luau");
+            const CapabilityRule* r1 = find_script_rule(m, "scripts/sub/Main.luau");
+            CHECK(r1 && r1->has_allow_list && r1->allow.count("identity") == 1);
+            const CapabilityRule* r2 = find_script_rule(m, "zzz/scripts/main.luau");
+            CHECK(r2 && r2->allow.count("read_transform") == 1);
+            CHECK(find_script_rule(m, "scripts/nomatch.luau") == nullptr);
+            auto sub_client = resolve_effective(m, "scripts/sub/main.luau", "Client", true);
+            CHECK(sub_client.count("identity") == 1);
+            CHECK(sub_client.count("datastore") == 0); // client context
+
+            // v1 strict rejections.
+            CapabilityManifest rej;
+            CHECK(!parse_manifest_json(R"({"version":1,"capabilities":["nope"]})", rej, err));
+            CHECK(err.find("unknown capability") != std::string::npos);
+            CHECK(!parse_manifest_json(R"({"version":1,"bogus_key":true})", rej, err));
+            CHECK(err.find("unknown manifest key") != std::string::npos);
+            CHECK(!parse_manifest_json(R"({"version":1,"capabilities":"spawn_prop"})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":1,"deny":["nope"]})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":1,"scripts":{"a.luau":{"capabilities":["nope"]}}})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":1,"scripts":{"a.luau":{"unknown":true}}})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":1,"limits":{"unknown_limit":1}})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":1,"limits":{"spawn_limit":-5}})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":2})", rej, err));
+            CHECK(err.find("version") != std::string::npos);
+            CHECK(!parse_manifest_json(R"({"version":0})", rej, err));
+            CHECK(!parse_manifest_json(R"({"version":"1"})", rej, err));
+        }
+    }
+
+    // --- M0: error taxonomy, structured log format, rate limiter ---
+    {
+        using namespace crumblt::script_errors;
+        CHECK(std::string(code_name(ErrorCode::Parse)) == "ERR_PARSE");
+        CHECK(std::string(code_name(ErrorCode::Load)) == "ERR_LOAD");
+        CHECK(std::string(code_name(ErrorCode::Capability)) == "ERR_CAPABILITY");
+        CHECK(std::string(code_name(ErrorCode::LimitMemory)) == "ERR_LIMIT_MEMORY");
+        CHECK(std::string(code_name(ErrorCode::LimitFuel)) == "ERR_LIMIT_FUEL");
+        CHECK(std::string(code_name(ErrorCode::LimitRate)) == "ERR_LIMIT_RATE");
+        CHECK(std::string(code_name(ErrorCode::LimitSpawn)) == "ERR_LIMIT_SPAWN");
+        CHECK(std::string(code_name(ErrorCode::InvalidArg)) == "ERR_INVALID_ARG");
+        CHECK(std::string(code_name(ErrorCode::InvalidHandle)) == "ERR_INVALID_HANDLE");
+        CHECK(std::string(code_name(ErrorCode::Ownership)) == "ERR_OWNERSHIP");
+        CHECK(std::string(code_name(ErrorCode::NotFound)) == "ERR_NOT_FOUND");
+        CHECK(std::string(code_name(ErrorCode::Cycle)) == "ERR_CYCLE");
+        CHECK(std::string(code_name(ErrorCode::Timeout)) == "ERR_TIMEOUT");
+        CHECK(std::string(code_name(ErrorCode::Trap)) == "ERR_TRAP");
+        CHECK(std::string(code_name(ErrorCode::Serialize)) == "ERR_SERIALIZE");
+        CHECK(std::string(code_name(ErrorCode::Internal)) == "ERR_INTERNAL");
+        ErrorCode parsed = ErrorCode::Internal;
+        CHECK(parse_code("ERR_CAPABILITY", parsed) && parsed == ErrorCode::Capability);
+        CHECK(parse_code("ERR_OWNERSHIP", parsed) && parsed == ErrorCode::Ownership);
+        CHECK(!parse_code("ERR_NOPE", parsed));
+        CHECK(!parse_code("capability", parsed));
+
+        CHECK(std::string(level_name(0)) == "debug");
+        CHECK(std::string(level_name(1)) == "info");
+        CHECK(std::string(level_name(2)) == "warn");
+        CHECK(std::string(level_name(3)) == "error");
+
+        CHECK(format_log_line("my/script", "Server", "info", "hello", 12, 345) ==
+              "[script:my/script/Server] info: hello (entity=12 tick=345)");
+        CHECK(format_log_line("", "", "nope", "x", 0, 0) ==
+              "[script:?/Server] nope: x (entity=0 tick=0)");
+        CHECK(sanitize_log_text(std::string("a\nb\rc\0d\x7f", 7)) == "a b cd");
+        CHECK(sanitize_log_text("abcdef", 3) == "abc");
+        CHECK(sanitize_log_text("tab\there") == "tab\there");
+
+        ScriptError e;
+        e.code = ErrorCode::Capability;
+        e.detail = "spawn_prop";
+        e.context.script_name = "main";
+        e.context.script_id = "scripts/main.luau";
+        e.context.context = "Server";
+        e.context.runtime = "luau";
+        e.context.entity_id = 7;
+        e.context.tick = 99;
+        e.context.export_or_event = "init";
+        e.context.correlation_id = "abc123";
+        const std::string line = format_error(e);
+        CHECK(line.find("[script:main/Server] error: [ERR_CAPABILITY] spawn_prop") != std::string::npos);
+        CHECK(line.find("(entity=7 tick=99)") != std::string::npos);
+        CHECK(line.find("script_id=scripts/main.luau") != std::string::npos);
+        CHECK(line.find("runtime=luau") != std::string::npos);
+        CHECK(line.find("export=init") != std::string::npos);
+        CHECK(line.find("correlation=abc123") != std::string::npos);
+
+        // Rate limiter: fixed window, dropped summary once, reset.
+        LogRateLimiter lim(3, 1.0);
+        CHECK(lim.admit(0.0));
+        CHECK(lim.admit(0.1));
+        CHECK(lim.admit(0.2));
+        CHECK(!lim.admit(0.3));
+        CHECK(!lim.admit(0.9));
+        CHECK(lim.dropped_in_window() == 2);
+        CHECK(lim.take_dropped_summary().find("2 log line(s) dropped") != std::string::npos);
+        CHECK(lim.take_dropped_summary().empty());
+        CHECK(lim.admit(1.0));
+        CHECK(lim.admit(1.2));
+        CHECK(lim.admit(1.3));
+        CHECK(!lim.admit(1.4));
+        const std::string summary = lim.take_dropped_summary();
+        CHECK(summary.find("1 log line(s) dropped") != std::string::npos);
+        lim.reset();
+        CHECK(lim.dropped_in_window() == 0);
+        CHECK(lim.admit(5.0));
+        LogRateLimiter zero(0, 1.0);
+        CHECK(!zero.admit(0.0));
+        CHECK(zero.take_dropped_summary().find("1 log line(s) dropped") != std::string::npos);
+        CHECK(monotonic_seconds() >= 0.0);
+    }
+
+    // --- M0: WASM ABI v2 handshake, env.log, env.api_version, ERR_LOAD ---
+    {
+        crumblt::Registry wreg;
+        std::unordered_map<uint32_t, entt::entity> widmap;
+        uint32_t wnext = 1000;
+        {
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 200000, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                          nullptr, nullptr, "scripts/wasm_log_test.wat", 1, false, 0, 8));
+            ws.host_ctx.script_name = "wasm_logger";
+            ws.host_ctx.script_context = "Server";
+            ws.host_ctx.current_tick = 17;
+            std::vector<std::pair<int, std::string>> logs;
+            ws.host_ctx.log_sink = [&](int level, const std::string& msg) {
+                logs.emplace_back(level, msg);
+            };
+            CHECK(ws.host_ctx.emit_log(1, "direct-line"));
+            CHECK(logs.size() == 1 && logs[0].first == 1 && logs[0].second == "direct-line");
+            CHECK(ws.host_ctx.note_capability_denial("spawn_prop"));
+            CHECK(!ws.host_ctx.note_capability_denial("spawn_prop")); // only first time
+            CHECK(ws.host_ctx.note_capability_denial("set_transform"));
+            logs.clear();
+
+            const char* wat = R"WAT((module
+  (import "env" "api_version" (func $api (result i32)))
+  (import "env" "log" (func $log (param i32 i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "hello-wasm")
+  (func (export "abi_version") (result i32) (i32.const 2))
+  (func (export "init")
+    (if (i32.ne (call $api) (i32.const 2)) (then (unreachable)))
+    (call $log (i32.const 1) (i32.const 16) (i32.const 10)))
+)
+)WAT";
+            const bool ok = ws.load_wat(wat, "WasmLogTest");
+            if (!ok) std::cerr << "[test] WASM log module load failed: " << ws.last_error << "\n";
+            CHECK(ok);
+            CHECK(logs.size() == 1);
+            if (logs.size() == 1) {
+                CHECK(logs[0].first == 1);
+                CHECK(logs[0].second == "hello-wasm");
+            }
+            ws.cleanup();
+        }
+        {
+            // Rate limit: only 2 lines admitted in the window.
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 200000, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                          nullptr, nullptr, "scripts/wasm_ratelimit.wat", 1, false, 0, 8));
+            ws.host_ctx.log_limiter.set_limits(2, 1.0);
+            std::vector<std::pair<int, std::string>> logs;
+            ws.host_ctx.log_sink = [&](int level, const std::string& msg) {
+                logs.emplace_back(level, msg);
+            };
+            const char* wat = R"WAT((module
+  (import "env" "log" (func $log (param i32 i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "spam")
+  (func (export "init")
+    (call $log (i32.const 1) (i32.const 16) (i32.const 4))
+    (call $log (i32.const 1) (i32.const 16) (i32.const 4))
+    (call $log (i32.const 1) (i32.const 16) (i32.const 4))
+    (call $log (i32.const 1) (i32.const 16) (i32.const 4))
+    (call $log (i32.const 1) (i32.const 16) (i32.const 4)))
+)
+)WAT";
+            const bool ok = ws.load_wat(wat, "WasmRateLimit");
+            if (!ok) std::cerr << "[test] WASM ratelimit module load failed: " << ws.last_error << "\n";
+            CHECK(ok);
+            CHECK(logs.size() == 2);
+            ws.cleanup();
+        }
+        {
+            // ABI handshake rejects unsupported exported versions clearly.
+            for (int bad_ver : {0, 99}) {
+                crumblt::wasm::WasmSandbox ws;
+                CHECK(ws.init(nullptr, 200000, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                              nullptr, nullptr, "scripts/wasm_abi_bad.wat", 1, false, 0, 8));
+                const std::string wat = std::string("(module (memory (export \"memory\") 1) ") +
+                    "(func (export \"abi_version\") (result i32) (i32.const " +
+                    std::to_string(bad_ver) + ")))";
+                CHECK(!ws.load_wat(wat, "BadAbi"));
+                CHECK(ws.last_error.find("incompatible ABI version") != std::string::npos);
+                CHECK(ws.last_error.find("ERR_LOAD") == 0);
+                ws.cleanup();
+            }
+        }
+        {
+            // Unknown import -> ERR_LOAD, not a crash/panic.
+            crumblt::wasm::WasmSandbox ws;
+            CHECK(ws.init(nullptr, 200000, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                          nullptr, nullptr, "scripts/wasm_bad_import.wat", 1, false, 0, 8));
+            const char* wat = R"WAT((module
+  (import "env" "definitely_not_an_import" (func))
+  (memory (export "memory") 1)
+)
+)WAT";
+            CHECK(!ws.load_wat(wat, "BadImport"));
+            CHECK(ws.last_error.find("ERR_LOAD") == 0);
+            ws.cleanup();
+        }
+    }
+
+    // --- M0: Luau env capability helpers, ABI version, denial-once ---
+    {
+        crumblt::Registry lreg;
+        std::unordered_map<uint32_t, entt::entity> lidmap;
+        uint32_t lnext = 1000;
+        {
+            std::unordered_set<std::string> lcaps{"spawn_prop"};
+            crumblt::luau::LuauSandbox ls;
+            CHECK(ls.init(nullptr, 100000, 8u * 1024u * 1024u, &lreg, &lidmap, &lnext,
+                          &lcaps, nullptr, "scripts/luau_env_test.luau", 1, false, 0, 8));
+            ls.host_ctx.script_name = "luau_env_test";
+            ls.host_ctx.script_context = "Server";
+            ls.host_ctx.current_tick = 42;
+            const char* src = R"LUAU(function init()
+  assert(env.api_version == 2, 'abi')
+  assert(env.has_capability('spawn_prop') == true, 'has spawn')
+  assert(env.has_capability('set_transform') == false, 'no set')
+  assert(env.can('spawn_prop') == true, 'can spawn')
+  assert(env.can('set_transform') == false, 'cannot set')
+  local count = 0
+  for _ in pairs(env.list_capabilities()) do count = count + 1 end
+  assert(count == 1, 'list count')
+  print('caps-ok')
+end
+)LUAU";
+            const bool ok = ls.load_source(src, "luau_env_test");
+            if (!ok) std::cerr << "[test] Luau env test failed: " << ls.last_error << "\n";
+            CHECK(ok);
+            std::vector<crumblt::luau::LuauSandbox::OutputLine> out;
+            ls.drain_output(out);
+            bool saw_print = false;
+            for (const auto& l : out) if (l.text == "caps-ok") saw_print = true;
+            CHECK(saw_print);
+            ls.cleanup();
+        }
+        {
+            // Null capability pointer (internal/full trust): known caps only.
+            crumblt::luau::LuauSandbox ls;
+            CHECK(ls.init(nullptr, 100000, 8u * 1024u * 1024u, &lreg, &lidmap, &lnext,
+                          nullptr, nullptr, "scripts/luau_nullcaps.luau", 1, false, 0, 8));
+            const char* src = R"LUAU(function init()
+  assert(env.has_capability('spawn_prop') == true, 'known')
+  assert(env.has_capability('not_a_real_cap') == false, 'unknown')
+end
+)LUAU";
+            CHECK(ls.load_source(src, "luau_nullcaps"));
+            ls.cleanup();
+        }
+        {
+            // Denied capability: structured error + logged once per script.
+            std::unordered_set<std::string> empty_caps;
+            crumblt::luau::LuauSandbox ls;
+            CHECK(ls.init(nullptr, 100000, 8u * 1024u * 1024u, &lreg, &lidmap, &lnext,
+                          &empty_caps, nullptr, "scripts/luau_denied.luau", 1, false, 0, 8));
+            ls.host_ctx.script_name = "luau_denied";
+            const char* src = R"LUAU(function init() end
+function on_tick(dt)
+  env.spawn_prop(1, 0.0, 0.0, 0.0)
+  env.spawn_prop(1, 0.0, 0.0, 0.0)
+end
+)LUAU";
+            CHECK(ls.load_source(src, "luau_denied"));
+            CHECK(!ls.execute_on_tick(0.05));
+            CHECK(ls.last_error.find("ERR_CAPABILITY capability denied: spawn_prop") != std::string::npos);
+            CHECK(ls.host_ctx.logged_capability_denials.size() == 1);
+            CHECK(ls.host_ctx.logged_capability_denials.count("spawn_prop") == 1);
+            CHECK(!ls.execute_on_tick(0.05));
+            CHECK(ls.host_ctx.logged_capability_denials.size() == 1);
+            ls.cleanup();
+        }
+        {
+            // env table is read-only: script cannot forge capabilities.
+            std::unordered_set<std::string> empty_caps;
+            crumblt::luau::LuauSandbox ls;
+            CHECK(ls.init(nullptr, 100000, 8u * 1024u * 1024u, &lreg, &lidmap, &lnext,
+                          &empty_caps, nullptr, "scripts/luau_forge.luau", 1, false, 0, 8));
+            CHECK(!ls.load_source("function init() env.api_version = 5 end\n", "luau_forge"));
+            CHECK(!ls.last_error.empty());
+            ls.cleanup();
+        }
     }
 
 std::cout << "all tests passed\n";

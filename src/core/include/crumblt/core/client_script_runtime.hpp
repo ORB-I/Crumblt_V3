@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/components.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
@@ -31,6 +32,8 @@ struct Options {
     std::unordered_set<std::string> capabilities{
         "spawn_prop", "set_transform", "identity", "read_transform",
         "hierarchy_read", "hierarchy_write", "call_scripts"};
+    // Runtime limits (manifest "limits"; defaults match v1.5 behavior).
+    crumblt::capabilities::ScriptLimits limits{};
     // Optional host relay for script output (print=0, warn=1, error=2).
     // Studio Play forwards these into the Developer Console queue; the real
     // client leaves it empty and prints to stdout.
@@ -114,6 +117,9 @@ private:
         uint32_t tick_interval{1};
         uint64_t tick_counter{0};
         uint64_t generation{0};
+        // Effective (context-filtered) capabilities; shared_ptr keeps the set
+        // address stable when the entries_ vector reallocates or moves.
+        std::shared_ptr<std::unordered_set<std::string>> caps;
         std::unique_ptr<crumblt::luau::LuauSandbox> luau;
         std::unique_ptr<crumblt::wasm::WasmSandbox> wasm;
         bool loaded{false};

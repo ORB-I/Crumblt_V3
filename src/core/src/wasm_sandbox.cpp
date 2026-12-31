@@ -1,6 +1,8 @@
 #include "crumblt/core/wasm_sandbox.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/wasm_host_abi.hpp"
+#include "crumblt/core/logger.hpp"
+#include "crumblt/core/capabilities.hpp"
 
 #include <iostream>
 #include <fstream>
@@ -73,6 +75,35 @@ crumblt::ecs::Transform* HostContext::find_transform(uint32_t entity_id) const {
         return registry->try_get<crumblt::ecs::Transform>(entity);
     }
     return nullptr;
+}
+
+
+bool HostContext::note_capability_denial(const char* cap) const {
+    const std::string name = cap ? cap : "?";
+    return logged_capability_denials.insert(name).second;
+}
+
+bool HostContext::emit_log(int level, const std::string& message) const {
+    const std::string clean = crumblt::script_errors::sanitize_log_text(message);
+    if (!log_limiter.admit(crumblt::script_errors::monotonic_seconds())) {
+        return false;
+    }
+    std::string dropped = log_limiter.take_dropped_summary();
+    if (log_sink) {
+        if (!dropped.empty()) log_sink(2, dropped);
+        log_sink(level, clean);
+    }
+    const std::string name = script_name.empty() ? script_id : script_name;
+    const std::string line = crumblt::script_errors::format_log_line(
+        name, script_context, crumblt::script_errors::level_name(level), clean,
+        owner_entity_id, current_tick);
+    switch (level) {
+        case 3: crumblt::log::error(current_tick, -1, -1, "Script", line + (dropped.empty() ? "" : " | " + dropped)); break;
+        case 2: crumblt::log::warn(current_tick, -1, -1, "Script", line + (dropped.empty() ? "" : " | " + dropped)); break;
+        case 0: crumblt::log::debug(current_tick, -1, -1, "Script", line + (dropped.empty() ? "" : " | " + dropped)); break;
+        default: crumblt::log::info(current_tick, -1, -1, "Script", line + (dropped.empty() ? "" : " | " + dropped)); break;
+    }
+    return true;
 }
 
 bool HostContext::set_entity_transform(uint32_t entity_id, const crumblt::math::Vec3& position) const {
@@ -379,6 +410,40 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
             }
         }
 
+        // ABI v2 additions: env.log(level, ptr, len) and env.api_version() -> i32.
+        {
+            wasm_valtype_t* p_types[3] = {
+                wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()
+            };
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new(&p_vec, 3, p_types);
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new_empty(&r_vec);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            error = wasmtime_linker_define_func(linker, "env", 3, "log", 3, ft, host_abi::host_log, &host_ctx, nullptr);
+            wasm_functype_delete(ft);
+            if (error) {
+                last_error = format_error(error, "wasmtime_linker_define_func log");
+                std::cout << last_error << "\n";
+                return false;
+            }
+        }
+        {
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new_empty(&p_vec);
+            wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new(&r_vec, 1, r_types);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            error = wasmtime_linker_define_func(linker, "env", 3, "api_version", 11, ft, host_abi::host_api_version, &host_ctx, nullptr);
+            wasm_functype_delete(ft);
+            if (error) {
+                last_error = format_error(error, "wasmtime_linker_define_func api_version");
+                std::cout << last_error << "\n";
+                return false;
+            }
+        }
+
         return true;
     }
 
@@ -449,14 +514,44 @@ bool WasmSandbox::load_wasm(const uint8_t* wasm_data, size_t wasm_size, const st
             if (trap) wasm_trap_delete(trap);
             std::cout << "[WASM Sandbox] [" << sanitize_wasm_message(module_name.data(), module_name.size())
                       << "] Instantiation rejected (Host Sandbox Protection):\n";
+            last_error = "ERR_LOAD instantiation rejected (unknown/incompatible import or type mismatch)";
             print_and_free_error(error, "wasmtime_linker_instantiate");
             return false;
         }
         if (trap) {
             std::cout << "[WASM Sandbox] [" << sanitize_wasm_message(module_name.data(), module_name.size())
                       << "] Instantiation trapped (Host Sandbox Protection):\n";
+            last_error = "ERR_LOAD instantiation trapped";
             print_and_free_trap(trap);
             return false;
+        }
+
+        // ABI handshake: a module may export abi_version() -> i32 declaring
+        // the host API version it expects. Reject incompatible modules with
+        // a clear error instead of letting them trap later.
+        {
+            wasmtime_extern_t abi_item;
+            if (wasmtime_instance_export_get(context, &instance, "abi_version", 11, &abi_item) &&
+                abi_item.kind == WASMTIME_EXTERN_FUNC &&
+                lifecycle_signature_ok(context, abi_item.of.func, 0, false, 1)) {
+                wasmtime_val_t abi_result{};
+                wasm_trap_t* abi_trap = nullptr;
+                wasmtime_error_t* abi_err = wasmtime_func_call(
+                    context, &abi_item.of.func, nullptr, 0, &abi_result, 1, &abi_trap);
+                if (abi_err || abi_trap) {
+                    if (abi_trap) wasm_trap_delete(abi_trap);
+                    if (abi_err) wasmtime_error_delete(abi_err);
+                    last_error = "ERR_LOAD incompatible ABI version: abi_version() export failed";
+                    return false;
+                }
+                if (abi_result.kind != WASMTIME_I32 || abi_result.of.i32 <= 0 ||
+                    static_cast<uint32_t>(abi_result.of.i32) > crumblt::capabilities::kScriptAbiVersion) {
+                    last_error = "ERR_LOAD incompatible ABI version " + std::to_string(abi_result.of.i32) +
+                                 " (host supports 1.." +
+                                 std::to_string(crumblt::capabilities::kScriptAbiVersion) + ")";
+                    return false;
+                }
+            }
         }
 
 

@@ -502,6 +502,11 @@ int main(int argc, char* argv[]) {
         bool inline_script{false};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
+        // Effective (context-filtered) capability set and clamped limits for
+        // this script instance. shared_ptr keeps the set address stable when
+        // ugc_runtimes reallocates.
+        std::shared_ptr<std::unordered_set<std::string>> capabilities_set;
+        crumblt::capabilities::ScriptLimits limits{};
     };
     std::vector<ServerScriptRuntime> ugc_runtimes;
     std::unordered_set<std::string> seen_script_files;
@@ -537,6 +542,10 @@ int main(int argc, char* argv[]) {
             rt.script_id = crumblt::server_helpers::stable_script_id(rt.path);
         }
         rt.persist_across_reload = crumblt::server_helpers::manifest_persist_for(script_manifest, rt.script_id);
+        rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
+            crumblt::server_helpers::effective_capabilities_for(
+                script_manifest, rt.script_id, rt.context, /*on_client_machine=*/false));
+        rt.limits = crumblt::server_helpers::manifest_limits(script_manifest);
     };
 
     const bool explicit_script_requested = !script_override.empty() ||
@@ -643,12 +652,13 @@ int main(int argc, char* argv[]) {
 
     auto print_runtimes = [&]() {
         for (const auto& rt : ugc_runtimes) {
+            const size_t cap_count = rt.capabilities_set ? rt.capabilities_set->size() : 0;
             if (rt.inline_script) {
                 std::cout << "[Server] UGC script: inline script_source from " << room_path
-                          << " (capabilities: " << script_capabilities.size() << ")\n";
+                          << " (capabilities: " << cap_count << ")\n";
             } else {
                 std::cout << "[Server] UGC script path: " << rt.path
-                          << " (capabilities: " << script_capabilities.size() << ")\n";
+                          << " (capabilities: " << cap_count << ")\n";
             }
         }
         if (ugc_runtimes.empty()) {
@@ -734,6 +744,10 @@ int main(int argc, char* argv[]) {
         script_manifest = crumblt::server_helpers::load_script_manifest(manifest_path);
         script_capabilities = script_manifest.capabilities;
         rt.persist_across_reload = crumblt::server_helpers::manifest_persist_for(script_manifest, rt.script_id);
+        rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
+            crumblt::server_helpers::effective_capabilities_for(
+                script_manifest, rt.script_id, rt.context, /*on_client_machine=*/false));
+        rt.limits = crumblt::server_helpers::manifest_limits(script_manifest);
 
         // Item 3: capture state blob BEFORE despawn/cleanup (persist-gated).
         if (rt.persist_across_reload && rt.sandbox) {
@@ -767,14 +781,27 @@ int main(int argc, char* argv[]) {
             auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
             candidate->caller_context = rt.context;
             candidate->allow_server_services = true;
-            if (!candidate->init(&room, crumblt::luau::kDefaultInstructionBudget, crumblt::luau::kDefaultMemoryLimitBytes,
+            if (!rt.capabilities_set) {
+                rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
+                    crumblt::server_helpers::effective_capabilities_for(
+                        script_manifest, rt.script_id, rt.context, false));
+            }
+            const auto& limits = rt.limits;
+            if (!candidate->init(&room, limits.luau_instruction_budget,
+                                 static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                                     crumblt::luau::kMaxMemoryLimitBytes)),
                                  &world_registry, &id_to_entity, &next_ugc_id,
-                                 &script_capabilities, &online_user_ids,
-                                 rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id, 256)) {
+                                 rt.capabilities_set.get(), &online_user_ids,
+                                 rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id,
+                                 limits.spawn_limit)) {
                 crumblt::log::error(room.tick, -1, -1, "ScriptSandbox",
                     "Failed to initialize Luau script sandbox: " + (rt.inline_script ? std::string("inline script_source") : rt.path));
                 return false;
             }
+            candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
+            candidate->host_ctx.script_context = rt.context;
+            candidate->host_ctx.current_tick = room.tick;
+            candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require(). Modules
@@ -823,14 +850,28 @@ int main(int argc, char* argv[]) {
             return true;
         }
         auto candidate = std::make_unique<WasmSandbox>();
-        if (!candidate->init(&room, rt.fuel_limit, crumblt::wasm::kDefaultMemoryLimitBytes,
+        if (!rt.capabilities_set) {
+            rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
+                crumblt::server_helpers::effective_capabilities_for(
+                    script_manifest, rt.script_id, rt.context, false));
+        }
+        const auto& limits = rt.limits;
+        const uint64_t init_fuel = std::min<uint64_t>(rt.fuel_limit, limits.wasm_tick_fuel);
+        if (!candidate->init(&room, init_fuel,
+                             static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                                 crumblt::wasm::kMaxMemoryLimitBytes)),
                              &world_registry, &id_to_entity, &next_ugc_id,
-                             &script_capabilities, &online_user_ids,
-                             rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id, 256)) {
+                             rt.capabilities_set.get(), &online_user_ids,
+                             rt.script_id, rt.generation, rt.persist_across_reload, rt.entity_id,
+                             limits.spawn_limit)) {
             crumblt::log::error(room.tick, -1, -1, "ScriptSandbox",
                 "Failed to initialize UGC script sandbox: " + (rt.inline_script ? std::string("inline script_source") : rt.path));
             return false;
         }
+        candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
+        candidate->host_ctx.script_context = rt.context;
+        candidate->host_ctx.current_tick = room.tick;
+        candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         // Scripting API v2 WASM parity (section 7): WASM stays server-only
         // and reaches Luau server scripts through the same bridge/context
@@ -1123,12 +1164,15 @@ int main(int argc, char* argv[]) {
         for (auto& rt : ugc_runtimes) {
             if (!rt.loaded) continue;
             if (rt.luau_sandbox) {
+                rt.luau_sandbox->host_ctx.current_tick = room.tick;
                 if (!rt.luau_sandbox->has_on_user_enter) continue;
                 if (!rt.luau_sandbox->execute_on_user_enter(entity_id)) handle_runtime_failure(rt, "on_user_enter");
                 continue;
             }
             if (!rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
-            if (!rt.sandbox->execute_on_user_enter(entity_id, 25000)) {
+            rt.sandbox->host_ctx.current_tick = room.tick;
+            if (!rt.sandbox->execute_on_user_enter(entity_id,
+                    std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                 handle_runtime_failure(rt, "on_user_enter");
             }
         }
@@ -1790,12 +1834,15 @@ int main(int argc, char* argv[]) {
                         for (auto& rt : ugc_runtimes) {
                             if (!rt.loaded) continue;
                             if (rt.luau_sandbox) {
+                                rt.luau_sandbox->host_ctx.current_tick = room.tick;
                                 if (!rt.luau_sandbox->has_on_user_leave) continue;
                                 if (!rt.luau_sandbox->execute_on_user_leave(leaving_id)) handle_runtime_failure(rt, "on_user_leave");
                                 continue;
                             }
                             if (!rt.sandbox || !rt.sandbox->has_on_user_leave) continue;
-                            if (!rt.sandbox->execute_on_user_leave(leaving_id, 25000)) {
+                            rt.sandbox->host_ctx.current_tick = room.tick;
+                            if (!rt.sandbox->execute_on_user_leave(leaving_id,
+                                    std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                                 handle_runtime_failure(rt, "on_user_leave");
                             }
                         }
@@ -1928,12 +1975,14 @@ int main(int argc, char* argv[]) {
             if (!rt.loaded) continue;
             const double dt = 1.0 / 20.0; // server tick rate (20 Hz)
             if (rt.luau_sandbox) {
+                rt.luau_sandbox->host_ctx.current_tick = room.tick;
                 if (!rt.luau_sandbox->has_on_tick) continue;
                 if (!rt.luau_sandbox->execute_on_tick(dt)) handle_runtime_failure(rt, "on_tick");
                 continue;
             }
             if (!rt.sandbox || !rt.sandbox->has_on_tick) continue;
-            if (!rt.sandbox->execute_on_tick(25000)) {
+            rt.sandbox->host_ctx.current_tick = room.tick;
+            if (!rt.sandbox->execute_on_tick(std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                 handle_runtime_failure(rt, "on_tick");
             }
         }

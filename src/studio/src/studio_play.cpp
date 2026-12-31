@@ -47,6 +47,7 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
         crumblt::client_script::Options opts;
         opts.allow_editor = true;
         if (!session.script_capabilities.empty()) opts.capabilities = session.script_capabilities;
+        opts.limits = session.script_limits;
         // Client script print/warn/error lines go to the Studio Developer
         // Console (drained on the UI thread from luau_output_queue).
         opts.output_sink = [&session](int level, const std::string& source, const std::string& text) {
@@ -674,6 +675,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         std::filesystem::file_time_type mtime{};
         bool loaded{false};
         std::vector<uint8_t> state_blob;
+        // Effective (context-filtered) capabilities + clamped limits.
+        std::shared_ptr<std::unordered_set<std::string>> caps;
+        crumblt::capabilities::ScriptLimits limits{};
     };
     std::vector<PlayScriptRuntime> scripts;
     scripts.reserve(session.script_specs.size());
@@ -712,6 +716,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.runtime = spec.runtime.empty() ? "wasm" : spec.runtime;
         rt.context = spec.context;
         rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
+        rt.caps = std::make_shared<std::unordered_set<std::string>>(
+            studio_effective_capabilities(session.manifest_info, rt.script_id, rt.context, false));
+        rt.limits = session.script_limits;
         scripts.push_back(std::move(rt));
     }
     // Slice 3.5 mirror of server slice 3: every Play Mode runtime is
@@ -841,17 +848,27 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
             candidate->caller_context = rt.context;
             candidate->allow_server_services = true;
-            if (!candidate->init(nullptr, crumblt::luau::kDefaultInstructionBudget,
-                                 crumblt::luau::kDefaultMemoryLimitBytes,
+            if (!rt.caps) {
+                rt.caps = std::make_shared<std::unordered_set<std::string>>(
+                    studio_effective_capabilities(session.manifest_info, rt.script_id, rt.context, false));
+            }
+            const auto& limits = rt.limits;
+            if (!candidate->init(nullptr, limits.luau_instruction_budget,
+                                 static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                                     crumblt::luau::kMaxMemoryLimitBytes)),
                                  &srv_reg, &id_to_entity, &next_ugc_id,
-                                 &session.script_capabilities, &online_user_ids,
+                                 rt.caps.get(), &online_user_ids,
                                  rt.script_id, rt.generation, rt.persist_across_reload,
-                                 rt.entity_id, 256)) {
+                                 rt.entity_id, limits.spawn_limit)) {
                 session.script_errors++;
                 std::cerr << "[Studio] Play Mode script init failed ("
                           << script_label(rt) << "): " << candidate->last_error << "\n";
                 return false;
             }
+            candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
+            candidate->host_ctx.script_context = rt.context;
+            candidate->host_ctx.current_tick = session.server_tick.load();
+            candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
             // Register every active ModuleScript entity for require().
@@ -922,16 +939,27 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             return true;
         }
         auto candidate = std::make_unique<crumblt::wasm::WasmSandbox>();
-        if (!candidate->init(nullptr, rt.fuel_limit, 16 * 1024 * 1024,
+        if (!rt.caps) {
+            rt.caps = std::make_shared<std::unordered_set<std::string>>(
+                studio_effective_capabilities(session.manifest_info, rt.script_id, rt.context, false));
+        }
+        const auto& limits = rt.limits;
+        if (!candidate->init(nullptr, std::min<uint64_t>(rt.fuel_limit, limits.wasm_tick_fuel),
+                             static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
+                                 crumblt::wasm::kMaxMemoryLimitBytes)),
                              &srv_reg, &id_to_entity, &next_ugc_id,
-                             &session.script_capabilities, &online_user_ids,
+                             rt.caps.get(), &online_user_ids,
                              rt.script_id, rt.generation, rt.persist_across_reload,
-                             rt.entity_id, 256)) {
+                             rt.entity_id, limits.spawn_limit)) {
             session.script_errors++;
             std::cerr << "[Studio] Play Mode script init failed ("
                       << script_label(rt) << "): " << candidate->last_error << "\n";
             return false;
         }
+        candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
+        candidate->host_ctx.script_context = rt.context;
+        candidate->host_ctx.current_tick = session.server_tick.load();
+        candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         candidate->host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn_name,
                                                    const std::string& args_json) -> bool {
@@ -1167,10 +1195,13 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                         if (!rt.loaded) continue;
                                         bool ok = false;
                                         if (rt.luau_sandbox) {
+                                            rt.luau_sandbox->host_ctx.current_tick = session.server_tick.load();
                                             ok = !rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id);
                                             relay_luau_output(rt, *rt.luau_sandbox);
                                         } else if (rt.sandbox) {
-                                            ok = !rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id, 25000);
+                                            rt.sandbox->host_ctx.current_tick = session.server_tick.load();
+                                            ok = !rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id,
+                                                std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel));
                                         }
                                         if (!ok) {
                                             session.script_errors++;
@@ -1321,6 +1352,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             if (!rt.loaded) continue;
             if (rt.tick_interval > 1 && (tick % rt.tick_interval != 0)) continue;
             if (rt.luau_sandbox) {
+                rt.luau_sandbox->host_ctx.current_tick = tick;
                 if (!rt.luau_sandbox->has_on_tick) continue;
                 session.script_ticks++;
                 if (!rt.luau_sandbox->execute_on_tick(0.05)) {
@@ -1331,9 +1363,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                     relay_luau_output(rt, *rt.luau_sandbox);
                 }
             } else if (rt.sandbox) {
+                rt.sandbox->host_ctx.current_tick = tick;
                 if (!rt.sandbox->has_on_tick) continue;
                 session.script_ticks++;
-                if (!rt.sandbox->execute_on_tick(rt.fuel_limit)) {
+                if (!rt.sandbox->execute_on_tick(std::min<uint64_t>(rt.fuel_limit, rt.limits.wasm_tick_fuel))) {
                     session.script_errors++;
                     handle_play_runtime_failure(rt, "on_tick");
                 }
@@ -1527,6 +1560,11 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
             session.script_capabilities = manifest_info.capabilities;
         }
     }
+    // Persist the effective manifest view for this Play session: per-script
+    // rules/deny and limits apply to both the embedded server and client hosts.
+    manifest_info.capabilities = session.script_capabilities;
+    session.manifest_info = manifest_info;
+    session.script_limits = studio_manifest_limits(manifest_info);
 
 
     auto initial_snap = session.edit_snapshot;

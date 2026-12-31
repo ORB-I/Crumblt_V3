@@ -11,6 +11,7 @@
 
 #include "crumblt/core/logger.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/capabilities.hpp"
 
 #include <Luau/Compiler.h>
 #include <lua.h>
@@ -193,9 +194,16 @@ void emit_output(LuauSandbox* sb, int level, const std::string& text) {
         // Flood guard: a print loop must not grow this without bound.
         if (sb->pending_output.size() > 512) sb->pending_output.erase(sb->pending_output.begin(), sb->pending_output.begin() + 128);
     }
+    if (sb) {
+        // Structured host log line (ABI v2): [script:<name>/<context>] <level>: ...
+        // routed through the per-script rate limiter; the drained console queue
+        // above is deliberately not rate-limited so Studio keeps every line.
+        const int host_level = level >= 2 ? 3 : (level == 1 ? 2 : 1);
+        sb->host_ctx.emit_log(host_level, clean);
+        return;
+    }
     const std::string tag = (level == 2 ? "[Luau error]" : level == 1 ? "[Luau warn]" : "[Luau print]");
-    const std::string msg = sb ? (tag + " (script '" + sb->host_ctx.script_id + "') " + clean)
-                               : (tag + " " + clean);
+    const std::string msg = tag + " " + clean;
     switch (level) {
         case 2: crumblt::log::error(0, -1, -1, "Luau", msg); break;
         case 1: crumblt::log::warn(0, -1, -1, "Luau", msg); break;
@@ -234,9 +242,13 @@ int fn_warn(lua_State* L) {
 }
 
 int deny(lua_State* L, const char* cap, LuauSandbox* sb) {
-    std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
-              << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
-    luaL_error(L, "capability denied: %s", cap); return 0;
+    // Log the first denial per capability per script instance; repeated
+    // denials still raise the Lua error so loops cannot keep calling silently.
+    if (!sb || sb->host_ctx.note_capability_denial(cap)) {
+        std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
+                  << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
+    }
+    luaL_error(L, "ERR_CAPABILITY capability denied: %s", cap); return 0;
 }
 
 // env.spawn_prop(mesh_id, x, y, z [, rx, ry, rz]) -> entity_id or error.
@@ -734,9 +746,11 @@ bool entity_has_component(const crumblt::Registry& reg, entt::entity e, const st
 void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp);
 
 int deny_object(lua_State* L, LuauSandbox* sb, const char* cap) {
-    std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
-              << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
-    luaL_error(L, "capability denied: %s", cap);
+    if (!sb || sb->host_ctx.note_capability_denial(cap)) {
+        std::cerr << "[Luau Host ABI] Capability denied: " << cap << " by script '"
+                  << (sb ? sb->host_ctx.script_id : std::string("?")) << "'\n";
+    }
+    luaL_error(L, "ERR_CAPABILITY capability denied: %s", cap);
     return 0;
 }
 
@@ -2125,6 +2139,49 @@ int fn_component_newindex(lua_State* L) {
     return 0;
 }
 
+// env.has_capability(name) / env.can(name) -> bool. Reports the effective
+// capability set the host passed to init(); a null set means the internal
+// full-trust harness, which may query any canonical capability but is never
+// granted unknown names.
+int fn_env_has_capability(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb || lua_gettop(L) < 1) { lua_pushboolean(L, 0); return 1; }
+    const char* name = lua_tostring(L, 1);
+    bool allowed = false;
+    if (name && *name) {
+        if (sb->host_ctx.capabilities) {
+            allowed = sb->host_ctx.capabilities->find(name) != sb->host_ctx.capabilities->end();
+        } else {
+            allowed = crumblt::capabilities::is_known_capability(name);
+        }
+    }
+    lua_pushboolean(L, allowed ? 1 : 0);
+    return 1;
+}
+
+// env.list_capabilities() -> { "name", ... } (sorted, read-only content).
+int fn_env_list_capabilities(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    std::vector<std::string> names;
+    if (sb) {
+        if (sb->host_ctx.capabilities) {
+            names.assign(sb->host_ctx.capabilities->begin(), sb->host_ctx.capabilities->end());
+        } else {
+            for (const auto& info : crumblt::capabilities::all_capabilities()) {
+                names.emplace_back(info.name);
+            }
+        }
+    }
+    std::sort(names.begin(), names.end());
+    lua_createtable(L, static_cast<int>(names.size()), 0);
+    int idx = 1;
+    for (const auto& name : names) {
+        lua_pushlstring(L, name.data(), name.size());
+        lua_rawseti(L, -2, idx++);
+    }
+    return 1;
+}
+
 void bind_host(lua_State* L, LuauSandbox* sb) {
     lua_pushlightuserdata(L, sb);
     lua_setglobal(L, "__crumblt_sandbox__");
@@ -2143,6 +2200,12 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
     bind("get_entity_x", fn_get_entity_x);
     bind("get_entity_y", fn_get_entity_y);
     bind("get_entity_z", fn_get_entity_z);
+    bind("has_capability", fn_env_has_capability);
+    bind("can", fn_env_has_capability);
+    bind("list_capabilities", fn_env_list_capabilities);
+    // ABI v2 host version (mirrors WASM env.api_version()).
+    lua_pushinteger(L, static_cast<lua_Integer>(crumblt::capabilities::kScriptAbiVersion));
+    lua_setfield(L, -2, "api_version");
     lua_setglobal(L, "env");
     // print/warn: C closures with this sandbox as upvalue 1, same pattern
     // as env.*. Bound after strip_globals ran, before any chunk loads.
@@ -2748,6 +2811,11 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     host_ctx.owner_entity_id = owner_entity_id;
     host_ctx.spawn_limit = spawn_limit_in;
     host_ctx.owned_entity_ids = &owned_entity_ids;
+    host_ctx.script_name.clear();
+    host_ctx.script_context = caller_context;
+    host_ctx.current_tick = 0;
+    host_ctx.logged_capability_denials.clear();
+    host_ctx.log_limiter.reset();
 
     auto* alloc = new AllocState{0, memory_limit, false};
     L = lua_newstate(capped_alloc, alloc);
@@ -2787,6 +2855,7 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
 bool LuauSandbox::load_source(const std::string& source, const std::string& name, bool run_init) {
     if (!L) { last_error = "no Luau state"; return false; }
     module_name = name;
+    host_ctx.script_name = name;
     module_byte_size = source.size();
     Luau::CompileOptions opts;
     opts.optimizationLevel = 1;

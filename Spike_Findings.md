@@ -1053,3 +1053,52 @@ existing `load_runtime`/tick loop.
   link blocked while the editor is running - not killed); headless
   interp smoothing regression added (midpoint between samples +
   damp convergence, runs on next linked headless); unit tests pass.
+
+## 21. M0 scripting foundations (capabilities, manifest v1, ABI v2, errors, logs, limits)
+
+- Canonical capability table lives in `crumblt::capabilities`
+  (`src/core/src/capabilities.cpp`): 32 caps, each with allowed contexts
+  and a machine scope. `gui_*`/`input`/`camera` are ClientMachine
+  (Client/Editor locally, Replicated/Module only on a client machine);
+  `datastore` is ServerMachine; everything else is Any. Unknown capability
+  names are always denied. Legacy 7 caps are preserved as
+  `legacy_default_capabilities()`; `untrusted_default_capabilities()` is
+  the restrictive baseline (`identity`, `log`, `read_transform`,
+  `hierarchy_read`, `scene_query`, `attributes`).
+- Manifest parser shared by server + Studio (`parse_manifest_json`):
+  absent `version` = v0 legacy (lenient, unknown caps dropped); `version: 1`
+  = strict (unknown keys/caps, bad types, unknown limits keys, version != 1
+  rejected -> all capabilities denied). v1 adds `deny`, per-script `scripts`
+  rules (`capabilities` allow list replaces defaults; `untrusted: true`
+  uses the restrictive baseline; `deny` inherits defaults minus denies),
+  and clamped `limits`. Resolution order: grants/deny (deny-wins) then
+  context filter. Keys normalized (slashes, no leading ./,
+  case-insensitive), exact match then longest path suffix.
+- Host ABI v2: WASM imports `env.log(level, ptr, len)` and
+  `env.api_version() -> 2`; optional exported `abi_version() -> i32` is
+  checked at load (1..2 accepted, else `ERR_LOAD incompatible ABI version`).
+  Unknown imports/type mismatches fail with `ERR_LOAD ...` at load time.
+  Luau `env` exposes read-only `api_version = 2`, `has_capability`,
+  `can`, `list_capabilities` (null capability set => canonical caps only,
+  unknown denied).
+- Error taxonomy in `script_errors.hpp`: `ERR_PARSE`, `ERR_LOAD`,
+  `ERR_CAPABILITY`, `ERR_LIMIT_MEMORY`, `ERR_LIMIT_FUEL`, `ERR_LIMIT_RATE`,
+  `ERR_LIMIT_SPAWN`, `ERR_INVALID_ARG`, `ERR_INVALID_HANDLE`,
+  `ERR_OWNERSHIP`, `ERR_NOT_FOUND`, `ERR_CYCLE`, `ERR_TIMEOUT`, `ERR_TRAP`,
+  `ERR_SERIALIZE`, `ERR_INTERNAL`. Capability denials are now
+  `ERR_CAPABILITY capability denied: <cap>` in both runtimes; the first
+  denial per capability per script instance is logged once.
+- Structured script log line (both runtimes):
+  `[script:<name>/<context>] <level>: <message> (entity=<id> tick=<n>)`,
+  sanitized + truncated to 1 KiB, rate-limited per script
+  (`LogRateLimiter`, default 64 lines/s) with one dropped-summary line.
+  Found and fixed a double-count bug in the limiter (admit and
+  take_dropped_summary both rolled drops into pending) via unit tests.
+- Runtime limits (manifest `limits`, clamped) applied at sandbox init in
+  server (`main.cpp`), Studio Play embedded server and `ClientScriptRuntime`.
+- Verification: build of core/server/tests/studio-legacy/client-legacy
+  clean; `build/tests/crumblt-tests.exe` from repo root all passed;
+  `ctest --test-dir build` 1/1 passed (working directory fixed to repo
+  root in tests/CMakeLists.txt); Studio `--headless` smoke ok.
+- Details: `Specifications/Scripting_API.md` §2/§3/§5/§7 updated.
+

@@ -11,6 +11,8 @@ add_library(crumblt-core STATIC
     src/services.cpp
     src/assets.cpp
     src/gltf.cpp
+    src/capabilities.cpp
+    src/script_errors.cpp
     src/wasm_sandbox.cpp
     src/wasm_host_abi.cpp
     src/luau_sandbox.cpp
@@ -39,6 +41,8 @@ add_library(crumblt-core STATIC
     include/crumblt/core/render_quality.hpp
     include/crumblt/core/shadow_gl.hpp
     include/crumblt/core/assets.hpp
+    include/crumblt/core/capabilities.hpp
+    include/crumblt/core/script_errors.hpp
     include/crumblt/core/wasm_sandbox.hpp
     include/crumblt/core/wasm_host_abi.hpp
     include/crumblt/core/luau_sandbox.hpp

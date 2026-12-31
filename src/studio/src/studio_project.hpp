@@ -33,4 +33,8 @@ std::string studio_manifest_norm_key(std::string value);
 bool studio_manifest_persist_for(const ScriptManifestInfo& manifest, const std::string& script_id);
 bool load_script_manifest_info(const std::string& manifest_path, ScriptManifestInfo& info);
 bool load_capability_manifest(const std::string& manifest_path, std::unordered_set<std::string>& caps);
+std::unordered_set<std::string> studio_effective_capabilities(
+    const ScriptManifestInfo& manifest, const std::string& script_id,
+    const std::string& context = "Server", bool on_client_machine = false);
+crumblt::capabilities::ScriptLimits studio_manifest_limits(const ScriptManifestInfo& manifest);
 } // namespace crumblt::studio_project

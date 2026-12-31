@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "crumblt/core/capabilities.hpp"
 namespace crumblt::server_helpers {
 inline constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
 inline constexpr size_t kMaxScriptBytes = 1024u * 1024u;
@@ -26,7 +27,25 @@ bool is_script_module_extension(const std::filesystem::path& path);
 std::string canonical_script_key(const std::string& path);
 std::string stable_script_id(const std::string& path);
 std::string normalize_manifest_script_key(std::string value);
-struct ScriptManifest { std::string script_path; std::unordered_set<std::string> capabilities; bool persist_across_reload{false}; std::unordered_map<std::string, bool> persist_overrides; std::vector<std::string> trusted_native; };
+struct ScriptManifest {
+    // 0 = legacy v1.5 manifest (lenient), 1 = versioned manifest.
+    uint32_t version{0};
+    std::string script_path;
+    std::unordered_set<std::string> capabilities;
+    std::unordered_set<std::string> deny;
+    std::unordered_map<std::string, crumblt::capabilities::CapabilityRule> scripts;
+    crumblt::capabilities::ScriptLimits limits{};
+    bool persist_across_reload{false};
+    std::unordered_map<std::string, bool> persist_overrides;
+    std::vector<std::string> trusted_native;
+};
 bool manifest_persist_for(const ScriptManifest& manifest, const std::string& script_id);
+// Effective capability set for one script instance: manifest/per-script rule
+// (deny wins, untrusted baseline) filtered by runtime context/machine.
+std::unordered_set<std::string> effective_capabilities_for(
+    const ScriptManifest& manifest, const std::string& script_id,
+    const std::string& context = "Server", bool on_client_machine = false);
+// Clamped runtime limits declared by the manifest.
+crumblt::capabilities::ScriptLimits manifest_limits(const ScriptManifest& manifest);
 ScriptManifest load_script_manifest(const std::string& manifest_path);
 } // namespace crumblt::server_helpers

@@ -17,4 +17,7 @@ wasm_trap_t* host_get_entity_z(void* env, wasmtime_caller_t* caller, const wasmt
 // Scripting API v2 WASM parity (section 7).
 wasm_trap_t* host_call_script(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_require(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+// ABI v2: structured logging and host ABI version handshake.
+wasm_trap_t* host_log(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_api_version(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 } // namespace crumblt::wasm::host_abi

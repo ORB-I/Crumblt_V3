@@ -13,6 +13,7 @@
 
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/ecs.hpp"
+#include "crumblt/core/script_errors.hpp"
 
 namespace crumblt::wasm {
 inline constexpr uint64_t kDefaultFuelLimit = 10000;
@@ -46,6 +47,24 @@ struct HostContext {
     // success; false maps to i32 0 in the guest.
     std::function<bool(uint32_t, const std::string&, const std::string&)> call_script_host;
     std::function<bool(uint32_t)> require_script_host;
+
+    // Structured logging / diagnostics (M0). script_name is the display name
+    // (falls back to script_id); log_sink receives sanitized lines after the
+    // per-script rate limiter; emit_log also writes the stable host log line.
+    std::string script_name;
+    std::string script_context{"Server"};
+    uint64_t current_tick{0};
+    std::function<void(int level, const std::string& message)> log_sink;
+    mutable crumblt::script_errors::LogRateLimiter log_limiter{};
+    mutable std::unordered_set<std::string> logged_capability_denials;
+
+    // True the first time a capability denial is seen for this script
+    // instance, so repeated denials of the same capability log only once.
+    bool note_capability_denial(const char* cap) const;
+    // Emits a script log line (level: 0=debug, 1=info, 2=warn, 3=error)
+    // through the rate limiter and structured host log. Returns false when
+    // dropped by the rate limiter.
+    bool emit_log(int level, const std::string& message) const;
 
     bool has_capability(const char* cap) const {
         if (!capabilities) return true; // Used by internal Spike A self-tests.

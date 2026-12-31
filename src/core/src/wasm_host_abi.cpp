@@ -1,11 +1,19 @@
 #include "crumblt/core/wasm_host_abi.hpp"
+#include "crumblt/core/capabilities.hpp"
 #include <cmath>
 #include <cstring>
 #include <iostream>
 namespace crumblt::wasm::host_abi {
 using crumblt::wasm::HostContext;
-static wasm_trap_t* capability_denied_trap(const char* capability) {
-    std::string msg = std::string("capability denied: ") + capability;
+static wasm_trap_t* capability_denied_trap(HostContext* ctx, const char* capability) {
+    // Log the first denial of each capability per script instance; repeated
+    // denials still trap so a loop cannot silently keep calling.
+    if (!ctx || ctx->note_capability_denial(capability)) {
+        std::cerr << "[WASM Host ABI] Capability denied: " << capability;
+        if (ctx && !ctx->script_id.empty()) std::cerr << " (script '" << ctx->script_id << "')";
+        std::cerr << "\n";
+    }
+    std::string msg = std::string("ERR_CAPABILITY capability denied: ") + capability;
     return wasmtime_trap_new(msg.c_str(), msg.size());
 }
 
@@ -38,8 +46,7 @@ wasm_trap_t* host_set_transform(
     }
 
     if (!ctx->has_capability("set_transform")) {
-        std::cerr << "[WASM Host ABI] Capability denied: set_transform\n";
-        return capability_denied_trap("set_transform");
+        return capability_denied_trap(ctx, "set_transform");
     }
 
     uint32_t entity_id = static_cast<uint32_t>(args[0].of.i32);
@@ -95,8 +102,7 @@ wasm_trap_t* host_spawn_prop(
     }
 
     if (!ctx->has_capability("spawn_prop")) {
-        std::cerr << "[WASM Host ABI] Capability denied: spawn_prop\n";
-        return capability_denied_trap("spawn_prop");
+        return capability_denied_trap(ctx, "spawn_prop");
     }
 
     int32_t prop_type = args[0].of.i32;
@@ -197,8 +203,7 @@ wasm_trap_t* host_get_local_user(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("identity")) {
-        std::cerr << "[WASM Host ABI] Capability denied: get_local_user (identity)\n";
-        return capability_denied_trap("identity");
+        return capability_denied_trap(ctx, "identity");
     }
     results[0].of.i32 = static_cast<int32_t>(ctx->local_user_entity_id);
     return nullptr;
@@ -223,8 +228,7 @@ wasm_trap_t* host_get_users(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("identity")) {
-        std::cerr << "[WASM Host ABI] Capability denied: get_users (identity)\n";
-        return capability_denied_trap("identity");
+        return capability_denied_trap(ctx, "identity");
     }
     if (ctx->online_user_ids) {
         results[0].of.i32 = static_cast<int32_t>(ctx->online_user_ids->size());
@@ -266,8 +270,7 @@ wasm_trap_t* host_get_owned_count(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("spawn_prop")) {
-        std::cerr << "[WASM Host ABI] Capability denied: get_owned_count (spawn_prop)\n";
-        return capability_denied_trap("spawn_prop");
+        return capability_denied_trap(ctx, "spawn_prop");
     }
     results[0].of.i32 = static_cast<int32_t>(collect_owned_entity_ids(*ctx).size());
     return nullptr;
@@ -290,8 +293,7 @@ wasm_trap_t* host_get_owned_entity(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("spawn_prop")) {
-        std::cerr << "[WASM Host ABI] Capability denied: get_owned_entity (spawn_prop)\n";
-        return capability_denied_trap("spawn_prop");
+        return capability_denied_trap(ctx, "spawn_prop");
     }
     if (nargs < 1) return nullptr;
     const int32_t index = args[0].of.i32;
@@ -320,8 +322,7 @@ wasm_trap_t* host_get_entity_axis(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability(cap)) {
-        std::cerr << "[WASM Host ABI] Capability denied: " << cap << "\n";
-        return capability_denied_trap(cap);
+        return capability_denied_trap(ctx, cap);
     }
 
     uint32_t entity_id = static_cast<uint32_t>(args[0].of.i32);
@@ -377,8 +378,7 @@ wasm_trap_t* host_call_script(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("call_scripts")) {
-        std::cerr << "[WASM Host ABI] Capability denied: call_script (call_scripts)\n";
-        return capability_denied_trap("call_scripts");
+        return capability_denied_trap(ctx, "call_scripts");
     }
     if (!ctx->call_script_host || nargs < 5) return nullptr;
     const uint32_t target_id = static_cast<uint32_t>(args[0].of.i32);
@@ -412,8 +412,7 @@ wasm_trap_t* host_require(
     auto* ctx = static_cast<HostContext*>(env);
     if (!ctx) return nullptr;
     if (!ctx->has_capability("call_scripts")) {
-        std::cerr << "[WASM Host ABI] Capability denied: require (call_scripts)\n";
-        return capability_denied_trap("call_scripts");
+        return capability_denied_trap(ctx, "call_scripts");
     }
     if (!ctx->require_script_host || nargs < 1) return nullptr;
     const uint32_t target_id = static_cast<uint32_t>(args[0].of.i32);
@@ -421,5 +420,53 @@ wasm_trap_t* host_require(
     return nullptr;
 }
 
+// env.log(level: i32, ptr: i32, len: i32): structured script log line.
+// level: 0=debug, 1=info, 2=warn, 3=error. Message bytes are read from guest
+// memory, sanitized, rate-limited and emitted through HostContext::emit_log.
+wasm_trap_t* host_log(
+    void* env,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* args,
+    size_t nargs,
+    wasmtime_val_t* results,
+    size_t nresults
+) {
+    (void)results;
+    (void)nresults;
+    auto* ctx = static_cast<HostContext*>(env);
+    if (!ctx) return nullptr;
+    if (!ctx->has_capability("log")) {
+        return capability_denied_trap(ctx, "log");
+    }
+    if (nargs < 3) return nullptr;
+    const int32_t raw_level = args[0].of.i32;
+    const uint32_t ptr = static_cast<uint32_t>(args[1].of.i32);
+    uint32_t len = static_cast<uint32_t>(args[2].of.i32);
+    if (len > 4096) len = 4096;
+    std::string msg;
+    if (!read_guest_bytes(caller, ptr, len, msg)) return nullptr;
+    const int level = raw_level < 0 ? 1 : (raw_level > 3 ? 3 : static_cast<int>(raw_level));
+    ctx->emit_log(level, msg);
+    return nullptr;
+}
+
+// env.api_version() -> i32: host scripting ABI version (currently 2).
+wasm_trap_t* host_api_version(
+    void* env,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* args,
+    size_t nargs,
+    wasmtime_val_t* results,
+    size_t nresults
+) {
+    (void)env;
+    (void)caller;
+    (void)args;
+    (void)nargs;
+    if (nresults < 1) return nullptr;
+    results[0].kind = WASMTIME_I32;
+    results[0].of.i32 = static_cast<int32_t>(crumblt::capabilities::kScriptAbiVersion);
+    return nullptr;
+}
 
 } // namespace crumblt::wasm::host_abi
