@@ -1485,6 +1485,22 @@ enum class EnumType : int {
     Font,
     HumanoidStateType,
     NormalId,
+    TextXAlignment,
+    TextYAlignment,
+    ScaleType,
+    SortOrder,
+    FillDirection,
+    HorizontalAlignment,
+    VerticalAlignment,
+    AutomaticSize,
+    MouseFilter,
+    ZIndexBehavior,
+    AspectType,
+    DominantAxis,
+    SafeAreaCompatibility,
+    TextTruncate,
+    ResampleMode,
+    AutomaticCanvasSize,
     Count
 };
 
@@ -1538,6 +1554,23 @@ const char* const kHumanoidStateTypeNames[] = {
     "Physics", "None", "GettingUp"
 };
 const char* const kNormalIdNames[] = {"Right", "Top", "Back", "Left", "Bottom", "Front"};
+// GUI enums (M5): indices match gui::enums::* in gui.hpp.
+const char* const kTextXAlignmentNames[] = {"Left", "Right", "Center"};
+const char* const kTextYAlignmentNames[] = {"Top", "Center", "Bottom"};
+const char* const kScaleTypeNames[] = {"Stretch", "Slice", "Tile", "Fit"};
+const char* const kSortOrderNames[] = {"LayoutOrder", "Name", "Index"};
+const char* const kFillDirectionNames[] = {"Horizontal", "Vertical"};
+const char* const kHorizontalAlignmentNames[] = {"Left", "Center", "Right"};
+const char* const kVerticalAlignmentNames[] = {"Top", "Center", "Bottom"};
+const char* const kAutomaticSizeNames[] = {"None", "X", "Y", "XY"};
+const char* const kMouseFilterNames[] = {"Stop", "Pass", "Ignore"};
+const char* const kZIndexBehaviorNames[] = {"Sibling", "Global"};
+const char* const kAspectTypeNames[] = {"FitWithinMaxSize", "ScaleWithParentSize"};
+const char* const kDominantAxisNames[] = {"Width", "Height"};
+const char* const kSafeAreaCompatibilityNames[] = {"None", "Fullscreen", "Legacy"};
+const char* const kTextTruncateNames[] = {"None", "AtEnd", "SplitWord"};
+const char* const kResampleModeNames[] = {"Default", "Pixelated"};
+const char* const kAutomaticCanvasSizeNames[] = {"None", "X", "Y", "XY"};
 
 template <size_t N>
 constexpr int enum_count(const char* const (&)[N]) { return static_cast<int>(N); }
@@ -1558,6 +1591,22 @@ const EnumDef kEnumDefs[] = {
     {"Font", kFontNames, enum_count(kFontNames)},
     {"HumanoidStateType", kHumanoidStateTypeNames, enum_count(kHumanoidStateTypeNames)},
     {"NormalId", kNormalIdNames, enum_count(kNormalIdNames)},
+    {"TextXAlignment", kTextXAlignmentNames, enum_count(kTextXAlignmentNames)},
+    {"TextYAlignment", kTextYAlignmentNames, enum_count(kTextYAlignmentNames)},
+    {"ScaleType", kScaleTypeNames, enum_count(kScaleTypeNames)},
+    {"SortOrder", kSortOrderNames, enum_count(kSortOrderNames)},
+    {"FillDirection", kFillDirectionNames, enum_count(kFillDirectionNames)},
+    {"HorizontalAlignment", kHorizontalAlignmentNames, enum_count(kHorizontalAlignmentNames)},
+    {"VerticalAlignment", kVerticalAlignmentNames, enum_count(kVerticalAlignmentNames)},
+    {"AutomaticSize", kAutomaticSizeNames, enum_count(kAutomaticSizeNames)},
+    {"MouseFilter", kMouseFilterNames, enum_count(kMouseFilterNames)},
+    {"ZIndexBehavior", kZIndexBehaviorNames, enum_count(kZIndexBehaviorNames)},
+    {"AspectType", kAspectTypeNames, enum_count(kAspectTypeNames)},
+    {"DominantAxis", kDominantAxisNames, enum_count(kDominantAxisNames)},
+    {"SafeAreaCompatibility", kSafeAreaCompatibilityNames, enum_count(kSafeAreaCompatibilityNames)},
+    {"TextTruncate", kTextTruncateNames, enum_count(kTextTruncateNames)},
+    {"ResampleMode", kResampleModeNames, enum_count(kResampleModeNames)},
+    {"AutomaticCanvasSize", kAutomaticCanvasSizeNames, enum_count(kAutomaticCanvasSizeNames)},
 };
 constexpr int kEnumTypeCount = static_cast<int>(EnumType::Count);
 

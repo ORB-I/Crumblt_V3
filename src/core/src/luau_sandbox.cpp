@@ -705,6 +705,7 @@ int fn_node_index(lua_State* L);
 int fn_node_newindex(lua_State* L);
 int fn_node_tostring(lua_State* L);
 int fn_node_method(lua_State* L);
+bool push_gui_player_gui(lua_State* L, LuauSandbox* sb);
 int fn_component_index(lua_State* L);
 int fn_component_newindex(lua_State* L);
 int fn_component_tostring(lua_State* L);
@@ -1244,6 +1245,10 @@ void fire_event_hub(LuauSandbox* sb, const std::string& event_name, const Script
 
 int fn_conn_tostring(lua_State* L) { lua_pushliteral(L, "Connection"); return 1; }
 
+// Implemented with the M5 GUI bindings; releases the host connection once the
+// last Luau listener for a node/event is gone.
+void gui_after_listener_removed(lua_State* L, LuauSandbox* sb, const std::string& key);
+
 int fn_conn_newindex(lua_State* L) {
     luaL_error(L, "Connection.Connected is read-only");
     return 0;
@@ -1253,7 +1258,11 @@ int fn_conn_disconnect(lua_State* L) {
     auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
     const char* key_ptr = lua_tostring(L, lua_upvalueindex(2));
     const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(3)));
-    if (sb && key_ptr) erase_signal_listener(L, sb, key_ptr, id);
+    if (sb && key_ptr) {
+        const std::string key = key_ptr;
+        erase_signal_listener(L, sb, key, id);
+        if (key.rfind("gui:", 0) == 0) gui_after_listener_removed(L, sb, key);
+    }
     return 0;
 }
 
@@ -1837,6 +1846,9 @@ void apply_tween_value(LuauSandbox* sb, uint32_t target_id, const LuauSandbox::T
     }
 }
 
+bool is_gui_instance_table(lua_State* L, int idx);
+int create_gui_tween(lua_State* L, LuauSandbox* sb, int target_idx, int info_idx, int goals_idx);
+
 int fn_tween_create(lua_State* L) {
     auto* sb = sandbox_of(L);
     if (!sb) { lua_pushnil(L); return 1; }
@@ -1854,6 +1866,7 @@ int fn_tween_create(lua_State* L) {
     const int target_idx = 1 + off;
     const int info_idx = 2 + off;
     const int goals_idx = 3 + off;
+    if (is_gui_instance_table(L, target_idx)) return create_gui_tween(L, sb, target_idx, info_idx, goals_idx);
     NodeInfo node;
     if (!read_node(L, target_idx, node) || node.is_service || node.is_events) {
         luaL_error(L, "TweenService:Create: target must be an instance node");
@@ -2233,11 +2246,15 @@ void push_bindable_function(lua_State* L, LuauSandbox* sb, int id) {
     lua_setmetatable(L, -2);
 }
 
+// Returns true when class_name was a GUI class (value pushed or error raised).
+bool fn_gui_instance_new(lua_State* L, LuauSandbox* sb, const std::string& class_name);
+
 int fn_instance_new(lua_State* L) {
     auto* sb = sandbox_of(L);
     if (!sb) { lua_pushnil(L); return 1; }
     const char* cls = luaL_checkstring(L, 1);
     const std::string class_name = cls ? cls : "";
+    if (fn_gui_instance_new(L, sb, class_name)) return 1;
     if (class_name == "BindableEvent") {
         const int id = sb->next_instance_id++;
         sb->bindable_destroyed[id] = false;
@@ -3029,6 +3046,12 @@ int fn_node_index(lua_State* L) {
     if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
     const std::string key = lua_tostring(L, 2);
 
+    if (!node.is_service && !node.is_events && key == "PlayerGui" && sb->gui_host() &&
+        sb->host_ctx.local_user_entity_id != 0 && node.id == sb->host_ctx.local_user_entity_id) {
+        if (push_gui_player_gui(L, sb)) return 1;
+        lua_pushnil(L);
+        return 1;
+    }
     if (is_node_method(key.c_str())) {
         lua_pushlightuserdata(L, sb);
         lua_pushlstring(L, key.data(), key.size());
@@ -3457,6 +3480,10 @@ int fn_node_method(lua_State* L) {
         if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
         if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "WaitForChild: name must be a string"); return 0; }
         const std::string name = lua_tostring(L, 2);
+        if (!node.is_service && name == "PlayerGui" && sb->gui_host() &&
+            sb->host_ctx.local_user_entity_id != 0 && node.id == sb->host_ctx.local_user_entity_id) {
+            if (push_gui_player_gui(L, sb)) return 1;
+        }
         double timeout = 1e30;
         if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
             if (lua_type(L, 3) != LUA_TNUMBER) {
@@ -4843,7 +4870,1463 @@ void runtime_notify_child(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id
     }
 }
 
+
+// ============================================================================
+// M5 GUI Luau API: instance metatables, properties, methods, signals, focus,
+// TweenService:Create for GUI instances and per-tick event dispatch.
+// ============================================================================
+
+namespace gui = crumblt::gui;
+
+gui::GuiScriptHost* gui_host_of(LuauSandbox* sb) {
+    return sb ? sb->gui_host() : nullptr;
+}
+
+// ---- Enum metadata (mirrors gui::enums ids and Enum.* in luau_stdlib) ------
+
+struct GuiEnumInfo {
+    const char* type_name;
+    const char* const* names;
+    int count;
+};
+
+template <size_t N>
+constexpr int gui_enum_count(const char* const (&)[N]) { return static_cast<int>(N); }
+
+const char* const kGuiTextXAlign[] = {"Left", "Right", "Center"};
+const char* const kGuiTextYAlign[] = {"Top", "Center", "Bottom"};
+const char* const kGuiHAlign[] = {"Left", "Center", "Right"};
+const char* const kGuiVAlign[] = {"Top", "Center", "Bottom"};
+const char* const kGuiScaleType[] = {"Stretch", "Slice", "Tile", "Fit"};
+const char* const kGuiSortOrder[] = {"LayoutOrder", "Name", "Index"};
+const char* const kGuiFillDir[] = {"Horizontal", "Vertical"};
+const char* const kGuiAutoSize[] = {"None", "X", "Y", "XY"};
+const char* const kGuiMouseFilter[] = {"Stop", "Pass", "Ignore"};
+const char* const kGuiZIndexBehavior[] = {"Sibling", "Global"};
+const char* const kGuiAspectType[] = {"FitWithinMaxSize", "ScaleWithParentSize"};
+const char* const kGuiDominantAxis[] = {"Width", "Height"};
+const char* const kGuiSafeArea[] = {"None", "Fullscreen", "Legacy"};
+const char* const kGuiTextTruncate[] = {"None", "AtEnd", "SplitWord"};
+const char* const kGuiResample[] = {"Default", "Pixelated"};
+const char* const kGuiAutoCanvas[] = {"None", "X", "Y", "XY"};
+
+const GuiEnumInfo* gui_enum_for_prop(const std::string& prop) {
+    static const GuiEnumInfo infos[] = {
+        {"TextXAlignment", kGuiTextXAlign, gui_enum_count(kGuiTextXAlign)},
+        {"TextYAlignment", kGuiTextYAlign, gui_enum_count(kGuiTextYAlign)},
+        {"HorizontalAlignment", kGuiHAlign, gui_enum_count(kGuiHAlign)},
+        {"VerticalAlignment", kGuiVAlign, gui_enum_count(kGuiVAlign)},
+        {"ScaleType", kGuiScaleType, gui_enum_count(kGuiScaleType)},
+        {"SortOrder", kGuiSortOrder, gui_enum_count(kGuiSortOrder)},
+        {"FillDirection", kGuiFillDir, gui_enum_count(kGuiFillDir)},
+        {"AutomaticSize", kGuiAutoSize, gui_enum_count(kGuiAutoSize)},
+        {"MouseFilter", kGuiMouseFilter, gui_enum_count(kGuiMouseFilter)},
+        {"ZIndexBehavior", kGuiZIndexBehavior, gui_enum_count(kGuiZIndexBehavior)},
+        {"AspectType", kGuiAspectType, gui_enum_count(kGuiAspectType)},
+        {"DominantAxis", kGuiDominantAxis, gui_enum_count(kGuiDominantAxis)},
+        {"SafeAreaCompatibility", kGuiSafeArea, gui_enum_count(kGuiSafeArea)},
+        {"TextTruncate", kGuiTextTruncate, gui_enum_count(kGuiTextTruncate)},
+        {"ResampleMode", kGuiResample, gui_enum_count(kGuiResample)},
+        {"AutomaticCanvasSize", kGuiAutoCanvas, gui_enum_count(kGuiAutoCanvas)},
+    };
+    for (const auto& info : infos) {
+        if (prop == info.type_name) return &info;
+    }
+    return nullptr;
+}
+
+void push_gui_enum_item(lua_State* L, const GuiEnumInfo* info, int value) {
+    if (!info || value < 0 || value >= info->count) {
+        lua_pushnumber(L, static_cast<double>(value));
+        return;
+    }
+    lua_getglobal(L, "Enum");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_pushnumber(L, static_cast<double>(value)); return; }
+    lua_getfield(L, -1, info->type_name);
+    if (!lua_istable(L, -1)) { lua_pop(L, 2); lua_pushnumber(L, static_cast<double>(value)); return; }
+    lua_getfield(L, -1, info->names[value]);
+    lua_remove(L, -2);
+    lua_remove(L, -2);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnumber(L, static_cast<double>(value));
+    }
+}
+
+// ---- Value conversion: GuiValue <-> Lua -----------------------------------
+
+bool gui_field_num(lua_State* L, int idx, const char* name, double& out) {
+    lua_getfield(L, idx, name);
+    const bool ok = lua_type(L, -1) == LUA_TNUMBER;
+    if (ok) out = static_cast<double>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    return ok;
+}
+
+bool gui_field_num2(lua_State* L, int idx, const char* a, const char* b, double& out) {
+    return gui_field_num(L, idx, a, out) || gui_field_num(L, idx, b, out);
+}
+
+bool gui_read_udim_at(lua_State* L, int idx, double& scale, double& offset) {
+    const bool s = gui_field_num2(L, idx, "Scale", "scale", scale);
+    const bool o = gui_field_num2(L, idx, "Offset", "offset", offset);
+    return s && o && std::isfinite(scale) && std::isfinite(offset);
+}
+
+bool gui_read_vec2_at(lua_State* L, int idx, double& x, double& y) {
+    const bool hx = gui_field_num2(L, idx, "x", "X", x);
+    const bool hy = gui_field_num2(L, idx, "y", "Y", y);
+    return hx && hy && std::isfinite(x) && std::isfinite(y);
+}
+
+bool gui_read_udim2_at(lua_State* L, int idx, gui::GuiUDim2& out) {
+    if (!lua_istable(L, idx) && !lua_isuserdata(L, idx)) return false;
+    double xs = 0, xo = 0, ys = 0, yo = 0;
+    lua_getfield(L, idx, "X");
+    bool have_x = false;
+    if (lua_istable(L, -1) || lua_isuserdata(L, -1)) {
+        have_x = gui_read_udim_at(L, lua_gettop(L), xs, xo);
+    }
+    lua_pop(L, 1);
+    if (have_x) {
+        lua_getfield(L, idx, "Y");
+        bool have_y = false;
+        if (lua_istable(L, -1) || lua_isuserdata(L, -1)) {
+            have_y = gui_read_udim_at(L, lua_gettop(L), ys, yo);
+        }
+        lua_pop(L, 1);
+        if (!have_y) return false;
+        out.x.scale = static_cast<float>(xs);
+        out.x.offset = static_cast<float>(xo);
+        out.y.scale = static_cast<float>(ys);
+        out.y.offset = static_cast<float>(yo);
+        return true;
+    }
+    // Plain array fallback: {xScale, xOffset, yScale, yOffset}.
+    if (lua_istable(L, idx)) {
+        double v[4] = {0, 0, 0, 0};
+        for (int i = 1; i <= 4; ++i) {
+            lua_rawgeti(L, idx, i);
+            if (lua_type(L, -1) != LUA_TNUMBER) { lua_pop(L, 1); return false; }
+            v[i - 1] = static_cast<double>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+        }
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !std::isfinite(v[3])) return false;
+        out.x.scale = static_cast<float>(v[0]);
+        out.x.offset = static_cast<float>(v[1]);
+        out.y.scale = static_cast<float>(v[2]);
+        out.y.offset = static_cast<float>(v[3]);
+        return true;
+    }
+    return false;
+}
+
+// Reads a Lua value into a GuiValue for the given property kind. Accepts
+// EnumItems (their .Value) for enum/number properties.
+bool gui_value_from_lua(lua_State* L, int idx, gui::PropKind kind, const std::string& prop,
+                        gui::GuiValue& out, std::string& err) {
+    switch (kind) {
+        case gui::PropKind::Bool: {
+            if (lua_type(L, idx) != LUA_TBOOLEAN) { err = "expected a boolean for " + prop; return false; }
+            out = gui::GuiValue::make_bool(lua_toboolean(L, idx) != 0);
+            return true;
+        }
+        case gui::PropKind::Number: {
+            if (lua_type(L, idx) == LUA_TNUMBER) {
+                const double n = static_cast<double>(lua_tonumber(L, idx));
+                if (!std::isfinite(n)) { err = prop + " must be a finite number"; return false; }
+                out = gui::GuiValue::make_number(n);
+                return true;
+            }
+            if (lua_istable(L, idx) || lua_isuserdata(L, idx)) {
+                double n = 0.0;
+                if (gui_field_num(L, idx, "Value", n) || gui_field_num(L, idx, "value", n)) {
+                    if (!std::isfinite(n)) { err = prop + " must be a finite number"; return false; }
+                    const GuiEnumInfo* expected = gui_enum_for_prop(prop);
+                    if (expected) {
+                        lua_getfield(L, idx, "EnumType");
+                        const bool has_type = lua_type(L, -1) == LUA_TSTRING;
+                        const std::string got = has_type ? lua_tostring(L, -1) : std::string();
+                        lua_pop(L, 1);
+                        if (has_type && got != expected->type_name) {
+                            err = prop + " expects Enum." + expected->type_name;
+                            return false;
+                        }
+                    }
+                    out = gui::GuiValue::make_number(n);
+                    return true;
+                }
+            }
+            err = prop + " expects a number or EnumItem";
+            return false;
+        }
+        case gui::PropKind::String: {
+            if (lua_type(L, idx) != LUA_TSTRING) { err = prop + " expects a string"; return false; }
+            size_t len = 0;
+            const char* s = lua_tolstring(L, idx, &len);
+            out = gui::GuiValue::make_string(std::string(s ? s : "", len));
+            return true;
+        }
+        case gui::PropKind::Color3: {
+            if (!lua_istable(L, idx) && !lua_isuserdata(L, idx)) { err = prop + " expects a Color3"; return false; }
+            double r = 0, g = 0, b = 0;
+            const bool hr = gui_field_num2(L, idx, "r", "R", r);
+            const bool hg = gui_field_num2(L, idx, "g", "G", g);
+            const bool hb = gui_field_num2(L, idx, "b", "B", b);
+            if (!hr || !hg || !hb || !std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                err = prop + " expects a Color3";
+                return false;
+            }
+            out = gui::GuiValue::make_color(gui::GuiColor3{static_cast<float>(r), static_cast<float>(g), static_cast<float>(b)});
+            return true;
+        }
+        case gui::PropKind::Vector2: {
+            if (!lua_istable(L, idx) && !lua_isuserdata(L, idx)) { err = prop + " expects a Vector2"; return false; }
+            double x = 0, y = 0;
+            if (!gui_read_vec2_at(L, idx, x, y)) { err = prop + " expects a Vector2"; return false; }
+            out = gui::GuiValue::make_vec2(gui::GuiVec2{static_cast<float>(x), static_cast<float>(y)});
+            return true;
+        }
+        case gui::PropKind::UDim: {
+            if (!lua_istable(L, idx) && !lua_isuserdata(L, idx)) { err = prop + " expects a UDim"; return false; }
+            double s = 0, o = 0;
+            if (!gui_read_udim_at(L, idx, s, o)) { err = prop + " expects a UDim"; return false; }
+            out = gui::GuiValue::make_udim(gui::GuiUDim{static_cast<float>(s), static_cast<float>(o)});
+            return true;
+        }
+        case gui::PropKind::UDim2: {
+            gui::GuiUDim2 u;
+            if (!gui_read_udim2_at(L, idx, u)) { err = prop + " expects a UDim2"; return false; }
+            out = gui::GuiValue::make_udim2(u);
+            return true;
+        }
+        default:
+            err = prop + " is not a settable property";
+            return false;
+    }
+}
+
+void gui_push_ctor(lua_State* L, const char* ctor, const double* args, int nargs) {
+    lua_getglobal(L, ctor);
+    lua_getfield(L, -1, "new");
+    for (int i = 0; i < nargs; ++i) lua_pushnumber(L, args[i]);
+    lua_call(L, nargs, 1);
+    lua_remove(L, -2);
+}
+
+void gui_push_value(lua_State* L, const std::string& prop, const gui::GuiValue& v) {
+    switch (v.kind) {
+        case gui::PropKind::Bool:
+            lua_pushboolean(L, v.b ? 1 : 0);
+            break;
+        case gui::PropKind::Number: {
+            const GuiEnumInfo* info = gui_enum_for_prop(prop);
+            if (info) push_gui_enum_item(L, info, static_cast<int>(v.n));
+            else lua_pushnumber(L, v.n);
+            break;
+        }
+        case gui::PropKind::String:
+            lua_pushlstring(L, v.s.data(), v.s.size());
+            break;
+        case gui::PropKind::Color3: {
+            const double a[3] = {v.color.r, v.color.g, v.color.b};
+            gui_push_ctor(L, "Color3", a, 3);
+            break;
+        }
+        case gui::PropKind::Vector2: {
+            const double a[2] = {v.v2.x, v.v2.y};
+            gui_push_ctor(L, "Vector2", a, 2);
+            break;
+        }
+        case gui::PropKind::UDim: {
+            const double a[2] = {v.u.scale, v.u.offset};
+            gui_push_ctor(L, "UDim", a, 2);
+            break;
+        }
+        case gui::PropKind::UDim2: {
+            const double a[4] = {v.u2.x.scale, v.u2.x.offset, v.u2.y.scale, v.u2.y.offset};
+            gui_push_ctor(L, "UDim2", a, 4);
+            break;
+        }
+        default:
+            lua_pushnil(L);
+            break;
+    }
+}
+
+// ---- Instance cache + host connection bookkeeping --------------------------
+
+bool read_gui_handle(lua_State* L, int idx, int32_t& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_pushliteral(L, "__crumblt_gui_handle");
+    lua_rawget(L, idx);
+    const bool ok = lua_type(L, -1) == LUA_TNUMBER;
+    if (ok) out = static_cast<int32_t>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    return ok;
+}
+
+bool is_gui_instance_table(lua_State* L, int idx) {
+    if (!lua_istable(L, idx)) return false;
+    lua_pushliteral(L, "__crumblt_gui");
+    lua_rawget(L, idx);
+    const bool ok = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    return ok;
+}
+
+bool push_gui_instance(lua_State* L, LuauSandbox* sb, int32_t handle);
+std::string gui_class_or_error(lua_State* L, LuauSandbox* sb, int32_t handle);
+
+void push_gui_signal(lua_State* L, LuauSandbox* sb, int32_t handle, const std::string& event, const std::string& key);
+
+bool gui_has_listeners_with_prefix(const LuauSandbox* sb, const std::string& prefix) {
+    if (!sb) return false;
+    for (const auto& kv : sb->signal_states) {
+        if (kv.first.rfind(prefix, 0) == 0 && !kv.second.listeners.empty()) return true;
+    }
+    return false;
+}
+
+size_t gui_listener_count(const LuauSandbox* sb) {
+    if (!sb) return 0;
+    size_t n = 0;
+    for (const auto& kv : sb->signal_states) {
+        if (kv.first.rfind("gui:", 0) == 0) n += kv.second.listeners.size();
+    }
+    return n;
+}
+
+int32_t gui_ensure_host_conn(LuauSandbox* sb, int32_t handle, const std::string& event) {
+    auto* host = gui_host_of(sb);
+    if (!host) return -static_cast<int32_t>(gui::GuiScriptError::InvalidState);
+    const std::string ck = std::to_string(handle) + ":" + event;
+    auto it = sb->gui_host_conns.find(ck);
+    if (it != sb->gui_host_conns.end()) return it->second;
+    const int32_t conn = host->connect(handle, event);
+    if (conn > 0) sb->gui_host_conns[ck] = conn;
+    return conn;
+}
+
+void gui_sync_host_conn(LuauSandbox* sb, int32_t handle, const std::string& event) {
+    auto* host = gui_host_of(sb);
+    if (!host) return;
+    const std::string ck = std::to_string(handle) + ":" + event;
+    auto it = sb->gui_host_conns.find(ck);
+    if (it == sb->gui_host_conns.end()) return;
+    const std::string prefix = "gui:" + std::to_string(handle) + ":" + event;
+    if (gui_has_listeners_with_prefix(sb, prefix)) return;
+    host->disconnect(it->second);
+    sb->gui_host_conns.erase(it);
+}
+
+void gui_after_listener_removed(lua_State* L, LuauSandbox* sb, const std::string& key) {
+    (void)L;
+    if (!sb) return;
+    if (key.rfind("gui:", 0) != 0) return;
+    const size_t h_end = key.find(':', 4);
+    if (h_end == std::string::npos) return;
+    int32_t handle = 0;
+    try { handle = static_cast<int32_t>(std::stoi(key.substr(4, h_end - 4))); } catch (...) { return; }
+    if (handle <= 0) return;
+    size_t e_end = key.find(':', h_end + 1);
+    const std::string event = (e_end == std::string::npos) ? key.substr(h_end + 1)
+                                                           : key.substr(h_end + 1, e_end - h_end - 1);
+    if (event.empty()) return;
+    gui_sync_host_conn(sb, handle, event);
+}
+
+// ---- Signal object ---------------------------------------------------------
+
+int fn_gui_signal_tostring(lua_State* L) { lua_pushliteral(L, "GuiSignal"); return 1; }
+
+int fn_gui_connect(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* host = gui_host_of(sb);
+    if (!sb || !host) { luaL_error(L, "Connect: GUI is not available"); return 0; }
+    const char* key_ptr = lua_tostring(L, lua_upvalueindex(2));
+    const std::string key = key_ptr ? key_ptr : std::string();
+    const int32_t handle = static_cast<int32_t>(lua_tointeger(L, lua_upvalueindex(3)));
+    const char* base_ptr = lua_tostring(L, lua_upvalueindex(4));
+    const std::string base_event = base_ptr ? base_ptr : std::string();
+    const bool once = lua_toboolean(L, lua_upvalueindex(5)) != 0;
+    const int fn_idx = lua_isfunction(L, 1) ? 1 : 2;
+    if (!lua_isfunction(L, fn_idx)) {
+        luaL_error(L, "%s: expected a function", once ? "Once" : "Connect");
+        return 0;
+    }
+    if (key.empty() || base_event.empty()) {
+        luaL_error(L, "Connect: invalid GUI signal");
+        return 0;
+    }
+    const size_t limit = host->runtime() ? host->runtime()->document().limits.max_listeners_per_script : size_t(256);
+    if (gui_listener_count(sb) >= limit) {
+        luaL_error(L, "ERR_LIMIT: maximum GUI listeners per script");
+        return 0;
+    }
+    const int32_t conn = gui_ensure_host_conn(sb, handle, base_event);
+    if (conn <= 0) {
+        const std::string e = host->last_error();
+        luaL_error(L, "Connect: %s", e.empty() ? "ERR_INVALID_HANDLE" : e.c_str());
+        return 0;
+    }
+    lua_pushvalue(L, fn_idx);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    const int id = sb->next_listener_id++;
+    sb->signal_states[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
+    push_connection(L, sb, key, id);
+    return 1;
+}
+
+void push_gui_signal(lua_State* L, LuauSandbox* sb, int32_t handle, const std::string& event, const std::string& key) {
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__crumblt_gui_signal");
+    auto add = [&](const char* name, bool once) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushinteger(L, static_cast<lua_Integer>(handle));
+        lua_pushlstring(L, event.data(), event.size());
+        lua_pushboolean(L, once ? 1 : 0);
+        lua_pushcclosure(L, fn_gui_connect, name, 5);
+        lua_setfield(L, -2, name);
+    };
+    add("Connect", false);
+    add("Once", true);
+    lua_newtable(L);
+    lua_pushcfunction(L, fn_gui_signal_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_setmetatable(L, -2);
+}
+
+// ---- Property/state helpers ------------------------------------------------
+
+std::string gui_class_or_error(lua_State* L, LuauSandbox* sb, int32_t handle) {
+    auto* host = gui_host_of(sb);
+    if (!host) { luaL_error(L, "GUI is not available"); return {}; }
+    if (handle <= 0 || !host->handle_alive(handle)) {
+        luaL_error(L, "ERR_INVALID_HANDLE: GUI instance is no longer valid");
+        return {};
+    }
+    std::string cls = host->class_name(handle);
+    if (cls.empty()) {
+        if (!host->has_capability("gui_read")) luaL_error(L, "ERR_CAPABILITY capability denied: gui_read");
+        else luaL_error(L, "ERR_INVALID_HANDLE: GUI instance is no longer valid");
+    }
+    return cls;
+}
+
+void gui_drop_handle(LuauSandbox* sb, lua_State* L, int32_t handle, bool host_alive);
+void gui_clear_listeners_for_prefix(lua_State* L, LuauSandbox* sb, const std::string& prefix);
+void gui_destroy_tweens_for(LuauSandbox* sb, lua_State* L, int32_t handle);
+void gui_push_children(LuauSandbox* sb, int32_t handle, bool recursive, std::vector<int32_t>& out, int depth);
+
+// ---- GUI instance object ---------------------------------------------------
+
+int fn_gui_index(lua_State* L);
+int fn_gui_newindex(lua_State* L);
+int fn_gui_tostring(lua_State* L);
+int fn_gui_method(lua_State* L);
+
+// Maps signal field names to the runtime event name.
+const char* gui_signal_event_name(const std::string& field) {
+    static const struct { const char* field; const char* event; } kSignals[] = {
+        {"Activated", "activated"},
+        {"MouseEnter", "mouse_entered"},
+        {"MouseLeave", "mouse_left"},
+        {"MouseButton1Down", "mouse_down"},
+        {"MouseButton1Up", "mouse_up"},
+        {"Focused", "focus_gained"},
+        {"FocusLost", "focus_lost"},
+        {"TextChanged", "text_changed"},
+        {"TextSubmitted", "text_submitted"},
+        {"Scrolled", "scroll"},
+        {"SelectionChanged", "selection_changed"},
+        {"CanvasPositionChanged", "canvas_position_changed"},
+        {"Destroying", "destroying"},
+        {"Changed", "property_changed"},
+    };
+    for (const auto& s : kSignals) if (field == s.field) return s.event;
+    return nullptr;
+}
+
+bool gui_is_method_name(const std::string& key) {
+    static const char* const kMethods[] = {
+        "Destroy", "IsA", "FindFirstChild", "GetChildren", "GetDescendants",
+        "Clone", "SetAttribute", "GetAttribute", "GetPropertyChangedSignal",
+        "CaptureFocus", "ReleaseFocus", "IsFocused", "GetFullName",
+    };
+    for (const char* m : kMethods) if (key == m) return true;
+    return false;
+}
+
+bool push_gui_instance(lua_State* L, LuauSandbox* sb, int32_t handle) {
+    if (!sb || handle <= 0) { lua_pushnil(L); return false; }
+    auto* host = gui_host_of(sb);
+    if (!host || !host->handle_alive(handle)) { lua_pushnil(L); return false; }
+    const std::string cache_key = "gui:" + std::to_string(handle);
+    auto cached = sb->node_refs.find(cache_key);
+    if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return true; }
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__crumblt_gui");
+    lua_pushinteger(L, static_cast<lua_Integer>(handle));
+    lua_setfield(L, -2, "__crumblt_gui_handle");
+    lua_newtable(L);
+    lua_setfield(L, -2, "__attributes");
+    lua_newtable(L); // metatable
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_gui_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_gui_newindex, "__newindex", 1);
+    lua_setfield(L, -2, "__newindex");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_gui_tostring, "__tostring", 1);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltGuiInstance");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    sb->node_refs[cache_key] = ref;
+    lua_getref(L, ref);
+    return true;
+}
+
+int fn_gui_tostring(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    int32_t handle = 0;
+    if (!sb || !read_gui_handle(L, 1, handle)) { lua_pushliteral(L, "GuiInstance"); return 1; }
+    auto* host = gui_host_of(sb);
+    std::string out = "GuiInstance";
+    if (host && host->handle_alive(handle)) {
+        const std::string cls = host->class_name(handle);
+        const uint32_t node_id = host->node_of(handle);
+        const std::string name = (host->runtime() && node_id != 0)
+            ? host->runtime()->document().get_string(node_id, "Name", "") : std::string();
+        if (!cls.empty()) out = name.empty() ? cls : name;
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+int fn_gui_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    auto* host = gui_host_of(sb);
+    int32_t handle = 0;
+    if (!sb || !host || !read_gui_handle(L, 1, handle)) { lua_pushnil(L); return 1; }
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string key = lua_tostring(L, 2);
+
+    if (key == "ClassName") {
+        const std::string cls = gui_class_or_error(L, sb, handle);
+        lua_pushlstring(L, cls.data(), cls.size());
+        return 1;
+    }
+    if (const char* event = gui_signal_event_name(key)) {
+        const std::string ev = event;
+        push_gui_signal(L, sb, handle, ev, "gui:" + std::to_string(handle) + ":" + ev);
+        return 1;
+    }
+    if (gui_is_method_name(key)) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushcclosure(L, fn_gui_method, key.c_str(), 2);
+        return 1;
+    }
+    if (key == "Parent") {
+        const int32_t parent = host->parent_handle(handle);
+        if (parent < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        if (parent == 0) { lua_pushnil(L); return 1; }
+        if (push_gui_instance(L, sb, parent)) return 1;
+        lua_pushnil(L);
+        return 1;
+    }
+    const std::string cls = gui_class_or_error(L, sb, handle);
+    const auto kind = gui::gui_property_kind(gui::gui_class_from_name(cls), key);
+    if (kind && *kind != gui::PropKind::None) {
+        gui::GuiValue v;
+        if (host->get_value(handle, key, &v) < 0) {
+            luaL_error(L, "%s", host->last_error().c_str());
+            return 0;
+        }
+        gui_push_value(L, key, v);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_gui_newindex(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    auto* host = gui_host_of(sb);
+    int32_t handle = 0;
+    if (!sb || !host || !read_gui_handle(L, 1, handle)) { luaL_error(L, "GUI is not available"); return 0; }
+    if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "GUI properties must be strings"); return 0; }
+    const std::string key = lua_tostring(L, 2);
+    if (key == "Parent") {
+        int32_t parent = 0;
+        if (!is_gui_instance_table(L, 3) || !read_gui_handle(L, 3, parent)) {
+            luaL_error(L, "Parent must be a GUI instance");
+            return 0;
+        }
+        if (host->set_parent(handle, parent) < 0) {
+            luaL_error(L, "%s", host->last_error().c_str());
+            return 0;
+        }
+        return 0;
+    }
+    const std::string cls = gui_class_or_error(L, sb, handle);
+    const auto kind = gui::gui_property_kind(gui::gui_class_from_name(cls), key);
+    if (!kind || *kind == gui::PropKind::None) {
+        luaL_error(L, "ERR_UNKNOWN_PROPERTY %s.%s", cls.c_str(), key.c_str());
+        return 0;
+    }
+    gui::GuiValue v;
+    std::string err;
+    if (!gui_value_from_lua(L, 3, *kind, key, v, err)) {
+        luaL_error(L, "%s", err.c_str());
+        return 0;
+    }
+    if (host->set_value(handle, key, v) < 0) {
+        luaL_error(L, "%s", host->last_error().c_str());
+        return 0;
+    }
+    return 0;
+}
+
+// ---- GUI methods -----------------------------------------------------------
+
+// Reads the GUI handle from self (arg 1); raises on stale handles.
+int32_t gui_self_handle(lua_State* L, LuauSandbox* sb, int arg = 1) {
+    auto* host = gui_host_of(sb);
+    int32_t handle = 0;
+    if (!host || !read_gui_handle(L, arg, handle)) {
+        luaL_error(L, "GUI is not available");
+        return 0;
+    }
+    if (handle <= 0 || !host->handle_alive(handle)) {
+        luaL_error(L, "ERR_INVALID_HANDLE: GUI instance is no longer valid");
+        return 0;
+    }
+    return handle;
+}
+
+void gui_clear_listeners_for_prefix(lua_State* L, LuauSandbox* sb, const std::string& prefix) {
+    if (!sb) return;
+    for (auto it = sb->signal_states.begin(); it != sb->signal_states.end(); ) {
+        if (it->first.rfind(prefix, 0) == 0) {
+            if (L) for (const auto& l : it->second.listeners) if (l.fn_ref != 0) lua_unref(L, l.fn_ref);
+            it = sb->signal_states.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void gui_destroy_tweens_for(LuauSandbox* sb, lua_State* L, int32_t handle) {
+    if (!sb) return;
+    for (auto it = sb->gui_tweens.begin(); it != sb->gui_tweens.end(); ) {
+        if (it->handle == handle) {
+            const std::string key = "gui_tween:" + std::to_string(it->id) + ":Completed";
+            clear_signal_listeners(L, sb, key);
+            sb->signal_states.erase(key);
+            it = sb->gui_tweens.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void gui_drop_handle(LuauSandbox* sb, lua_State* L, int32_t handle, bool host_alive) {
+    if (!sb || handle <= 0) return;
+    const std::string prefix = "gui:" + std::to_string(handle) + ":";
+    gui_clear_listeners_for_prefix(L, sb, prefix);
+    gui_destroy_tweens_for(sb, L, handle);
+    auto* host = gui_host_of(sb);
+    const std::string ck_prefix = std::to_string(handle) + ":";
+    for (auto it = sb->gui_host_conns.begin(); it != sb->gui_host_conns.end(); ) {
+        if (it->first.rfind(ck_prefix, 0) == 0) {
+            if (host && host_alive && it->second > 0) host->disconnect(it->second);
+            it = sb->gui_host_conns.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const std::string cache_key = "gui:" + std::to_string(handle);
+    auto ref_it = sb->node_refs.find(cache_key);
+    if (ref_it != sb->node_refs.end()) {
+        if (L && ref_it->second != 0) lua_unref(L, ref_it->second);
+        sb->node_refs.erase(ref_it);
+    }
+}
+
+// Collects the subtree under handle (preorder, inclusive) as handles.
+void gui_push_children(LuauSandbox* sb, int32_t handle, bool recursive, std::vector<int32_t>& out, int depth) {
+    auto* host = gui_host_of(sb);
+    if (!host || depth > 64) return;
+    const int32_t count = host->child_count(handle);
+    if (count <= 0) return;
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t child = host->child(handle, i);
+        if (child <= 0) continue;
+        out.push_back(child);
+        if (recursive) gui_push_children(sb, child, true, out, depth + 1);
+    }
+}
+
+// Fires destroying for an owned subtree and releases all Luau-side state.
+void gui_destroy_owned_tree(lua_State* L, LuauSandbox* sb, int32_t handle) {
+    auto* host = gui_host_of(sb);
+    if (!host) return;
+    gui::GuiDocument& doc = host->runtime()->document();
+    const uint32_t node_id = host->node_of(handle);
+    const gui::GuiNode* node = doc.find(node_id);
+    if (!node || host->owner_script() == 0 || node->owner_script != host->owner_script()) {
+        // Not owned (or protected): delegate to the host so it reports the
+        // precise error (ERR_OWNERSHIP / ERR_PROTECTED / ERR_INVALID_HANDLE).
+        const int32_t rc = host->destroy(handle);
+        if (rc < 0) luaL_error(L, "%s", host->last_error().c_str());
+        return;
+    }
+    // Preorder subtree node ids.
+    const std::vector<uint32_t> all = doc.preorder();
+    const size_t node_depth = doc.depth_of(node_id);
+    std::vector<int32_t> handles;
+    handles.push_back(handle);
+    bool in_subtree = false;
+    for (uint32_t id : all) {
+        if (id == node_id) { in_subtree = true; continue; }
+        if (!in_subtree) continue;
+        if (id == doc.root() || doc.depth_of(id) <= node_depth) { in_subtree = false; continue; }
+        if (id == node_id) continue;
+        const int32_t h = host->intern_node(id);
+        if (h > 0) handles.push_back(h);
+    }
+    const int base = lua_gettop(L);
+    for (int32_t h : handles) {
+        if (!host->handle_alive(h)) continue;
+        const std::string key = "gui:" + std::to_string(h) + ":destroying";
+        signal_fire(L, sb, key, key, 1, 0);
+        lua_settop(L, base);
+    }
+    if (host->handle_alive(handle)) {
+        const int32_t rc = host->destroy(handle);
+        if (rc < 0) {
+            const std::string err = host->last_error();
+            // Node vanished reentrantly (listener destroyed it): treat as done.
+            if (err.rfind("ERR_INVALID_HANDLE", 0) != 0 && err.rfind("ERR_NOT_FOUND", 0) != 0) {
+                luaL_error(L, "%s", err.c_str());
+                return;
+            }
+        }
+    }
+    for (int32_t h : handles) {
+        gui_drop_handle(sb, L, h, false);
+    }
+}
+
+bool gui_class_is_a(const std::string& cls, const std::string& what) {
+    if (cls == what) return true;
+    const gui::GuiClass c = gui::gui_class_from_name(cls);
+    if (what == "GuiObject") return gui::gui_class_is_element(c);
+    if (what == "GuiBase2d") return gui::gui_class_is_element(c) || c == gui::GuiClass::ScreenGui;
+    if (what == "UILayout") return gui::gui_class_is_layout(c);
+    return false;
+}
+
+int fn_gui_method(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    auto* host = gui_host_of(sb);
+    const char* mptr = lua_tostring(L, lua_upvalueindex(2));
+    if (!sb || !host || !mptr) { lua_pushnil(L); return 1; }
+    const std::string method = mptr;
+    const int32_t handle = gui_self_handle(L, sb, 1);
+
+    if (method == "Destroy") {
+        gui_destroy_owned_tree(L, sb, handle);
+        // Drop the cached reference so a later lookup starts from a fresh,
+        // invalid handle instead of holding the destroyed table forever.
+        const std::string cache_key = "gui:" + std::to_string(handle);
+        auto ref_it = sb->node_refs.find(cache_key);
+        if (ref_it != sb->node_refs.end()) {
+            if (L && ref_it->second != 0) lua_unref(L, ref_it->second);
+            sb->node_refs.erase(ref_it);
+        }
+        return 0;
+    }
+    if (method == "IsA") {
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushboolean(L, 0); return 1; }
+        const std::string cls = gui_class_or_error(L, sb, handle);
+        lua_pushboolean(L, gui_class_is_a(cls, lua_tostring(L, 2)) ? 1 : 0);
+        return 1;
+    }
+    if (method == "FindFirstChild") {
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        const std::string name = lua_tostring(L, 2);
+        const bool recursive = lua_toboolean(L, 3) != 0;
+        const int32_t found = host->find_child(handle, name);
+        if (found < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        if (found > 0) {
+            if (push_gui_instance(L, sb, found)) return 1;
+            lua_pushnil(L);
+            return 1;
+        }
+        if (recursive) {
+            std::vector<int32_t> kids;
+            gui_push_children(sb, handle, true, kids, 0);
+            for (int32_t kh : kids) {
+                const int32_t f = host->find_child(kh, name);
+                if (f < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+                if (f > 0) {
+                    if (push_gui_instance(L, sb, f)) return 1;
+                    lua_pushnil(L);
+                    return 1;
+                }
+            }
+        }
+        lua_pushnil(L);
+        return 1;
+    }
+    if (method == "GetChildren" || method == "GetDescendants") {
+        std::vector<int32_t> kids;
+        gui_push_children(sb, handle, method == "GetDescendants", kids, 0);
+        // Any query failure (capability denial / stale handle) surfaces here.
+        if (kids.empty() && host->last_error_code() != gui::GuiScriptError::Ok) {
+            // Distinguish a real error from an empty child list.
+            const int32_t cc = host->child_count(handle);
+            if (cc < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        }
+        lua_newtable(L);
+        const int out = lua_gettop(L);
+        lua_Integer i = 1;
+        for (int32_t kh : kids) {
+            if (!push_gui_instance(L, sb, kh)) continue;
+            lua_rawseti(L, out, i++);
+        }
+        return 1;
+    }
+    if (method == "Clone") {
+        const int32_t copy = host->clone(handle);
+        if (copy <= 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        if (!push_gui_instance(L, sb, copy)) luaL_error(L, "Clone: failed to wrap GUI instance");
+        return 1;
+    }
+    if (method == "GetAttribute") {
+        if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+        (void)gui_class_or_error(L, sb, handle);
+        lua_pushliteral(L, "__attributes");
+        lua_rawget(L, 1);
+        lua_pushvalue(L, 2);
+        lua_rawget(L, -2);
+        return 1;
+    }
+    if (method == "SetAttribute") {
+        if (!host->has_capability("gui_write")) {
+            luaL_error(L, "ERR_CAPABILITY capability denied: gui_write");
+            return 0;
+        }
+        const uint32_t node_id = host->node_of(handle);
+        const gui::GuiNode* node = node_id ? host->runtime()->document().find(node_id) : nullptr;
+        if (!node || host->owner_script() == 0 || node->owner_script != host->owner_script()) {
+            luaL_error(L, "ERR_OWNERSHIP SetAttribute: node is not owned by this script");
+            return 0;
+        }
+        if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "SetAttribute: name must be a string"); return 0; }
+        const int vt = lua_type(L, 3);
+        if (vt == LUA_TNUMBER) {
+            if (!std::isfinite(static_cast<double>(lua_tonumber(L, 3)))) {
+                luaL_error(L, "SetAttribute: non-finite number");
+                return 0;
+            }
+        } else if (vt == LUA_TFUNCTION || vt == LUA_TTHREAD) {
+            luaL_error(L, "SetAttribute: unsupported attribute type");
+            return 0;
+        }
+        lua_pushliteral(L, "__attributes");
+        lua_rawget(L, 1);
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushliteral(L, "__attributes");
+            lua_pushvalue(L, -2);
+            lua_rawset(L, 1);
+        }
+        lua_pushvalue(L, 2);
+        lua_pushvalue(L, 3);
+        lua_rawset(L, -3);
+        return 0;
+    }
+    if (method == "GetPropertyChangedSignal") {
+        if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "GetPropertyChangedSignal: property name must be a string"); return 0; }
+        const std::string prop = lua_tostring(L, 2);
+        const std::string cls = gui_class_or_error(L, sb, handle);
+        const auto kind = gui::gui_property_kind(gui::gui_class_from_name(cls), prop);
+        if (!kind || *kind == gui::PropKind::None) {
+            luaL_error(L, "ERR_UNKNOWN_PROPERTY %s.%s", cls.c_str(), prop.c_str());
+            return 0;
+        }
+        push_gui_signal(L, sb, handle, "property_changed",
+                        "gui:" + std::to_string(handle) + ":property_changed:" + prop);
+        return 1;
+    }
+    if (method == "CaptureFocus") {
+        if (host->capture_focus(handle) < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        return 0;
+    }
+    if (method == "ReleaseFocus") {
+        if (host->release_focus(handle) < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        return 0;
+    }
+    if (method == "IsFocused") {
+        bool focused = false;
+        if (host->is_focused(handle, &focused) < 0) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+        lua_pushboolean(L, focused ? 1 : 0);
+        return 1;
+    }
+    if (method == "GetFullName") {
+        const std::string cls = gui_class_or_error(L, sb, handle);
+        const uint32_t node_id = host->node_of(handle);
+        const gui::GuiDocument& doc = host->runtime()->document();
+        std::string path;
+        if (node_id == doc.root()) {
+            path = cls;
+        } else {
+            uint32_t cur = node_id;
+            int guard = 0;
+            while (cur != 0 && cur != doc.root() && guard++ < 64) {
+                const std::string nm = doc.get_string(cur, "Name", "");
+                path = (path.empty() ? nm : nm + "." + path);
+                const gui::GuiNode* n = doc.find(cur);
+                cur = n ? n->parent : 0;
+            }
+            path = cls + "." + path;
+        }
+        lua_pushlstring(L, path.data(), path.size());
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+// ---- Instance.new / PlayerGui / gui.get_player_gui -------------------------
+
+bool fn_gui_instance_new(lua_State* L, LuauSandbox* sb, const std::string& class_name) {
+    auto* host = gui_host_of(sb);
+    if (!host) {
+        // Unbound sandboxes do not know GUI classes; let the caller fall back.
+        const gui::GuiClass cls_probe = gui::gui_class_from_name(class_name);
+        if (cls_probe == gui::GuiClass::None || cls_probe == gui::GuiClass::Count) return false;
+        luaL_error(L, "Instance.new: GUI is not available");
+        return true;
+    }
+    const gui::GuiClass cls = gui::gui_class_from_name(class_name);
+    if (cls == gui::GuiClass::None || cls == gui::GuiClass::Count || cls == gui::GuiClass::PlayerGui ||
+        cls == gui::GuiClass::StarterGui) {
+        if (cls != gui::GuiClass::PlayerGui && cls != gui::GuiClass::StarterGui) return false;
+        const int32_t root = host->root_handle();
+        if (root <= 0) { luaL_error(L, "Instance.new: %s", host->last_error().c_str()); return true; }
+        const std::string root_cls = host->class_name(root);
+        if (root_cls != class_name) {
+            luaL_error(L, "Instance.new: cannot create %s (root is %s)", class_name.c_str(), root_cls.c_str());
+            return true;
+        }
+        if (!push_gui_instance(L, sb, root)) luaL_error(L, "Instance.new: %s", host->last_error().c_str());
+        return true;
+    }
+    int32_t parent = 0;
+    if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+        int32_t ph = 0;
+        if (!is_gui_instance_table(L, 2) || !read_gui_handle(L, 2, ph)) {
+            luaL_error(L, "Instance.new: parent must be a GUI instance");
+            return true;
+        }
+        parent = ph;
+    } else if (cls == gui::GuiClass::ScreenGui) {
+        parent = host->root_handle();
+        if (parent <= 0) { luaL_error(L, "Instance.new: %s", host->last_error().c_str()); return true; }
+    } else {
+        luaL_error(L, "Instance.new: %s requires a parent (pass it as the second argument)", class_name.c_str());
+        return true;
+    }
+    const int32_t h = host->create(class_name, parent);
+    if (h <= 0) { luaL_error(L, "Instance.new: %s", host->last_error().c_str()); return true; }
+    if (!push_gui_instance(L, sb, h)) luaL_error(L, "Instance.new: failed to wrap GUI instance");
+    return true;
+}
+
+bool push_gui_player_gui(lua_State* L, LuauSandbox* sb) {
+    auto* host = gui_host_of(sb);
+    if (!host) return false;
+    if (!host->has_capability("gui_read")) return false;
+    const int32_t root = host->root_handle();
+    if (root <= 0) return false;
+    return push_gui_instance(L, sb, root);
+}
+
+int fn_gui_get_player_gui(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    auto* host = gui_host_of(sb);
+    if (!sb || !host) { luaL_error(L, "gui.get_player_gui: GUI is not available"); return 0; }
+    const int32_t root = host->root_handle();
+    if (root <= 0) { luaL_error(L, "gui.get_player_gui: %s", host->last_error().c_str()); return 0; }
+    if (!push_gui_instance(L, sb, root)) luaL_error(L, "gui.get_player_gui: failed to wrap GUI root");
+    return 1;
+}
+
+// ---- GUI tweens ------------------------------------------------------------
+
+LuauSandbox::GuiTween* find_gui_tween(LuauSandbox* sb, int id) {
+    if (!sb) return nullptr;
+    for (auto& t : sb->gui_tweens) if (t.id == id) return &t;
+    return nullptr;
+}
+
+bool read_gui_tween_id(lua_State* L, int idx, int& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_pushliteral(L, "__crumblt_gui_tween");
+    lua_rawget(L, idx);
+    const bool is_tween = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    if (!is_tween) return false;
+    lua_pushliteral(L, "__crumblt_gtween_id");
+    lua_rawget(L, idx);
+    const bool ok = lua_type(L, -1) == LUA_TNUMBER;
+    if (ok) out = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    return ok;
+}
+
+int fn_gui_tween_tostring(lua_State* L) { (void)L; lua_pushliteral(L, "Tween"); return 1; }
+int fn_gui_tween_index(lua_State* L);
+int fn_gui_tween_play(lua_State* L);
+int fn_gui_tween_pause(lua_State* L);
+int fn_gui_tween_cancel(lua_State* L);
+int fn_gui_tween_destroy(lua_State* L);
+
+void push_gui_tween_handle(lua_State* L, LuauSandbox* sb, int id) {
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__crumblt_gui_tween");
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_setfield(L, -2, "__crumblt_gtween_id");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_gui_tween_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, fn_gui_tween_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltGuiTween");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+}
+
+int fn_gui_tween_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    int id = 0;
+    if (!sb || !read_gui_tween_id(L, 1, id)) { lua_pushnil(L); return 1; }
+    if (!find_gui_tween(sb, id)) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    auto push_method = [&](lua_CFunction fn, const char* name) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn, name, 2);
+        return 1;
+    };
+    if (field == "Play") return push_method(fn_gui_tween_play, "Play");
+    if (field == "Pause") return push_method(fn_gui_tween_pause, "Pause");
+    if (field == "Cancel") return push_method(fn_gui_tween_cancel, "Cancel");
+    if (field == "Destroy") return push_method(fn_gui_tween_destroy, "Destroy");
+    if (field == "Completed") {
+        push_signal_handle(L, sb, "gui_tween:" + std::to_string(id) + ":Completed", "tween", "Completed", 0);
+        return 1;
+    }
+    if (field == "PlaybackState") {
+        const auto* st = find_gui_tween(sb, id);
+        const char* s = "Idle";
+        if (st) {
+            if (st->playing) s = "Playing";
+            else if (st->paused) s = "Paused";
+            else if (st->finished) s = "Completed";
+            else if (st->cancelled) s = "Cancelled";
+        }
+        lua_pushstring(L, s);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_gui_tween_play(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_gui_tween(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) return 0;
+    if (!st->started || st->finished || st->cancelled) st->base_elapsed = 0.0;
+    st->started = true;
+    st->started_at = sb->host_ctx.clock_seconds;
+    st->playing = true;
+    st->paused = false;
+    st->finished = false;
+    st->cancelled = false;
+    return 0;
+}
+
+int fn_gui_tween_pause(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_gui_tween(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) {
+        const double now = sb->host_ctx.clock_seconds;
+        st->base_elapsed += now - st->started_at;
+        st->playing = false;
+        st->paused = true;
+    }
+    return 0;
+}
+
+int fn_gui_tween_cancel(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_gui_tween(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    st->playing = false;
+    st->base_elapsed = 0.0;
+    st->paused = false;
+    st->finished = false;
+    st->cancelled = true;
+    return 0;
+}
+
+int fn_gui_tween_destroy(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_gui_tween(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) {
+        const double now = sb->host_ctx.clock_seconds;
+        st->base_elapsed += now - st->started_at;
+        st->playing = false;
+    }
+    st->paused = false;
+    st->cancelled = true;
+    const std::string key = "gui_tween:" + std::to_string(id) + ":Completed";
+    clear_signal_listeners(L, sb, key);
+    sb->signal_states.erase(key);
+    auto& v = sb->gui_tweens;
+    v.erase(std::remove_if(v.begin(), v.end(), [id](const LuauSandbox::GuiTween& t) { return t.id == id; }), v.end());
+    return 0;
+}
+
+gui::GuiValue gui_lerp_value(const gui::GuiValue& a, const gui::GuiValue& b, double t) {
+    gui::GuiValue v = a;
+    switch (a.kind) {
+        case gui::PropKind::Bool:
+            v.b = t >= 0.5 ? b.b : a.b;
+            break;
+        case gui::PropKind::Number:
+            v.n = a.n + (b.n - a.n) * t;
+            break;
+        case gui::PropKind::Color3:
+            v.color.r = static_cast<float>(a.color.r + (b.color.r - a.color.r) * t);
+            v.color.g = static_cast<float>(a.color.g + (b.color.g - a.color.g) * t);
+            v.color.b = static_cast<float>(a.color.b + (b.color.b - a.color.b) * t);
+            break;
+        case gui::PropKind::Vector2:
+            v.v2.x = static_cast<float>(a.v2.x + (b.v2.x - a.v2.x) * t);
+            v.v2.y = static_cast<float>(a.v2.y + (b.v2.y - a.v2.y) * t);
+            break;
+        case gui::PropKind::UDim:
+            v.u.scale = static_cast<float>(a.u.scale + (b.u.scale - a.u.scale) * t);
+            v.u.offset = static_cast<float>(a.u.offset + (b.u.offset - a.u.offset) * t);
+            break;
+        case gui::PropKind::UDim2:
+            v.u2.x.scale = static_cast<float>(a.u2.x.scale + (b.u2.x.scale - a.u2.x.scale) * t);
+            v.u2.x.offset = static_cast<float>(a.u2.x.offset + (b.u2.x.offset - a.u2.x.offset) * t);
+            v.u2.y.scale = static_cast<float>(a.u2.y.scale + (b.u2.y.scale - a.u2.y.scale) * t);
+            v.u2.y.offset = static_cast<float>(a.u2.y.offset + (b.u2.y.offset - a.u2.y.offset) * t);
+            break;
+        default:
+            break;
+    }
+    return v;
+}
+
+int create_gui_tween(lua_State* L, LuauSandbox* sb, int target_idx, int info_idx, int goals_idx) {
+    auto* host = gui_host_of(sb);
+    if (!host || !host->runtime()) { luaL_error(L, "TweenService:Create: GUI is not available"); return 0; }
+    if (!host->has_capability("gui_tween")) { luaL_error(L, "ERR_CAPABILITY capability denied: gui_tween"); return 0; }
+    if (!host->has_capability("gui_read")) { luaL_error(L, "ERR_CAPABILITY capability denied: gui_read"); return 0; }
+    if (!host->has_capability("gui_write")) { luaL_error(L, "ERR_CAPABILITY capability denied: gui_write"); return 0; }
+    int32_t handle = 0;
+    if (!read_gui_handle(L, target_idx, handle) || !host->handle_alive(handle)) {
+        luaL_error(L, "ERR_INVALID_HANDLE: GUI instance is no longer valid");
+        return 0;
+    }
+    const std::string cls = host->class_name(handle);
+    if (cls.empty()) { luaL_error(L, "%s", host->last_error().c_str()); return 0; }
+    const gui::GuiClass gcls = gui::gui_class_from_name(cls);
+    const uint32_t node_id = host->node_of(handle);
+    gui::GuiDocument& doc = host->runtime()->document();
+    const gui::GuiNode* node = node_id ? doc.find(node_id) : nullptr;
+    if (!node || host->owner_script() == 0 || node->owner_script != host->owner_script()) {
+        luaL_error(L, "ERR_OWNERSHIP TweenService: GUI instance is not owned by this script");
+        return 0;
+    }
+    TweenInfoValues info;
+    if (!read_tween_info(L, info_idx, info)) {
+        luaL_error(L, "TweenService:Create: expected a TweenInfo");
+        return 0;
+    }
+    if (!lua_istable(L, goals_idx)) {
+        luaL_error(L, "TweenService:Create: goals must be a table");
+        return 0;
+    }
+    lua_pushnil(L);
+    if (lua_next(L, goals_idx) == 0) {
+        luaL_error(L, "TweenService:Create: goals table is empty");
+        return 0;
+    }
+    lua_pop(L, 2);
+    std::vector<LuauSandbox::GuiTweenGoal> goals;
+    lua_pushnil(L);
+    while (lua_next(L, goals_idx) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            luaL_error(L, "TweenService: unsupported property '<invalid>'");
+            return 0;
+        }
+        const std::string prop = lua_tostring(L, -2);
+        const auto kind_opt = gui::gui_property_kind(gcls, prop);
+        if (!kind_opt || *kind_opt == gui::PropKind::None) {
+            luaL_error(L, "TweenService: unsupported property '%s'", prop.c_str());
+            return 0;
+        }
+        const gui::PropKind kind = *kind_opt;
+        if (kind != gui::PropKind::Bool && kind != gui::PropKind::Number &&
+            kind != gui::PropKind::Color3 && kind != gui::PropKind::Vector2 &&
+            kind != gui::PropKind::UDim && kind != gui::PropKind::UDim2) {
+            luaL_error(L, "TweenService: property '%s' is not tweenable", prop.c_str());
+            return 0;
+        }
+        gui::GuiValue goal;
+        std::string err;
+        if (!gui_value_from_lua(L, -1, kind, prop, goal, err)) {
+            luaL_error(L, "TweenService: %s", err.c_str());
+            return 0;
+        }
+        // Validate/normalise the target through a scratch copy of the doc so
+        // enum ranges, non-finite values and text/image rules match set_property.
+        gui::GuiDocument scratch = doc;
+        if (!scratch.set_property(node_id, prop, goal, &err)) {
+            luaL_error(L, "TweenService: %s", err.c_str());
+            return 0;
+        }
+        LuauSandbox::GuiTweenGoal tg;
+        tg.prop = prop;
+        tg.from = doc.get_property(node_id, prop);
+        tg.to = scratch.get_property(node_id, prop);
+        goals.push_back(std::move(tg));
+        lua_pop(L, 1);
+    }
+    size_t active = 0;
+    for (const auto& t : sb->gui_tweens) if (!t.finished && !t.cancelled) ++active;
+    if (active >= doc.limits.max_tweens_per_script) {
+        luaL_error(L, "ERR_LIMIT: maximum GUI tweens per script");
+        return 0;
+    }
+    const int id = sb->next_gui_tween_id++;
+    LuauSandbox::GuiTween st;
+    st.id = id;
+    st.handle = handle;
+    st.goals = std::move(goals);
+    st.info = info;
+    sb->gui_tweens.push_back(std::move(st));
+    push_gui_tween_handle(L, sb, id);
+    return 1;
+}
+
+// Advances Luau-side GUI tweens (TweenService:Create), applying values
+// through the host (each write consumes the mutation budget) and firing
+// Completed signals. Never touches a tween after firing.
+void gui_tick_tweens(lua_State* L, LuauSandbox* sb) {
+    if (!L || !sb) return;
+    auto* host = gui_host_of(sb);
+    if (!host) return;
+    const int base = lua_gettop(L);
+    std::vector<int> ids;
+    ids.reserve(sb->gui_tweens.size());
+    for (const auto& t : sb->gui_tweens) ids.push_back(t.id);
+    std::sort(ids.begin(), ids.end());
+    for (int id : ids) {
+        host = gui_host_of(sb);
+        if (!host) return;
+        auto* st = find_gui_tween(sb, id);
+        if (!st || !st->playing) continue;
+        if (!host->handle_alive(st->handle)) {
+            st->playing = false;
+            st->paused = false;
+            st->cancelled = true;
+            continue;
+        }
+        const TweenInfoValues info = st->info;
+        const double now = sb->host_ctx.clock_seconds;
+        const double elapsed = st->base_elapsed + (now - st->started_at);
+        const double t = elapsed - info.delay;
+        if (t < 0.0) continue;
+        const double cycles = info.repeat_count + 1.0;
+        bool done = false;
+        double alpha = 0.0;
+        if (info.time <= 0.0) {
+            done = true;
+            alpha = info.reverses ? 0.0 : 1.0;
+        } else {
+            const double cycle_span = info.reverses ? info.time * 2.0 : info.time;
+            const double total = cycle_span * cycles;
+            if (t >= total) {
+                done = true;
+                alpha = info.reverses ? 0.0 : 1.0;
+            } else if (info.reverses) {
+                double in_cycle = std::fmod(t, cycle_span);
+                if (in_cycle < 0.0) in_cycle = 0.0;
+                alpha = in_cycle <= info.time ? in_cycle / info.time : 2.0 - in_cycle / info.time;
+            } else {
+                double in_cycle = std::fmod(t, cycle_span);
+                if (in_cycle < 0.0) in_cycle = 0.0;
+                alpha = in_cycle / info.time;
+            }
+        }
+        if (alpha < 0.0) alpha = 0.0;
+        if (alpha > 1.0) alpha = 1.0;
+        const double eased = tween_ease(info.easing_style, info.easing_direction, alpha);
+        for (const auto& goal : st->goals) {
+            const gui::GuiValue v = gui_lerp_value(goal.from, goal.to, eased);
+            (void)host->set_value(st->handle, goal.prop, v);
+        }
+        if (done) {
+            st->playing = false;
+            st->finished = true;
+            st->paused = false;
+            const std::string key = "gui_tween:" + std::to_string(id) + ":Completed";
+            // Never touch st after firing: a listener may Destroy or Play it.
+            signal_fire(L, sb, key, key, 1, 0);
+            lua_settop(L, base);
+        }
+    }
+}
+
+// Pops host-delivered GUI events and fires matching Luau signal listeners.
+size_t gui_dispatch_events(lua_State* L, LuauSandbox* sb) {
+    if (!L || !sb) return 0;
+    auto* host = gui_host_of(sb);
+    if (!host) return 0;
+    const int base = lua_gettop(L);
+    size_t dispatched = 0;
+    gui::GuiScriptEvent se;
+    for (;;) {
+        host = gui_host_of(sb);
+        if (!host || !host->pop_event(se)) break;
+        const int32_t h = se.handle;
+        if (h <= 0) continue;
+        const std::string hk = "gui:" + std::to_string(h) + ":" + se.name;
+        auto fire_one = [&](const std::string& key, int arg_kind, const std::string& text, double num) {
+            if (arg_kind == 1) lua_pushlstring(L, text.data(), text.size());
+            else if (arg_kind == 2) lua_pushnumber(L, num);
+            const int first_arg = lua_gettop(L);
+            signal_fire(L, sb, key, key, first_arg, arg_kind == 0 ? 0 : 1);
+            lua_settop(L, base);
+        };
+        int arg_kind = 0; // 0 none, 1 string, 2 number
+        if (se.name == "mouse_down" || se.name == "mouse_up") {
+            arg_kind = 2;
+            fire_one(hk, arg_kind, std::string(), static_cast<double>(se.button));
+        } else if (se.name == "text_changed" || se.name == "text_submitted") {
+            arg_kind = 1;
+            fire_one(hk, arg_kind, se.text, 0.0);
+        } else if (se.name == "scroll") {
+            arg_kind = 2;
+            fire_one(hk, arg_kind, std::string(), static_cast<double>(se.scroll_delta));
+        } else if (se.name == "property_changed") {
+            arg_kind = 1;
+            fire_one(hk, arg_kind, se.property, 0.0);
+            if (!se.property.empty()) {
+                const std::string pk = hk + ":" + se.property;
+                if (sb->signal_states.find(pk) != sb->signal_states.end()) {
+                    fire_one(pk, 1, se.property, 0.0);
+                }
+            }
+        } else {
+            fire_one(hk, 0, std::string(), 0.0);
+        }
+        ++dispatched;
+    }
+    lua_settop(L, base);
+    return dispatched;
+}
+
 } // namespace
+
+void LuauSandbox::bind_gui(crumblt::gui::GuiRuntime* runtime, uint32_t owner_script) {
+    unbind_gui();
+    host_ctx.gui_runtime = runtime;
+    host_ctx.gui_host = nullptr;
+    if (runtime && owner_script != 0) {
+        gui_host_storage = std::make_unique<crumblt::gui::GuiScriptHost>(
+            runtime, owner_script, host_ctx.capabilities);
+        host_ctx.gui_host = gui_host_storage.get();
+    }
+}
+
+void LuauSandbox::unbind_gui() {
+    if (L) {
+        for (auto it = node_refs.begin(); it != node_refs.end(); ) {
+            if (it->first.rfind("gui:", 0) == 0) { lua_unref(L, it->second); it = node_refs.erase(it); }
+            else ++it;
+        }
+        for (auto it = signal_states.begin(); it != signal_states.end(); ) {
+            if (it->first.rfind("gui:", 0) == 0 || it->first.rfind("gui_tween:", 0) == 0) {
+                for (const auto& l : it->second.listeners) if (l.fn_ref != 0) lua_unref(L, l.fn_ref);
+                it = signal_states.erase(it);
+            } else ++it;
+        }
+    } else {
+        for (auto it = node_refs.begin(); it != node_refs.end(); ) {
+            if (it->first.rfind("gui:", 0) == 0) it = node_refs.erase(it); else ++it;
+        }
+        for (auto it = signal_states.begin(); it != signal_states.end(); ) {
+            if (it->first.rfind("gui:", 0) == 0 || it->first.rfind("gui_tween:", 0) == 0) it = signal_states.erase(it);
+            else ++it;
+        }
+    }
+    gui_host_conns.clear();
+    gui_tweens.clear();
+    next_gui_tween_id = 1;
+    gui_host_storage.reset();
+    host_ctx.gui_host = nullptr;
+    host_ctx.gui_runtime = nullptr;
+}
+
+size_t LuauSandbox::pump_gui(int64_t tick, double dt_seconds) {
+    auto* host = gui_host();
+    if (!host || !host->runtime() || !L) return 0;
+    host->begin_tick(tick);
+    if (std::isfinite(dt_seconds) && dt_seconds > 0.0) host->advance(dt_seconds);
+    const int base = lua_gettop(L);
+    gui_tick_tweens(L, this);
+    lua_settop(L, base);
+    host = gui_host();
+    if (!host || !host->runtime()) return 0;
+    std::vector<crumblt::gui::GuiEvent> evs;
+    host->runtime()->drain_events(evs);
+    for (const auto& ev : evs) host->deliver_event(ev);
+    gui_dispatch_events(L, this);
+    lua_settop(L, base);
+    return evs.size();
+}
 
 void notify_child_added(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id) {
     runtime_notify_child(sb, parent_id, child_id, true);
@@ -4882,6 +6365,13 @@ void install_runtime_extensions(lua_State* L, LuauSandbox* sb) {
     }
     lua_pop(L, 1); // services (or nil)
     lua_pop(L, 1); // TweenService
+
+    // M5 GUI convenience namespace: gui.get_player_gui().
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_gui_get_player_gui, "get_player_gui", 1);
+    lua_setfield(L, -2, "get_player_gui");
+    lua_setglobal(L, "gui");
 }
 
 bool pump_runtime_events(lua_State* L, LuauSandbox* sb) {
@@ -5507,6 +6997,7 @@ bool LuauSandbox::restore_state_blob(const std::vector<uint8_t>& blob) {
 
 void LuauSandbox::cleanup() {
     unbind_bridge();
+    unbind_gui();
     if (!L) {
         stdlib_rng_state = 0;
         signal_states.clear();

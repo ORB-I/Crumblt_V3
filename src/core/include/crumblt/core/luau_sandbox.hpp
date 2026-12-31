@@ -141,6 +141,33 @@ struct LuauSandbox {
     };
     std::vector<TweenState> tweens;
     int next_tween_id{1};
+    // M5 GUI scripting: bound GuiScriptHost (opaque handles, ownership, caps,
+    // limits) + Luau-side listener/host-connection bookkeeping and tweens.
+    std::unique_ptr<crumblt::gui::GuiScriptHost> gui_host_storage;
+    // key "<handle>:<event>" -> host connection handle (one per node/event).
+    std::unordered_map<std::string, int32_t> gui_host_conns;
+    struct GuiTweenGoal { std::string prop; crumblt::gui::GuiValue from, to; };
+    struct GuiTween {
+        int id{0};
+        int32_t handle{0};
+        std::vector<GuiTweenGoal> goals;
+        TweenInfoValues info;
+        double base_elapsed{0.0};
+        double started_at{0.0};
+        bool playing{false};
+        bool paused{false};
+        bool finished{false};
+        bool cancelled{false};
+        bool started{false};
+    };
+    std::vector<GuiTween> gui_tweens;
+    int next_gui_tween_id{1};
+    crumblt::gui::GuiScriptHost* gui_host() const { return gui_host_storage.get(); }
+    void bind_gui(crumblt::gui::GuiRuntime* runtime, uint32_t owner_script);
+    void unbind_gui();
+    // Advances the bound GUI host + Luau GUI tweens, drains runtime events and
+    // dispatches queued host events to Luau signal listeners. Call once per tick.
+    size_t pump_gui(int64_t tick, double dt_seconds);
     // Per-tick ChildAdded/DescendantAdded/... fire budget.
     int child_events_this_tick{0};
     bool child_event_warned{false};

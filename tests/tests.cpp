@@ -8825,6 +8825,403 @@ print('CE2:' .. tostring(err2))
             }
         }
 
+        // 13b. Luau GUI API: Instance.new, properties, enums, methods, signals,
+        // runtime events, focus, TweenService, ownership/capability errors,
+        // stale handles, unbound sandboxes and PlayerGui access.
+        {
+            namespace gui = crumblt::gui;
+            using crumblt::luau::LuauSandbox;
+            crumblt::Registry reg;
+            std::unordered_map<uint32_t, entt::entity> idmap;
+            uint32_t next_id = 600;
+            std::vector<uint32_t> users{7};
+            const entt::entity local_user = reg.create(static_cast<entt::entity>(7));
+            idmap[7] = local_user;
+            reg.emplace<crumblt::ecs::Name>(local_user, "LocalUser");
+            reg.emplace<crumblt::ecs::Placement>(local_user, crumblt::ecs::Placement{0, false, "Players"});
+            std::unordered_set<std::string> caps{"gui_create","gui_read","gui_write","gui_events","gui_focus","gui_tween"};
+            auto make_rt = [&](gui::GuiRuntime& rt) {
+                gui::GuiDocument doc;
+                doc.reset(gui::GuiClass::PlayerGui);
+                rt.set_document(std::move(doc));
+            };
+            auto drain = [](LuauSandbox& sb) {
+                std::vector<LuauSandbox::OutputLine> out;
+                sb.drain_output(out);
+                return out;
+            };
+            auto has_line = [](const std::vector<LuauSandbox::OutputLine>& out, const std::string& want) {
+                for (const auto& l : out) if (l.text.find(want) != std::string::npos) return true;
+                return false;
+            };
+            auto count_line = [](const std::vector<LuauSandbox::OutputLine>& out, const std::string& want) {
+                int n = 0;
+                for (const auto& l : out) if (l.text.find(want) != std::string::npos) ++n;
+                return n;
+            };
+            auto make_sb = [&](LuauSandbox& sb, const char* sid, const std::unordered_set<std::string>* c) {
+                return sb.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
+                               c, &users, sid, 1, false, 0, 8);
+            };
+
+            // 1. Creation, properties, enums, focus methods, hierarchy, attributes, clone.
+            {
+                gui::GuiRuntime rt;
+                make_rt(rt);
+                LuauSandbox sb;
+                CHECK(make_sb(sb, "scripts/m5_gui_basic.luau", &caps));
+                sb.bind_gui(&rt, 900);
+                CHECK(sb.execute_on_user_enter(7));
+                const bool ok = sb.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+assert(pg ~= nil and pg.ClassName == "PlayerGui")
+local players = game:GetService("Players")
+local lp = players.LocalPlayer
+assert(lp.PlayerGui == pg)
+assert(lp:WaitForChild("PlayerGui") == pg)
+assert(pg:FindFirstChild("NoSuch") == nil)
+local screen = Instance.new("ScreenGui", pg)
+assert(screen.ClassName == "ScreenGui" and screen.Parent == pg)
+screen.Name = "Main"
+local frame = Instance.new("Frame", screen)
+frame.Name = "Panel"
+frame.Size = UDim2.new(0.5, 0, 0, 100)
+frame.Position = UDim2.new(0, 10, 0, 20)
+frame.Rotation = 15
+frame.Visible = false
+frame.BackgroundColor3 = Color3.new(0.25, 0.5, 0.75)
+frame.ZIndex = 7
+assert(frame.Name == "Panel")
+assert(math.abs(frame.Size.X.Scale - 0.5) < 1e-5 and math.abs(frame.Size.Y.Offset - 100) < 1e-5)
+assert(math.abs(frame.Position.X.Offset - 10) < 1e-5 and math.abs(frame.Position.Y.Offset - 20) < 1e-5)
+assert(math.abs(frame.Rotation - 15) < 1e-5)
+assert(frame.Visible == false)
+local c = frame.BackgroundColor3
+assert(math.abs(c.R - 0.25) < 1e-5 and math.abs(c.G - 0.5) < 1e-5 and math.abs(c.B - 0.75) < 1e-5)
+assert(frame.ZIndex == 7)
+local label = Instance.new("TextLabel", frame)
+label.Name = "Caption"
+label.Text = "Hello"
+label.TextXAlignment = Enum.TextXAlignment.Center
+assert(label.Text == "Hello")
+assert(label.TextXAlignment == Enum.TextXAlignment.Center)
+assert(label.TextXAlignment.Name == "Center")
+local badEnum = pcall(function() label.TextXAlignment = Enum.TextYAlignment.Center end)
+assert(not badEnum)
+local unknown = pcall(function() frame.BogusProp = 1 end)
+assert(not unknown)
+local tb = Instance.new("TextBox", frame)
+tb.Name = "Input"
+assert(tb:IsFocused() == false)
+tb:CaptureFocus()
+assert(tb:IsFocused() == true)
+local badFocus = pcall(function() frame:CaptureFocus() end)
+assert(not badFocus)
+tb:ReleaseFocus()
+assert(tb:IsFocused() == false)
+assert(pg:FindFirstChild("Main") == screen)
+assert(screen:FindFirstChild("Panel") == frame)
+assert(screen:FindFirstChild("Caption", true) == label)
+assert(screen:FindFirstChild("Caption") == nil)
+assert(#screen:GetChildren() == 1)
+assert(#screen:GetDescendants() == 3)
+assert(frame:IsA("Frame") and frame:IsA("GuiObject") and frame:IsA("GuiBase2d"))
+assert(label:IsA("TextLabel") and not label:IsA("Frame"))
+frame:SetAttribute("tag", 12)
+frame:SetAttribute("label", "hi")
+assert(frame:GetAttribute("tag") == 12 and frame:GetAttribute("label") == "hi")
+frame:SetAttribute("tag", nil)
+assert(frame:GetAttribute("tag") == nil)
+local clone = frame:Clone()
+assert(clone ~= nil and clone.Name == "Panel" and clone.Parent == screen)
+assert(math.abs(clone.Size.X.Scale - 0.5) < 1e-5)
+clone:Destroy()
+assert(screen:FindFirstChild("Panel") == frame)
+assert(string.find(label:GetFullName(), "Caption", 1, true) ~= nil)
+print("gui-basic-ok")
+)LUAU", "m5_gui_basic");
+                if (!ok) std::cerr << "[test] m5_gui_basic failed: " << sb.last_error << "\n";
+                CHECK(ok);
+                CHECK(has_line(drain(sb), "gui-basic-ok"));
+                const auto& doc = rt.document();
+                CHECK(doc.node_count() == 5); // root + ScreenGui + Frame + TextLabel + TextBox
+                const auto sc = doc.children_of(doc.root());
+                CHECK(sc.size() == 1 && doc.get_string(sc[0], "Name") == "Main");
+                const auto kids = doc.children_of(sc[0]);
+                CHECK(kids.size() == 1 && doc.get_string(kids[0], "Name") == "Panel");
+                CHECK(std::fabs(doc.get_number(kids[0], "Rotation") - 15.0) < 1e-6);
+                CHECK(doc.get_bool(kids[0], "Visible", true) == false);
+                const auto gc = doc.get_color(kids[0], "BackgroundColor3");
+                CHECK(std::fabs(gc.r - 0.25f) < 1e-5f && std::fabs(gc.g - 0.5f) < 1e-5f && std::fabs(gc.b - 0.75f) < 1e-5f);
+                const auto size = doc.get_udim2(kids[0], "Size");
+                CHECK(std::fabs(size.x.scale - 0.5f) < 1e-5f && std::fabs(size.y.offset - 100.0f) < 1e-5f);
+                sb.cleanup();
+            }
+
+            // 2. Signals, runtime event routing, Once/Disconnect, property_changed,
+            // listener error isolation, destroying + stale handles.
+            {
+                gui::GuiRuntime rt;
+                make_rt(rt);
+                LuauSandbox sb;
+                CHECK(make_sb(sb, "scripts/m5_gui_signals.luau", &caps));
+                sb.bind_gui(&rt, 902);
+                const bool ok = sb.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+local screen = Instance.new("ScreenGui", pg)
+local btn = Instance.new("TextButton", screen)
+btn.Name = "Btn"
+btn.Size = UDim2.new(0, 200, 0, 100)
+btn.Position = UDim2.new(0, 100, 0, 100)
+local log = {}
+local function rec(name, a) log[#log + 1] = name .. (a ~= nil and (":" .. tostring(a)) or "") end
+btn.Activated:Connect(function() rec("activated") end)
+btn.Activated:Connect(function() error("boom") end)
+btn.Activated:Connect(function() rec("activated2") end)
+btn.MouseButton1Down:Connect(function(b) rec("down", b) end)
+btn.MouseButton1Up:Connect(function(b) rec("up", b) end)
+btn.MouseEnter:Once(function() rec("enter-once") end)
+btn.Changed:Connect(function(p) rec("changed", p) end)
+btn:GetPropertyChangedSignal("Text"):Connect(function(p) rec("prop", p) end)
+local scrollConn = btn.Scrolled:Connect(function(d) rec("scroll", d) end)
+scrollConn:Disconnect()
+local tb = Instance.new("TextBox", screen)
+tb.Name = "Box"
+tb.Size = UDim2.new(0, 200, 0, 50)
+tb.Position = UDim2.new(0, 100, 0, 300)
+tb.TextChanged:Connect(function(t) rec("textchanged", t) end)
+tb.Focused:Connect(function() rec("focused") end)
+tb.FocusLost:Connect(function() rec("focuslost") end)
+local doomed = Instance.new("Frame", screen)
+doomed.Name = "Doomed"
+doomed.Destroying:Connect(function() rec("destroying") end)
+function on_tick(dt)
+  for _, v in ipairs(log) do print("EV:" .. v) end
+  log = {}
+end
+function destroyDoomed() doomed:Destroy() end
+function touchDoomed()
+  local ok, err = pcall(function() return doomed.Name end)
+  print("STALE:" .. tostring(ok) .. ":" .. tostring(err))
+end
+)LUAU", "m5_gui_signals");
+                if (!ok) std::cerr << "[test] m5_gui_signals failed: " << sb.last_error << "\n";
+                CHECK(ok);
+                rt.set_viewport(1600.0f, 900.0f);
+                rt.set_pointer(150.0f, 150.0f);
+                rt.pointer_down(1, 150.0f, 150.0f);
+                rt.pointer_up(1, 150.0f, 150.0f);
+                sb.pump_gui(1, 0.0);
+                CHECK(sb.execute_on_tick(0.0));
+                auto out = drain(sb);
+                CHECK(has_line(out, "EV:enter-once"));
+                CHECK(has_line(out, "EV:down:1"));
+                CHECK(has_line(out, "EV:up:1"));
+                CHECK(has_line(out, "EV:activated"));
+                CHECK(has_line(out, "EV:activated2"));
+                CHECK(has_line(out, "listener error"));
+                // Leave + re-enter: Once listener must not fire again.
+                rt.set_pointer(900.0f, 800.0f);
+                rt.set_pointer(150.0f, 150.0f);
+                sb.pump_gui(2, 0.0);
+                CHECK(sb.execute_on_tick(0.0));
+                out = drain(sb);
+                CHECK(count_line(out, "EV:enter-once") == 0);
+                // Focus + typing through the runtime.
+                const auto sc = rt.document().children_of(rt.document().root());
+                CHECK(sc.size() == 1);
+                const auto kids = rt.document().children_of(sc[0]);
+                uint32_t box_node = 0, btn_node = 0;
+                for (uint32_t id : kids) {
+                    const std::string nm = rt.document().get_string(id, "Name");
+                    if (nm == "Box") box_node = id;
+                    if (nm == "Btn") btn_node = id;
+                }
+                CHECK(box_node != 0 && btn_node != 0);
+                rt.focus_node(box_node);
+                rt.key_char("h");
+                rt.key_char("i");
+                rt.key_escape();
+                sb.pump_gui(3, 0.0);
+                CHECK(sb.execute_on_tick(0.0));
+                out = drain(sb);
+                CHECK(has_line(out, "EV:focused"));
+                CHECK(has_line(out, "EV:textchanged:h"));
+                CHECK(has_line(out, "EV:textchanged:hi"));
+                CHECK(has_line(out, "EV:focuslost"));
+                // Property change driven through the host -> Changed + GetPropertyChangedSignal.
+                auto* host = sb.gui_host();
+                CHECK(host != nullptr);
+                const int32_t btn_h = host ? host->intern_node(btn_node) : 0;
+                CHECK(btn_h > 0);
+                CHECK(host && host->set_string(btn_h, "Text", "Go") == 0);
+                sb.pump_gui(4, 0.0);
+                CHECK(sb.execute_on_tick(0.0));
+                out = drain(sb);
+                CHECK(has_line(out, "EV:changed:Text"));
+                CHECK(has_line(out, "EV:prop:Text"));
+                // Destroying + stale handle.
+                CHECK(rt.document().node_count() == 5);
+                CHECK(sb.call_global("destroyDoomed", 0, false, "destroyDoomed"));
+                CHECK(sb.execute_on_tick(0.0));
+                out = drain(sb);
+                CHECK(has_line(out, "EV:destroying"));
+                CHECK(rt.document().node_count() == 4);
+                CHECK(sb.call_global("touchDoomed", 0, false, "touchDoomed"));
+                out = drain(sb);
+                CHECK(has_line(out, "STALE:false"));
+                CHECK(has_line(out, "ERR_INVALID_HANDLE"));
+                sb.cleanup();
+            }
+
+            // 3. TweenService on GUI properties: interpolation, Completed, Cancel, validation.
+            {
+                gui::GuiRuntime rt;
+                make_rt(rt);
+                LuauSandbox sb;
+                CHECK(make_sb(sb, "scripts/m5_gui_tween.luau", &caps));
+                sb.bind_gui(&rt, 903);
+                const bool ok = sb.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+local screen = Instance.new("ScreenGui", pg)
+local f = Instance.new("Frame", screen)
+f.Name = "Anim"
+f.Position = UDim2.new(0, 0, 0, 0)
+f.BackgroundColor3 = Color3.new(0, 0, 0)
+local info = TweenInfo.new(1.0, Enum.EasingStyle.Linear)
+local tw = TweenService:Create(f, info, { Position = UDim2.new(0, 100, 0, 0), BackgroundColor3 = Color3.new(1, 0, 0) })
+local done = 0
+tw.Completed:Connect(function() done = done + 1; print("EV:tween-done") end)
+assert(tw.PlaybackState == "Idle")
+tw:Play()
+assert(tw.PlaybackState == "Playing")
+local tw2 = TweenService:Create(f, TweenInfo.new(5.0), { Rotation = 90 })
+tw2:Play()
+tw2:Cancel()
+assert(tw2.PlaybackState == "Cancelled")
+local bad = pcall(function() TweenService:Create(f, info, { Text = "x" }) end)
+assert(not bad)
+local bad2 = pcall(function() TweenService:Create(f, info, {}) end)
+assert(not bad2)
+function on_tick(dt)
+  print(string.format("POS:%.2f:%.2f:%.2f:done=%d", f.Position.X.Offset, f.BackgroundColor3.R, f.Rotation, done))
+end
+)LUAU", "m5_gui_tween");
+                if (!ok) std::cerr << "[test] m5_gui_tween failed: " << sb.last_error << "\n";
+                CHECK(ok);
+                const auto sc = rt.document().children_of(rt.document().root());
+                CHECK(sc.size() == 1);
+                const auto kids = sc.empty() ? std::vector<uint32_t>{} : rt.document().children_of(sc[0]);
+                CHECK(kids.size() == 1);
+                const uint32_t anim = kids.empty() ? 0 : kids[0];
+                sb.host_ctx.clock_seconds = 0.5;
+                sb.pump_gui(1, 0.0);
+                CHECK(std::fabs(rt.document().get_udim2(anim, "Position").x.offset - 50.0f) < 1e-3f);
+                CHECK(std::fabs(rt.document().get_color(anim, "BackgroundColor3").r - 0.5f) < 1e-3f);
+                CHECK(sb.execute_on_tick(0.0));
+                auto out = drain(sb);
+                CHECK(has_line(out, "POS:50.00:0.50:0.00:done=0"));
+                sb.host_ctx.clock_seconds = 1.0;
+                sb.pump_gui(2, 0.0);
+                CHECK(std::fabs(rt.document().get_udim2(anim, "Position").x.offset - 100.0f) < 1e-3f);
+                CHECK(std::fabs(rt.document().get_color(anim, "BackgroundColor3").r - 1.0f) < 1e-3f);
+                CHECK(has_line(drain(sb), "EV:tween-done"));
+                CHECK(sb.execute_on_tick(0.0));
+                out = drain(sb);
+                CHECK(has_line(out, "POS:100.00:1.00:0.00:done=1"));
+                sb.cleanup();
+            }
+
+            // 4. Cross-script ownership errors; own nodes remain destroyable.
+            {
+                gui::GuiRuntime rt;
+                make_rt(rt);
+                LuauSandbox a;
+                CHECK(make_sb(a, "scripts/m5_gui_owner_a.luau", &caps));
+                a.bind_gui(&rt, 910);
+                const bool oka = a.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+local screen = Instance.new("ScreenGui", pg)
+screen.Name = "A"
+local f = Instance.new("Frame", screen)
+f.Name = "OwnedByA"
+)LUAU", "m5_gui_owner_a");
+                if (!oka) std::cerr << "[test] m5_gui_owner_a failed: " << a.last_error << "\n";
+                CHECK(oka);
+                LuauSandbox b;
+                CHECK(make_sb(b, "scripts/m5_gui_owner_b.luau", &caps));
+                b.bind_gui(&rt, 911);
+                const bool okb = b.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+local screen = pg:FindFirstChild("A")
+assert(screen ~= nil)
+local other = screen:FindFirstChild("OwnedByA")
+assert(other ~= nil and other.ClassName == "Frame")
+local ok1, err1 = pcall(function() other.Visible = false end)
+assert(not ok1 and string.find(tostring(err1), "ERR_OWNERSHIP", 1, true) ~= nil, tostring(err1))
+local ok2, err2 = pcall(function() other:Destroy() end)
+assert(not ok2 and string.find(tostring(err2), "ERR_OWNERSHIP", 1, true) ~= nil, tostring(err2))
+local ok3 = pcall(function() other.Parent = nil end)
+assert(not ok3)
+local mine = Instance.new("Frame", screen)
+mine.Name = "OwnedByB"
+mine:Destroy()
+local ok4, err4 = pcall(function() return mine.Name end)
+assert(not ok4 and string.find(tostring(err4), "ERR_INVALID_HANDLE", 1, true) ~= nil, tostring(err4))
+print("gui-owner-b-ok")
+)LUAU", "m5_gui_owner_b");
+                if (!okb) std::cerr << "[test] m5_gui_owner_b failed: " << b.last_error << "\n";
+                CHECK(okb);
+                CHECK(has_line(drain(b), "gui-owner-b-ok"));
+                const auto sc = rt.document().children_of(rt.document().root());
+                CHECK(sc.size() == 1);
+                const auto kids = rt.document().children_of(sc[0]);
+                CHECK(kids.size() == 1 && rt.document().get_string(kids[0], "Name") == "OwnedByA");
+                a.cleanup();
+                b.cleanup();
+            }
+
+            // 5. Capability-denied sandbox (read-only) + unbound sandbox.
+            {
+                gui::GuiRuntime rt;
+                make_rt(rt);
+                std::unordered_set<std::string> ro{"gui_read"};
+                LuauSandbox ro_sb;
+                CHECK(make_sb(ro_sb, "scripts/m5_gui_ro.luau", &ro));
+                ro_sb.bind_gui(&rt, 920);
+                const bool ok = ro_sb.load_source(R"LUAU(
+local pg = gui.get_player_gui()
+assert(pg ~= nil and pg.ClassName == "PlayerGui")
+local okc, errc = pcall(function() return Instance.new("Frame", pg) end)
+assert(not okc and string.find(tostring(errc), "ERR_CAPABILITY", 1, true) ~= nil, tostring(errc))
+local oke, erre = pcall(function() return pg.Activated:Connect(function() end) end)
+assert(not oke and string.find(tostring(erre), "ERR_CAPABILITY", 1, true) ~= nil, tostring(erre))
+local okw, errw = pcall(function() pg.Name = "X" end)
+assert(not okw and (string.find(tostring(errw), "ERR_CAPABILITY", 1, true) ~= nil or string.find(tostring(errw), "ERR_PROTECTED", 1, true) ~= nil), tostring(errw))
+print("gui-ro-ok")
+)LUAU", "m5_gui_ro");
+                if (!ok) std::cerr << "[test] m5_gui_ro failed: " << ro_sb.last_error << "\n";
+                CHECK(ok);
+                CHECK(has_line(drain(ro_sb), "gui-ro-ok"));
+                ro_sb.cleanup();
+            }
+            {
+                LuauSandbox ub;
+                CHECK(make_sb(ub, "scripts/m5_gui_unbound.luau", &caps));
+                const bool ok = ub.load_source(R"LUAU(
+local ok1, err1 = pcall(function() return Instance.new("Frame") end)
+assert(not ok1 and string.find(tostring(err1), "GUI is not available", 1, true) ~= nil, tostring(err1))
+local ok2 = pcall(function() return gui.get_player_gui() end)
+assert(not ok2)
+print("gui-unbound-ok")
+)LUAU", "m5_gui_unbound");
+                if (!ok) std::cerr << "[test] m5_gui_unbound failed: " << ub.last_error << "\n";
+                CHECK(ok);
+                CHECK(has_line(drain(ub), "gui-unbound-ok"));
+                ub.cleanup();
+            }
+        }
+
 std::cout << "all tests passed\n";
     return 0;
 }
