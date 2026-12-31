@@ -9807,6 +9807,292 @@ print("gui-unbound-ok")
             }
         }
 
+        // 14b. M5 runtime integration: TextBox focus traversal and input,
+        // ClientScriptRuntime room UI apply/respawn/ownership/cleanup,
+        // multi-script GUI event fanout and hot-reload preservation.
+        {
+            using namespace crumblt::gui;
+            using crumblt::client_script::ClientScriptRuntime;
+            using crumblt::client_script::Options;
+
+            // Focus traversal (Tab / Shift+Tab), typing and submit.
+            {
+                GuiRuntime rt;
+                GuiDocument doc;
+                CHECK(doc.reset(GuiClass::PlayerGui));
+                uint32_t sg = doc.create(GuiClass::ScreenGui, doc.root(), 0);
+                uint32_t a = doc.create(GuiClass::TextBox, sg, 0);
+                CHECK(a != 0);
+                CHECK(doc.set_string(a, "Name", "A"));
+                CHECK(doc.set_udim2(a, "Size", GuiUDim2{{0, 120}, {0, 40}}));
+                uint32_t hidden = doc.create(GuiClass::TextBox, sg, 0);
+                CHECK(doc.set_bool(hidden, "Visible", false));
+                uint32_t ro = doc.create(GuiClass::TextBox, sg, 0);
+                CHECK(doc.set_bool(ro, "TextEditable", false));
+                uint32_t b = doc.create(GuiClass::TextBox, sg, 0);
+                CHECK(doc.set_string(b, "Name", "B"));
+                CHECK(doc.set_udim2(b, "Position", GuiUDim2{{0, 0}, {0, 100}}));
+                CHECK(doc.set_udim2(b, "Size", GuiUDim2{{0, 120}, {0, 40}}));
+                rt.set_document(std::move(doc));
+                rt.set_viewport(1600.0f, 900.0f, 1.0f);
+                CHECK(rt.focus_next_text_box());
+                CHECK(rt.focused() == a);
+                CHECK(rt.focus_next_text_box());
+                CHECK(rt.focused() == b); // hidden and non-editable boxes skipped
+                CHECK(rt.focus_next_text_box());
+                CHECK(rt.focused() == a); // wraps
+                CHECK(rt.focus_next_text_box(true));
+                CHECK(rt.focused() == b);
+                // Typing goes to the focused box; backspace edits UTF-8.
+                rt.key_char("h");
+                rt.key_char("i");
+                CHECK(rt.text_box_text(b) == "hi");
+                CHECK(rt.document().get_string(b, "Text") == "hi");
+                rt.key_backspace();
+                CHECK(rt.text_box_text(b) == "h");
+                rt.key_char("o");
+                std::vector<GuiEvent> evs;
+                rt.drain_events(evs);
+                bool saw_changed = false;
+                for (const auto& e : evs) {
+                    if (e.node_id == b && e.name == "text_changed" && e.text == "ho") saw_changed = true;
+                }
+                CHECK(saw_changed);
+                rt.key_submit();
+                CHECK(rt.focused() == 0);
+                evs.clear();
+                rt.drain_events(evs);
+                bool saw_submit = false, saw_focus_lost = false;
+                for (const auto& e : evs) {
+                    if (e.node_id == b && e.name == "text_submitted" && e.text == "ho") saw_submit = true;
+                    if (e.node_id == b && e.name == "focus_lost") saw_focus_lost = true;
+                }
+                CHECK(saw_submit);
+                CHECK(saw_focus_lost);
+                // Pointer press on a TextBox focuses it; Escape releases focus.
+                rt.pointer_down(1, 60.0f, 120.0f);
+                rt.pointer_up(1, 60.0f, 120.0f);
+                CHECK(rt.focused() == b);
+                rt.key_escape();
+                CHECK(rt.focused() == 0);
+                // A document without TextBoxes reports no focus target.
+                GuiRuntime empty_rt;
+                CHECK(!empty_rt.focus_next_text_box());
+            }
+
+            // Client script runtime: room StarterGui, ownership, event fanout,
+            // failed-script cleanup and hot reload.
+            {
+                crumblt::Registry reg;
+                crumblt::ecs::WorldSnapshot snap;
+                snap.room_name = "GuiRoom";
+                snap.tick = 1;
+                {
+                    crumblt::ecs::EntitySnapshot me;
+                    me.id = 1; me.has_name = true; me.name = crumblt::ecs::Name("Me");
+                    me.service = "Workspace"; me.has_avatar = true;
+                    me.avatar = crumblt::ecs::Avatar("u1", "Me", 1);
+                    snap.entities.push_back(me);
+                }
+                auto add_script = [&](uint32_t id, const char* name, const std::string& src) {
+                    crumblt::ecs::EntitySnapshot sc;
+                    sc.id = id; sc.has_name = true; sc.name = crumblt::ecs::Name(name);
+                    sc.service = "Workspace";
+                    sc.has_script = true;
+                    sc.script.module_path = std::string("scripts/") + name + ".luau";
+                    sc.script.runtime = "luau";
+                    sc.script.script_context = "Client";
+                    sc.script.is_active = true;
+                    sc.script.script_source = src;
+                    snap.entities.push_back(sc);
+                };
+                const std::string src_a = R"LUAU(local pg = gui.get_player_gui()
+local screen, btn
+function init()
+  screen = Instance.new("ScreenGui", pg)
+  screen.Name = "ScriptA"
+  btn = Instance.new("TextButton", screen)
+  btn.Name = "BtnA"
+  btn.Size = UDim2.new(0, 200, 0, 100)
+  btn.Position = UDim2.new(0, 100, 0, 100)
+  btn.Activated:Connect(function() print("clicked:A") end)
+  local room = pg:FindFirstChild("RoomHud")
+  if room then
+    local f = room:FindFirstChild("RoomFrame")
+    if f then
+      print("roomread:" .. tostring(f.Name))
+      local ok = pcall(function() f.Rotation = 30 end)
+      print("roomwrite:" .. tostring(ok))
+      local ok2 = pcall(function() f:Destroy() end)
+      print("roomdestroy:" .. tostring(ok2))
+    end
+  end
+end
+function on_tick(dt) end
+)LUAU";
+                const std::string src_b = R"LUAU(local pg = gui.get_player_gui()
+local screen, btn
+function init()
+  screen = Instance.new("ScreenGui", pg)
+  screen.Name = "ScriptB"
+  btn = Instance.new("TextButton", screen)
+  btn.Name = "BtnB"
+  btn.Size = UDim2.new(0, 200, 0, 100)
+  btn.Position = UDim2.new(0, 500, 0, 100)
+  btn.Activated:Connect(function() print("clicked:B") end)
+end
+function on_tick(dt) end
+)LUAU";
+                add_script(31, "GuiA", src_a);
+                add_script(32, "GuiB", src_b);
+
+                std::vector<std::string> sink;
+                Options opt;
+                opt.output_sink = [&](int, const std::string&, const std::string& text) {
+                    sink.push_back(text);
+                };
+                auto has_sink = [&](const std::string& want) {
+                    for (const auto& l : sink) if (l == want) return true;
+                    return false;
+                };
+                ClientScriptRuntime rt(reg, 1, opt);
+                rt.gui_runtime().set_viewport(1600.0f, 900.0f, 1.0f);
+
+                GuiDocument starter;
+                CHECK(starter.reset(GuiClass::StarterGui));
+                uint32_t hud = starter.create(GuiClass::ScreenGui, starter.root(), 0);
+                CHECK(hud != 0);
+                CHECK(starter.set_string(hud, "Name", "RoomHud"));
+                CHECK(starter.set_bool(hud, "ResetOnSpawn", false));
+                uint32_t menu = starter.create(GuiClass::ScreenGui, starter.root(), 0);
+                CHECK(menu != 0);
+                CHECK(starter.set_string(menu, "Name", "Menu"));
+                CHECK(starter.set_bool(menu, "ResetOnSpawn", true));
+                CHECK(starter.set_bool(menu, "Enabled", false));
+                uint32_t room_frame = starter.create(GuiClass::Frame, hud, 0);
+                CHECK(room_frame != 0);
+                CHECK(starter.set_string(room_frame, "Name", "RoomFrame"));
+                uint32_t room_tb = starter.create(GuiClass::TextBox, hud, 0);
+                CHECK(room_tb != 0);
+                CHECK(starter.set_string(room_tb, "Name", "RoomInput"));
+                CHECK(starter.set_udim2(room_tb, "Size", GuiUDim2{{0, 120}, {0, 40}}));
+                CHECK(starter.set_udim2(room_tb, "Position", GuiUDim2{{0, 0}, {0, 200}}));
+
+                std::string err;
+                CHECK(rt.apply_room_ui(starter.to_json(), &err));
+                CHECK(rt.has_starter_gui());
+                auto& pdoc = rt.gui_runtime().document();
+                CHECK(pdoc.children_of(pdoc.root()).size() == 2);
+                // Invalid / wrong-root documents are rejected and leave the
+                // existing room GUI untouched.
+                CHECK(!rt.apply_room_ui("{\"not\":\"a doc\"}", &err));
+                CHECK(pdoc.children_of(pdoc.root()).size() == 2);
+                GuiDocument wrong_root;
+                CHECK(wrong_root.reset(GuiClass::PlayerGui));
+                CHECK(!rt.apply_room_ui(wrong_root.to_json(), &err));
+                CHECK(pdoc.children_of(pdoc.root()).size() == 2);
+
+                CHECK(rt.sync(snap));
+                CHECK(rt.script_count() == 2);
+                rt.tick(0.016);
+                // Script init created ScriptA/ScriptB; room screens persist.
+                auto find_child = [&](uint32_t parent, const std::string& name) -> uint32_t {
+                    for (uint32_t c : pdoc.children_of(parent)) {
+                        if (pdoc.get_string(c, "Name") == name) return c;
+                    }
+                    return 0;
+                };
+                uint32_t s_a = find_child(pdoc.root(), "ScriptA");
+                uint32_t s_b = find_child(pdoc.root(), "ScriptB");
+                uint32_t s_hud = find_child(pdoc.root(), "RoomHud");
+                uint32_t s_menu = find_child(pdoc.root(), "Menu");
+                CHECK(s_a != 0 && s_b != 0 && s_hud != 0 && s_menu != 0);
+                const GuiNode* na = pdoc.find(s_a);
+                const GuiNode* nh = pdoc.find(s_hud);
+                CHECK(na && na->owner_script == 31);
+                CHECK(nh && nh->owner_script == 0);
+                CHECK(has_sink("roomread:RoomFrame"));
+                CHECK(has_sink("roomwrite:false"));
+                CHECK(has_sink("roomdestroy:false"));
+                const uint32_t pg_frame = find_child(s_hud, "RoomFrame");
+                const uint32_t pg_tb = find_child(s_hud, "RoomInput");
+                CHECK(pg_frame != 0 && pg_tb != 0);
+                CHECK(std::fabs(pdoc.get_number(pg_frame, "Rotation")) < 1e-6);
+
+                // Clicking each script's own button delivers events to both
+                // sandboxes (drained once, fanned out) without crosstalk.
+                rt.gui_runtime().pointer_down(1, 150.0f, 150.0f);
+                rt.gui_runtime().pointer_up(1, 150.0f, 150.0f);
+                rt.tick(0.016);
+                CHECK(has_sink("clicked:A"));
+                CHECK(!has_sink("clicked:B"));
+                rt.gui_runtime().pointer_down(1, 550.0f, 150.0f);
+                rt.gui_runtime().pointer_up(1, 550.0f, 150.0f);
+                rt.tick(0.016);
+                CHECK(has_sink("clicked:B"));
+
+                // Typing into a room TextBox (owner 0) works locally and fires
+                // text_changed for scripts bound to the runtime.
+                rt.gui_runtime().pointer_down(1, 30.0f, 220.0f);
+                rt.gui_runtime().pointer_up(1, 30.0f, 220.0f);
+                CHECK(rt.gui_runtime().focused() == pg_tb);
+                rt.gui_runtime().key_char("x");
+                CHECK(rt.gui_runtime().text_box_text(pg_tb) == "x");
+                rt.gui_runtime().key_escape();
+
+                // Respawn re-applies ResetOnSpawn=true screens only; room HUD
+                // and script-owned screens survive.
+                std::string rerr;
+                CHECK(rt.respawn_player_gui(&rerr) == 1);
+                CHECK(find_child(pdoc.root(), "RoomHud") == s_hud);
+                CHECK(find_child(pdoc.root(), "Menu") != 0);
+                CHECK(find_child(pdoc.root(), "ScriptA") == s_a);
+                CHECK(find_child(pdoc.root(), "ScriptB") == s_b);
+
+                // A failed script's GUI is cleaned up on the next tick.
+                add_script(33, "GuiFail", R"LUAU(local pg = gui.get_player_gui()
+local s
+function init()
+  s = Instance.new("ScreenGui", pg)
+  s.Name = "Doomed"
+end
+function on_tick(dt) error("boom") end
+)LUAU");
+                CHECK(rt.sync(snap));
+                rt.tick(0.016);
+                CHECK(find_child(pdoc.root(), "Doomed") == 0);
+                CHECK(find_child(pdoc.root(), "RoomHud") == s_hud);
+
+                // Hot reload (source change) rebuilds scripts and recreates
+                // their GUI; room ScreenGuis stay untouched.
+                snap.entities.pop_back();
+                for (auto& e : snap.entities) {
+                    if (e.id == 31) {
+                        e.script.script_source = src_a + "\n-- reloaded\n";
+                    }
+                }
+                CHECK(rt.sync(snap));
+                rt.tick(0.016);
+                CHECK(find_child(pdoc.root(), "RoomHud") == s_hud);
+                CHECK(find_child(pdoc.root(), "Menu") != 0);
+                CHECK(find_child(pdoc.root(), "ScriptA") != 0);
+                CHECK(find_child(pdoc.root(), "ScriptB") != 0);
+                CHECK(find_child(pdoc.root(), "ScriptA") != s_a); // recreated
+                CHECK(pdoc.find(s_a) == nullptr);
+
+                // Stopping removes script-owned GUI but keeps room clones;
+                // clearing the room UI removes those too.
+                rt.stop();
+                CHECK(find_child(pdoc.root(), "ScriptA") == 0);
+                CHECK(find_child(pdoc.root(), "ScriptB") == 0);
+                CHECK(find_child(pdoc.root(), "RoomHud") == s_hud);
+                CHECK(pdoc.children_of(pdoc.root()).size() == 2);
+                CHECK(rt.apply_room_ui("", &err));
+                CHECK(pdoc.children_of(pdoc.root()).empty());
+                CHECK(rt.has_starter_gui());
+            }
+        }
+
 std::cout << "all tests passed\n";
     return 0;
 }
