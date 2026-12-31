@@ -14,6 +14,7 @@ add_library(crumblt-core STATIC
     src/avatar_model.cpp
     src/avatar_animation.cpp
     src/avatar_render.cpp
+    src/gui.cpp
     src/capabilities.cpp
     src/script_errors.cpp
     src/wasm_sandbox.cpp
@@ -49,6 +50,7 @@ add_library(crumblt-core STATIC
     include/crumblt/core/avatar_model.hpp
     include/crumblt/core/avatar_animation.hpp
     include/crumblt/core/avatar_render.hpp
+    include/crumblt/core/gui.hpp
     include/crumblt/core/capabilities.hpp
     include/crumblt/core/script_errors.hpp
     include/crumblt/core/wasm_sandbox.hpp

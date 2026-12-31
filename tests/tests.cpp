@@ -25,6 +25,7 @@
 #include "crumblt/core/avatar_model.hpp"
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
+#include "crumblt/core/gui.hpp"
 #include "crumblt/core/raytrace_gl.hpp"
 #include <filesystem>
 #include <fstream>
@@ -7200,6 +7201,1062 @@ print('CE2:' .. tostring(err2))
             CHECK(bench.max_ms_per_frame >= bench.avg_ms_per_frame);
         }
     }
+
+        // 12a. GUI schema/property helpers.
+        {
+            using namespace crumblt::gui;
+            CHECK(std::string(gui_class_name(GuiClass::ScreenGui)) == "ScreenGui");
+            for (int i = 1; i < static_cast<int>(GuiClass::Count); ++i) {
+                const auto c = static_cast<GuiClass>(i);
+                CHECK(gui_class_from_name(gui_class_name(c)) == c);
+            }
+            CHECK(gui_class_from_name("Nope") == GuiClass::None);
+            CHECK(gui_class_is_element(GuiClass::Frame) && gui_class_is_element(GuiClass::ImageButton));
+            CHECK(!gui_class_is_element(GuiClass::ScreenGui) && !gui_class_is_element(GuiClass::UIPadding));
+            CHECK(gui_class_is_layout(GuiClass::UIListLayout) && gui_class_is_layout(GuiClass::UIScale));
+            CHECK(gui_class_is_text(GuiClass::TextLabel) && gui_class_is_text(GuiClass::TextBox) &&
+                  !gui_class_is_text(GuiClass::ImageLabel));
+            CHECK(gui_class_is_image(GuiClass::ImageLabel) && gui_class_is_image(GuiClass::ImageButton) &&
+                  !gui_class_is_image(GuiClass::Frame));
+            CHECK(gui_class_is_button(GuiClass::TextButton) && gui_class_is_button(GuiClass::ImageButton) &&
+                  !gui_class_is_button(GuiClass::TextLabel));
+            CHECK(gui_class_is_scrolling(GuiClass::ScrollingFrame) && !gui_class_is_scrolling(GuiClass::Frame));
+            CHECK(gui_class_is_container(GuiClass::PlayerGui) && gui_class_is_container(GuiClass::Frame) &&
+                  !gui_class_is_container(GuiClass::UIListLayout));
+            CHECK(gui_property_kind(GuiClass::Frame, "Size") == PropKind::UDim2);
+            CHECK(gui_property_kind(GuiClass::TextLabel, "Text") == PropKind::String);
+            CHECK(!gui_property_kind(GuiClass::Frame, "Text").has_value());
+            CHECK(!gui_property_kind(GuiClass::TextLabel, "Enabled").has_value());
+            CHECK(gui_property_kind(GuiClass::ScreenGui, "Enabled") == PropKind::Bool);
+            CHECK(gui_property_kind(GuiClass::ScreenGui, "ScreenPadding") == PropKind::Vector2);
+            CHECK(gui_property_kind(GuiClass::ScrollingFrame, "CanvasSize") == PropKind::UDim2);
+            CHECK(gui_property_kind(GuiClass::TextBox, "PlaceholderText") == PropKind::String);
+            CHECK(gui_property_kind(GuiClass::TextBox, "MultiLine") == PropKind::Bool);
+            CHECK(gui_property_kind(GuiClass::ImageLabel, "Image") == PropKind::String);
+            CHECK(gui_property_kind(GuiClass::UIListLayout, "Padding") == PropKind::UDim);
+            CHECK(gui_property_kind(GuiClass::UIGridLayout, "CellSize") == PropKind::UDim2);
+            CHECK(gui_property_kind(GuiClass::UIPadding, "PaddingLeft") == PropKind::UDim);
+            CHECK(gui_property_kind(GuiClass::UIAspectRatioConstraint, "AspectRatio") == PropKind::Number);
+            CHECK(gui_property_kind(GuiClass::UISizeConstraint, "MinSize") == PropKind::Vector2);
+            CHECK(gui_property_kind(GuiClass::UIScale, "Scale") == PropKind::Number);
+            CHECK(gui_property_kind(GuiClass::Frame, "CornerRadius") == PropKind::UDim);
+            CHECK(gui_property_kind(GuiClass::Frame, "AnchorPoint") == PropKind::Vector2);
+            const int size_id = gui_property_id(GuiClass::Frame, "Size");
+            CHECK(size_id > 0);
+            CHECK(gui_property_id(GuiClass::TextLabel, "Size") == size_id);
+            CHECK(std::string(gui_property_name_by_id(GuiClass::Frame, size_id)) == "Size");
+            CHECK(gui_property_id(GuiClass::Frame, "Enabled") == 0);
+            CHECK(gui_property_name_by_id(GuiClass::Frame, 0) == nullptr);
+            CHECK(gui_property_name_by_id(GuiClass::Frame, 99999) == nullptr);
+            CHECK(gui_property_id(GuiClass::Frame, "NotAProp") == 0);
+            CHECK(gui_property_default(GuiClass::Frame, "Visible").b == true);
+            CHECK(gui_property_default(GuiClass::Frame, "MouseFilter").n == 0.0);
+            CHECK(gui_property_default(GuiClass::Frame, "ZIndex").n == 1.0);
+            CHECK(gui_property_default(GuiClass::Frame, "BorderSizePixel").n == 1.0);
+            CHECK(gui_property_default(GuiClass::TextLabel, "FontSize").n == 14.0);
+            CHECK(gui_property_default(GuiClass::TextLabel, "TextXAlignment").n == 2.0);
+            CHECK(gui_property_default(GuiClass::TextLabel, "TextYAlignment").n == 1.0);
+            CHECK(gui_property_default(GuiClass::TextLabel, "MaxVisibleGraphemes").n == -1.0);
+            CHECK(gui_property_default(GuiClass::ScreenGui, "Enabled").b == true);
+            CHECK(gui_property_default(GuiClass::ScrollingFrame, "ScrollBarThickness").n == 12.0);
+            CHECK(gui_property_default(GuiClass::ScrollingFrame, "ScrollingEnabled").b == true);
+            const GuiValue gd = gui_property_default(GuiClass::UIGridLayout, "CellSize");
+            CHECK(gd.kind == PropKind::UDim2 && gd.u2.x.offset == 100.0f && gd.u2.y.offset == 100.0f);
+            CHECK(gui_property_default(GuiClass::UIListLayout, "FillDirection").n == 1.0);
+            CHECK(gui_property_default(GuiClass::UIPadding, "PaddingLeft").kind == PropKind::UDim);
+            CHECK(gui_property_default(GuiClass::UIScale, "Scale").n == 1.0);
+            CHECK(gui_property_default(GuiClass::Frame, "NotAProp").kind == PropKind::None);
+            CHECK(gui_property_default(GuiClass::Frame, "NotAProp").kind == PropKind::None);
+            CHECK(GuiValue::make_bool(true) == GuiValue::make_bool(true));
+            CHECK(GuiValue::make_bool(true) != GuiValue::make_bool(false));
+            CHECK(GuiValue::make_number(1) != GuiValue::make_string("1"));
+            CHECK(std::string(prop_kind_name(PropKind::UDim2)) == "udim2");
+        }
+
+        // 12b. Document model, parenting rules, property validation, ownership cleanup.
+        {
+            using namespace crumblt::gui;
+            GuiDocument doc;
+            CHECK(doc.root_class() == GuiClass::StarterGui && doc.root() != 0 && doc.node_count() == 1);
+            std::string err;
+            const uint32_t screen = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+            CHECK(screen != 0);
+            const uint32_t frame = doc.create(GuiClass::Frame, screen, 0, &err);
+            CHECK(frame != 0);
+            const uint32_t label = doc.create(GuiClass::TextLabel, frame, 0, &err);
+            CHECK(label != 0);
+            const uint32_t list = doc.create(GuiClass::UIListLayout, frame, 0, &err);
+            CHECK(list != 0);
+            CHECK(doc.node_count() == 5);
+            CHECK(doc.depth_of(screen) == 1 && doc.depth_of(frame) == 2 && doc.depth_of(label) == 3);
+            CHECK(doc.is_ancestor(screen, label) && doc.is_ancestor(frame, label));
+            CHECK(!doc.is_ancestor(label, frame) && !doc.is_ancestor(frame, frame));
+            CHECK((doc.preorder() == std::vector<uint32_t>{doc.root(), screen, frame, label, list}));
+            CHECK(doc.create(GuiClass::Frame, doc.root(), 0, &err) == 0);
+            CHECK(err.find("ERR_INVALID_PARENT") != std::string::npos);
+            CHECK(doc.create(GuiClass::TextLabel, list, 0, &err) == 0);
+            CHECK(err.find("ERR_INVALID_PARENT") != std::string::npos);
+            CHECK(doc.create(GuiClass::ScreenGui, screen, 0, &err) == 0);
+            CHECK(err.find("ERR_INVALID_PARENT") != std::string::npos);
+            CHECK(doc.create(GuiClass::PlayerGui, screen, 0, &err) == 0);
+            CHECK(err.find("ERR_INVALID_CLASS") != std::string::npos);
+            CHECK(doc.create(GuiClass::Frame, 9999, 0, &err) == 0);
+            CHECK(err.find("ERR_NOT_FOUND") != std::string::npos);
+            CHECK(doc.set_udim2(frame, "Size", GuiUDim2{{0.5f, 0.0f}, {0.0f, 80.0f}}, &err));
+            const GuiUDim2 got = doc.get_udim2(frame, "Size");
+            CHECK(got.x.scale == 0.5f && got.y.offset == 80.0f);
+            CHECK(!doc.set_string(frame, "Size", "big", &err));
+            CHECK(err.find("ERR_TYPE") != std::string::npos);
+            CHECK(!doc.set_number(frame, "Rotation", std::numeric_limits<double>::quiet_NaN(), &err));
+            CHECK(err.find("ERR_NON_FINITE") != std::string::npos);
+            CHECK(!doc.set_number(frame, "Rotation", std::numeric_limits<double>::infinity(), &err));
+            CHECK(err.find("ERR_NON_FINITE") != std::string::npos);
+            CHECK(!doc.set_vec2(frame, "AnchorPoint", GuiVec2{std::numeric_limits<float>::quiet_NaN(), 0.0f}, &err));
+            CHECK(err.find("ERR_NON_FINITE") != std::string::npos);
+            CHECK(!doc.set_color(frame, "BackgroundColor3", GuiColor3{0, std::numeric_limits<float>::infinity(), 0}, &err));
+            CHECK(err.find("ERR_NON_FINITE") != std::string::npos);
+            CHECK(!doc.set_bool(frame, "Enabled", true, &err));
+            CHECK(err.find("ERR_UNKNOWN_PROPERTY") != std::string::npos);
+            CHECK(!doc.set_string(label, "PlaceholderText", "x", &err));
+            CHECK(err.find("ERR_UNKNOWN_PROPERTY") != std::string::npos);
+            CHECK(doc.set_string(frame, "Name", "Panel", nullptr));
+            CHECK(doc.get_string(frame, "Name") == "Panel");
+            // Clamping and range rules.
+            CHECK(doc.set_number(label, "FontSize", 999.0, &err));
+            CHECK(doc.get_number(label, "FontSize") == 256.0);
+            CHECK(!doc.set_number(label, "FontSize", 0.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(!doc.set_number(label, "FontSize", -5.0, &err));
+            CHECK(doc.set_number(frame, "BackgroundTransparency", 5.0, &err));
+            CHECK(doc.get_number(frame, "BackgroundTransparency") == 1.0);
+            CHECK(doc.set_color(frame, "BackgroundColor3", GuiColor3{-1.0f, 2.0f, 0.5f}, &err));
+            CHECK(doc.get_color(frame, "BackgroundColor3").r == 0.0f && doc.get_color(frame, "BackgroundColor3").g == 1.0f);
+            CHECK(!doc.set_number(frame, "MouseFilter", 9.0, &err));
+            CHECK(err.find("ERR_RANGE") != std::string::npos);
+            CHECK(!doc.set_udim2(frame, "Position", GuiUDim2{{0, std::numeric_limits<float>::infinity()}, {0, 0}}, &err));
+            CHECK(err.find("ERR_NON_FINITE") != std::string::npos);
+            CHECK(doc.set_udim2(frame, "Position", GuiUDim2{{0, 5.0e6f}, {0, -5.0e6f}}, &err));
+            CHECK(doc.get_udim2(frame, "Position").x.offset == 1.0e6f);
+            CHECK(doc.get_udim2(frame, "Position").y.offset == -1.0e6f);
+            // Text sanitation and caps.
+            CHECK(doc.set_string(label, "Text", std::string("A\001B") + "\x7f" "C", &err));
+            CHECK(doc.get_string(label, "Text") == "ABC");
+            CHECK(doc.set_string(label, "Text", std::string("a\n\tb"), &err));
+            CHECK(doc.get_string(label, "Text") == "a\n\tb");
+            CHECK(doc.set_string(label, "Text", std::string("a\xFF" "b"), &err));
+            CHECK(doc.get_string(label, "Text") == "a?b");
+            CHECK(doc.set_string(label, "Text", std::string(5000, 'a'), &err));
+            CHECK(doc.get_string(label, "Text").size() == 4096);
+            {
+                GuiDocument tdoc;
+                tdoc.limits.max_total_text_bytes = 8;
+                tdoc.limits.max_text_bytes = 100;
+                const uint32_t s2 = tdoc.create(GuiClass::ScreenGui, tdoc.root());
+                const uint32_t l1 = tdoc.create(GuiClass::TextLabel, s2);
+                const uint32_t l2 = tdoc.create(GuiClass::TextLabel, s2);
+                CHECK(tdoc.set_string(l1, "Text", "12345", &err));
+                CHECK(!tdoc.set_string(l2, "Text", "1234", &err)); // 5 + 4 > 8
+                CHECK(err.find("ERR_TEXT_TOTAL") != std::string::npos);
+                CHECK(tdoc.set_string(l2, "Text", "123", &err)); // 5 + 3 == 8
+                CHECK(!tdoc.set_string(l2, "Text", "1234", &err));
+                CHECK(err.find("ERR_TEXT_TOTAL") != std::string::npos);
+                CHECK(tdoc.set_string(l1, "Text", "1", &err));
+                CHECK(tdoc.set_string(l2, "Text", "1234567", &err));
+                CHECK(!tdoc.set_string(l2, "Text", "12345678", &err));
+                CHECK(tdoc.set_string(l2, "Text", "1234", &err));
+            }
+            // Image path validation.
+            const uint32_t img = doc.create(GuiClass::ImageLabel, frame, 0, &err);
+            CHECK(img != 0);
+            CHECK(doc.set_string(img, "Image", "assets/textures/checker.png", &err));
+            CHECK(!doc.set_string(img, "Image", "https://evil.example/x.png", &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(!doc.set_string(img, "Image", "../secret.png", &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(!doc.set_string(img, "Image", "/etc/passwd", &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(!doc.set_string(img, "Image", "C:/x.png", &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(!doc.set_string(img, "Image", "assets/a b.png", &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(doc.set_string(img, "Image", "", &err));
+            // Destroy, ownership cleanup and reparenting.
+            const uint32_t owned_a = doc.create(GuiClass::Frame, screen, 77, &err);
+            const uint32_t owned_b = doc.create(GuiClass::TextLabel, owned_a, 77, &err);
+            CHECK(owned_a != 0 && owned_b != 0);
+            CHECK(!doc.destroy(doc.root(), &err));
+            CHECK(err.find("ERR_PROTECTED") != std::string::npos);
+            CHECK(!doc.destroy(424242, &err));
+            CHECK(err.find("ERR_NOT_FOUND") != std::string::npos);
+            const size_t before_owned = doc.node_count();
+            CHECK(doc.destroy_owned_by(77) == 2);
+            CHECK(doc.node_count() == before_owned - 2);
+            CHECK(!doc.has(owned_a) && !doc.has(owned_b));
+            CHECK(doc.destroy_owned_by(0) == 0);
+            const uint32_t frame2 = doc.create(GuiClass::Frame, screen, 0, &err);
+            CHECK(frame2 != 0);
+            CHECK(doc.set_parent(label, frame2, &err));
+            CHECK(doc.find(label)->parent == frame2);
+            CHECK(doc.find(frame)->children.size() == 2); // list + image
+            CHECK(!doc.set_parent(frame2, label, &err));
+            CHECK(err.find("ERR_CYCLE") != std::string::npos);
+            CHECK(!doc.set_parent(frame, frame, &err));
+            CHECK(err.find("ERR_CYCLE") != std::string::npos);
+            CHECK(!doc.set_parent(screen, frame, &err)); // frame is a descendant of screen
+            CHECK(err.find("ERR_CYCLE") != std::string::npos);
+            CHECK(!doc.set_parent(label, 99999, &err));
+            CHECK(err.find("ERR_NOT_FOUND") != std::string::npos);
+            CHECK(doc.set_parent(label, frame2, &err));
+            CHECK(doc.destroy(frame, &err));
+            CHECK(!doc.has(frame) && !doc.has(list));
+            CHECK(doc.has(label) && !doc.has(img) && doc.has(frame2));
+        }
+
+        // 12c. Limits and adversarial inputs.
+        {
+            using namespace crumblt::gui;
+            std::string err;
+            {
+                GuiDocument doc;
+                doc.limits.max_screen_guis = 2;
+                CHECK(doc.create(GuiClass::ScreenGui, doc.root(), 0, &err) != 0);
+                CHECK(doc.create(GuiClass::ScreenGui, doc.root(), 0, &err) != 0);
+                CHECK(doc.create(GuiClass::ScreenGui, doc.root(), 0, &err) == 0);
+                CHECK(err.find("ERR_LIMIT") != std::string::npos);
+            }
+            {
+                GuiDocument doc;
+                doc.limits.max_elements = 5;
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+                CHECK(s != 0);
+                // ScreenGui + frames all count as elements; the root does not.
+                for (int i = 0; i < 4; ++i) CHECK(doc.create(GuiClass::Frame, s, 0, &err) != 0);
+                CHECK(doc.create(GuiClass::Frame, s, 0, &err) == 0);
+                CHECK(err.find("ERR_LIMIT") != std::string::npos);
+            }
+            {
+                GuiDocument doc;
+                doc.limits.max_depth = 3;
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+                const uint32_t f1 = doc.create(GuiClass::Frame, s, 0, &err);
+                const uint32_t f2 = doc.create(GuiClass::Frame, f1, 0, &err);
+                CHECK(f1 != 0 && f2 != 0);
+                CHECK(doc.create(GuiClass::Frame, f2, 0, &err) == 0);
+                CHECK(err.find("ERR_DEPTH") != std::string::npos);
+            }
+            {
+                GuiDocument doc;
+                doc.limits.max_elements_per_script = 2;
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+                CHECK(doc.create(GuiClass::Frame, s, 5, &err) != 0);
+                CHECK(doc.create(GuiClass::Frame, s, 5, &err) != 0);
+                CHECK(doc.create(GuiClass::Frame, s, 5, &err) == 0);
+                CHECK(err.find("ERR_LIMIT") != std::string::npos);
+                CHECK(doc.create(GuiClass::Frame, s, 6, &err) != 0);
+            }
+            {
+                GuiDocument doc;
+                doc.limits.max_image_assets = 2;
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+                const uint32_t a = doc.create(GuiClass::ImageLabel, s, 0, &err);
+                const uint32_t b = doc.create(GuiClass::ImageLabel, s, 0, &err);
+                const uint32_t c = doc.create(GuiClass::ImageLabel, s, 0, &err);
+                CHECK(doc.set_string(a, "Image", "assets/textures/a.png", &err));
+                CHECK(doc.set_string(b, "Image", "assets/textures/b.png", &err));
+                CHECK(doc.set_string(a, "Image", "assets/textures/a.png", &err)); // same asset, still 2
+                CHECK(!doc.set_string(c, "Image", "assets/textures/c.png", &err)); // 3rd distinct asset
+                CHECK(err.find("ERR_LIMIT") != std::string::npos);
+                CHECK(doc.get_string(c, "Image").empty());
+                // Replacing an asset frees its slot.
+                CHECK(doc.set_string(a, "Image", "assets/textures/b.png", &err)); // now only b.png
+                CHECK(doc.set_string(c, "Image", "assets/textures/c.png", &err)); // b.png + c.png
+                CHECK(!doc.set_string(b, "Image", "assets/textures/d.png", &err)); // would be 3
+                CHECK(doc.get_string(b, "Image") == "assets/textures/b.png");
+            }
+            {
+                GuiDocument doc;
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0, &err);
+                CHECK(s != 0);
+                int created = 0;
+                for (int i = 0; i < 2500; ++i) {
+                    if (doc.create(GuiClass::Frame, s, 0, &err) == 0) break;
+                    ++created;
+                }
+                CHECK(created == 1999);
+                CHECK(err.find("ERR_LIMIT") != std::string::npos);
+                CHECK(doc.node_count() == 2001);
+            }
+            {
+                GuiDocument doc;
+                GuiDocument out;
+                out.limits.max_document_bytes = 64;
+                CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\"},\"pad\":\"" + std::string(80, 'x') + "\"}", out, &err));
+                CHECK(err.find("ERR_DOCUMENT_TOO_LARGE") != std::string::npos);
+            }
+        }
+
+        // 12e. Text sanitisation, truncation, metrics, colours and the rich text parser.
+        {
+            using namespace crumblt::gui;
+            bool trunc = false;
+            CHECK(sanitize_gui_text("ab" "\001" "cd") == "abcd");
+            CHECK(sanitize_gui_text(std::string("a\xFF" "b")) == "a?b");
+            CHECK(sanitize_gui_text("a\tb\nc") == "a\tb\nc");
+            CHECK(sanitize_gui_text("abcdef", 4, &trunc) == "abcd" && trunc);
+            trunc = false;
+            CHECK(sanitize_gui_text("abc", 4, &trunc) == "abc" && !trunc);
+            CHECK(sanitize_gui_text("\xC3\xA9\xC3\xA9", 3, &trunc) == "\xC3\xA9" && trunc);
+            CHECK(sanitize_gui_text("a\r\nb") == "a\nb");
+            const std::vector<uint32_t> cps = utf8_codepoints("A\xC3\xA9" "\xE4\xB8\xAD");
+            CHECK(cps.size() == 3 && cps[0] == 65 && cps[1] == 0xE9 && cps[2] == 0x4E2D);
+            CHECK(truncate_text_graphemes("abcdef", 5, &trunc) == "ab..." && trunc);
+            CHECK(truncate_text_graphemes("abc", 5, &trunc) == "abc" && !trunc);
+            CHECK(truncate_text_graphemes("abcdef", 2, &trunc) == "ab" && trunc);
+            CHECK(truncate_text_graphemes("abcdef", 0, &trunc) == "" && trunc);
+            const GuiVec2 m1 = measure_text_size("abcd", 20, false, 0.0f);
+            CHECK(std::fabs(m1.x - 44.0f) < 1e-3f && std::fabs(m1.y - 24.0f) < 1e-3f);
+            const GuiVec2 m2 = measure_text_size("ab\ncd", 20, false, 0.0f);
+            CHECK(std::fabs(m2.x - 22.0f) < 1e-3f && std::fabs(m2.y - 48.0f) < 1e-3f);
+            const GuiVec2 m3 = measure_text_size("aa bb cc", 10, true, 30.0f);
+            CHECK(std::fabs(m3.y - 24.0f) < 1e-3f && std::fabs(m3.x - 27.5f) < 1e-3f);
+            const GuiVec2 m4 = measure_text_size("aa bb cc", 10, false, 30.0f);
+            CHECK(std::fabs(m4.x - 44.0f) < 1e-3f && std::fabs(m4.y - 12.0f) < 1e-3f);
+            bool ok = false;
+            GuiColor3 c = parse_hex_color("#ff0000", &ok);
+            CHECK(ok && c.r == 1.0f && c.g == 0.0f && c.b == 0.0f);
+            c = parse_hex_color("#0f0", &ok);
+            CHECK(ok && c.r == 0.0f && c.g == 1.0f && c.b == 0.0f);
+            c = parse_hex_color("zz", &ok);
+            CHECK(!ok);
+            CHECK(parse_gui_color_name("Red", c) && c.r == 1.0f);
+            CHECK(!parse_gui_color_name("nope", c));
+            // Rich text strict accepts valid markup and merges adjacent runs.
+            RichTextResult rr = parse_rich_text("<b>hi</b> there", true);
+            CHECK(rr.valid && rr.error.empty());
+            CHECK(rr.runs.size() == 2);
+            CHECK(rr.runs[0].text == "hi" && rr.runs[0].bold);
+            CHECK(rr.runs[1].text == " there" && !rr.runs[1].bold);
+            rr = parse_rich_text("<color=#ff0000>red</color><br/><i>it</i><u> u</u>", true);
+            CHECK(rr.valid && rr.runs.size() >= 4);
+            CHECK(rr.runs[0].text == "red" && rr.runs[0].has_color && rr.runs[0].color.r == 1.0f);
+            CHECK(rr.runs[1].text == "\n" && !rr.runs[1].has_color);
+            CHECK(rr.runs[2].text == "it" && rr.runs[2].italic && !rr.runs[2].has_color);
+            CHECK(rr.runs[3].text == " u" && rr.runs[3].underline);
+            rr = parse_rich_text("<color=red>x</color>", true);
+            CHECK(rr.valid && rr.runs.size() == 1 && rr.runs[0].has_color && rr.runs[0].color.r == 1.0f && rr.runs[0].color.g == 0.0f);
+            // Unknown/malformed tags: literal + error non-strict, rejected strict.
+            rr = parse_rich_text("<b>hi<script>x</b>", false);
+            CHECK(rr.valid && !rr.error.empty());
+            CHECK(rr.runs.size() >= 1 && rr.runs[0].text.find("<script>") != std::string::npos);
+            rr = parse_rich_text("<b>hi<script>x</b>", true);
+            CHECK(!rr.valid && rr.runs.empty() && !rr.error.empty());
+            rr = parse_rich_text("<b>unclosed", true);
+            CHECK(!rr.valid && !rr.error.empty());
+            rr = parse_rich_text("</b>oops", true);
+            CHECK(!rr.valid && !rr.error.empty());
+            rr = parse_rich_text("a < b and c > d", true);
+            CHECK(rr.valid && rr.runs.size() == 1 && rr.runs[0].text == "a < b and c > d");
+            rr = parse_rich_text("<font=Arial>hi</font>", true);
+            CHECK(rr.valid && rr.runs.size() == 1 && rr.runs[0].text == "hi");
+            rr = parse_rich_text("", true);
+            CHECK(rr.valid && rr.runs.empty());
+        }
+
+        // 12d. Deterministic layout: UDim2/anchor, clamping, rotation hit-test, clipping, z-order, layouts.
+        {
+            using namespace crumblt::gui;
+#undef near
+            auto near = [](float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; };
+            GuiVirtualViewport vp = compute_virtual_viewport(1600, 900);
+            CHECK(near(vp.scale, 1) && near(vp.offset_x, 0) && near(vp.offset_y, 0));
+            vp = compute_virtual_viewport(1280, 720);
+            CHECK(near(vp.scale, 0.8f) && near(vp.offset_x, 0) && near(vp.offset_y, 0));
+            vp = compute_virtual_viewport(1024, 768);
+            CHECK(near(vp.scale, 0.64f) && near(vp.offset_x, 0) && near(vp.offset_y, 96));
+            vp = compute_virtual_viewport(450, 800);
+            CHECK(near(vp.scale, 0.28125f) && near(vp.offset_x, 0) && near(vp.offset_y, 273.4375f));
+            vp = compute_virtual_viewport(2560, 1440);
+            CHECK(near(vp.scale, 1.6f) && near(vp.offset_x, 0) && near(vp.offset_y, 0));
+            vp = compute_virtual_viewport(1280, 720, 2.0f);
+            CHECK(near(vp.scale, 1.6f) && near(vp.offset_x, -640) && near(vp.offset_y, -360));
+            {
+                const GuiVec2 v = screen_to_virtual(vp, 640, 360);
+                const GuiVec2 s2 = virtual_to_screen(vp, v.x, v.y);
+                CHECK(near(s2.x, 640) && near(s2.y, 360));
+            }
+            vp = compute_virtual_viewport(1920, 1080);
+            {
+                const GuiVec2 v = screen_to_virtual(vp, 960, 540);
+                CHECK(near(v.x, 800) && near(v.y, 450));
+                const GuiVec2 s2 = virtual_to_screen(vp, 800, 450);
+                CHECK(near(s2.x, 960) && near(s2.y, 540));
+            }
+            vp = compute_virtual_viewport(-5, 0, -1);
+            CHECK(vp.scale > 0 && std::isfinite(vp.scale));
+            CHECK(gui_rect_contains(GuiRect{10, 10, 20, 20}, 15, 15));
+            CHECK(!gui_rect_contains(GuiRect{10, 10, 20, 20}, 5, 15));
+            CHECK(gui_rect_empty(GuiRect{0, 0, 0, 10}));
+            GuiRect ix = gui_rect_intersect(GuiRect{0, 0, 100, 100}, GuiRect{50, 50, 100, 100});
+            CHECK(near(ix.x, 50) && near(ix.y, 50) && near(ix.w, 50) && near(ix.h, 50));
+            ix = gui_rect_intersect(GuiRect{0, 0, 10, 10}, GuiRect{20, 20, 5, 5});
+            CHECK(gui_rect_empty(ix));
+
+            // UDim2 + anchor, viewport independence.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                CHECK(doc.set_udim2(f, "Position", GuiUDim2{{0.5f, 0}, {0.25f, 10}}, nullptr));
+                CHECK(doc.set_udim2(f, "Size", GuiUDim2{{0.5f, 0}, {0.25f, 20}}, nullptr));
+                CHECK(doc.set_vec2(f, "AnchorPoint", GuiVec2{0.5f, 0.5f}, nullptr));
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                const GuiLayoutEntry* e = lay.find(f);
+                CHECK(e && near(e->rect.x, 400) && near(e->rect.y, 112.5f) && near(e->rect.w, 800) &&
+                      near(e->rect.h, 245));
+                CHECK(e->visible && near(e->content_rect.w, 800));
+                CHECK(lay.entries.size() == 3);
+                const GuiLayoutEntry* se = lay.find(s);
+                CHECK(se && se->is_screen_gui && se->clips_descendants && near(se->rect.w, 1600) && se->clip_active);
+                CHECK(lay.draw_order.size() == 1 && lay.draw_order[0] == f);
+                const GuiLayout lay2 = compute_layout(doc, 1280, 720);
+                const GuiLayoutEntry* e2 = lay2.find(f);
+                CHECK(e2 && near(e2->rect.x, 400) && near(e2->rect.w, 800));
+                CHECK(lay2.viewport.scale == 0.8f);
+            }
+
+            // Nested layout, negative sizes, >100% allowed, huge offsets clamped.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Position", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 200}, {0, 100}});
+                const uint32_t c = doc.create(GuiClass::Frame, f);
+                doc.set_udim2(c, "Position", GuiUDim2{{0.5f, 0}, {0.5f, 0}});
+                doc.set_udim2(c, "Size", GuiUDim2{{0.5f, 0}, {0.5f, 0}});
+                const uint32_t neg = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(neg, "Size", GuiUDim2{{-1, 0}, {0, -50}});
+                const uint32_t big = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(big, "Size", GuiUDim2{{2, 0}, {1.5f, 0}});
+                const uint32_t far_el = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(far_el, "Position", GuiUDim2{{0, 5.0e6f}, {0, 0}});
+                doc.set_udim2(far_el, "Size", GuiUDim2{{0, 10}, {0, 10}});
+                const GuiLayout lay = compute_layout(doc, 1600, 900);
+                const auto* ec = lay.find(c);
+                CHECK(ec && near(ec->rect.x, 200) && near(ec->rect.y, 150) && near(ec->rect.w, 100) &&
+                      near(ec->rect.h, 50));
+                const auto* en = lay.find(neg);
+                CHECK(en && near(en->rect.w, 0) && near(en->rect.h, 0));
+                const auto* eb = lay.find(big);
+                CHECK(eb && near(eb->rect.w, 3200) && near(eb->rect.h, 1350));
+                const auto* ef = lay.find(far_el);
+                CHECK(ef && near(ef->rect.x, 1.0e6f));
+            }
+
+            // Rotation-aware hit test (clockwise about PivotOffset).
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Position", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 200}, {0, 100}});
+                doc.set_udim2(f, "PivotOffset", GuiUDim2{{0.5f, 0}, {0.5f, 0}});
+                doc.set_number(f, "Rotation", 90.0);
+                const GuiLayout lay = compute_layout(doc, 1600, 900);
+                const auto* e = lay.find(f);
+                CHECK(e && near(e->pivot.x, 200) && near(e->pivot.y, 150));
+                CHECK(gui_point_in_entry(*e, 250, 150));
+                CHECK(gui_point_in_entry(*e, 200, 60));
+                CHECK(gui_point_in_entry(*e, 160, 240));
+                CHECK(!gui_point_in_entry(*e, 140, 150));
+                CHECK(!gui_point_in_entry(*e, 260, 150));
+                CHECK(!gui_point_in_entry(*e, 200, 40));
+                CHECK(!gui_point_in_entry(*e, 120, 120));
+                // Hit test uses the same rotated quad.
+                const GuiHit h1 = gui_hit_test(lay, 250, 150);
+                CHECK(h1.found && h1.id == f);
+                const GuiHit h2 = gui_hit_test(lay, 120, 120);
+                CHECK(!h2.found);
+            }
+
+            // Nested clipping and hit test.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t a = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(a, "Position", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_udim2(a, "Size", GuiUDim2{{0, 200}, {0, 200}});
+                doc.set_bool(a, "ClipsDescendants", true);
+                const uint32_t b = doc.create(GuiClass::Frame, a);
+                doc.set_udim2(b, "Position", GuiUDim2{{0, 150}, {0, 150}});
+                doc.set_udim2(b, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                const GuiLayout lay = compute_layout(doc, 1600, 900);
+                const auto* eb = lay.find(b);
+                CHECK(eb && eb->clip_active && near(eb->clip_rect.x, 100) && near(eb->clip_rect.w, 200));
+                CHECK(gui_point_clipped(lay, *eb, 280, 280));
+                CHECK(!gui_point_clipped(lay, *eb, 320, 280));
+                const GuiHit h_out = gui_hit_test(lay, 320, 280);
+                CHECK(!h_out.found);
+                const GuiHit h_in = gui_hit_test(lay, 280, 280);
+                CHECK(h_in.found && h_in.id == b);
+            }
+
+            // Z-order stability, DisplayOrder, visibility and MouseFilter.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s0 = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t a = doc.create(GuiClass::Frame, s0);
+                const uint32_t b = doc.create(GuiClass::Frame, s0);
+                const uint32_t c = doc.create(GuiClass::Frame, s0);
+                doc.set_udim2(a, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_udim2(b, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_udim2(c, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_number(a, "ZIndex", 1);
+                doc.set_number(b, "ZIndex", 2);
+                doc.set_number(c, "ZIndex", 1);
+                const uint32_t s5 = doc.create(GuiClass::ScreenGui, doc.root());
+                doc.set_number(s5, "DisplayOrder", 5);
+                const uint32_t d = doc.create(GuiClass::Frame, s5);
+                doc.set_udim2(d, "Position", GuiUDim2{{0, 200}, {0, 200}});
+                doc.set_udim2(d, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                const uint32_t hidden = doc.create(GuiClass::Frame, s0);
+                doc.set_udim2(hidden, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_bool(hidden, "Visible", false);
+                const uint32_t ign = doc.create(GuiClass::Frame, s0);
+                doc.set_udim2(ign, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                doc.set_number(ign, "ZIndex", 10);
+                doc.set_number(ign, "MouseFilter", 2);
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                CHECK(lay.draw_order.size() == 5);
+                CHECK((lay.draw_order == std::vector<uint32_t>{a, c, b, ign, d}));
+                CHECK(!lay.find(hidden)->visible);
+                GuiHit h = gui_hit_test(lay, 50, 50);
+                CHECK(h.found && h.id == b);
+                h = gui_hit_test(lay, 250, 250);
+                CHECK(h.found && h.id == d);
+                h = gui_hit_test(lay, 50, 50, false);
+                CHECK(h.found && h.id == ign);
+                doc.set_bool(s5, "Enabled", false);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK((lay.draw_order == std::vector<uint32_t>{a, c, b, ign}));
+                CHECK(!lay.find(d)->visible);
+                h = gui_hit_test(lay, 250, 250);
+                CHECK(!h.found);
+                doc.set_bool(s5, "Enabled", true);
+                doc.set_bool(b, "Visible", false);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK((lay.draw_order == std::vector<uint32_t>{a, c, ign, d}));
+                h = gui_hit_test(lay, 50, 50);
+                CHECK(h.found && h.id == c);
+            }
+
+            // UIListLayout: vertical centering, padding, sorting.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 400}, {0, 300}});
+                const uint32_t list = doc.create(GuiClass::UIListLayout, f);
+                doc.set_number(list, "FillDirection", 1);
+                doc.set_property(list, "Padding", GuiValue::make_udim(GuiUDim{0, 10}), nullptr);
+                doc.set_number(list, "VerticalAlignment", 1);
+                doc.set_number(list, "HorizontalAlignment", 1);
+                const uint32_t c1 = doc.create(GuiClass::Frame, f);
+                const uint32_t c2 = doc.create(GuiClass::Frame, f);
+                const uint32_t c3 = doc.create(GuiClass::Frame, f);
+                for (uint32_t cid : {c1, c2, c3}) doc.set_udim2(cid, "Size", GuiUDim2{{0, 100}, {0, 40}});
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(c1)->rect.y, 80) && near(lay.find(c2)->rect.y, 130) &&
+                      near(lay.find(c3)->rect.y, 180));
+                CHECK(near(lay.find(c1)->rect.x, 150) && near(lay.find(c3)->rect.x, 150));
+                // Sort by LayoutOrder overrides insertion order.
+                doc.set_number(c1, "LayoutOrder", 2);
+                doc.set_number(c2, "LayoutOrder", 0);
+                doc.set_number(c3, "LayoutOrder", 1);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(c2)->rect.y, 80) && near(lay.find(c3)->rect.y, 130) &&
+                      near(lay.find(c1)->rect.y, 180));
+                // Sort by Name.
+                doc.set_number(list, "SortOrder", 1);
+                doc.set_string(c1, "Name", "A", nullptr);
+                doc.set_string(c2, "Name", "C", nullptr);
+                doc.set_string(c3, "Name", "B", nullptr);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(c1)->rect.y, 80) && near(lay.find(c3)->rect.y, 130) &&
+                      near(lay.find(c2)->rect.y, 180));
+                // Horizontal fill + per-item vertical alignment.
+                doc.set_number(list, "SortOrder", 2);
+                doc.set_number(list, "FillDirection", 0);
+                doc.set_number(list, "HorizontalAlignment", 0);
+                doc.set_number(list, "VerticalAlignment", 1);
+                for (uint32_t cid : {c1, c2, c3}) doc.set_udim2(cid, "Size", GuiUDim2{{0, 60}, {0, 20}});
+                doc.set_property(list, "Padding", GuiValue::make_udim(GuiUDim{0, 5}), nullptr);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(c1)->rect.x, 0) && near(lay.find(c2)->rect.x, 65) &&
+                      near(lay.find(c3)->rect.x, 130));
+                CHECK(near(lay.find(c1)->rect.y, 140) && near(lay.find(c2)->rect.y, 140));
+            }
+
+            // UIGridLayout: 4 columns at 400px, cell 90x50, padding 10x10.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 400}, {0, 300}});
+                const uint32_t grid = doc.create(GuiClass::UIGridLayout, f);
+                doc.set_udim2(grid, "CellSize", GuiUDim2{{0, 90}, {0, 50}}, nullptr);
+                doc.set_udim2(grid, "CellPadding", GuiUDim2{{0, 10}, {0, 10}}, nullptr);
+                doc.set_number(grid, "FillDirection", 0);
+                doc.set_number(grid, "SortOrder", 2);
+                doc.set_number(grid, "VerticalAlignment", 1);
+                std::vector<uint32_t> kids;
+                for (int i = 0; i < 5; ++i) kids.push_back(doc.create(GuiClass::Frame, f));
+                const GuiLayout lay = compute_layout(doc, 1600, 900);
+                const float ex[5] = {0, 100, 200, 300, 0};
+                const float ey[5] = {95, 95, 95, 95, 155};
+                for (int i = 0; i < 5; ++i) {
+                    const auto* e = lay.find(kids[static_cast<size_t>(i)]);
+                    CHECK(e && near(e->rect.x, ex[i]) && near(e->rect.y, ey[i]) && near(e->rect.w, 90) &&
+                          near(e->rect.h, 50));
+                }
+            }
+
+            // UIPadding, UISizeConstraint, UIAspectRatioConstraint, UIScale, text AutomaticSize.
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 400}, {0, 300}});
+                const uint32_t pad = doc.create(GuiClass::UIPadding, f);
+                doc.set_property(pad, "PaddingLeft", GuiValue::make_udim(GuiUDim{0, 10}), nullptr);
+                doc.set_property(pad, "PaddingTop", GuiValue::make_udim(GuiUDim{0, 20}), nullptr);
+                doc.set_property(pad, "PaddingRight", GuiValue::make_udim(GuiUDim{0, 30}), nullptr);
+                doc.set_property(pad, "PaddingBottom", GuiValue::make_udim(GuiUDim{0, 40}), nullptr);
+                const uint32_t c = doc.create(GuiClass::Frame, f);
+                doc.set_udim2(c, "Size", GuiUDim2{{1, 0}, {1, 0}});
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                const auto* ec = lay.find(c);
+                CHECK(ec && near(ec->rect.x, 10) && near(ec->rect.y, 20) && near(ec->rect.w, 360) &&
+                      near(ec->rect.h, 240));
+                CHECK(near(lay.find(f)->content_rect.x, 10) && near(lay.find(f)->content_rect.w, 360));
+
+                const uint32_t sc = doc.create(GuiClass::UISizeConstraint, c);
+                doc.set_vec2(sc, "MinSize", GuiVec2{500, 400}, nullptr);
+                doc.set_vec2(sc, "MaxSize", GuiVec2{120, 80}, nullptr);
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(c)->rect.w, 120) && near(lay.find(c)->rect.h, 80));
+                const uint32_t sc2 = doc.create(GuiClass::UISizeConstraint, f);
+                doc.set_vec2(sc2, "MinSize", GuiVec2{50, 60}, nullptr);
+                doc.set_vec2(sc2, "MaxSize", GuiVec2{120, 80}, nullptr);
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 500}, {0, 500}});
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(f)->rect.w, 120) && near(lay.find(f)->rect.h, 80));
+            }
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t f = doc.create(GuiClass::Frame, s);
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 200}, {0, 100}});
+                const uint32_t ar = doc.create(GuiClass::UIAspectRatioConstraint, f);
+                doc.set_number(ar, "AspectRatio", 2.0);
+                doc.set_number(ar, "AspectType", 0);
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(f)->rect.w, 200) && near(lay.find(f)->rect.h, 100));
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 200}, {0, 50}});
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(f)->rect.w, 100) && near(lay.find(f)->rect.h, 50));
+                doc.set_udim2(f, "Size", GuiUDim2{{0, 100}, {0, 100}});
+                lay = compute_layout(doc, 1600, 900);
+                CHECK(near(lay.find(f)->rect.w, 100) && near(lay.find(f)->rect.h, 50));
+                const uint32_t sc = doc.create(GuiClass::UIScale, f);
+                doc.set_number(sc, "Scale", 2.0);
+                const uint32_t ch = doc.create(GuiClass::Frame, f);
+                doc.set_udim2(ch, "Position", GuiUDim2{{0, 10}, {0, 10}});
+                doc.set_udim2(ch, "Size", GuiUDim2{{0, 50}, {0, 20}});
+                lay = compute_layout(doc, 1600, 900);
+                const auto* eh = lay.find(ch);
+                CHECK(eh && near(eh->rect.x, 20) && near(eh->rect.y, 20) && near(eh->rect.w, 100) &&
+                      near(eh->rect.h, 40));
+            }
+            {
+                GuiDocument doc;
+                doc.reset(GuiClass::PlayerGui);
+                const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+                const uint32_t l = doc.create(GuiClass::TextLabel, s);
+                doc.set_string(l, "Text", "abcd", nullptr);
+                doc.set_number(l, "FontSize", 20);
+                doc.set_udim2(l, "Size", GuiUDim2{{0, 200}, {0, 0}});
+                doc.set_number(l, "AutomaticSize", 2); // Y
+                GuiLayout lay = compute_layout(doc, 1600, 900);
+                const auto* el = lay.find(l);
+                CHECK(el && near(el->rect.w, 200) && near(el->rect.h, 24));
+                doc.set_number(l, "AutomaticSize", 3); // XY
+                doc.set_string(l, "Text", "hello", nullptr);
+                doc.set_number(l, "FontSize", 10);
+                lay = compute_layout(doc, 1600, 900);
+                el = lay.find(l);
+                CHECK(el && near(el->rect.w, 27.5f) && near(el->rect.h, 12));
+                const GuiValue tv = el->text_value;
+                CHECK(tv.kind == PropKind::String && tv.s == "hello");
+            }
+
+            // Deep nesting under the default limit of 32; 33rd level rejected.
+            {
+                GuiDocument doc;
+                uint32_t parent = doc.create(GuiClass::ScreenGui, doc.root());
+                CHECK(parent != 0);
+                int made = 0;
+                for (int i = 0; i < 40; ++i) {
+                    const uint32_t next = doc.create(GuiClass::Frame, parent);
+                    if (next == 0) break;
+                    parent = next;
+                    ++made;
+                }
+                CHECK(made == 31); // root(0) -> screen(1) -> ... depth 32
+                std::string err;
+                CHECK(doc.create(GuiClass::Frame, parent, 0, &err) == 0);
+                CHECK(err.find("ERR_DEPTH") != std::string::npos);
+                const GuiLayout lay = compute_layout(doc, 1600, 900);
+                CHECK(lay.entries.size() == doc.node_count());
+            }
+        }
+
+        // 12f. Runtime: hover/click/activated, focus/typing, scrolling, bounded event queue.
+        {
+            using namespace crumblt::gui;
+            GuiDocument doc;
+            doc.reset(GuiClass::PlayerGui);
+            const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root());
+            const uint32_t button = doc.create(GuiClass::TextButton, s);
+            doc.set_udim2(button, "Position", GuiUDim2{{0, 100}, {0, 0}});
+            doc.set_udim2(button, "Size", GuiUDim2{{0, 200}, {0, 80}});
+            doc.set_string(button, "Text", "Go", nullptr);
+            const uint32_t box = doc.create(GuiClass::TextBox, s);
+            doc.set_udim2(box, "Position", GuiUDim2{{0, 500}, {0, 300}});
+            doc.set_udim2(box, "Size", GuiUDim2{{0, 200}, {0, 40}});
+            doc.set_number(box, "ZIndex", 0); // draw behind the button area (non-overlapping anyway)
+            const uint32_t sc = doc.create(GuiClass::ScrollingFrame, s);
+            doc.set_udim2(sc, "Position", GuiUDim2{{0, 0}, {0, 600}});
+            doc.set_udim2(sc, "Size", GuiUDim2{{0, 400}, {0, 300}});
+            doc.set_udim2(sc, "CanvasSize", GuiUDim2{{0, 0}, {0, 600}});
+            const uint32_t row = doc.create(GuiClass::Frame, sc);
+            doc.set_udim2(row, "Size", GuiUDim2{{0, 100}, {0, 600}});
+            doc.set_vec2(sc, "CanvasPosition", GuiVec2{0.0f, 50.0f}, nullptr);
+
+            GuiRuntime rt;
+            rt.set_document(doc);
+            rt.set_viewport(1600, 900);
+            rt.set_tick(5);
+            CHECK(rt.layout_dirty());
+            const GuiLayout& lay = rt.layout();
+            CHECK(!rt.layout_dirty());
+            CHECK(lay.find(button) && std::fabs(lay.find(button)->rect.x - 100.0f) < 1e-3f);
+            CHECK(lay.find(row) && std::fabs(lay.find(row)->rect.y - (600.0f - 50.0f)) < 1e-3f);
+
+            // Hover transitions.
+            rt.set_pointer(150, 40);
+            CHECK(rt.hovered() == button);
+            CHECK(rt.events().size() == 1 && rt.events()[0].name == "mouse_entered" &&
+                  rt.events()[0].node_id == button && rt.events()[0].tick == 5);
+            rt.set_pointer(160, 45);
+            CHECK(rt.events().size() == 1);
+            rt.set_pointer(700, 700);
+            CHECK(rt.hovered() == 0 && rt.events().size() == 2 && rt.events()[1].name == "mouse_left");
+            rt.clear_events();
+
+            // Click -> mouse_down, mouse_up, activated.
+            rt.set_pointer(150, 40);
+            rt.pointer_down(0, 150, 40);
+            CHECK(rt.pressed() == button);
+            rt.pointer_up(0, 152, 42);
+            CHECK(rt.pressed() == 0);
+            std::vector<GuiEvent> ev;
+            rt.drain_events(ev);
+            bool saw_down = false, saw_up = false, saw_act = false;
+            for (const auto& e : ev) {
+                if (e.name == "mouse_down" && e.node_id == button && e.button == 0) saw_down = true;
+                if (e.name == "mouse_up" && e.node_id == button) saw_up = true;
+                if (e.name == "activated" && e.node_id == button) saw_act = true;
+            }
+            CHECK(saw_down && saw_up && saw_act);
+
+            // Press then release elsewhere -> no activated.
+            rt.pointer_down(0, 150, 40);
+            rt.pointer_up(0, 700, 700);
+            ev.clear();
+            rt.drain_events(ev);
+            saw_act = false;
+            for (const auto& e : ev) if (e.name == "activated") saw_act = true;
+            CHECK(!saw_act);
+
+            // TextBox focus and editing.
+            rt.clear_events();
+            rt.pointer_down(0, 600, 320);
+            CHECK(rt.focused() == box && rt.is_focused(box));
+            rt.pointer_up(0, 600, 320);
+            rt.key_char("h");
+            rt.key_char("i");
+            rt.key_char("\xC3\xA9");
+            CHECK(rt.text_box_text(box) == "hi\xC3\xA9");
+            rt.key_backspace();
+            CHECK(rt.text_box_text(box) == "hi");
+            rt.key_text("pasted");
+            CHECK(rt.text_box_text(box) == "pasted");
+            rt.key_submit();
+            CHECK(rt.focused() == 0);
+            ev.clear();
+            rt.drain_events(ev);
+            bool saw_gain = false, saw_lost = false, saw_submit = false, saw_change = false;
+            for (const auto& e : ev) {
+                if (e.name == "focus_gained" && e.node_id == box) saw_gain = true;
+                if (e.name == "focus_lost" && e.node_id == box) saw_lost = true;
+                if (e.name == "text_submitted" && e.node_id == box && e.text == "pasted") saw_submit = true;
+                if (e.name == "text_changed" && e.node_id == box) saw_change = true;
+            }
+            CHECK(saw_gain && saw_lost && saw_submit && saw_change);
+            CHECK(rt.text_box_text(box) == "pasted");
+
+            // Esc releases focus; ClearTextOnFocus clears; non-editable ignores input.
+            rt.focus_node(box);
+            CHECK(rt.focused() == box);
+            rt.key_escape();
+            CHECK(rt.focused() == 0);
+            doc = rt.document();
+            doc.set_bool(box, "ClearTextOnFocus", true);
+            rt.set_document(doc);
+            rt.set_tick(6);
+            rt.focus_node(box);
+            CHECK(rt.text_box_text(box).empty());
+            rt.clear_events();
+            rt.key_char("z");
+            CHECK(rt.text_box_text(box) == "z");
+            rt.set_text_box_text(box, std::string("a\001b"));
+            CHECK(rt.text_box_text(box) == "ab");
+            doc = rt.document();
+            doc.set_bool(box, "TextEditable", false);
+            doc.set_bool(box, "ClearTextOnFocus", false);
+            rt.set_document(doc);
+            rt.focus_node(box);
+            rt.key_char("q");
+            CHECK(rt.text_box_text(box) == "ab");
+            // Single-line strips newline; MultiLine preserves it.
+            doc = rt.document();
+            doc.set_bool(box, "TextEditable", true);
+            doc.set_bool(box, "MultiLine", false);
+            rt.set_document(doc);
+            rt.focus_node(box);
+            rt.key_text("a\nb");
+            CHECK(rt.text_box_text(box) == "ab");
+            doc = rt.document();
+            doc.set_bool(box, "MultiLine", true);
+            rt.set_document(doc);
+            rt.focus_node(box);
+            rt.key_text("a\nb");
+            CHECK(rt.text_box_text(box) == "a\nb");
+            // Clicking a non-TextBox releases focus.
+            rt.focus_node(box);
+            rt.pointer_down(0, 150, 40);
+            CHECK(rt.focused() == 0);
+            rt.pointer_up(0, 150, 40);
+
+            // ScrollingFrame wheel scrolling, clamping and layout shift.
+            rt.set_document(doc);
+            rt.clear_events();
+            CHECK(std::fabs(rt.canvas_position(sc).y - 50.0f) < 1e-3f);
+            rt.set_tick(7);
+            rt.pointer_wheel(100, 700, 2.0f);
+            CHECK(std::fabs(rt.canvas_position(sc).y - (50.0f - 80.0f < 0 ? 0.0f : 0.0f)) < 1e-3f);
+            CHECK(std::fabs(rt.canvas_position(sc).y - 0.0f) < 1e-3f);
+            auto& lay_after = rt.layout();
+            CHECK(lay_after.find(row) && std::fabs(lay_after.find(row)->rect.y - 600.0f) < 1e-3f);
+            ev.clear();
+            rt.drain_events(ev);
+            bool saw_scroll = false, saw_canvas = false;
+            for (const auto& e : ev) {
+                if (e.name == "scroll" && e.node_id == sc && e.scroll_delta == 2.0f) saw_scroll = true;
+                if (e.name == "canvas_position_changed" && e.node_id == sc) saw_canvas = true;
+            }
+            CHECK(saw_scroll && saw_canvas);
+            doc = rt.document();
+            rt.set_document(doc);
+            rt.set_canvas_position(sc, GuiVec2{0.0f, 9999.0f});
+            CHECK(std::fabs(rt.canvas_position(sc).y - 300.0f) < 1e-3f);
+            rt.set_canvas_position(sc, GuiVec2{-50.0f, -50.0f});
+            CHECK(std::fabs(rt.canvas_position(sc).x - 0.0f) < 1e-3f &&
+                  std::fabs(rt.canvas_position(sc).y - 0.0f) < 1e-3f);
+            rt.set_canvas_position(sc, GuiVec2{0.0f, 300.0f});
+            rt.pointer_wheel(100, 700, 1.0f);
+            CHECK(std::fabs(rt.canvas_position(sc).y - 260.0f) < 1e-3f);
+
+            // Bounded event queue: oldest dropped.
+            GuiDocument qdoc;
+            qdoc.reset(GuiClass::PlayerGui);
+            const uint32_t qs = qdoc.create(GuiClass::ScreenGui, qdoc.root());
+            const uint32_t fa = qdoc.create(GuiClass::Frame, qs);
+            qdoc.set_udim2(fa, "Size", GuiUDim2{{0, 100}, {0, 100}});
+            const uint32_t fb = qdoc.create(GuiClass::Frame, qs);
+            qdoc.set_udim2(fb, "Position", GuiUDim2{{0, 200}, {0, 0}});
+            qdoc.set_udim2(fb, "Size", GuiUDim2{{0, 100}, {0, 100}});
+            GuiRuntime qrt;
+            qrt.set_document(qdoc);
+            qrt.set_viewport(1600, 900);
+            qrt.set_tick(11);
+            for (int i = 0; i < 2100; ++i) {
+                if ((i & 1) == 0) qrt.set_pointer(50, 50);
+                else qrt.set_pointer(250, 50);
+            }
+            CHECK(qrt.events().size() == GuiRuntime::kMaxQueuedEvents);
+            CHECK(qrt.dropped_events() > 0);
+            CHECK(qrt.events().back().node_id == fb); // last pointer position was (250,50)
+            CHECK(qrt.events().front().tick == 11);
+            std::vector<GuiEvent> drained;
+            qrt.drain_events(drained);
+            CHECK(drained.size() == GuiRuntime::kMaxQueuedEvents && qrt.events().empty());
+            CHECK(qrt.dropped_events() + drained.size() == 4199u); // first enter + 2099 moves x2
+
+            // Viewport changes relayout.
+            GuiRuntime vrt;
+            vrt.set_document(qdoc);
+            vrt.set_viewport(1280, 720);
+            CHECK(std::fabs(vrt.layout().viewport.scale - 0.8f) < 1e-4f);
+            CHECK(!vrt.layout_dirty());
+            vrt.mark_dirty();
+            CHECK(vrt.layout_dirty());
+            vrt.layout();
+            CHECK(!vrt.layout_dirty());
+        }
+
+        // 12g. Serialization round-trip, validation errors and compatibility.
+        {
+            using namespace crumblt::gui;
+            GuiDocument doc;
+            doc.reset(GuiClass::StarterGui);
+            const uint32_t s = doc.create(GuiClass::ScreenGui, doc.root(), 0);
+            doc.set_number(s, "DisplayOrder", 3);
+            doc.set_vec2(s, "ScreenPadding", GuiVec2{8, 4}, nullptr);
+            doc.set_bool(s, "IgnoreGuiInset", true, nullptr);
+            const uint32_t f = doc.create(GuiClass::Frame, s, 42);
+            doc.set_udim2(f, "Position", GuiUDim2{{0.1f, 20}, {0.2f, 30}}, nullptr);
+            doc.set_udim2(f, "Size", GuiUDim2{{0.5f, 100}, {0.25f, 60}}, nullptr);
+            doc.set_vec2(f, "AnchorPoint", GuiVec2{0.5f, 0.5f}, nullptr);
+            doc.set_udim2(f, "PivotOffset", GuiUDim2{{0.5f, 0}, {0.5f, 0}}, nullptr);
+            doc.set_number(f, "Rotation", 15.5);
+            doc.set_number(f, "CornerRadius", 1.0, nullptr); // wrong kind -> rejected
+            doc.set_property(f, "CornerRadius", GuiValue::make_udim(GuiUDim{0, 8}), nullptr);
+            doc.set_color(f, "BackgroundColor3", GuiColor3{0.25f, 0.5f, 0.75f}, nullptr);
+            doc.set_number(f, "ClipsDescendants", 1.0, nullptr);
+            const uint32_t tl = doc.create(GuiClass::TextLabel, f, 42);
+            doc.set_string(tl, "Text", "Score: 10\nline two", nullptr);
+            doc.set_number(tl, "FontSize", 22);
+            doc.set_number(tl, "RichText", 1.0, nullptr);
+            doc.set_color(tl, "TextColor3", GuiColor3{1, 0.9f, 0.1f}, nullptr);
+            const uint32_t tb = doc.create(GuiClass::TextBox, f, 0);
+            doc.set_string(tb, "PlaceholderText", "Type here", nullptr);
+            doc.set_bool(tb, "MultiLine", true, nullptr);
+            const uint32_t il = doc.create(GuiClass::ImageLabel, f, 0);
+            doc.set_string(il, "Image", "assets/textures/checker.png", nullptr);
+            doc.set_number(il, "ScaleType", 1.0, nullptr);
+            doc.set_number(il, "SliceScale", 2.5, nullptr);
+            const uint32_t sf = doc.create(GuiClass::ScrollingFrame, f, 0);
+            doc.set_udim2(sf, "CanvasSize", GuiUDim2{{0, 0}, {0, 800}}, nullptr);
+            doc.set_vec2(sf, "ImageRectOffset", GuiVec2{1, 2}, nullptr);
+            const uint32_t list = doc.create(GuiClass::UIListLayout, f, 0);
+            doc.set_property(list, "Padding", GuiValue::make_udim(GuiUDim{0, 6}), nullptr);
+            doc.set_number(list, "Wraps", 1.0, nullptr);
+            const uint32_t grid = doc.create(GuiClass::UIGridLayout, f, 0);
+            doc.set_udim2(grid, "CellSize", GuiUDim2{{0, 80}, {0, 40}}, nullptr);
+            doc.set_number(grid, "MaxEntries", 12);
+            const uint32_t pad = doc.create(GuiClass::UIPadding, f, 0);
+            doc.set_property(pad, "PaddingLeft", GuiValue::make_udim(GuiUDim{0.1f, 4}), nullptr);
+            const uint32_t ar = doc.create(GuiClass::UIAspectRatioConstraint, f, 0);
+            doc.set_number(ar, "AspectRatio", 1.5);
+            doc.set_number(ar, "AspectType", 1.0);
+            const uint32_t szc = doc.create(GuiClass::UISizeConstraint, f, 0);
+            doc.set_vec2(szc, "MinSize", GuiVec2{10, 20}, nullptr);
+            doc.set_vec2(szc, "MaxSize", GuiVec2{300, 400}, nullptr);
+            const uint32_t us = doc.create(GuiClass::UIScale, f, 0);
+            doc.set_number(us, "Scale", 1.25);
+            const uint32_t empty = doc.create(GuiClass::Frame, s, 0);
+            (void)empty;
+
+            std::string err;
+            CHECK(doc.validate(&err));
+            const std::string json1 = doc.to_json(&err);
+            CHECK(!json1.empty());
+            // Deterministic output.
+            const std::string json2 = doc.to_json(&err);
+            CHECK(json1 == json2);
+            GuiDocument back;
+            CHECK(GuiDocument::from_json(json1, back, &err));
+            CHECK(back.node_count() == doc.node_count());
+            CHECK(back.root_class() == GuiClass::StarterGui);
+            CHECK(back.root() == doc.root());
+            const std::string json3 = back.to_json(&err);
+            CHECK(json1 == json3);
+            CHECK(back.get_udim2(f, "Position").x.scale == 0.1f && back.get_udim2(f, "Size").y.offset == 60.0f);
+            CHECK(back.get_color(f, "BackgroundColor3").b == 0.75f);
+            CHECK(back.get_property(f, "CornerRadius").u.offset == 8.0f);
+            CHECK(back.get_string(tl, "Text") == "Score: 10\nline two");
+            CHECK(back.get_number(tl, "FontSize") == 22.0);
+            CHECK(back.get_string(tb, "PlaceholderText") == "Type here");
+            CHECK(back.get_bool(tb, "MultiLine", false));
+            CHECK(back.get_string(il, "Image") == "assets/textures/checker.png");
+            CHECK(back.get_number(il, "SliceScale") == 2.5);
+            CHECK(back.get_string(back.preorder()[0], "Name") == "");
+            // Nodes keep ids, ownership and sibling order.
+            CHECK(back.find(f)->owner_script == 42 && back.find(tl)->owner_script == 42);
+            CHECK((back.find(f)->children == doc.find(f)->children));
+            // New nodes created after load never collide with existing ids.
+            const uint32_t extra = back.create(GuiClass::ScreenGui, back.root(), 0, &err);
+            CHECK(extra != 0 && !doc.has(extra));
+            // Layout of the parsed document matches the original.
+            const GuiLayout l1 = compute_layout(doc, 1280, 720);
+            const GuiLayout l2 = compute_layout(back, 1280, 720);
+            CHECK(l1.find(f) && l2.find(f));
+            CHECK(std::fabs(l1.find(f)->rect.x - l2.find(f)->rect.x) < 1e-4f);
+            CHECK(std::fabs(l1.find(f)->rect.y - l2.find(f)->rect.y) < 1e-4f);
+            CHECK(std::fabs(l1.find(tl)->rect.w - l2.find(tl)->rect.w) < 1e-4f);
+
+            // Malformed payloads are rejected with ERR_* messages and leave the output untouched.
+            GuiDocument out;
+            CHECK(!GuiDocument::from_json("not json", out, &err));
+            CHECK(err.find("ERR_JSON") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{}", out, &err));
+            CHECK(err.find("ERR_UNSUPPORTED_VERSION") != std::string::npos); // version missing
+            CHECK(!GuiDocument::from_json("[]", out, &err));
+            CHECK(err.find("ERR_JSON") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":2,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\"}}", out, &err));
+            CHECK(err.find("ERR_UNSUPPORTED_VERSION") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"Bogus\",\"root\":{\"id\":1,\"class\":\"StarterGui\"}}", out, &err));
+            CHECK(err.find("ERR_INVALID_CLASS") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":1,\"class\":\"ScreenGui\"}]}}", out, &err));
+            CHECK(err.find("ERR_CORRUPT") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":2,\"class\":\"Frame\"}]}}", out, &err));
+            CHECK(err.find("ERR_INVALID_PARENT") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":2,\"class\":\"ScreenGui\",\"props\":{\"Bogus\":1}}]}}", out, &err));
+            CHECK(err.find("ERR_UNKNOWN_PROPERTY") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":2,\"class\":\"ScreenGui\",\"children\":[{\"id\":3,\"class\":\"Frame\",\"props\":{\"Size\":\"huge\"}}]}]}}", out, &err));
+            CHECK(err.find("ERR_TYPE") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":2,\"class\":\"ScreenGui\",\"children\":[{\"id\":3,\"class\":\"ImageLabel\",\"props\":{\"Image\":\"http://evil/x.png\"}}]}]}}", out, &err));
+            CHECK(err.find("ERR_INVALID_IMAGE") != std::string::npos);
+            CHECK(!GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\",\"children\":[{\"id\":2,\"class\":\"ScreenGui\",\"children\":[{\"id\":3,\"class\":\"Frame\",\"props\":{\"Rotation\":1e999}}]}]}}", out, &err));
+            CHECK(!err.empty());
+            // Document with no GUI at all (still a valid root-only document).
+            CHECK(GuiDocument::from_json("{\"version\":1,\"root_class\":\"StarterGui\",\"root\":{\"id\":1,\"class\":\"StarterGui\"}}", out, &err));
+            CHECK(out.node_count() == 1 && out.root_class() == GuiClass::StarterGui);
+            CHECK(out.create(GuiClass::ScreenGui, out.root(), 0, &err) == 2);
+            CHECK(out.to_json(&err).find("\"next_id\":3") != std::string::npos);
+        }
+
 
 std::cout << "all tests passed\n";
     return 0;
