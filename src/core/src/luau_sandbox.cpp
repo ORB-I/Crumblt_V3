@@ -1102,6 +1102,403 @@ bool component_field_on_entity(lua_State* L, LuauSandbox* sb, uint32_t owner_id,
     return has;
 }
 
+// ============================================================================
+// Signals: event / bindable / tween / node signals, connections, waiters.
+// Keys: "evt:<name>", "bind:<id>", "tween:<id>:Completed",
+//       "node:<nodekey>:<Event>", "attr:<nodekey>:<attr>",
+//       "prop:<nodekey>:<prop>", "wfc:<nodekey>:<name>".
+// ============================================================================
+
+bool check_object_cap(lua_State* L, LuauSandbox* sb, const char* cap);
+
+std::string node_key(const NodeInfo& node) {
+    if (node.is_service) return "s:" + crumblt::ecs::canonical_service_name(node.service);
+    return "e:" + std::to_string(node.id);
+}
+
+void erase_signal_listener(lua_State* L, LuauSandbox* sb, const std::string& key, int id) {
+    if (!sb) return;
+    auto it = sb->signals.find(key);
+    if (it == sb->signals.end()) return;
+    auto& ls = it->second.listeners;
+    for (auto li = ls.begin(); li != ls.end(); ++li) {
+        if (li->id != id) continue;
+        const int ref = li->fn_ref;
+        ls.erase(li);
+        if (L && ref != 0) lua_unref(L, ref);
+        return;
+    }
+}
+
+bool signal_listener_exists(const LuauSandbox* sb, const std::string& key, int id) {
+    if (!sb) return false;
+    auto it = sb->signals.find(key);
+    if (it == sb->signals.end()) return false;
+    for (const auto& l : it->second.listeners) if (l.id == id) return true;
+    return false;
+}
+
+void clear_signal_listeners(lua_State* L, LuauSandbox* sb, const std::string& key) {
+    if (!sb) return;
+    auto it = sb->signals.find(key);
+    if (it == sb->signals.end()) return;
+    if (L) for (const auto& l : it->second.listeners) if (l.fn_ref != 0) lua_unref(L, l.fn_ref);
+    it->second.listeners.clear();
+}
+
+void add_signal_waiter(LuauSandbox* sb, const std::string& key, int entry_id) {
+    if (!sb || entry_id == 0) return;
+    auto& w = sb->signals[key].waiters;
+    if (std::find(w.begin(), w.end(), entry_id) == w.end()) w.push_back(entry_id);
+}
+
+// Wakes every waiter of `key` with the nargs values starting at first_arg on
+// L's stack. Waiters are consumed when woken; stale ids (entry no longer
+// scheduled) are dropped silently.
+void wake_signal_waiters(lua_State* L, LuauSandbox* sb, const std::string& key, int first_arg, int nargs) {
+    if (!L || !sb) return;
+    auto it = sb->signals.find(key);
+    if (it == sb->signals.end() || it->second.waiters.empty()) return;
+    const std::vector<int> waiters = it->second.waiters;
+    it->second.waiters.clear();
+    for (int entry_id : waiters) {
+        (void)scheduler_wake_entry(L, entry_id, first_arg, nargs);
+    }
+}
+
+// Fires `key` synchronously: listeners in connection order (once-listeners
+// removed + unref'd before their call), each isolated by pcall, then wakes
+// waiters. The nargs argument values sit at L stack slots
+// first_arg..first_arg+nargs-1. label prefixes listener errors.
+void signal_fire(lua_State* L, LuauSandbox* sb, const std::string& key, const std::string& label,
+                 int first_arg, int nargs) {
+    if (!L || !sb) return;
+    auto it = sb->signals.find(key);
+    if (it == sb->signals.end()) return;
+    const int base_top = lua_gettop(L);
+    std::vector<int> ids;
+    ids.reserve(it->second.listeners.size());
+    for (const auto& l : it->second.listeners) ids.push_back(l.id);
+    for (int id : ids) {
+        auto cur = sb->signals.find(key);
+        if (cur == sb->signals.end()) break;
+        LuauSandbox::SignalListener listener{};
+        bool found = false;
+        for (auto li = cur->second.listeners.begin(); li != cur->second.listeners.end(); ++li) {
+            if (li->id == id) {
+                listener = *li;
+                found = true;
+                if (li->once) cur->second.listeners.erase(li); // removed before the call
+                break;
+            }
+        }
+        if (!found) continue;
+        lua_getref(L, listener.fn_ref); // keep the function on the stack before unref
+        if (listener.once) lua_unref(L, listener.fn_ref);
+        if (!lua_isfunction(L, -1)) { lua_settop(L, base_top); continue; }
+        for (int i = 0; i < nargs; ++i) {
+            const int src = first_arg + i;
+            if (src >= 1) lua_pushvalue(L, src); else lua_pushnil(L);
+        }
+        sb->instructions_used = 0;
+        std::string perr;
+        if (!safe_pcall(L, nargs, 0, 0, perr)) {
+            emit_output(sb, 1, label + " listener error: " + perr);
+        }
+        lua_settop(L, base_top);
+    }
+    wake_signal_waiters(L, sb, key, first_arg, nargs);
+}
+
+// Replicated event hub fire: this sandbox + every bridge peer receives the
+// payload, then (server instance only) it relays to clients over the bridge.
+void fire_event_hub(LuauSandbox* sb, const std::string& event_name, const ScriptValue& payload) {
+    if (!sb) return;
+    if (sb->bridge) {
+        std::vector<ScriptPeer> peers;
+        peers.reserve(sb->bridge->peers.size() + 1);
+        ScriptPeer self_peer{sb, sb->caller_context, sb->bridge_service, sb->bridge_server_instance};
+        peers.push_back(self_peer);
+        for (const auto& kv : sb->bridge->peers) {
+            if (kv.first == sb->bridge_entity_id) continue;
+            if (kv.second.sandbox) peers.push_back(kv.second);
+        }
+        for (const auto& p : peers) if (p.sandbox) p.sandbox->dispatch_event(event_name, payload);
+        if (sb->bridge_server_instance && sb->bridge->network_fire) {
+            sb->bridge->network_fire(event_name, payload);
+        }
+    } else {
+        sb->dispatch_event(event_name, payload);
+    }
+}
+
+// ---- Connections -----------------------------------------------------------
+
+int fn_conn_tostring(lua_State* L) { lua_pushliteral(L, "Connection"); return 1; }
+
+int fn_conn_newindex(lua_State* L) {
+    luaL_error(L, "Connection.Connected is read-only");
+    return 0;
+}
+
+int fn_conn_disconnect(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const char* key_ptr = lua_tostring(L, lua_upvalueindex(2));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(3)));
+    if (sb && key_ptr) erase_signal_listener(L, sb, key_ptr, id);
+    return 0;
+}
+
+int fn_conn_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    lua_getfield(L, 1, "__signal");
+    const std::string key = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "__conn_id");
+    const int id = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    if (field == "Disconnect") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_conn_disconnect, "Disconnect", 3);
+        return 1;
+    }
+    if (field == "Connected") {
+        lua_pushboolean(L, signal_listener_exists(sb, key, id) ? 1 : 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+void push_connection(lua_State* L, LuauSandbox* sb, const std::string& key, int id) {
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__crumblt_conn");
+    lua_pushlstring(L, key.data(), key.size());
+    lua_setfield(L, -2, "__signal");
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_setfield(L, -2, "__conn_id");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_conn_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, fn_conn_newindex, "__newindex");
+    lua_setfield(L, -2, "__newindex");
+    lua_pushcfunction(L, fn_conn_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_setmetatable(L, -2);
+}
+
+// ---- Signal handles --------------------------------------------------------
+
+bool read_signal_handle_fields(lua_State* L, int idx, std::string& key, std::string& kind,
+                               std::string& name, int& owner) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, "__crumblt_signal");
+    const bool has_key = lua_type(L, -1) == LUA_TSTRING;
+    if (has_key) key = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    if (!has_key || key.empty()) return false;
+    lua_getfield(L, idx, "__signal_kind");
+    kind = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
+    lua_pop(L, 1);
+    lua_getfield(L, idx, "__signal_name");
+    name = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
+    lua_pop(L, 1);
+    lua_getfield(L, idx, "__signal_owner");
+    owner = lua_isnumber(L, -1) ? static_cast<int>(lua_tointeger(L, -1)) : 0;
+    lua_pop(L, 1);
+    return true;
+}
+
+int fn_signal_connect(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    const bool once = lua_toboolean(L, lua_upvalueindex(2)) != 0;
+    if (!sb) { lua_pushnil(L); return 1; }
+    std::string key, kind, name;
+    int owner = 0;
+    if (!read_signal_handle_fields(L, 1, key, kind, name, owner)) { lua_pushnil(L); return 1; }
+    if (kind == "event") {
+        if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    } else if (kind == "bindable" || kind == "tween") {
+        if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    } else {
+        if (!check_object_cap(L, sb, "instance_events")) return 0;
+    }
+    if (kind == "bindable") {
+        auto dit = sb->bindable_destroyed.find(owner);
+        if (dit != sb->bindable_destroyed.end() && dit->second) {
+            luaL_error(L, "BindableEvent has been destroyed");
+            return 0;
+        }
+    }
+    if (!lua_isfunction(L, 2)) {
+        luaL_error(L, "Connect: expected a function");
+        return 0;
+    }
+    lua_pushvalue(L, 2);
+    const int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    const int id = sb->next_listener_id++;
+    sb->signals[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
+    push_connection(L, sb, key, id);
+    return 1;
+}
+
+int fn_signal_wait(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { lua_pushnil(L); return 1; }
+    std::string key, kind, name;
+    int owner = 0;
+    if (!read_signal_handle_fields(L, 1, key, kind, name, owner)) { lua_pushnil(L); return 1; }
+    // Wait follows the same capability rule as Connect for the signal kind.
+    if (kind == "event") {
+        if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    } else if (kind == "bindable" || kind == "tween") {
+        if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    } else {
+        if (!check_object_cap(L, sb, "instance_events")) return 0;
+    }
+    if (kind == "bindable") {
+        auto dit = sb->bindable_destroyed.find(owner);
+        if (dit != sb->bindable_destroyed.end() && dit->second) {
+            luaL_error(L, "BindableEvent has been destroyed");
+            return 0;
+        }
+    }
+    const int entry_id = scheduler_current_entry(L);
+    if (entry_id == 0) {
+        luaL_error(L, "Wait can only be called from a script coroutine");
+        return 0;
+    }
+    double timeout = 1e30;
+    if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+        if (lua_type(L, 2) != LUA_TNUMBER) {
+            luaL_error(L, "Wait: timeout must be a finite non-negative number");
+            return 0;
+        }
+        timeout = static_cast<double>(lua_tonumber(L, 2));
+        if (!std::isfinite(timeout) || timeout < 0.0) {
+            luaL_error(L, "Wait: timeout must be a finite non-negative number");
+            return 0;
+        }
+    }
+    if (!lua_isyieldable(L)) {
+        luaL_error(L, "Wait cannot yield here (called across a C-call boundary)");
+        return 0;
+    }
+    add_signal_waiter(sb, key, entry_id);
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__signal_wait");
+    lua_pushnumber(L, timeout);
+    lua_setfield(L, -2, "timeout");
+    return lua_yield(L, 1);
+}
+
+int fn_signal_fire(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) return 0;
+    std::string key, kind, name;
+    int owner = 0;
+    if (!read_signal_handle_fields(L, 1, key, kind, name, owner)) return 0;
+    if (kind == "event") {
+        if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+        ScriptValue payload;
+        if (lua_gettop(L) >= 2) value_from_lua(L, 2, payload);
+        fire_event_hub(sb, name, payload);
+        return 0;
+    }
+    if (kind == "bindable") {
+        if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    }
+    const int nargc = lua_gettop(L) - 1;
+    if (nargc > 8) {
+        luaL_error(L, "Fire: too many arguments (max 8)");
+        return 0;
+    }
+    if (kind == "bindable") {
+        auto dit = sb->bindable_destroyed.find(owner);
+        if (dit != sb->bindable_destroyed.end() && dit->second) {
+            luaL_error(L, "BindableEvent has been destroyed");
+            return 0;
+        }
+    }
+    signal_fire(L, sb, key, "bindable " + std::to_string(owner), 2, nargc);
+    return 0;
+}
+
+int fn_signal_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    if (field == "Connect" || field == "Once") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushboolean(L, field == "Once" ? 1 : 0);
+        lua_pushcclosure(L, fn_signal_connect, field.c_str(), 2);
+        return 1;
+    }
+    if (field == "Wait") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushcclosure(L, fn_signal_wait, "Wait", 1);
+        return 1;
+    }
+    if (field == "Fire") {
+        lua_getfield(L, 1, "__signal_kind");
+        const bool can_fire = lua_type(L, -1) == LUA_TSTRING &&
+            (std::strcmp(lua_tostring(L, -1), "event") == 0 || std::strcmp(lua_tostring(L, -1), "bindable") == 0);
+        lua_pop(L, 1);
+        if (can_fire) {
+            lua_pushlightuserdata(L, sb);
+            lua_pushcclosure(L, fn_signal_fire, "Fire", 1);
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_signal_tostring(lua_State* L) {
+    std::string key, kind, name;
+    int owner = 0;
+    if (!read_signal_handle_fields(L, 1, key, kind, name, owner)) { lua_pushliteral(L, "Signal"); return 1; }
+    const std::string disp = name.empty() ? key : name;
+    const std::string s = "Signal(" + disp + ")";
+    lua_pushlstring(L, s.data(), s.size());
+    return 1;
+}
+
+void push_signal_handle(lua_State* L, LuauSandbox* sb, const std::string& key, const char* kind,
+                        const std::string& name, int owner) {
+    lua_newtable(L);
+    lua_pushlstring(L, key.data(), key.size());
+    lua_setfield(L, -2, "__crumblt_signal");
+    lua_pushstring(L, kind);
+    lua_setfield(L, -2, "__signal_kind");
+    lua_pushlstring(L, name.data(), name.size());
+    lua_setfield(L, -2, "__signal_name");
+    lua_pushinteger(L, static_cast<lua_Integer>(owner));
+    lua_setfield(L, -2, "__signal_owner");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_signal_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_signal_tostring, "__tostring", 1);
+    lua_setfield(L, -2, "__tostring");
+    lua_pushliteral(L, "CrumbltSignal");
+    lua_setfield(L, -2, "__metatable");
+    lua_setmetatable(L, -2);
+}
+
+void push_event_object(lua_State* L, LuauSandbox* sb, const std::string& name) {
+    push_signal_handle(L, sb, "evt:" + name, "event", name, 0);
+}
+
 // Events hub + replicated event objects.
 void push_events_hub(lua_State* L, LuauSandbox* sb);
 int fn_events_index(lua_State* L);
@@ -1136,23 +1533,6 @@ int fn_events_tostring(lua_State* L) {
     return 1;
 }
 
-int fn_event_connect(lua_State* L);
-int fn_event_object_index(lua_State* L);
-
-void push_event_object(lua_State* L, LuauSandbox* sb, const std::string& name) {
-    lua_newtable(L);
-    lua_pushlstring(L, name.data(), name.size());
-    lua_setfield(L, -2, "__crumblt_event");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushlstring(L, name.data(), name.size());
-    lua_pushcclosure(L, fn_event_object_index, "__index", 2);
-    lua_setfield(L, -2, "__index");
-    lua_pushliteral(L, "CrumbltEvent");
-    lua_setfield(L, -2, "__metatable");
-    lua_setmetatable(L, -2);
-}
-
 int fn_events_index(lua_State* L) {
     auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
     if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
@@ -1161,26 +1541,463 @@ int fn_events_index(lua_State* L) {
     return 1;
 }
 
-int fn_event_object_index(lua_State* L) {
-    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
-    const char* name_ptr = lua_tostring(L, lua_upvalueindex(2));
-    if (!sb || !name_ptr || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
-    const std::string key = lua_tostring(L, 2);
-    if (key == "Connect") {
+// ============================================================================
+// M1 stage 2 runtime: Instance.new (BindableEvent/BindableFunction),
+// TweenService, game:GetService.
+// ============================================================================
+
+bool read_handle_tween_id(lua_State* L, int idx, int& out) {
+    if (!lua_istable(L, idx)) return false;
+    lua_getfield(L, idx, "__crumblt_tween");
+    const bool ok = lua_isnumber(L, -1);
+    if (ok) out = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+    return ok;
+}
+
+LuauSandbox::TweenState* find_tween_state(LuauSandbox* sb, int id) {
+    if (!sb) return nullptr;
+    for (auto& t : sb->tweens) if (t.id == id) return &t;
+    return nullptr;
+}
+
+int fn_tween_tostring(lua_State* L) { (void)L; lua_pushliteral(L, "Tween"); return 1; }
+int fn_tween_index(lua_State* L);
+int fn_tween_play(lua_State* L);
+int fn_tween_pause(lua_State* L);
+int fn_tween_cancel(lua_State* L);
+int fn_tween_destroy(lua_State* L);
+
+void push_tween_handle(lua_State* L, LuauSandbox* sb, int id) {
+    lua_newtable(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_setfield(L, -2, "__crumblt_tween");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_tween_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, fn_tween_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_setmetatable(L, -2);
+}
+
+int fn_tween_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    int id = 0;
+    if (!sb || !read_handle_tween_id(L, 1, id)) { lua_pushnil(L); return 1; }
+    if (!find_tween_state(sb, id)) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    auto push_method = [&](lua_CFunction fn, const char* name) {
         lua_pushlightuserdata(L, sb);
-        lua_pushlstring(L, name_ptr, std::strlen(name_ptr));
-        lua_pushcclosure(L, fn_event_connect, "Connect", 2);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn, name, 2);
+        return 1;
+    };
+    if (field == "Play") return push_method(fn_tween_play, "Play");
+    if (field == "Pause") return push_method(fn_tween_pause, "Pause");
+    if (field == "Cancel") return push_method(fn_tween_cancel, "Cancel");
+    if (field == "Destroy") return push_method(fn_tween_destroy, "Destroy");
+    if (field == "Completed") {
+        push_signal_handle(L, sb, "tween:" + std::to_string(id) + ":Completed", "tween", "Completed", 0);
+        return 1;
+    }
+    if (field == "PlaybackState") {
+        const auto* st = find_tween_state(sb, id);
+        const char* s = "Idle";
+        if (st) {
+            if (st->playing) s = "Playing";
+            else if (st->paused) s = "Paused";
+            else if (st->finished) s = "Completed";
+            else if (st->cancelled) s = "Cancelled";
+        }
+        lua_pushstring(L, s);
         return 1;
     }
     lua_pushnil(L);
     return 1;
 }
 
-int fn_event_connect(lua_State* L) {
+int fn_tween_play(lua_State* L) {
     auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
-    const char* name_ptr = lua_tostring(L, lua_upvalueindex(2));
-    if (!sb || !name_ptr) { lua_pushnil(L); return 1; }
-    if (!sb->has_object_capability("call_scripts")) { deny_object(L, sb, "call_scripts"); return 0; }
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_tween_state(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) return 0; // already running: keep current progress
+    if (!st->started || st->finished || st->cancelled) st->base_elapsed = 0.0;
+    st->started = true;
+    st->started_at = sb->host_ctx.clock_seconds;
+    st->playing = true;
+    st->paused = false;
+    st->finished = false;
+    st->cancelled = false;
+    return 0;
+}
+
+int fn_tween_pause(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_tween_state(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) {
+        const double now = sb->host_ctx.clock_seconds;
+        st->base_elapsed += now - st->started_at;
+        st->playing = false;
+        st->paused = true;
+    }
+    return 0;
+}
+
+int fn_tween_cancel(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_tween_state(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    st->playing = false;
+    st->base_elapsed = 0.0;
+    st->paused = false;
+    st->finished = false;
+    st->cancelled = true;
+    return 0;
+}
+
+int fn_tween_destroy(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    auto* st = find_tween_state(sb, id);
+    if (!st) { luaL_error(L, "Tween has been destroyed"); return 0; }
+    if (st->playing) {
+        const double now = sb->host_ctx.clock_seconds;
+        st->base_elapsed += now - st->started_at;
+        st->playing = false;
+    }
+    st->paused = false;
+    st->cancelled = true;
+    clear_signal_listeners(L, sb, "tween:" + std::to_string(id) + ":Completed");
+    auto& v = sb->tweens;
+    v.erase(std::remove_if(v.begin(), v.end(), [id](const LuauSandbox::TweenState& t) { return t.id == id; }), v.end());
+    return 0;
+}
+
+bool tween_component_for(const crumblt::Registry& reg, entt::entity e, const std::string& key,
+                         std::string& comp, int& kind) {
+    auto has = [&](const char* c) { return entity_has_component(reg, e, c); };
+    if (key == "Position") { if (!has("Transform")) return false; comp = "Transform"; kind = 1; return true; }
+    if (key == "Scale") { if (!has("Transform")) return false; comp = "Transform"; kind = 1; return true; }
+    if (key == "Color") {
+        if (has("Light")) comp = "Light";
+        else if (has("Mesh")) comp = "Mesh";
+        else if (has("Sun")) comp = "Sun";
+        else if (has("PostEffect")) comp = "PostEffect";
+        else return false;
+        kind = 1;
+        return true;
+    }
+    if (key == "Intensity") {
+        if (has("Light")) comp = "Light"; else if (has("Sun")) comp = "Sun"; else return false;
+        kind = 0; return true;
+    }
+    if (key == "Enabled") {
+        if (has("Light")) comp = "Light"; else if (has("PostEffect")) comp = "PostEffect"; else return false;
+        kind = 2; return true;
+    }
+    if (key == "Range" || key == "ConeAngle") { if (!has("Light")) return false; comp = "Light"; kind = 0; return true; }
+    if (key == "Visible") { if (!has("Mesh")) return false; comp = "Mesh"; kind = 2; return true; }
+    if (key == "Strength") { if (!has("PostEffect")) return false; comp = "PostEffect"; kind = 0; return true; }
+    if (key == "Gravity") { if (!has("Space")) return false; comp = "Space"; kind = 1; return true; }
+    if (key == "MaxOccupants") { if (!has("Space")) return false; comp = "Space"; kind = 0; return true; }
+    return false;
+}
+
+bool read_tween_from(const crumblt::Registry& reg, entt::entity e, const std::string& comp,
+                     const std::string& key, LuauSandbox::TweenPropValue& out) {
+    auto set_vec = [&](double x, double y, double z) { out = LuauSandbox::TweenPropValue{}; out.kind = 1; out.x = x; out.y = y; out.z = z; };
+    auto set_num = [&](double n) { out = LuauSandbox::TweenPropValue{}; out.kind = 0; out.n = n; };
+    auto set_bool = [&](bool b) { out = LuauSandbox::TweenPropValue{}; out.kind = 2; out.b = b; out.n = b ? 1.0 : 0.0; };
+    if (comp == "Transform") {
+        const auto* tf = reg.try_get<crumblt::ecs::Transform>(e);
+        if (!tf) return false;
+        if (key == "Position") { set_vec(tf->position.x, tf->position.y, tf->position.z); return true; }
+        if (key == "Scale") { set_vec(tf->scale.x, tf->scale.y, tf->scale.z); return true; }
+        return false;
+    }
+    if (comp == "Light") {
+        const auto* l = reg.try_get<crumblt::ecs::Light>(e);
+        if (!l) return false;
+        if (key == "Color") { set_vec(l->color.x, l->color.y, l->color.z); return true; }
+        if (key == "Intensity") { set_num(l->intensity); return true; }
+        if (key == "Enabled") { set_bool(l->enabled); return true; }
+        if (key == "Range") { set_num(l->range); return true; }
+        if (key == "ConeAngle") { set_num(l->cone_angle); return true; }
+        return false;
+    }
+    if (comp == "Mesh") {
+        const auto* m = reg.try_get<crumblt::ecs::Mesh>(e);
+        if (!m) return false;
+        if (key == "Color") { set_vec(m->tint_color.x, m->tint_color.y, m->tint_color.z); return true; }
+        if (key == "Visible") { set_bool(m->is_visible); return true; }
+        return false;
+    }
+    if (comp == "Sun") {
+        const auto* s = reg.try_get<crumblt::ecs::SunField>(e);
+        if (!s) return false;
+        if (key == "Color") { set_vec(s->color.x, s->color.y, s->color.z); return true; }
+        if (key == "Intensity") { set_num(s->intensity); return true; }
+        return false;
+    }
+    if (comp == "PostEffect") {
+        const auto* p = reg.try_get<crumblt::ecs::PostEffect>(e);
+        if (!p) return false;
+        if (key == "Color") { set_vec(p->color.x, p->color.y, p->color.z); return true; }
+        if (key == "Enabled") { set_bool(p->enabled); return true; }
+        if (key == "Strength") { set_num(p->strength); return true; }
+        return false;
+    }
+    if (comp == "Space") {
+        const auto* sp = reg.try_get<crumblt::ecs::Space>(e);
+        if (!sp) return false;
+        if (key == "Gravity") { set_vec(sp->gravity.x, sp->gravity.y, sp->gravity.z); return true; }
+        if (key == "MaxOccupants") { set_num(static_cast<double>(sp->max_occupants)); return true; }
+        return false;
+    }
+    return false;
+}
+
+void apply_tween_value(LuauSandbox* sb, uint32_t target_id, const LuauSandbox::TweenProp& prop,
+                       const LuauSandbox::TweenPropValue& v) {
+    auto* reg = sb ? sb->host_ctx.registry : nullptr;
+    if (!reg) return;
+    const auto e = node_entity(sb, target_id);
+    if (e == entt::null) return;
+    const std::string& comp = prop.comp;
+    if (comp == "Transform") {
+        auto* tf = reg->try_get<crumblt::ecs::Transform>(e);
+        if (!tf) return;
+        const crumblt::math::Vec3 val(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        if (prop.key == "Position") {
+            sb->host_ctx.set_entity_transform(target_id, val);
+        } else if (prop.key == "Scale") {
+            tf->scale = val;
+        }
+        return;
+    }
+    if (comp == "Light") {
+        auto* l = reg->try_get<crumblt::ecs::Light>(e);
+        if (!l) return;
+        if (prop.key == "Color") l->color = crumblt::math::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        else if (prop.key == "Intensity") l->intensity = static_cast<float>(v.n);
+        else if (prop.key == "Enabled") l->enabled = v.b;
+        else if (prop.key == "Range") l->range = static_cast<float>(v.n);
+        else if (prop.key == "ConeAngle") l->cone_angle = static_cast<float>(v.n);
+        return;
+    }
+    if (comp == "Mesh") {
+        auto* m = reg->try_get<crumblt::ecs::Mesh>(e);
+        if (!m) return;
+        if (prop.key == "Color") m->tint_color = crumblt::math::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        else if (prop.key == "Visible") m->is_visible = v.b;
+        return;
+    }
+    if (comp == "Sun") {
+        auto* s = reg->try_get<crumblt::ecs::SunField>(e);
+        if (!s) return;
+        if (prop.key == "Color") s->color = crumblt::math::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        else if (prop.key == "Intensity") s->intensity = static_cast<float>(v.n);
+        return;
+    }
+    if (comp == "PostEffect") {
+        auto* p = reg->try_get<crumblt::ecs::PostEffect>(e);
+        if (!p) return;
+        if (prop.key == "Color") p->color = crumblt::math::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        else if (prop.key == "Enabled") p->enabled = v.b;
+        else if (prop.key == "Strength") p->strength = static_cast<float>(v.n);
+        return;
+    }
+    if (comp == "Space") {
+        auto* sp = reg->try_get<crumblt::ecs::Space>(e);
+        if (!sp) return;
+        if (prop.key == "Gravity") sp->gravity = crumblt::math::Vec3(static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z));
+        else if (prop.key == "MaxOccupants") sp->max_occupants = static_cast<uint32_t>(std::max(0.0, v.n));
+        return;
+    }
+}
+
+int fn_tween_create(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { lua_pushnil(L); return 1; }
+    // TweenService:Create(target, info, goals) passes the service as arg 1;
+    // also accept TweenService.Create(target, info, goals) (no self).
+    int off = 0;
+    if (lua_istable(L, 1)) {
+        // Raw access: arg 1 may be a node handle whose metatable would
+        // otherwise run __index (and capability checks) for this probe.
+        lua_pushliteral(L, "__crumblt_tween_service");
+        lua_rawget(L, 1);
+        off = lua_toboolean(L, -1) ? 1 : 0;
+        lua_pop(L, 1);
+    }
+    const int target_idx = 1 + off;
+    const int info_idx = 2 + off;
+    const int goals_idx = 3 + off;
+    NodeInfo node;
+    if (!read_node(L, target_idx, node) || node.is_service || node.is_events) {
+        luaL_error(L, "TweenService:Create: target must be an instance node");
+        return 0;
+    }
+    auto* reg = sb->host_ctx.registry;
+    const auto e = node_entity(sb, node.id);
+    if (!reg || e == entt::null) {
+        luaL_error(L, "TweenService:Create: target is not a valid instance");
+        return 0;
+    }
+    TweenInfoValues info;
+    if (!read_tween_info(L, info_idx, info)) {
+        luaL_error(L, "TweenService:Create: expected a TweenInfo");
+        return 0;
+    }
+    if (!lua_istable(L, goals_idx)) {
+        luaL_error(L, "TweenService:Create: goals must be a table");
+        return 0;
+    }
+    lua_pushnil(L);
+    if (lua_next(L, goals_idx) == 0) {
+        luaL_error(L, "TweenService:Create: goals table is empty");
+        return 0;
+    }
+    lua_pop(L, 2); // value, key
+    if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+
+    std::vector<LuauSandbox::TweenProp> props;
+    lua_pushnil(L);
+    while (lua_next(L, goals_idx) != 0) {
+        // stack: key (-2), value (-1)
+        if (lua_type(L, -2) != LUA_TSTRING) {
+            lua_pop(L, 2);
+            luaL_error(L, "TweenService: unsupported property '<invalid>'");
+            return 0;
+        }
+        const std::string key = lua_tostring(L, -2);
+        std::string comp;
+        int kind = 0;
+        if (!tween_component_for(*reg, e, key, comp, kind)) {
+            lua_pop(L, 2);
+            luaL_error(L, "TweenService: unsupported property '%s'", key.c_str());
+            return 0;
+        }
+        // Capability + ownership gates.
+        if (key == "Position" || key == "Scale") {
+            if (!sb->has_object_capability("set_transform")) {
+                deny_object(L, sb, "set_transform");
+                return 0;
+            }
+            if (!entity_owned_for_write(sb, e)) {
+                lua_pop(L, 2);
+                luaL_error(L, "TweenService: ownership denied for entity %u", node.id);
+                return 0;
+            }
+        } else {
+            if (!sb->has_object_capability("hierarchy_write")) {
+                deny_object(L, sb, "hierarchy_write");
+                return 0;
+            }
+            if (!entity_owned_for_write(sb, e)) {
+                lua_pop(L, 2);
+                luaL_error(L, "TweenService: ownership denied for entity %u", node.id);
+                return 0;
+            }
+        }
+        LuauSandbox::TweenProp prop;
+        prop.key = key;
+        prop.comp = comp;
+        if (!read_tween_from(*reg, e, comp, key, prop.from)) {
+            lua_pop(L, 2);
+            luaL_error(L, "TweenService: unsupported property '%s'", key.c_str());
+            return 0;
+        }
+        auto fail_type = [&]() {
+            lua_pop(L, 2);
+            luaL_error(L, "TweenService: property '%s' has an invalid value type", key.c_str());
+        };
+        if (kind == 0) {
+            if (lua_type(L, -1) != LUA_TNUMBER) { fail_type(); return 0; }
+            const double n = static_cast<double>(lua_tonumber(L, -1));
+            if (!std::isfinite(n)) { fail_type(); return 0; }
+            prop.goal = LuauSandbox::TweenPropValue{};
+            prop.goal.kind = 0;
+            prop.goal.n = n;
+            prop.goal.b = n >= 0.5;
+            if (comp == "Light") {
+                if (key == "Range" && n <= 0.0) {
+                    lua_pop(L, 2);
+                    luaL_error(L, "TweenService: property 'Range' must be > 0");
+                    return 0;
+                }
+                if (key == "ConeAngle" && (n < 0.0 || n > 180.0)) {
+                    lua_pop(L, 2);
+                    luaL_error(L, "TweenService: property 'ConeAngle' must be 0..180");
+                    return 0;
+                }
+                if (key == "Intensity" && n < 0.0) {
+                    lua_pop(L, 2);
+                    luaL_error(L, "TweenService: property 'Intensity' must be >= 0");
+                    return 0;
+                }
+            }
+            if (comp == "Sun" && key == "Intensity" && n < 0.0) {
+                lua_pop(L, 2);
+                luaL_error(L, "TweenService: property 'Intensity' must be >= 0");
+                return 0;
+            }
+            if (key == "MaxOccupants" && n < 0.0) {
+                lua_pop(L, 2);
+                luaL_error(L, "TweenService: property 'MaxOccupants' must be >= 0");
+                return 0;
+            }
+        } else if (kind == 1) {
+            crumblt::math::Vec3 vec;
+            const bool ok = (comp == "Transform") ? read_vec3_table(L, -1, vec) : read_color_table(L, -1, vec);
+            if (!ok) { fail_type(); return 0; }
+            prop.goal = LuauSandbox::TweenPropValue{};
+            prop.goal.kind = 1;
+            prop.goal.x = vec.x; prop.goal.y = vec.y; prop.goal.z = vec.z;
+        } else {
+            if (lua_type(L, -1) != LUA_TBOOLEAN) { fail_type(); return 0; }
+            const bool b = lua_toboolean(L, -1) != 0;
+            prop.goal = LuauSandbox::TweenPropValue{};
+            prop.goal.kind = 2;
+            prop.goal.b = b;
+            prop.goal.n = b ? 1.0 : 0.0;
+        }
+        props.push_back(std::move(prop));
+        lua_pop(L, 1); // pop value, keep key for lua_next
+    }
+    const int id = sb->next_tween_id++;
+    LuauSandbox::TweenState st;
+    st.id = id;
+    st.target_id = node.id;
+    st.props = std::move(props);
+    st.info = info;
+    sb->tweens.push_back(std::move(st));
+    push_tween_handle(L, sb, id);
+    return 1;
+}
+
+// ---- Bindables + Instance.new ---------------------------------------------
+
+// BindableEvent Connect/Once closure upvalues: (sb, key, kind, name, owner, once).
+int fn_bindable_connect(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (!sb) { lua_pushnil(L); return 1; }
+    const char* key_ptr = lua_tostring(L, lua_upvalueindex(2));
+    const std::string key = key_ptr ? key_ptr : std::string();
+    const int owner = static_cast<int>(lua_tointeger(L, lua_upvalueindex(5)));
+    const bool once = lua_toboolean(L, lua_upvalueindex(6)) != 0;
+    if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    auto dit = sb->bindable_destroyed.find(owner);
+    if (dit != sb->bindable_destroyed.end() && dit->second) {
+        luaL_error(L, "BindableEvent has been destroyed");
+        return 0;
+    }
     if (!lua_isfunction(L, 2)) {
         luaL_error(L, "Connect: expected a function");
         return 0;
@@ -1188,16 +2005,325 @@ int fn_event_connect(lua_State* L) {
     lua_pushvalue(L, 2);
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
-    sb->event_refs[name_ptr].push_back(ref);
-    lua_pushboolean(L, 1);
+    const int id = sb->next_listener_id++;
+    sb->signals[key].listeners.push_back(LuauSandbox::SignalListener{id, ref, once});
+    push_connection(L, sb, key, id);
     return 1;
+}
+
+// BindableEvent Wait closure upvalues: (sb, key, kind, name, owner).
+int fn_bindable_wait(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (!sb) { lua_pushnil(L); return 1; }
+    const char* key_ptr = lua_tostring(L, lua_upvalueindex(2));
+    const std::string key = key_ptr ? key_ptr : std::string();
+    const int owner = static_cast<int>(lua_tointeger(L, lua_upvalueindex(5)));
+    if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    auto dit = sb->bindable_destroyed.find(owner);
+    if (dit != sb->bindable_destroyed.end() && dit->second) {
+        luaL_error(L, "BindableEvent has been destroyed");
+        return 0;
+    }
+    const int entry_id = scheduler_current_entry(L);
+    if (entry_id == 0) {
+        luaL_error(L, "Wait can only be called from a script coroutine");
+        return 0;
+    }
+    double timeout = 1e30;
+    if (lua_gettop(L) >= 2 && !lua_isnil(L, 2)) {
+        if (lua_type(L, 2) != LUA_TNUMBER) {
+            luaL_error(L, "Wait: timeout must be a finite non-negative number");
+            return 0;
+        }
+        timeout = static_cast<double>(lua_tonumber(L, 2));
+        if (!std::isfinite(timeout) || timeout < 0.0) {
+            luaL_error(L, "Wait: timeout must be a finite non-negative number");
+            return 0;
+        }
+    }
+    if (!lua_isyieldable(L)) {
+        luaL_error(L, "Wait cannot yield here (called across a C-call boundary)");
+        return 0;
+    }
+    add_signal_waiter(sb, key, entry_id);
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__signal_wait");
+    lua_pushnumber(L, timeout);
+    lua_setfield(L, -2, "timeout");
+    return lua_yield(L, 1);
+}
+
+int fn_bindable_event_fire(lua_State* L);
+int fn_bindable_destroy(lua_State* L);
+
+int fn_bindable_event_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    const std::string key = "bind:" + std::to_string(id);
+    if (field == "Connect" || field == "Once") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushliteral(L, "bindable");
+        lua_pushlstring(L, "Event", 5);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushboolean(L, field == "Once" ? 1 : 0);
+        lua_pushcclosure(L, fn_bindable_connect, "Connect", 6);
+        return 1;
+    }
+    if (field == "Wait") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushlstring(L, key.data(), key.size());
+        lua_pushliteral(L, "bindable");
+        lua_pushlstring(L, "Event", 5);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_bindable_wait, "Wait", 5);
+        return 1;
+    }
+    if (field == "Fire") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_bindable_event_fire, "Fire", 2);
+        return 1;
+    }
+    if (field == "Event") {
+        push_signal_handle(L, sb, key, "bindable", "Event", id);
+        return 1;
+    }
+    if (field == "ClassName") { lua_pushliteral(L, "BindableEvent"); return 1; }
+    if (field == "Destroy") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_bindable_destroy, "Destroy", 2);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_bindable_event_tostring(lua_State* L) { (void)L; lua_pushliteral(L, "BindableEvent"); return 1; }
+
+int fn_bindable_event_fire(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (!sb) return 0;
+    auto dit = sb->bindable_destroyed.find(id);
+    if (dit != sb->bindable_destroyed.end() && dit->second) {
+        luaL_error(L, "BindableEvent has been destroyed");
+        return 0;
+    }
+    if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    const int nargc = lua_gettop(L) - 1; // args start at stack slot 2 (slot 1 is self)
+    if (nargc > 8) {
+        luaL_error(L, "BindableEvent:Fire: too many arguments (max 8)");
+        return 0;
+    }
+    signal_fire(L, sb, "bind:" + std::to_string(id), "bindable " + std::to_string(id), 2, nargc);
+    return 0;
+}
+
+int fn_bindable_destroy(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (!sb) return 0;
+    sb->bindable_destroyed[id] = true;
+    clear_signal_listeners(L, sb, "bind:" + std::to_string(id));
+    return 0;
+}
+
+int fn_bindable_invoke(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (!sb) return 0;
+    if (sb->bindable_destroyed[id]) {
+        luaL_error(L, "BindableFunction has been destroyed");
+        return 0;
+    }
+    if (!check_object_cap(L, sb, "call_scripts")) return 0;
+    // BindableFunction:Invoke(...) -> OnInvoke(...)
+    lua_getfield(L, 1, "OnInvoke");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        luaL_error(L, "BindableFunction: OnInvoke callback is not set");
+        return 0;
+    }
+    const int nargs = lua_gettop(L) - 2; // args 2..top; OnInvoke is on top
+    // Stack: self, args..., fn. Reorder to call fn(args...).
+    lua_insert(L, 2);
+    sb->instructions_used = 0;
+    const int status = lua_pcall(L, nargs, LUA_MULTRET, 0);
+    if (status != LUA_OK) {
+        const char* msg = lua_tostring(L, -1);
+        const std::string perr = msg ? msg : "unknown Luau error";
+        lua_pop(L, 1);
+        luaL_error(L, "BindableFunction: %s", perr.c_str());
+        return 0;
+    }
+    // Stack: self, results...; drop self so the results become our returns.
+    lua_remove(L, 1);
+    return lua_gettop(L);
+}
+
+int fn_bindable_function_index(lua_State* L) {
+    auto* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const int id = static_cast<int>(lua_tointeger(L, lua_upvalueindex(2)));
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    if (field == "Invoke") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_bindable_invoke, "Invoke", 2);
+        return 1;
+    }
+    if (field == "ClassName") { lua_pushliteral(L, "BindableFunction"); return 1; }
+    if (field == "Destroy") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushinteger(L, static_cast<lua_Integer>(id));
+        lua_pushcclosure(L, fn_bindable_destroy, "Destroy", 2);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+int fn_bindable_function_tostring(lua_State* L) { (void)L; lua_pushliteral(L, "BindableFunction"); return 1; }
+
+void push_bindable_event(lua_State* L, LuauSandbox* sb, int id) {
+    lua_newtable(L);
+    lua_pushliteral(L, "BindableEvent");
+    lua_setfield(L, -2, "Name");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_pushcclosure(L, fn_bindable_event_index, "__index", 2);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, fn_bindable_event_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_setmetatable(L, -2);
+}
+
+void push_bindable_function(lua_State* L, LuauSandbox* sb, int id) {
+    lua_newtable(L);
+    lua_pushliteral(L, "BindableFunction");
+    lua_setfield(L, -2, "Name");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushinteger(L, static_cast<lua_Integer>(id));
+    lua_pushcclosure(L, fn_bindable_function_index, "__index", 2);
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, fn_bindable_function_tostring, "__tostring");
+    lua_setfield(L, -2, "__tostring");
+    lua_setmetatable(L, -2);
+}
+
+int fn_instance_new(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { lua_pushnil(L); return 1; }
+    const char* cls = luaL_checkstring(L, 1);
+    const std::string class_name = cls ? cls : "";
+    if (class_name == "BindableEvent") {
+        const int id = sb->next_instance_id++;
+        sb->bindable_destroyed[id] = false;
+        push_bindable_event(L, sb, id);
+        return 1;
+    }
+    if (class_name == "BindableFunction") {
+        const int id = sb->next_instance_id++;
+        sb->bindable_destroyed[id] = false;
+        push_bindable_function(L, sb, id);
+        return 1;
+    }
+    luaL_error(L, "Instance.new: unsupported class '%s' (M1 supports BindableEvent, BindableFunction; use CreateChild for scene objects)", class_name.c_str());
+    return 0;
+}
+
+bool is_game_service_permitted(const LuauSandbox* sb, const std::string& canon) {
+    if (!sb) return false;
+    if (canon == "Workspace" || canon == "Lighting" || canon == "ReplicatedStorage" ||
+        canon == "ServerStorage" || canon == "ServerScriptStorage" || canon == "Players" ||
+        canon == "StarterGui" || canon == "StarterPlayer" || canon == "PlayerGui") return true;
+    return !sb->player_service.empty() && canon == sb->player_service;
+}
+
+void push_tween_service(lua_State* L, LuauSandbox* sb);
+
+int fn_game_getservice(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb) { lua_pushnil(L); return 1; }
+    if (lua_type(L, 2) != LUA_TSTRING) {
+        luaL_error(L, "GetService: unknown or unavailable service '%s'", luaL_typename(L, 2));
+        return 0;
+    }
+    const std::string requested = lua_tostring(L, 2);
+    if (requested == "TweenService") {
+        push_tween_service(L, sb);
+        return 1;
+    }
+    std::string canon;
+    if (requested == "PlayerSpace") canon = sb->player_service;
+    else canon = crumblt::ecs::canonical_service_name(requested);
+    if (!is_game_service_permitted(sb, canon) || !sb->service_visible(canon) || canon.empty()) {
+        luaL_error(L, "GetService: unknown or unavailable service '%s'", requested.c_str());
+        return 0;
+    }
+    push_node(L, sb, true, canon, 0);
+    return 1;
+}
+
+int fn_game_index(lua_State* L) {
+    auto* sb = sandbox_of(L);
+    if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
+    const std::string field = lua_tostring(L, 2);
+    if (field == "GetService") {
+        lua_pushlightuserdata(L, sb);
+        lua_pushcclosure(L, fn_game_getservice, "GetService", 1);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+void push_game(lua_State* L, LuauSandbox* sb) {
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_game_getservice, "GetService", 1);
+    lua_setfield(L, -2, "GetService");
+    lua_newtable(L);
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_game_index, "__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+}
+
+void push_tween_service(lua_State* L, LuauSandbox* sb) {
+    // One shared service table per sandbox so global TweenService,
+    // services.TweenService and game:GetService("TweenService") compare equal.
+    const std::string cache_key = "svc:TweenService";
+    if (sb) {
+        auto cached = sb->node_refs.find(cache_key);
+        if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return; }
+    }
+    lua_newtable(L);
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "__crumblt_tween_service");
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_tween_create, "Create", 1);
+    lua_setfield(L, -2, "Create");
+    if (sb) {
+        const int ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        sb->node_refs[cache_key] = ref;
+        lua_getref(L, ref);
+    }
 }
 
 bool is_node_method(const char* key) {
     static const char* const methods[] = {
         "FindFirstChild", "GetChildren", "GetDescendants", "IsA",
         "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
-        "CreateChild", "Destroy", "Fire", "Raycast"
+        "CreateChild", "Destroy", "Fire", "Raycast", "WaitForChild"
     };
     for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
     return false;
@@ -1330,9 +2456,25 @@ int fn_node_index(lua_State* L) {
         return 1;
     }
 
+    if (key == "ChildAdded" || key == "ChildRemoved" ||
+        key == "DescendantAdded" || key == "DescendantRemoved") {
+        push_signal_handle(L, sb, "node:" + node_key(node) + ":" + key, "node", key, 0);
+        return 1;
+    }
+
     if (node.is_service) {
-        if (node.service == "ReplicatedStorage" && key == "Events") {
+        const std::string canon_svc = crumblt::ecs::canonical_service_name(node.service);
+        if (canon_svc == "ReplicatedStorage" && key == "Events") {
             push_events_hub(L, sb);
+            return 1;
+        }
+        if (canon_svc == "Players" && key == "LocalPlayer") {
+            const uint32_t uid = sb->host_ctx.local_user_entity_id;
+            if (uid != 0 && node_entity(sb, uid) != entt::null) {
+                push_node(L, sb, false, "", uid);
+            } else {
+                lua_pushnil(L);
+            }
             return 1;
         }
         if (key == "Name" || key == "ClassName") {
@@ -1510,6 +2652,44 @@ int fn_node_method(lua_State* L) {
             lua_pushnil(L);
         }
         return 1;
+    }
+    if (method == "WaitForChild") {
+        if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
+        if (lua_type(L, 2) != LUA_TSTRING) { luaL_error(L, "WaitForChild: name must be a string"); return 0; }
+        const std::string name = lua_tostring(L, 2);
+        double timeout = 1e30;
+        if (lua_gettop(L) >= 3 && !lua_isnil(L, 3)) {
+            if (lua_type(L, 3) != LUA_TNUMBER) {
+                luaL_error(L, "WaitForChild: timeout must be a finite non-negative number");
+                return 0;
+            }
+            timeout = static_cast<double>(lua_tonumber(L, 3));
+            if (!std::isfinite(timeout) || timeout < 0.0) {
+                luaL_error(L, "WaitForChild: timeout must be a finite non-negative number");
+                return 0;
+            }
+        }
+        NodeInfo found;
+        if (find_child_by_name(sb, node, name, false, found)) {
+            push_node(L, sb, false, "", found.id);
+            return 1;
+        }
+        const int entry_id = scheduler_current_entry(L);
+        if (entry_id == 0) {
+            luaL_error(L, "WaitForChild can only yield from a script coroutine");
+            return 0;
+        }
+        if (!lua_isyieldable(L)) {
+            luaL_error(L, "WaitForChild cannot yield here (called across a C-call boundary)");
+            return 0;
+        }
+        add_signal_waiter(sb, "wfc:" + node_key(node) + ":" + name, entry_id);
+        lua_newtable(L);
+        lua_pushboolean(L, 1);
+        lua_setfield(L, -2, "__signal_wait");
+        lua_pushnumber(L, timeout);
+        lua_setfield(L, -2, "timeout");
+        return lua_yield(L, 1);
     }
     if (method == "GetChildren") {
         if (!check_object_cap(L, sb, "hierarchy_read")) return 0;
@@ -1803,6 +2983,7 @@ int fn_node_method(lua_State* L) {
             }
         }
         if (ctx.owned_entity_ids) ctx.owned_entity_ids->push_back(new_id);
+        notify_child_added(sb, has_parent ? parent_id : 0u, new_id);
         push_node(L, sb, false, entity_service, new_id);
         return 1;
     }
@@ -1830,7 +3011,27 @@ int fn_node_method(lua_State* L) {
             }
             destroy_ids.insert(cid);
         }
-        for (uint32_t did : destroy_ids) {
+        std::vector<uint32_t> destroy_order;
+        destroy_order.push_back(node.id);
+        for (uint32_t cid : descendants) {
+            if (std::find(destroy_order.begin(), destroy_order.end(), cid) == destroy_order.end()) destroy_order.push_back(cid);
+        }
+        std::unordered_map<uint32_t, uint32_t> removed_parent;
+        for (uint32_t did : destroy_order) {
+            uint32_t pid = 0; // 0 = service container sentinel
+            const auto de = node_entity(sb, did);
+            if (de != entt::null) {
+                if (const auto* pl = reg->try_get<crumblt::ecs::Placement>(de)) {
+                    pid = pl->has_parent ? pl->parent_id : 0u;
+                }
+            }
+            removed_parent[did] = pid;
+        }
+        // Children before parents (reverse pre-order): every ancestor is still
+        // alive when its descendant's removal event propagates.
+        for (auto rit = destroy_order.rbegin(); rit != destroy_order.rend(); ++rit) {
+            const uint32_t did = *rit;
+            notify_child_removed(sb, removed_parent[did], did);
             const auto de = node_entity(sb, did);
             if (de != entt::null && reg->valid(de)) reg->destroy(de);
             if (ctx.id_to_entity) {
@@ -1865,22 +3066,7 @@ int fn_node_method(lua_State* L) {
         const std::string event_name = lua_tostring(L, 2);
         ScriptValue payload;
         if (lua_gettop(L) >= 3) value_from_lua(L, 3, payload);
-        if (sb->bridge) {
-            std::vector<ScriptPeer> peers;
-            peers.reserve(sb->bridge->peers.size() + 1);
-            ScriptPeer self_peer{sb, sb->caller_context, sb->bridge_service, sb->bridge_server_instance};
-            peers.push_back(self_peer);
-            for (const auto& kv : sb->bridge->peers) {
-                if (kv.first == sb->bridge_entity_id) continue;
-                if (kv.second.sandbox) peers.push_back(kv.second);
-            }
-            for (const auto& p : peers) if (p.sandbox) p.sandbox->dispatch_event(event_name, payload);
-            if (sb->bridge_server_instance && sb->bridge->network_fire) {
-                sb->bridge->network_fire(event_name, payload);
-            }
-        } else {
-            sb->dispatch_event(event_name, payload);
-        }
+        fire_event_hub(sb, event_name, payload);
         return 0;
     }
     lua_pushnil(L);
@@ -2297,6 +3483,10 @@ void bind_host(lua_State* L, LuauSandbox* sb) {
         {"Workspace", "Workspace"},
         {"Atmosphere", "Lighting"},
         {"Lighting", "Lighting"},
+        {"Players", "Players"},
+        {"StarterGui", "StarterGui"},
+        {"StarterPlayer", "StarterPlayer"},
+        {"PlayerGui", "PlayerGui"},
     };
     for (const auto& f : svc_fields) {
         if (!sb->service_visible(f.canonical)) continue;
@@ -2674,6 +3864,263 @@ int fn_require(lua_State* L) {
 
 } // namespace
 
+namespace {
+
+std::vector<LuauSandbox*> runtime_event_targets(LuauSandbox* sb) {
+    std::vector<LuauSandbox*> out;
+    auto add = [&](LuauSandbox* s) {
+        if (!s || !s->L) return;
+        if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+    };
+    add(sb);
+    if (sb && sb->bridge) {
+        std::vector<uint32_t> keys;
+        keys.reserve(sb->bridge->peers.size());
+        for (const auto& kv : sb->bridge->peers) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());
+        for (uint32_t k : keys) {
+            auto it = sb->bridge->peers.find(k);
+            if (it != sb->bridge->peers.end()) add(it->second.sandbox);
+        }
+    }
+    return out;
+}
+
+bool runtime_fire_node_event(lua_State* L, LuauSandbox* t, const std::string& key, int argpos) {
+    if (!L || !t) return false;
+    // Only events that actually reach a listener count against the per-tick
+    // budget; unobserved ChildAdded/DescendantAdded notifications must not
+    // starve the ones a script subscribed to.
+    auto it = t->signals.find(key);
+    if (it == t->signals.end() || it->second.listeners.empty()) return true;
+    if (t->child_events_this_tick >= 64) {
+        if (!t->child_event_warned) {
+            t->child_event_warned = true;
+            emit_output(t, 1, "instance event rate limit exceeded (64 per tick)");
+        }
+        return false;
+    }
+    signal_fire(L, t, key, key, argpos, 1);
+    ++t->child_events_this_tick;
+    return true;
+}
+
+void runtime_notify_child(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id, bool added) {
+    if (!sb) return;
+    const std::vector<LuauSandbox*> targets = runtime_event_targets(sb);
+    const crumblt::Registry* reg = sb->host_ctx.registry;
+
+    std::string child_name;
+    std::string parent_key;
+    std::vector<std::string> ancestor_keys;
+    if (parent_id != 0) {
+        parent_key = "e:" + std::to_string(parent_id);
+    } else {
+        std::string svc = "Workspace";
+        if (reg) {
+            const auto ce = node_entity(sb, child_id);
+            if (ce != entt::null) {
+                if (const auto* pl = reg->try_get<crumblt::ecs::Placement>(ce)) {
+                    svc = crumblt::ecs::canonical_service_name(pl->service);
+                }
+            }
+        }
+        parent_key = "s:" + svc;
+    }
+    if (reg) {
+        const auto ce = node_entity(sb, child_id);
+        if (ce != entt::null) child_name = entity_name_str(*reg, ce);
+    }
+    ancestor_keys.push_back(parent_key);
+    if (parent_id != 0 && reg) {
+        uint32_t cur = parent_id;
+        for (int guard = 0; guard < 64; ++guard) {
+            const auto pe = node_entity(sb, cur);
+            if (pe == entt::null) break;
+            const auto* pl = reg->try_get<crumblt::ecs::Placement>(pe);
+            if (!pl) {
+                const std::string key = "s:Workspace";
+                if (std::find(ancestor_keys.begin(), ancestor_keys.end(), key) == ancestor_keys.end())
+                    ancestor_keys.push_back(key);
+                break;
+            }
+            const std::string svc = crumblt::ecs::canonical_service_name(pl->service);
+            if (pl->has_parent && pl->parent_id != 0 && pl->parent_id != cur) {
+                cur = pl->parent_id;
+                const std::string key = "e:" + std::to_string(cur);
+                if (std::find(ancestor_keys.begin(), ancestor_keys.end(), key) == ancestor_keys.end())
+                    ancestor_keys.push_back(key);
+            } else {
+                const std::string key = "s:" + svc;
+                if (std::find(ancestor_keys.begin(), ancestor_keys.end(), key) == ancestor_keys.end())
+                    ancestor_keys.push_back(key);
+                break;
+            }
+        }
+    }
+
+    const std::string child_event = added ? "ChildAdded" : "ChildRemoved";
+    const std::string desc_event = added ? "DescendantAdded" : "DescendantRemoved";
+    for (LuauSandbox* t : targets) {
+        if (!t || !t->L) continue;
+        lua_State* L = t->L;
+        const int base = lua_gettop(L);
+        try {
+            push_node(L, t, false, "", child_id);
+            const int argpos = lua_gettop(L);
+            const std::string ck = "node:" + parent_key + ":" + child_event;
+            if (runtime_fire_node_event(L, t, ck, argpos)) {
+                for (const std::string& ak : ancestor_keys) {
+                    const std::string dk = "node:" + ak + ":" + desc_event;
+                    if (!runtime_fire_node_event(L, t, dk, argpos)) break;
+                }
+            }
+            if (added) {
+                wake_signal_waiters(L, t, "wfc:" + parent_key + ":" + child_name, argpos, 1);
+            }
+            lua_settop(L, base);
+        } catch (...) {
+            try { lua_settop(L, base); } catch (...) {}
+        }
+    }
+}
+
+} // namespace
+
+void notify_child_added(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id) {
+    runtime_notify_child(sb, parent_id, child_id, true);
+}
+
+void notify_child_removed(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id) {
+    runtime_notify_child(sb, parent_id, child_id, false);
+}
+
+void install_runtime_extensions(lua_State* L, LuauSandbox* sb) {
+    if (!L) return;
+    // Override Instance.new (installed by install_stdlib) with the M1 stage 2
+    // BindableEvent/BindableFunction factory.
+    lua_getglobal(L, "Instance");
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "Instance");
+    }
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_instance_new, "new", 1);
+    lua_setfield(L, -2, "new");
+    lua_pop(L, 1);
+
+    push_game(L, sb);
+    lua_setglobal(L, "game");
+
+    push_tween_service(L, sb);
+    lua_pushvalue(L, -1);
+    lua_setglobal(L, "TweenService");
+    lua_getglobal(L, "services");
+    if (lua_istable(L, -1)) {
+        lua_pushvalue(L, -2);
+        lua_setfield(L, -2, "TweenService");
+    }
+    lua_pop(L, 1); // services (or nil)
+    lua_pop(L, 1); // TweenService
+}
+
+bool pump_runtime_events(lua_State* L, LuauSandbox* sb) {
+    if (!sb) return true;
+    sb->child_events_this_tick = 0;
+    sb->child_event_warned = false;
+    if (!L) return true;
+    bool ok = true;
+    const int base = lua_gettop(L);
+    try {
+        const double now = sb->host_ctx.clock_seconds;
+        std::vector<int> ids;
+        ids.reserve(sb->tweens.size());
+        for (const auto& t : sb->tweens) ids.push_back(t.id);
+        std::sort(ids.begin(), ids.end());
+        for (int id : ids) {
+            LuauSandbox::TweenState* st = find_tween_state(sb, id);
+            if (!st || !st->playing) continue;
+            const uint32_t target_id = st->target_id;
+            if (node_entity(sb, target_id) == entt::null) {
+                st->playing = false;
+                st->paused = false;
+                st->cancelled = true;
+                clear_signal_listeners(L, sb, "tween:" + std::to_string(id) + ":Completed");
+                continue;
+            }
+            const TweenInfoValues info = st->info;
+            const double elapsed = st->base_elapsed + (now - st->started_at);
+            const double t = elapsed - info.delay;
+            if (t < 0.0) continue;
+            const double cycles = info.repeat_count + 1.0;
+            bool done = false;
+            double alpha = 0.0;
+            if (info.time <= 0.0) {
+                done = true;
+                alpha = info.reverses ? 0.0 : 1.0;
+            } else {
+                const double cycle_span = info.reverses ? info.time * 2.0 : info.time;
+                const double total = cycle_span * cycles;
+                if (t >= total) {
+                    done = true;
+                    alpha = info.reverses ? 0.0 : 1.0;
+                } else if (info.reverses) {
+                    double in_cycle = std::fmod(t, cycle_span);
+                    if (in_cycle < 0.0) in_cycle = 0.0;
+                    alpha = in_cycle <= info.time ? in_cycle / info.time
+                                                  : 2.0 - in_cycle / info.time;
+                } else {
+                    double in_cycle = std::fmod(t, cycle_span);
+                    if (in_cycle < 0.0) in_cycle = 0.0;
+                    alpha = in_cycle / info.time;
+                }
+            }
+            if (alpha < 0.0) alpha = 0.0;
+            if (alpha > 1.0) alpha = 1.0;
+            const double eased = tween_ease(info.easing_style, info.easing_direction, alpha);
+            for (const auto& prop : st->props) {
+                LuauSandbox::TweenPropValue v;
+                if (prop.goal.kind == 0) {
+                    v.kind = 0;
+                    v.n = prop.from.n + (prop.goal.n - prop.from.n) * eased;
+                    v.b = v.n >= 0.5;
+                } else if (prop.goal.kind == 1) {
+                    v.kind = 1;
+                    v.x = prop.from.x + (prop.goal.x - prop.from.x) * eased;
+                    v.y = prop.from.y + (prop.goal.y - prop.from.y) * eased;
+                    v.z = prop.from.z + (prop.goal.z - prop.from.z) * eased;
+                } else {
+                    v.kind = 2;
+                    v.b = eased >= 0.5 ? prop.goal.b : prop.from.b;
+                    v.n = v.b ? 1.0 : 0.0;
+                }
+                apply_tween_value(sb, target_id, prop, v);
+            }
+            if (done) {
+                const std::string key = "tween:" + std::to_string(id) + ":Completed";
+                st->playing = false;
+                st->finished = true;
+                st->paused = false;
+                // Never touch st after firing: a listener may Destroy or Play it.
+                signal_fire(L, sb, key, key, 1, 0);
+                lua_settop(L, base);
+            }
+        }
+        lua_settop(L, base);
+    } catch (const std::exception& e) {
+        try { lua_settop(L, base); } catch (...) {}
+        sb->last_error = std::string("runtime events: ") + e.what();
+        ok = false;
+    } catch (...) {
+        try { lua_settop(L, base); } catch (...) {}
+        sb->last_error = "runtime events: unknown Luau exception";
+        ok = false;
+    }
+    return ok;
+}
+
 void emit_sandbox_output(LuauSandbox* sb, int level, const std::string& text) {
     emit_output(sb, level, text);
 }
@@ -2728,6 +4175,7 @@ bool LuauSandbox::has_object_capability(const char* cap) const {
 bool LuauSandbox::service_visible(const std::string& canonical_service) const {
     const std::string canon = crumblt::ecs::canonical_service_name(canonical_service);
     if (canon == "Workspace" || canon == "Lighting" || canon == "ReplicatedStorage") return true;
+    if (canon == "Players" || canon == "StarterGui" || canon == "StarterPlayer" || canon == "PlayerGui") return true;
     if (canon.rfind("PlayerStorage", 0) == 0) {
         if (allow_server_services) return true;
         return !player_service.empty() &&
@@ -2770,18 +4218,19 @@ void LuauSandbox::unbind_bridge() {
 
 void LuauSandbox::dispatch_event(const std::string& name, const ScriptValue& payload) {
     if (!L) return;
-    auto it = event_refs.find(name);
-    if (it == event_refs.end()) return;
-    const std::vector<int> refs = it->second;
-    for (const int ref : refs) {
-        lua_getref(L, ref);
-        if (!lua_isfunction(L, -1)) { lua_pop(L, 1); continue; }
-        push_value(L, payload);
-        instructions_used = 0;
-        std::string perr;
-        if (!safe_pcall(L, 1, 0, 0, perr)) {
-            emit_output(this, 1, "event " + name + " listener error: " + perr);
-        }
+    const std::string key = "evt:" + name;
+    if (signals.find(key) == signals.end()) return;
+    const int base = lua_gettop(L);
+    push_value(L, payload);
+    signal_fire(L, this, key, "event " + name, base + 1, 1);
+    lua_settop(L, base);
+}
+
+void LuauSandbox::remove_signal_waiter(int entry_id) {
+    if (entry_id == 0) return;
+    for (auto& kv : signals) {
+        auto& w = kv.second.waiters;
+        w.erase(std::remove(w.begin(), w.end(), entry_id), w.end());
     }
 }
 
@@ -2846,7 +4295,14 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();
-    event_refs.clear();
+    signals.clear();
+    next_listener_id = 1;
+    next_instance_id = 1;
+    bindable_destroyed.clear();
+    tweens.clear();
+    next_tween_id = 1;
+    child_events_this_tick = 0;
+    child_event_warned = false;
     script_require_refs.clear();
     stdlib_rng_state = 0;
     last_error.clear(); loaded_path.clear(); module_name.clear(); module_byte_size = 0;
@@ -2879,6 +4335,10 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     // M1 stdlib (types, task scheduler, clock, JSON, RNG, raycast) installs
     // after the host hooks and before the global freeze loop below.
     install_stdlib(L, this);
+    // M1 stage 2 runtime: Instance.new (BindableEvent/BindableFunction),
+    // TweenService, game:GetService and services.TweenService. Must run
+    // before the readonly freeze below so services.TweenService can be added.
+    install_runtime_extensions(L, this);
     // NOTE: intentionally NOT luaL_sandbox(L) -- it freezes the globals
     // table readonly, so a chunk could never define init/on_tick.
     // Instead: freeze the stdlib tables (they stay readable) and keep
@@ -2973,8 +4433,16 @@ bool LuauSandbox::call_global(const char* name, double arg1, bool has_arg, const
 }
 
 bool LuauSandbox::execute_on_tick(double dt_seconds) {
-    if (!has_on_tick) return L ? pump_task_scheduler(L, this) : true;
-    return pcall_global(this, "on_tick", dt_seconds, true, "on_tick");
+    bool ok = true;
+    if (!has_on_tick) {
+        if (L) ok = pump_task_scheduler(L, this);
+    } else {
+        ok = pcall_global(this, "on_tick", dt_seconds, true, "on_tick");
+    }
+    if (L) {
+        if (!pump_runtime_events(L, this)) ok = false;
+    }
+    return ok;
 }
 
 bool LuauSandbox::execute_on_user_enter(uint32_t user_entity_id) {
@@ -3035,7 +4503,18 @@ bool LuauSandbox::restore_state_blob(const std::vector<uint8_t>& blob) {
 
 void LuauSandbox::cleanup() {
     unbind_bridge();
-    if (!L) { stdlib_rng_state = 0; return; }
+    if (!L) {
+        stdlib_rng_state = 0;
+        signals.clear();
+        bindable_destroyed.clear();
+        tweens.clear();
+        next_listener_id = 1;
+        next_instance_id = 1;
+        next_tween_id = 1;
+        child_events_this_tick = 0;
+        child_event_warned = false;
+        return;
+    }
     if (has_on_serialize) { /* server captures before cleanup; nothing to do here */ }
     cancel_task_scheduler(L);
     stdlib_rng_state = 0;
@@ -3048,7 +4527,15 @@ void LuauSandbox::cleanup() {
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();
-    event_refs.clear();
+    // State is closed: drop signal/tween bookkeeping without lua_unref.
+    signals.clear();
+    next_listener_id = 1;
+    next_instance_id = 1;
+    bindable_destroyed.clear();
+    tweens.clear();
+    next_tween_id = 1;
+    child_events_this_tick = 0;
+    child_event_warned = false;
     script_require_refs.clear();
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }

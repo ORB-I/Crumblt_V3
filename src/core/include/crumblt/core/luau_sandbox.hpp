@@ -9,6 +9,7 @@
 #include <map>
 #include <functional>
 #include "crumblt/core/wasm_sandbox.hpp"
+#include "crumblt/core/luau_stdlib.hpp"
 
 struct lua_State;
 
@@ -111,7 +112,36 @@ struct LuauSandbox {
     std::string bridge_service;
     bool bridge_server_instance{true};
     uint32_t bridge_entity_id{0};
-    std::unordered_map<std::string, std::vector<int>> event_refs;
+    // M1 stage 2 signals: listeners + coroutine waiters keyed by
+    // "evt:<name>", "bind:<id>", "tween:<id>:Completed",
+    // "node:<nodekey>:<Event>", "attr:/prop:<nodekey>:<field>", "wfc:...".
+    struct SignalListener { int id{0}; int fn_ref{0}; bool once{false}; };
+    struct SignalState { std::vector<SignalListener> listeners; std::vector<int> waiters; };
+    std::unordered_map<std::string, SignalState> signals;
+    int next_listener_id{1};
+    int next_instance_id{1};
+    std::unordered_map<int, bool> bindable_destroyed;
+    // TweenService state.
+    struct TweenPropValue { int kind{0}; double n{0.0}, x{0.0}, y{0.0}, z{0.0}; bool b{false}; }; // 0 number, 1 vector/color, 2 bool
+    struct TweenProp { std::string key, comp; TweenPropValue from, goal; };
+    struct TweenState {
+        int id{0};
+        uint32_t target_id{0};
+        std::vector<TweenProp> props;
+        TweenInfoValues info;
+        double base_elapsed{0.0};
+        double started_at{0.0};
+        bool playing{false};
+        bool paused{false};
+        bool finished{false};
+        bool cancelled{false};
+        bool started{false}; // ever played (internal: decides base_elapsed reset)
+    };
+    std::vector<TweenState> tweens;
+    int next_tween_id{1};
+    // Per-tick ChildAdded/DescendantAdded/... fire budget.
+    int child_events_this_tick{0};
+    bool child_event_warned{false};
     std::unordered_map<uint32_t, int> script_require_refs;
 
     bool has_object_capability(const char* cap) const;
@@ -120,6 +150,7 @@ struct LuauSandbox {
     void dispatch_event(const std::string& name, const ScriptValue& payload);
     bool service_visible(const std::string& canonical_service) const;
     void clear_node_refs();
+    void remove_signal_waiter(int entry_id);
 
     void register_module(const ModuleSource& module);
     void clear_modules();
@@ -193,5 +224,20 @@ struct LuauSandbox {
                                 const std::string& script_id,
                                 std::optional<uint64_t> generation = std::nullopt);
 };
+
+// Installs global Instance.new (BindableEvent/BindableFunction), TweenService,
+// game:GetService and services.TweenService. Called from init_inner() right
+// after install_stdlib() and before the global freeze.
+void install_runtime_extensions(lua_State* L, LuauSandbox* sb);
+
+// Child/Descendant signal propagation. notify_child_added is called after a
+// CreateChild succeeds; notify_child_removed must be called before the child
+// entity is destroyed. Both propagate to sb and every peer on its bridge.
+void notify_child_added(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id);
+void notify_child_removed(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id);
+
+// Resets the per-tick child-event budget and advances playing tweens against
+// HostContext::clock_seconds. Called by execute_on_tick().
+bool pump_runtime_events(lua_State* L, LuauSandbox* sb);
 
 } // namespace crumblt::luau

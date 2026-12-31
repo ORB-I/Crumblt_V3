@@ -11,13 +11,14 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 | Milestone | Status | Notes |
 |---|---|---|
 | M0 Foundations | DONE | capabilities table/contexts, manifest v1, ABI v2, errors, structured logs, limits, tests, docs |
-| M1 Runtime/scheduling | pending | |
+| M1 Runtime/scheduling | DONE | clock, Luau stdlib/JSON/RNG/task scheduler/signals/bindables/TweenService/services/child events, shared-world raycast, WASM parity imports; tests + docs |
 | M2 Remote/event hardening | pending | |
 | M3 Animated avatar loader + core math | pending | |
 | M4 Avatar rendering + replication + state machine + Studio inspector | pending | |
 | M5 GUI core + renderer + input | pending | |
 | M6 GUI world-space + Studio editor | pending | |
 | M7 Polish/stretch/docs/release prep | pending | |
+| M8 Studio plugins | planned (post-M7) | fleshed out 2026-12-31 as Task.md Addendum D + C8 bullet; depends on M0 manifests/capabilities + M1 scheduler/signals |
 
 ## M0 Foundations (done)
 ### Shipped
@@ -55,12 +56,58 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic "object used with the wrong store" (isolated, not blocking; revisit M7).
 - Legacy Luau has_object_capability fallback (full trust when caps missing) retained for compatibility.
 
+## M1 Runtime/scheduling (done)
+### Shipped
+- Deterministic injectable script clock: `HostContext::clock_seconds`; server = `room.tick / 20.0`, Studio embedded server = `server_tick / 20.0`, client runtime accumulates positive `dt` (`ClientScriptRuntime::tick(double)`); Studio client scripts wired to `session.play_world`. Luau `time()`/`tick()`/`os.clock()` agree with it (`os` only exposes `clock`).
+- Luau runtime library: `Vector3`, `Vector2`, `Color3`, `CFrame`, `UDim`, `UDim2`, `Enum` (EasingStyle/EasingDirection/KeyCode/UserInputType/RaycastFilterType/Material/Font/HumanoidStateType/NormalId), `TweenInfo`, `RaycastParams`, `Random`, `Instance` (BindableEvent/BindableFunction) with read-only fields and constructors/operators.
+- `JSONEncode`/`JSONDecode` (compact canonical JSON, sorted object keys, arrays, null→nil; 64 KiB input/output cap, depth 32, non-finite rejection → `ERR_SERIALIZE`) and WASM parity imports `env.json_encode`/`env.json_decode` (same limits, `-1` on failure, canonicalise).
+- Per-script deterministic RNG: `math.random` seeded from `(script_id, instance_generation)`; `math.randomseed` removed; `Random.new(seed)` independent generator (`NextNumber`, `NextInteger`, `NextUnitVector`, `Clone`, `Shuffle`).
+- `task` scheduler: `task.wait([s])` (coroutine-only, returns elapsed host time), `task.spawn`, `task.delay`, `task.defer`; pump runs every tick after `on_tick` (also for scripts without `on_tick`); bounds: 64 resumes/tick, 128 suspended/scheduled coroutines/script (`ERR_LIMIT_SPAWN`), per-resume instruction budget, all coroutines cancelled on unload/reload.
+- Signals & bindables: unified signal API `:Connect`, `:Once`, `:Wait([timeout])`, `:Fire(...)`; `Connection:Disconnect()`, read-only `Connection.Connected`, tostring `Connection`; `Fire` wakes all waiters with the same args; timeout resumes with single nil. `Instance.new("BindableEvent")` (`.Event`, `Fire` ≤8 args) and `Instance.new("BindableFunction")` (`OnInvoke`, `Invoke`); destroyed-object errors; unsupported classes rejected with CreateChild hint.
+- Services consistency: `services` table aliases + display names (World, Atmosphere, Shared, ServerVault, ServerModules, Players, StarterGui, StarterPlayer, PlayerGui); `game:GetService` returns identical nodes for the same service list + `TweenService`; unknown/non-string service errors; `Players.LocalPlayer` wired to host local user entity (`execute_on_user_enter`).
+- `TweenService`: `Create(target, TweenInfo, goals)` for Position/Scale (Transform), Light/Mesh/Sun/PostEffect/Space props; `Play/Pause/Cancel/Destroy`, `Completed` signal, `PlaybackState` (`Idle/Playing/Paused/Completed/Cancelled`); delay/reverse/repeat honoured; validation errors; Position/Scale gated by `set_transform` + ownership, other props by `hierarchy_write`, plus `hierarchy_read`; tweens advance in the per-tick pump after `on_tick` (observed next tick).
+- Instance child events: `ChildAdded`/`ChildRemoved`/`DescendantAdded`/`DescendantRemoved` with children-before-parents destroy notification; `WaitForChild(name[, timeout])`; bridge propagation of node events to peer sandboxes; rate limit 64 listened events/script/tick with one warning `instance event rate limit exceeded (64 per tick)`; unobserved events don't consume budget.
+- Shared-world raycast: `PhysicsWorld::raycast(origin, direction, max_distance=1000, ignore_entities) -> optional<RaycastHit>` (Jolt static/dynamic bodies, avatars excluded, invalid/zero-direction input rejected, unmapped body → miss); Luau `Workspace:Raycast(origin, direction, RaycastParams)` + `env.raycast(...)` → `{instance, position, normal, distance}`, capability `raycast`, max 1000; WASM `env.raycast(origin_ptr, dir_ptr, max_distance, ignore_entity, out_ptr) -> i32` (32-byte hit record); sandbox `host_ctx.physics_world` wired in server + Studio Play.
+- WASM clock imports `env.clock_ms() -> i64`, `env.clock_seconds() -> f64`.
+- Fixed `register_type` in `luau_stdlib.cpp`: it stored `def.name` string under the metatable registry key instead of the metatable, breaking all Luau type metatables; now stores the metatable (`lua_pushvalue`/`lua_setfield`).
+
+### Decisions
+- Instance event rate budget is consumed only when the event reaches at least one listener; unobserved `DescendantAdded` notifications no longer starve listened events (single warning per tick still emitted when the limit is hit).
+- `Signal:Fire`/event hub `Fire` wakes all waiters on that key with the same arguments; waiters time out with a single `nil`.
+- Node events fire synchronously from `CreateChild`/`Destroy`; `Destroy` notifies children before parents.
+- TweenService tweens and scheduler woken coroutines run in the post-`on_tick` pump, so scripts observe their effects on the following tick's `on_tick`.
+- TweenService:Create checks `hierarchy_read` always, `set_transform` (ownership-scoped) for Position/Scale, `hierarchy_write` for other supported properties; all property values must be finite.
+- `Instance.new` in M1 is limited to BindableEvent/BindableFunction; scene objects are created with `node:CreateChild(class, props)`.
+- Legacy `has_object_capability` fallback retained: capability sets containing none of hierarchy_read/hierarchy_write/call_scripts keep legacy full-trust behaviour for object APIs.
+- Raycast `Include` filter is approximated by ignoring every entity not in the filter list; avatars excluded; max distance clamped 0..1000.
+
+### Files
+- Stage 1 commits: client_world.cpp; core {CMakeLists, client_script_runtime.{hpp,cpp}, physics.{hpp,cpp}, wasm_host_abi.{hpp,cpp}, wasm_sandbox.{hpp,cpp}, luau_sandbox.{hpp,cpp}, luau_stdlib.{hpp,cpp}}; server/main.cpp; studio_play.cpp; tests/tests.cpp.
+- Stage 2 (this commit): luau_sandbox.hpp, luau_stdlib.hpp, luau_sandbox.cpp, luau_stdlib.cpp, tests/tests.cpp; docs Specifications/Scripting_API.md, Task_Progress.md, Spike_Findings.md.
+
+### Tests run / results
+- Build (MinGW/Ninja Release build/): full `cmake --build build` — crumblt-core, server, studio-legacy, client-legacy, crumblt-tests all link cleanly.
+- `build\tests\crumblt-tests.exe` from repo root: exit 0, 0 FAIL, "all tests passed" (~0.15 s). New M1 tests: stage 1 (types/constructors, JSON incl. limits/errors, clock, RNG determinism, task scheduler incl. 128-cap `ERR_LIMIT_SPAWN` + no-on_tick pump, shared-world raycast + capability denial + WASM clock/JSON/raycast fixtures); stage 2 (signals/Once/Wait/Disconnect/Connected, BindableEvent/BindableFunction + destroyed errors, Signal:Wait delivery/timeout + BindableEvent:Wait via task.delay, TweenService Position/Scale/Completed/PlaybackState/Destroy/validation, Tween pause/resume/cancel states, services/game:GetService/LocalPlayer consistency, WaitForChild + child add/remove/destroy ordering, 64/tick rate limit with single warning, bridge peer propagation, TweenService capability denial).
+- `ctest --test-dir build --output-on-failure`: 1/1 passed.
+- Studio headless (`crumblt-studio.exe --headless`, ~8 s then killed): Play Mode started, script materialized/loaded, owner trap contained, persist-across-reload checks ok; modified `scripts/script_manifest.json` restored to HEAD.
+- Not rerun: client gravity self-test, tunnel/handshake/limits scripts (no transport changes; M7 regression or when touching net).
+
+### Metrics (M1)
+- Enforced budgets: 64 scheduler resumes/tick; 128 suspended/scheduled coroutines/script; 64 listened instance events/script/tick; JSON 64 KiB and depth 32; raycast max distance 1000.
+- Whole crumblt-tests suite (incl. Luau/WASM sandbox tests): ~0.15–0.2 s wall on the dev machine; full C5 tick-cost benchmark harness (20-script p95 etc.) is scheduled with M7 per Task.md.
+- Scheduler pump is O(N) scan over ≤128 entries per resume (≤64 resumes/tick); instance event budget check O(1) per event.
+
+### Open issues
+- Pre-existing Wasmtime `--run-self-tests` panic (deferred to M7).
+- `Instance.new` scene classes remain unsupported in M1 (use CreateChild); documented in Scripting_API.md §8.
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
-- M1+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
+- M1: lead implemented stage 1 (clock, WASM parity, raycast, stdlib/JSON/RNG/task scheduler) + all tests; stage-2 sub-agent (implement signals/bindables/TweenService/services/WaitForChild/child events on the 4 Luau files) completed; lead integrated, built, tested and documented. M2 scout report already completed (server/client/studio transport touchpoints).
+- M2+: to be assigned per milestone (disjoint file ownership, scouts → implementation → QA → docs/release).
 
 ## Commits
-- M0: (pending commit) Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
+- M0: 7672c1d Scripting API foundations: capability table, manifest v1, ABI v2, error taxonomy, structured logs, limits.
+- M1: 4502326 deterministic script clock, shared-world raycast, WASM parity imports; da08907 tests for shared-world raycast and WASM clock/JSON/raycast imports; 53f9a59 Luau stdlib (Vector/CFrame/Color3/UDim/Enum/JSON/RNG), task scheduler, clock, raycast; stage 2 (signals/bindables/TweenService/services/WaitForChild/child events/rate limit + tests + docs) is the commit containing this entry.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).

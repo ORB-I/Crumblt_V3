@@ -122,7 +122,7 @@ void register_type(lua_State* L, const TypeDef& def) {
     lua_setfield(L, -2, "__type");
     lua_pushstring(L, def.name);
     lua_setfield(L, -2, "__metatable");
-    lua_pushstring(L, def.name);
+    lua_pushvalue(L, -1);
     lua_setfield(L, LUA_REGISTRYINDEX, def.mt_key);
     lua_newtable(L);
     lua_setfield(L, LUA_REGISTRYINDEX, def.methods_key);
@@ -2459,20 +2459,76 @@ ResumeResult resume_entry(lua_State* L, LuauSandbox* sb, int list, int idx, int 
             return ResumeResult::Errored;
         }
     } else {
-        if (!lua_checkstack(co, 8)) {
-            sched_remove_at(L, list, idx);
-            const std::string full = label_of() + ": coroutine stack overflow";
-            sb->last_error = full;
-            emit_sandbox_output(sb, 2, full);
-            lua_pop(L, 1);
-            return ResumeResult::Errored;
-        }
-        lua_getfield(L, entry, "start");
-        const double start = lua_tonumber(L, -1);
+        lua_getfield(L, entry, "wait_mode");
+        const int wait_mode = static_cast<int>(lua_tointeger(L, -1));
         lua_pop(L, 1);
-        const double elapsed = now - start;
-        lua_pushnumber(co, elapsed > 0.0 ? elapsed : 0.0);
-        nargs = 1;
+        if (wait_mode == 1) {
+            // Signal wait (Signal:Wait / WaitForChild): resume with the values
+            // delivered by scheduler_wake_entry (pending_args) instead of the
+            // elapsed task.wait time; no delivered values -> single nil.
+            lua_getfield(L, entry, "id");
+            const int entry_id = static_cast<int>(lua_tointeger(L, -1));
+            lua_pop(L, 1);
+            if (sb) sb->remove_signal_waiter(entry_id);
+            lua_getfield(L, entry, "pending_args");
+            const int pa = lua_istable(L, -1) ? lua_gettop(L) : 0;
+            int n = 0;
+            if (pa) {
+                lua_getfield(L, pa, "n");
+                n = static_cast<int>(lua_tointeger(L, -1));
+                lua_pop(L, 1);
+            }
+            if (n < 0) n = 0;
+            if (n > 64) n = 64;
+            if (n > 0) {
+                if (!lua_checkstack(co, n + 8)) {
+                    lua_settop(L, entry);
+                    sched_remove_at(L, list, idx);
+                    const std::string full = label_of() + ": coroutine stack overflow";
+                    sb->last_error = full;
+                    emit_sandbox_output(sb, 2, full);
+                    lua_pop(L, 1);
+                    return ResumeResult::Errored;
+                }
+                for (int i = 1; i <= n; ++i) {
+                    if (pa) lua_rawgeti(L, pa, i); else lua_pushnil(L);
+                    lua_xmove(L, co, 1);
+                }
+                nargs = n;
+            } else {
+                if (!lua_checkstack(co, 8)) {
+                    lua_settop(L, entry);
+                    sched_remove_at(L, list, idx);
+                    const std::string full = label_of() + ": coroutine stack overflow";
+                    sb->last_error = full;
+                    emit_sandbox_output(sb, 2, full);
+                    lua_pop(L, 1);
+                    return ResumeResult::Errored;
+                }
+                lua_pushnil(co);
+                nargs = 1;
+            }
+            lua_settop(L, entry); // drop the pending_args value/table if pushed
+            lua_pushnil(L);
+            lua_setfield(L, entry, "pending_args");
+            lua_pushinteger(L, 0);
+            lua_setfield(L, entry, "wait_mode");
+        } else {
+            if (!lua_checkstack(co, 8)) {
+                sched_remove_at(L, list, idx);
+                const std::string full = label_of() + ": coroutine stack overflow";
+                sb->last_error = full;
+                emit_sandbox_output(sb, 2, full);
+                lua_pop(L, 1);
+                return ResumeResult::Errored;
+            }
+            lua_getfield(L, entry, "start");
+            const double start = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            const double elapsed = now - start;
+            lua_pushnumber(co, elapsed > 0.0 ? elapsed : 0.0);
+            nargs = 1;
+        }
     }
 
     sb->instructions_used = 0;
@@ -2486,12 +2542,36 @@ ResumeResult resume_entry(lua_State* L, LuauSandbox* sb, int list, int idx, int 
     }
     if (status == LUA_YIELD) {
         double delay = 0.0;
-        if (lua_gettop(co) > 0 && lua_isnumber(co, -1)) {
-            const double d = lua_tonumber(co, -1);
-            if (finite_num(d) && d > 0.0) delay = d;
+        bool signal_wait = false;
+        double timeout = 1e30;
+        if (lua_gettop(co) > 0) {
+            if (lua_istable(co, -1)) {
+                lua_getfield(co, -1, "__signal_wait");
+                signal_wait = lua_toboolean(co, -1) != 0;
+                lua_pop(co, 1);
+                if (signal_wait) {
+                    lua_getfield(co, -1, "timeout");
+                    if (lua_isnumber(co, -1)) {
+                        const double tv = lua_tonumber(co, -1);
+                        if (finite_num(tv)) timeout = tv;
+                    }
+                    lua_pop(co, 1);
+                }
+            }
+            if (!signal_wait && lua_isnumber(co, -1)) {
+                const double d = lua_tonumber(co, -1);
+                if (finite_num(d) && d > 0.0) delay = d;
+            }
         }
         lua_settop(co, 0);
-        lua_pushnumber(L, now + delay);
+        double wake_at = now + delay;
+        int wait_mode = 0;
+        if (signal_wait) {
+            if (timeout < 0.0) timeout = 0.0;
+            wake_at = now + timeout;
+            wait_mode = 1;
+        }
+        lua_pushnumber(L, wake_at);
         lua_setfield(L, entry, "wake");
         lua_pushnumber(L, now);
         lua_setfield(L, entry, "start");
@@ -2499,6 +2579,8 @@ ResumeResult resume_entry(lua_State* L, LuauSandbox* sb, int list, int idx, int 
         lua_setfield(L, entry, "ready");
         lua_pushinteger(L, 1);
         lua_setfield(L, entry, "started");
+        lua_pushinteger(L, wait_mode);
+        lua_setfield(L, entry, "wait_mode");
         lua_pop(L, 1);
         return ResumeResult::Yielded;
     }
@@ -2660,6 +2742,155 @@ int fn_task_defer(lua_State* L) {
 }
 
 } // namespace
+
+// ---- public scheduler / tween helpers (M1 stage 2) ------------------------
+
+int scheduler_current_entry(lua_State* L) {
+    if (!L) return 0;
+    const int base = lua_gettop(L);
+    int result = 0;
+    if (!push_sched(L)) return 0;
+    lua_getfield(L, -1, "list");
+    if (lua_istable(L, -1)) {
+        const int list = lua_gettop(L);
+        const int len = lua_objlen(L, list);
+        for (int i = 1; i <= len; ++i) {
+            lua_rawgeti(L, list, i);
+            lua_getfield(L, -1, "co");
+            lua_State* co = lua_tothread(L, -1);
+            lua_pop(L, 1);
+            if (co == L) {
+                lua_getfield(L, -1, "id");
+                result = static_cast<int>(lua_tointeger(L, -1));
+            }
+            lua_pop(L, 1);
+            if (result != 0) break;
+        }
+    }
+    lua_settop(L, base);
+    return result;
+}
+
+bool scheduler_wake_entry(lua_State* L, int entry_id, int first_arg, int nargs) {
+    if (!L || entry_id <= 0) return false;
+    if (nargs < 0) nargs = 0;
+    if (nargs > 64) nargs = 64;
+    const int base = lua_gettop(L);
+    bool found = false;
+    if (!push_sched(L)) return false;
+    lua_getfield(L, -1, "list");
+    if (lua_istable(L, -1)) {
+        const int list = lua_gettop(L);
+        const int len = lua_objlen(L, list);
+        for (int i = 1; i <= len; ++i) {
+            lua_rawgeti(L, list, i);
+            lua_getfield(L, -1, "id");
+            const int id = static_cast<int>(lua_tointeger(L, -1));
+            lua_pop(L, 1);
+            if (id != entry_id) { lua_pop(L, 1); continue; }
+            const int entry = lua_gettop(L);
+            lua_newtable(L);
+            const int pa = lua_gettop(L);
+            for (int k = 0; k < nargs; ++k) {
+                const int src = first_arg + k;
+                if (src >= 1 && src <= base) lua_pushvalue(L, src); else lua_pushnil(L);
+                lua_rawseti(L, pa, k + 1);
+            }
+            lua_pushinteger(L, nargs);
+            lua_setfield(L, pa, "n");
+            lua_pushvalue(L, pa);
+            lua_setfield(L, entry, "pending_args");
+            lua_pushnumber(L, -1e300);
+            lua_setfield(L, entry, "wake");
+            lua_pushinteger(L, static_cast<lua_Integer>(-1000000000));
+            lua_setfield(L, entry, "ready");
+            lua_pushinteger(L, 1);
+            lua_setfield(L, entry, "wait_mode");
+            found = true;
+            break;
+        }
+    }
+    lua_settop(L, base);
+    return found;
+}
+
+bool read_tween_info(lua_State* L, int idx, TweenInfoValues& out) {
+    const TweenInf* t = to_ti(L, idx);
+    if (!t) return false;
+    out.time = t->time;
+    out.delay = t->delay;
+    out.easing_style = t->easing_style;
+    out.easing_direction = t->easing_direction;
+    out.repeat_count = t->repeat_count;
+    out.reverses = t->reverses;
+    return true;
+}
+
+static double tween_bounce_out(double x) {
+    const double n1 = 7.5625;
+    const double d1 = 2.75;
+    if (x < 1.0 / d1) return n1 * x * x;
+    if (x < 2.0 / d1) { x -= 1.5 / d1; return n1 * x * x + 0.75; }
+    if (x < 2.5 / d1) { x -= 2.25 / d1; return n1 * x * x + 0.9375; }
+    x -= 2.625 / d1;
+    return n1 * x * x + 0.984375;
+}
+
+double tween_ease(int style, int direction, double alpha) {
+    if (!(alpha > 0.0)) return 0.0; // also catches NaN
+    if (alpha >= 1.0) return 1.0;
+    constexpr double pi = 3.14159265358979323846;
+    if (style < 0 || style > 10) style = 0;
+    if (direction < 0 || direction > 2) direction = 1;
+    const double t = alpha;
+    auto in_of = [&](double x) -> double {
+        switch (style) {
+            case 0: return x;
+            case 1: return 1.0 - std::cos(x * pi * 0.5);
+            case 2: { const double c1 = 1.70158; const double c3 = c1 + 1.0; return c3 * x * x * x - c1 * x * x; }
+            case 3: return x * x;
+            case 4: return x * x * x * x;
+            case 5: return x * x * x * x * x;
+            case 6: return 1.0 - tween_bounce_out(1.0 - x);
+            case 7: {
+                if (x <= 0.0) return 0.0;
+                const double c4 = (2.0 * pi) / 3.0;
+                return -std::pow(2.0, 10.0 * x - 10.0) * std::sin((x * 10.0 - 10.75) * c4);
+            }
+            case 8: return x <= 0.0 ? 0.0 : std::pow(2.0, 10.0 * x - 10.0);
+            case 9: return 1.0 - std::sqrt(std::max(0.0, 1.0 - x * x));
+            default: return x * x * x;
+        }
+    };
+    auto out_of = [&](double x) -> double {
+        switch (style) {
+            case 0: return x;
+            case 6: return tween_bounce_out(x);
+            case 7: {
+                if (x >= 1.0) return 1.0;
+                const double c4 = (2.0 * pi) / 3.0;
+                return std::pow(2.0, -10.0 * x) * std::sin((x * 10.0 - 0.75) * c4) + 1.0;
+            }
+            case 8: return x >= 1.0 ? 1.0 : 1.0 - std::pow(2.0, -10.0 * x);
+            default: return 1.0 - in_of(1.0 - x);
+        }
+    };
+    if (direction == 0) return in_of(t);
+    if (direction == 1) return out_of(t);
+    if (style == 2) {
+        const double c2 = 1.70158 * 1.525;
+        if (t < 0.5) { const double u = 2.0 * t; return (u * u * ((c2 + 1.0) * u - c2)) / 2.0; }
+        const double u = 2.0 * t - 2.0;
+        return (u * u * ((c2 + 1.0) * u + c2) + 2.0) / 2.0;
+    }
+    if (style == 6) return t < 0.5 ? (1.0 - tween_bounce_out(1.0 - 2.0 * t)) / 2.0 : (1.0 + tween_bounce_out(2.0 * t - 1.0)) / 2.0;
+    if (style == 7) {
+        const double c5 = (2.0 * pi) / 4.5;
+        if (t < 0.5) return -(std::pow(2.0, 20.0 * t - 10.0) * std::sin((20.0 * t - 11.125) * c5)) / 2.0;
+        return (std::pow(2.0, -20.0 * t + 10.0) * std::sin((20.0 * t - 11.125) * c5)) / 2.0 + 1.0;
+    }
+    return t < 0.5 ? in_of(2.0 * t) / 2.0 : 1.0 - in_of(2.0 - 2.0 * t) / 2.0;
+}
 
 // ---- public scheduler API --------------------------------------------------
 

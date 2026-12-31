@@ -1102,3 +1102,106 @@ existing `load_runtime`/tick loop.
   root in tests/CMakeLists.txt); Studio `--headless` smoke ok.
 - Details: `Specifications/Scripting_API.md` §2/§3/§5/§7 updated.
 
+## 22. M1 runtime/scheduling (clock, stdlib, task scheduler, signals, tweens, services, child events, raycast, WASM parity)
+
+- Deterministic script clock: `HostContext::clock_seconds` is the single
+  timebase. Server = `room.tick / 20.0`; Studio embedded server =
+  `server_tick / 20.0`; `ClientScriptRuntime::tick(double)` accumulates
+  positive frame `dt` (non-positive dt is ignored); Luau
+  `time()`/`tick()`/`os.clock()` all read it (`os` only has `clock`).
+  WASM gets `env.clock_ms() -> i64` (rounded, clamped) and
+  `env.clock_seconds() -> f64`.
+- Luau stdlib: userdata types `Vector3`, `Vector2`, `Color3`, `CFrame`,
+  `UDim`, `UDim2`, `Enum`, `TweenInfo`, `RaycastParams`, `Random` with
+  read-only fields and metatables; shared constructors/ops/operators.
+- Bug found and fixed: `register_type()` in `luau_stdlib.cpp` stored
+  `def.name` (a string) under the metatable registry key (`def.mt_key`)
+  instead of the metatable, so `luaL_newmetatable`/method lookup never
+  found the real metatable. Fixed by storing the metatable with
+  `lua_pushvalue(L, -1); lua_setfield(L, LINDEX, def.mt_key)`.
+- JSON: `JSONEncode`/`JSONDecode` in Luau and `env.json_encode`/
+  `env.json_decode` in WASM share compact canonical JSON (sorted keys,
+  no whitespace), cap input/output at 64 KiB and nesting at depth 32,
+  reject non-finite numbers and malformed text (`ERR_SERIALIZE` in Luau,
+  `-1` in WASM; WASM returns required byte count and writes
+  `min(required, out_cap)`).
+- RNG: `math.random` is a per-sandbox deterministic generator seeded from
+  `(script_id, instance_generation)`; `math.randomseed` is removed.
+  `Random.new(seed)` is an independent explicitly seeded generator.
+- task scheduler: `task.wait`/`spawn`/`delay`/`defer` run script
+  coroutines on a scheduler list. Pump runs every tick after `on_tick`
+  (even when the script has no `on_tick`), max 64 resumes per pump,
+  max 128 suspended/scheduled coroutines (`ERR_LIMIT_SPAWN`), each
+  resume under the Luau instruction budget, all cancelled on
+  cleanup/unload. `task.wait` outside a script coroutine errors
+  ("script coroutine"). Waiter state machine uses `wait_mode` 0 = time
+  wait, 1 = signal/wfc wait (resume with `pending_args` from
+  `scheduler_wake_entry`, or a single nil on timeout).
+- Signals/bindables: unified `:Connect`/`:Once`/`:Wait(timeout)`/`:Fire`;
+  `Connection` with `:Disconnect()`, read-only `Connected`
+  ("Connection.Connected is read-only") and tostring "Connection".
+  `Fire` wakes ALL waiters on a signal key with the same args; a timed
+  out waiter resumes with one nil. `BindableEvent`/`BindableFunction`
+  created via `Instance.new` (other classes rejected with a CreateChild
+  hint); destroyed handles raise `BindableEvent/BindableFunction has
+  been destroyed`; `BindableFunction:Invoke` requires `OnInvoke`.
+  Event-hub/bindable/tween signals require `call_scripts`; node child
+  events require `instance_events`; legacy fallback in
+  `has_object_capability` still grants object APIs when the capability
+  set contains none of hierarchy_read/hierarchy_write/call_scripts.
+- Services: `services` table built in `install_stdlib` with canonical
+  aliases and display names (Workspace→World, Lighting→Atmosphere,
+  ReplicatedStorage→Shared, ServerStorage→ServerVault,
+  ServerScriptStorage→ServerModules); `game:GetService` returns
+  cached identical nodes (`node_refs["svc:<name>"]`) for those services
+  plus TweenService, errors for unknown/non-string names;
+  `Players.LocalPlayer` resolves to `host_ctx.local_user_entity_id`
+  (set by `execute_on_user_enter`), equal to `FindFirstChild(name)`.
+- TweenService: `Create(target, TweenInfo, goals)` validates non-empty
+  string-keyed goals, finite values, a valid instance target, and
+  capability/ownership: `hierarchy_read` always, `set_transform` for
+  Position/Scale, `hierarchy_write` for other properties (Light, Mesh,
+  Sun, PostEffect, Space). `apply_tween_value` writes via
+  `host_ctx.set_entity_transform` for Position (ownership-checked) and
+  direct component writes otherwise. Tweens advance in the post-`on_tick`
+  pump: delay, reverse, repeats and easing (styles 0..10, directions
+  0..2) honoured; `Completed` fires in the pump with errors prefixed
+  `tween:<id>:Completed listener error: `. `PlaybackState` strings:
+  Idle/Playing/Paused/Completed/Cancelled. Pause accumulates
+  `base_elapsed`; Play resets `base_elapsed` only if not started /
+  finished / cancelled; Cancel stops and keeps the current value;
+  Destroy erases state (later access: "Tween has been destroyed").
+- Node child events: keys `node:<nodekey>:<Event>` (`nodekey` =
+  `s:<Canonical>` for services, `e:<id>` for entities). CreateChild fires
+  parent `ChildAdded`, then `DescendantAdded` for parent + ancestors,
+  then wakes `WaitForChild` waiters (`wfc:<nodekey>:<name>`). Destroy
+  fires removals children-before-parents: parent `ChildRemoved`, then
+  `DescendantRemoved` ancestors. Bridge peers receive the same
+  notifications synchronously (server → replicated peers tested).
+  `WaitForChild(name[, timeout])` returns an existing child immediately,
+  otherwise yields a script coroutine (timeout → nil).
+- Rate limit decision: the 64-events/script/tick instance event budget
+  is charged only when the target signal has at least one listener.
+  Without this, unobserved `DescendantAdded` notifications (one per
+  ancestor) burned the budget so a single `Folder.ChildAdded` listener
+  saw only ~32 of 70 children. With the fix it sees exactly 64 and one
+  warning "instance event rate limit exceeded (64 per tick)" is emitted
+  per tick (`child_event_warned` reset in `pump_runtime_events`).
+- Raycast: shared Jolt world `PhysicsWorld::raycast(origin, direction,
+  max_distance=1000, ignore_entities={}) -> std::optional<RaycastHit>`
+  ({entity, position, normal, distance}); zero/NaN direction or
+  non-positive max distance miss; static bodies mapped via
+  `StaticRec::id`, unmapped bodies miss; avatars are not hit. Luau
+  `Workspace:Raycast` requires `hierarchy_read` + `raycast` capability
+  and honours `RaycastParams` Exclude/Include filters; `env.raycast`
+  takes 6 numbers + optional max distance; WASM `env.raycast` writes a
+  32-byte record (pos xyz, normal xyz, distance f32, entity i32 @28)
+  and returns 1/0. Server and Studio Play set
+  `host_ctx.physics_world = &physics_world`.
+- Verification: full build (core/server/studio-legacy/client-legacy/
+  tests) clean; `crumblt-tests.exe` exit 0, 0 FAIL (M1 stage-1 and
+  stage-2 blocks); `ctest` 1/1; Studio `--headless` 8 s smoke ok
+  (manifest restored). Full C5 tick-cost benchmark deferred to M7.
+- Details: `Specifications/Scripting_API.md` §2, §4, §8 (types, JSON,
+  clock/RNG, task, signals/bindables, services, TweenService, raycast)
+  and `Task_Progress.md` M1 section.

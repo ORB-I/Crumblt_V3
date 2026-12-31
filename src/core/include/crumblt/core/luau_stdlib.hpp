@@ -44,6 +44,28 @@ bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has
 // lua_close while the state is still valid). Safe to call with L == nullptr.
 void cancel_task_scheduler(lua_State* L);
 
+// ---- signal/tween scheduler hooks (M1 stage 2) -----------------------------
+
+// Id of the scheduler entry whose coroutine is the current thread L, or 0
+// when L is not a managed script coroutine (main thread, task threads, ...).
+int scheduler_current_entry(lua_State* L);
+
+// Wakes entry_id on the next scheduler pass with nargs values copied from
+// L's stack starting at first_arg. Returns false when entry_id is absent.
+bool scheduler_wake_entry(lua_State* L, int entry_id, int first_arg, int nargs);
+
+// TweenInfo userdata reader (TweenInfo.new fields) and easing evaluation.
+struct TweenInfoValues {
+    double time{1.0};
+    double delay{0.0};
+    int easing_style{3};      // Enum.EasingStyle.Quad
+    int easing_direction{1};  // Enum.EasingDirection.Out
+    double repeat_count{0.0};
+    bool reverses{false};
+};
+bool read_tween_info(lua_State* L, int idx, TweenInfoValues& out);
+double tween_ease(int style, int direction, double alpha);
+
 // Shared Vector3 helpers (userdata or {x,y,z} table in; new Vector3 out).
 // Also used by other runtime modules that need the same representation.
 void push_vector3(lua_State* L, double x, double y, double z);

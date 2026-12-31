@@ -3388,6 +3388,825 @@ end
         }
     }
 
+    // --- M1: Luau stdlib, JSON, clock, RNG, task scheduler, raycast ---
+    {
+        using crumblt::luau::LuauSandbox;
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 1000;
+        std::vector<uint32_t> users{7};
+        std::unordered_set<std::string> caps{
+            "spawn_prop", "set_transform", "identity", "read_transform",
+            "hierarchy_read", "hierarchy_write", "call_scripts", "raycast", "instance_events"};
+        auto make_sb = [&](LuauSandbox& sb, const char* sid, uint64_t gen, std::unordered_set<std::string>* c,
+                           uint64_t budget = 400000, uint32_t spawn_limit = 32) {
+            return sb.init(nullptr, budget, 16u * 1024u * 1024u, &reg, &idmap, &next_id, c, &users, sid, gen, false, 0, spawn_limit);
+        };
+        auto load_ok = [&](LuauSandbox& sb, const char* sid, uint64_t gen, std::unordered_set<std::string>* c,
+                           const char* src) {
+            if (!make_sb(sb, sid, gen, c)) { std::cerr << "[test] " << sid << " init failed\n"; return false; }
+            const bool ok = sb.load_source(src, sid);
+            if (!ok) std::cerr << "[test] " << sid << " load failed: " << sb.last_error << "\n";
+            return ok;
+        };
+        auto drain = [](LuauSandbox& sb) {
+            std::vector<LuauSandbox::OutputLine> out;
+            sb.drain_output(out);
+            return out;
+        };
+        auto has_line = [](const std::vector<LuauSandbox::OutputLine>& out, const std::string& want) {
+            for (const auto& l : out) if (l.text == want) return true;
+            return false;
+        };
+
+        {
+            LuauSandbox sb;
+            CHECK(load_ok(sb, "scripts/m1_types.luau", 1, &caps, R"LUAU(
+local function near(a, b) return math.abs(a - b) < 1e-5 end
+local a = Vector3.new(1, 2, 3)
+assert(a.x == 1 and a.y == 2 and a.z == 3)
+assert(a.X == 1 and a.Y == 2 and a.Z == 3)
+local b = Vector3.new(4, 5, 6)
+local c = a + b
+assert(c.x == 5 and c.y == 7 and c.z == 9)
+assert((b - a).x == 3 and (-a).z == -3)
+assert((a * 2).z == 6 and (2 * a).y == 4)
+assert(near(a:Dot(b), 32))
+local cr = Vector3.new(1, 0, 0):Cross(Vector3.new(0, 1, 0))
+assert(near(cr.z, 1))
+local l = Vector3.new(0, 0, 0):Lerp(Vector3.new(10, 20, 30), 0.5)
+assert(near(l.y, 10))
+assert(near(Vector3.new(3, 4, 0).Magnitude, 5))
+local u = Vector3.new(3, 4, 0).Unit
+assert(near(u.x, 0.6) and near(u.y, 0.8))
+assert(Vector3.new(1.2, 2.8, 3):Floor().y == 2)
+assert(Vector3.new(1.2, 2.8, 3):Ceil().y == 3)
+assert(Vector3.new(-1, 2, 3):Abs().x == 1)
+assert(Vector3.new(1, 2, 3):Max(Vector3.new(0, 5, 3)) == Vector3.new(1, 5, 3))
+assert(Vector3.new(1, 2, 3):Min(Vector3.new(0, 5, 3)) == Vector3.new(0, 2, 3))
+assert(Vector3.new(1, 2, 3):FuzzyEq(Vector3.new(1, 2, 3), 1e-4))
+local v2 = Vector2.new(3, 4)
+assert(v2.x == 3 and v2.y == 4 and near(v2.Magnitude, 5))
+assert(near(Vector2.new(1, 0):Dot(Vector2.new(0, 1)), 0))
+assert(near(Vector2.new(1, 0):Cross(Vector2.new(0, 1)), 1))
+local l2 = Vector2.new(0, 0):Lerp(Vector2.new(2, 4), 0.25)
+assert(near(l2.x, 0.5) and near(l2.y, 1))
+assert(near(Vector2.new(3, 4).Unit.x, 0.6))
+local col = Color3.new(1, 0.5, 0)
+assert(col.r == 1 and col.g == 0.5 and col.b == 0)
+local col2 = Color3.fromRGB(255, 128, 0)
+assert(near(col2.r, 1) and near(col2.g, 128 / 255))
+local hex = Color3.fromHex("#ff8000")
+assert(near(hex.r, 1) and near(hex.g, 128 / 255) and hex.b == 0)
+local hex3 = Color3.fromHex("#f80")
+assert(near(hex3.r, 1) and near(hex3.g, 0x88 / 255) and hex3.b == 0)
+local hsv = Color3.fromHSV(0.5, 1, 1)
+assert(near(hsv.r, 0) and near(hsv.g, 1) and near(hsv.b, 1))
+local lc = Color3.new(0, 0, 0):Lerp(Color3.new(1, 1, 1), 0.5)
+assert(near(lc.r, 0.5))
+local h, s, v = Color3.new(1, 0, 0):ToHSV()
+assert(near(h, 0) and near(s, 1) and near(v, 1))
+local cf = CFrame.new(1, 2, 3)
+assert(cf.x == 1 and cf.y == 2 and cf.z == 3)
+assert(cf.Position.x == 1 and cf.p.y == 2)
+local cf2 = cf * CFrame.new(10, 0, 0)
+assert(near(cf2.x, 11) and near(cf2.y, 2) and near(cf2.z, 3))
+local back = cf2:Inverse() * cf2
+assert(near(back.x, 0) and near(back.y, 0) and near(back.z, 0))
+local moved = CFrame.new(1, 0, 0) * Vector3.new(1, 0, 0)
+assert(near(moved.x, 2))
+local look = CFrame.lookAt(Vector3.new(0, 0, 0), Vector3.new(0, 0, -5))
+assert(near(look.LookVector.z, -1))
+local lcf = CFrame.new(0, 0, 0):Lerp(CFrame.new(10, 0, 0), 0.5)
+assert(near(lcf.x, 5))
+local axis = CFrame.fromAxisAngle(Vector3.new(0, 1, 0), math.pi / 2)
+assert(near((axis * Vector3.new(1, 0, 0)).z, -1))
+local eul = CFrame.Angles(0, math.pi / 2, 0)
+assert(near((eul * Vector3.new(1, 0, 0)).z, -1))
+local rx, ry, rz = CFrame.new(1, 2, 3):ToEulerAnglesXYZ()
+assert(near(rx, 0) and near(ry, 0) and near(rz, 0))
+assert(CFrame.new(1, 2, 3) == CFrame.new(Vector3.new(1, 2, 3)))
+local ud = UDim.new(0.5, 10)
+assert(ud.Scale == 0.5 and ud.Offset == 10)
+local ud_add = ud + UDim.new(0.25, 5)
+assert(ud_add.Scale == 0.75 and ud_add.Offset == 15)
+assert(near(ud:Lerp(UDim.new(1, 20), 0.5).Scale, 0.75))
+assert(ud == UDim.new(0.5, 10))
+local ud2 = UDim2.new(0.5, 10, 0.25, 20)
+assert(ud2.X.Scale == 0.5 and ud2.X.Offset == 10 and ud2.Y.Scale == 0.25 and ud2.Y.Offset == 20)
+assert(ud2.Width.Scale == 0.5 and ud2.Height.Offset == 20)
+local ud2b = UDim2.new(UDim.new(0, 1), UDim.new(0, 2))
+assert(ud2b.X.Offset == 1 and ud2b.Y.Offset == 2)
+local ud2s = UDim2.fromScale(0.5, 0.25)
+assert(ud2s.X.Scale == 0.5 and ud2s.Y.Scale == 0.25 and ud2s.X.Offset == 0)
+local ud2o = UDim2.fromOffset(10, 20)
+assert(ud2o.X.Offset == 10 and ud2o.Y.Offset == 20 and ud2o.X.Scale == 0)
+assert(ud2 == UDim2.new(0.5, 10, 0.25, 20))
+local ud2c = ud2 + UDim2.fromOffset(5, 5)
+assert(ud2c.X.Offset == 15 and ud2c.Y.Offset == 25)
+assert((-ud2).X.Scale == -0.5)
+local style = Enum.EasingStyle.Quad
+assert(style.Name == "Quad" and style.Value == 3)
+assert(Enum.EasingDirection.Out.Value == 1)
+assert(tostring(Enum.EasingStyle.Linear) == "Enum.EasingStyle.Linear")
+assert(Enum.EasingStyle.Linear == Enum.EasingStyle.Linear)
+assert(Enum.EasingStyle.Linear ~= Enum.EasingStyle.Sine)
+assert(Enum.RaycastFilterType.Exclude == Enum.RaycastFilterType.Exclude)
+assert(Enum.KeyCode.Space.Value == 7)
+assert(Enum.Material.Neon ~= nil and Enum.Material.Neon.Name == "Neon")
+local ti = TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, 3, true, 0.5)
+assert(ti.Time == 2 and ti.EasingStyle == Enum.EasingStyle.Sine and ti.EasingDirection == Enum.EasingDirection.InOut)
+assert(ti.RepeatCount == 3 and ti.Reverses == true and ti.DelayTime == 0.5)
+local tid = TweenInfo.new()
+assert(tid.Time == 1 and tid.EasingStyle == Enum.EasingStyle.Quad and tid.EasingDirection == Enum.EasingDirection.Out)
+assert(tid.RepeatCount == 0 and tid.Reverses == false and tid.DelayTime == 0)
+local r1 = Random.new(12345)
+local r2 = Random.new(12345)
+for i = 1, 5 do assert(r1:NextInteger(1, 1000000) == r2:NextInteger(1, 1000000)) end
+local rn = Random.new(7):NextNumber(2, 3)
+assert(rn >= 2 and rn <= 3)
+local rv = Random.new(9):NextUnitVector()
+assert(near(rv.Magnitude, 1))
+assert(Random.new(3):Clone():NextNumber() >= 0)
+local tbl = { 1, 2, 3, 4, 5, 6, 7, 8 }
+Random.new(11):Shuffle(tbl)
+assert(#tbl == 8)
+local seen = {}
+for _, x in ipairs(tbl) do seen[x] = (seen[x] or 0) + 1 end
+for i = 1, 8 do assert(seen[i] == 1) end
+assert(not pcall(function() return Random.new(1):NextInteger(5, 1) end))
+assert(math.randomseed == nil)
+local rp = RaycastParams.new()
+assert(type(rp.FilterDescendantsInstances) == "table" and #rp.FilterDescendantsInstances == 0)
+assert(rp.FilterType == Enum.RaycastFilterType.Exclude)
+assert(rp.IgnoreWater == false and rp.RespectCanCollide == true)
+assert(rp.CollisionGroup == "Default" and rp.BruteForceAllSlow == false)
+rp:AddToFilter("f1")
+rp:AddToFilter("f2")
+assert(#rp.FilterDescendantsInstances == 2)
+rp:RemoveFromFilter("f1")
+assert(#rp.FilterDescendantsInstances == 1 and rp.FilterDescendantsInstances[1] == "f2")
+rp.IgnoreWater = true
+assert(rp.IgnoreWater == true)
+assert(tostring(rp) == "RaycastParams")
+assert(not pcall(function() a.x = 5 end))
+assert(not pcall(function() ud.Scale = 1 end))
+assert(not pcall(function() Enum.EasingStyle.Quad.Value = 9 end))
+)LUAU"));
+            sb.cleanup();
+        }
+
+        {
+            LuauSandbox sb;
+            CHECK(load_ok(sb, "scripts/m1_json.luau", 1, &caps, R"LUAU(
+assert(JSONEncode({ 1, 2, 3 }) == "[1,2,3]")
+assert(JSONEncode(true) == "true")
+assert(JSONEncode({ b = 2, a = { 1, 2 } }) == '{"a":[1,2],"b":2}')
+assert(JSONDecode(JSONEncode(1.5)) == 1.5)
+local t = JSONDecode('{"name":"bob","nums":[1,2,3],"ok":true,"nested":{"x":null,"y":5}}')
+assert(t.name == "bob" and #t.nums == 3 and t.nums[2] == 2 and t.ok == true)
+assert(t.nested.x == nil and t.nested.y == 5)
+assert(JSONDecode("null") == nil)
+assert(JSONDecode("[1,2]")[2] == 2)
+local ok1, err1 = pcall(function() return JSONEncode({ x = math.huge }) end)
+assert(not ok1 and string.find(err1, "ERR_SERIALIZE", 1, true))
+local ok2, err2 = pcall(function() return JSONDecode("{bad") end)
+assert(not ok2 and string.find(err2, "ERR_SERIALIZE", 1, true))
+local deep = "1"
+for i = 1, 40 do deep = "[" .. deep .. "]" end
+assert(not pcall(function() return JSONDecode(deep) end))
+local nested = {}
+local cur = nested
+for i = 1, 40 do
+  local nxt = {}
+  cur[1] = nxt
+  cur = nxt
+end
+assert(not pcall(function() return JSONEncode(nested) end))
+local big = string.rep("a", 70000)
+assert(not pcall(function() return JSONDecode('"' .. big .. '"') end))
+local rt = JSONDecode(JSONEncode({ a = 1, b = { c = "d" }, list = { 1, 2, 3 } }))
+assert(rt.a == 1 and rt.b.c == "d" and rt.list[3] == 3)
+)LUAU"));
+            sb.cleanup();
+        }
+
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_clock.luau", 1, &caps));
+            sb.host_ctx.clock_seconds = 12.5;
+            const bool ok = sb.load_source(R"LUAU(
+local t0 = time()
+assert(t0 == 12.5 and tick() == 12.5 and os.clock() == 12.5)
+assert(os.time == nil and os.date == nil)
+function on_tick(dt)
+  assert(time() == 20 and tick() == 20 and os.clock() == 20)
+  print("clock-ok")
+end
+)LUAU", "m1_clock");
+            if (!ok) std::cerr << "[test] m1_clock load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            sb.host_ctx.clock_seconds = 20.0;
+            CHECK(sb.execute_on_tick(0.1));
+            CHECK(has_line(drain(sb), "clock-ok"));
+            sb.cleanup();
+        }
+
+        {
+            auto seq_for = [&](const char* sid, uint64_t gen) {
+                LuauSandbox sb;
+                std::string seq;
+                if (make_sb(sb, sid, gen, &caps)) {
+                    const bool ok = sb.load_source(R"LUAU(
+local t = {}
+for i = 1, 6 do t[i] = tostring(math.random(1, 1000000)) end
+print(table.concat(t, ","))
+)LUAU", "m1_rng");
+                    if (!ok) std::cerr << "[test] m1_rng load failed: " << sb.last_error << "\n";
+                    for (const auto& l : drain(sb)) if (!l.text.empty()) { seq = l.text; break; }
+                }
+                sb.cleanup();
+                return seq;
+            };
+            const std::string a = seq_for("scripts/m1_rng.luau", 1);
+            const std::string b = seq_for("scripts/m1_rng.luau", 1);
+            const std::string c = seq_for("scripts/m1_rng.luau", 2);
+            const std::string d = seq_for("scripts/m1_rng_other.luau", 1);
+            CHECK(!a.empty());
+            CHECK(a == b);
+            CHECK(a != c);
+            CHECK(a != d);
+        }
+
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_task.luau", 1, &caps));
+            const bool ok = sb.load_source(R"LUAU(
+local log = {}
+local done = false
+local wok, werr = pcall(function() task.wait(1) end)
+assert(not wok and string.find(werr, "script coroutine", 1, true))
+task.spawn(function(a, b) log[#log + 1] = "spawn:" .. tostring(a) .. tostring(b) end, 1, 2)
+assert(log[1] == "spawn:12")
+function on_tick(dt)
+  if not done then
+    done = true
+    task.spawn(function()
+      log[#log + 1] = "co:start"
+      local elapsed = task.wait(0.5)
+      log[#log + 1] = "co:waited:" .. tostring(elapsed)
+      task.delay(0.25, function() log[#log + 1] = "delayed" end)
+      task.defer(function() log[#log + 1] = "deferred" end)
+    end)
+    assert(log[#log] == "co:start")
+  else
+    print(table.concat(log, "|"))
+  end
+end
+)LUAU", "m1_task");
+            if (!ok) std::cerr << "[test] m1_task load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(sb.has_on_tick);
+            CHECK(sb.execute_on_tick(0.1)); // tick 1: spawn starts, yields on task.wait(0.5)
+            CHECK(sb.execute_on_tick(0.1)); // tick 2: prints co:start; wait not due
+            std::vector<LuauSandbox::OutputLine> out2 = drain(sb);
+            CHECK(has_line(out2, "spawn:12|co:start"));
+            sb.host_ctx.clock_seconds = 0.5;
+            CHECK(sb.execute_on_tick(0.1)); // tick 3: on_tick prints, then pump resumes wait (elapsed 0.5), schedules delay+defer
+            std::vector<LuauSandbox::OutputLine> out3 = drain(sb);
+            CHECK(has_line(out3, "spawn:12|co:start"));
+            CHECK(sb.execute_on_tick(0.1)); // tick 4: prints waited; defer runs in the pump; delay not due
+            std::vector<LuauSandbox::OutputLine> out4 = drain(sb);
+            CHECK(has_line(out4, "spawn:12|co:start|co:waited:0.5"));
+            sb.host_ctx.clock_seconds = 0.75;
+            CHECK(sb.execute_on_tick(0.1)); // tick 5: prints (with deferred); delayed runs in the pump
+            std::vector<LuauSandbox::OutputLine> out5 = drain(sb);
+            CHECK(has_line(out5, "spawn:12|co:start|co:waited:0.5|deferred"));
+            CHECK(sb.execute_on_tick(0.1)); // tick 6: everything ran
+            std::vector<LuauSandbox::OutputLine> out6 = drain(sb);
+            CHECK(has_line(out6, "spawn:12|co:start|co:waited:0.5|deferred|delayed"));
+            sb.cleanup();
+        }
+        {
+            LuauSandbox sb;
+            CHECK(load_ok(sb, "scripts/m1_task_limit.luau", 1, &caps, R"LUAU(
+local function keep() task.wait(1000) end
+local count = 0
+local err = nil
+for i = 1, 200 do
+  local fine, e = pcall(function() task.spawn(keep) end)
+  if not fine then
+    err = e
+    break
+  end
+  count = count + 1
+end
+assert(count == 128, "count=" .. tostring(count))
+assert(err ~= nil and string.find(err, "ERR_LIMIT_SPAWN", 1, true))
+print("limit-ok")
+)LUAU"));
+            CHECK(sb.execute_on_tick(0.1));
+            CHECK(has_line(drain(sb), "limit-ok"));
+            sb.cleanup(); // must cancel the 128 suspended coroutines cleanly
+            CHECK(sb.L == nullptr);
+        }
+        {
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_task_notick.luau", 1, &caps));
+            CHECK(sb.load_source(R"LUAU(
+task.delay(1.0, function() print("delayed-fired") end)
+)LUAU", "m1_task_notick"));
+            CHECK(!sb.has_on_tick);
+            CHECK(sb.execute_on_tick(0.1));
+            CHECK(drain(sb).empty());
+            sb.host_ctx.clock_seconds = 1.0;
+            CHECK(sb.execute_on_tick(0.1));
+            CHECK(has_line(drain(sb), "delayed-fired"));
+            sb.cleanup();
+        }
+
+        // 6. Raycast via the shared Jolt world: Workspace:Raycast + env.raycast + capability gate.
+        {
+            using crumblt::physics::PhysicsWorld;
+            const entt::entity floor = reg.create(static_cast<entt::entity>(3001));
+            idmap[3001] = floor;
+            reg.emplace<crumblt::ecs::Name>(floor, "M1Floor");
+            reg.emplace<crumblt::ecs::Placement>(floor, crumblt::ecs::Placement{0, false, "Workspace"});
+            reg.emplace<crumblt::ecs::Transform>(floor, crumblt::math::Vec3(0.0f, -0.5f, 0.0f),
+                                                 crumblt::math::Quat::identity(),
+                                                 crumblt::math::Vec3(20.0f, 1.0f, 20.0f));
+            reg.emplace<crumblt::ecs::Mesh>(floor, "models/primitive_cube.obj", "materials/default.mat");
+            reg.emplace<crumblt::ecs::BoxCollider>(floor);
+            PhysicsWorld sim;
+            sim.sync(reg);
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_raycast.luau", 1, &caps));
+            sb.host_ctx.physics_world = &sim;
+            const bool ok = sb.load_source(R"LUAU(
+local ws = services.World
+assert(ws ~= nil and ws.Name == "World")
+local hit = ws:Raycast(Vector3.new(0, 5, 0), Vector3.new(0, -1, 0), RaycastParams.new())
+assert(hit ~= nil)
+assert(math.abs(hit.position.y) < 0.05)
+assert(math.abs(hit.distance - 5) < 0.05)
+assert(hit.normal.y > 0.9)
+assert(hit.instance ~= nil and hit.instance.Name == "M1Floor")
+local rp = RaycastParams.new()
+rp:AddToFilter(hit.instance)
+assert(ws:Raycast(Vector3.new(0, 5, 0), Vector3.new(0, -1, 0), rp) == nil)
+local rp2 = RaycastParams.new()
+rp2.FilterType = Enum.RaycastFilterType.Include
+rp2:AddToFilter(hit.instance)
+assert(ws:Raycast(Vector3.new(0, 5, 0), Vector3.new(0, -1, 0), rp2) ~= nil)
+assert(ws:Raycast(Vector3.new(0, 5, 0), Vector3.new(0, 1, 0), RaycastParams.new()) == nil)
+local ehit = env.raycast(0, 5, 0, 0, -1, 0, 100)
+assert(ehit ~= nil and math.abs(ehit.distance - 5) < 0.05)
+assert(env.raycast(0, 5, 0, 0, -1, 0, 2) == nil)
+assert(env.raycast(0, 5, 0, 0, 1, 0, 100) == nil)
+print("raycast-ok")
+)LUAU", "m1_raycast");
+            if (!ok) std::cerr << "[test] m1_raycast load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(has_line(drain(sb), "raycast-ok"));
+            sb.cleanup();
+        }
+        {
+            std::unordered_set<std::string> no_ray{"hierarchy_read"};
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_raycast_denied.luau", 1, &no_ray));
+            sb.host_ctx.physics_world = nullptr;
+            const bool ok = sb.load_source(R"LUAU(
+function on_tick(dt)
+  env.raycast(0, 5, 0, 0, -1, 0, 100)
+end
+)LUAU", "m1_raycast_denied");
+            if (!ok) std::cerr << "[test] m1_raycast_denied load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(!sb.execute_on_tick(0.05));
+            CHECK(sb.last_error.find("ERR_CAPABILITY capability denied: raycast") != std::string::npos);
+            CHECK(sb.host_ctx.logged_capability_denials.size() == 1);
+            sb.cleanup();
+        }
+
+        // --- M1 stage 2: signals/bindables, Wait, TweenService, services,
+        //     child events, bridge propagation, capability denial ---
+        {
+            // 7a. Signal API (Connect/Once/Fire/Disconnect/Connected), bindables,
+            //     Instance.new errors, Destroy semantics.
+            LuauSandbox sb;
+            CHECK(load_ok(sb, "scripts/m1_signals.luau", 1, &caps, R"LUAU(
+local sig = services.Shared.Events.SigA
+local log = {}
+local c1 = sig:Connect(function(v) log[#log + 1] = "c1:" .. tostring(v) end)
+sig:Once(function(v) log[#log + 1] = "once:" .. tostring(v) end)
+sig:Fire("hi")
+sig:Fire("again")
+c1:Disconnect()
+sig:Fire("gone")
+print("sig:" .. table.concat(log, ":"))
+
+local c2 = sig:Connect(function() end)
+local s1 = c2.Connected
+local rok, rerr = pcall(function() c2.Connected = false end)
+local s2 = c2.Connected
+c2:Disconnect()
+local s3 = c2.Connected
+assert(string.find(tostring(rerr), "read-only", 1, true) ~= nil)
+print("conn:" .. tostring(s1) .. ":" .. tostring(rok) .. ":" .. tostring(s2) .. ":" .. tostring(s3) .. ":" .. tostring(c2))
+
+local be = Instance.new("BindableEvent")
+be.Name = "be1"
+local bf = Instance.new("BindableFunction")
+local got = {}
+be.Event:Connect(function(v) got[#got + 1] = tostring(v) end)
+be:Fire(5)
+bf.OnInvoke = function(x) return x * 2 end
+local res = bf:Invoke(21)
+assert(be.ClassName == "BindableEvent" and bf.ClassName == "BindableFunction")
+print("bind:" .. be.Name .. ":" .. got[1] .. ":" .. tostring(res) .. ":" .. tostring(be) .. ":" .. tostring(bf))
+
+local be2 = Instance.new("BindableEvent")
+local before = be2.Name
+be2:Destroy()
+local f1 = pcall(function() be2:Fire(1) end)
+local f2 = pcall(function() return be2.Event:Connect(function() end) end)
+local bf2 = Instance.new("BindableFunction")
+local f3 = pcall(function() return bf2:Invoke(1) end)
+local f4 = pcall(function() return Instance.new("Part") end)
+local onceCount = 0
+local be3 = Instance.new("BindableEvent")
+be3.Event:Once(function() onceCount = onceCount + 1 end)
+be3:Fire()
+be3:Fire()
+print("dead:" .. tostring(f1) .. ":" .. tostring(f2) .. ":" .. tostring(f3) .. ":" .. tostring(f4) .. ":" .. tostring(onceCount) .. ":" .. before)
+)LUAU"));
+            auto out = drain(sb);
+            if (!has_line(out, "sig:c1:hi:once:hi:c1:again") ||
+                !has_line(out, "conn:true:false:true:false:Connection") ||
+                !has_line(out, "bind:be1:5:42:BindableEvent:BindableFunction") ||
+                !has_line(out, "dead:false:false:false:false:1:BindableEvent")) {
+                std::cerr << "[test] m1_signals output mismatch (" << out.size() << " lines)\n";
+                for (const auto& l : out) std::cerr << "  line: " << l.text << "\n";
+            }
+            CHECK(has_line(out, "sig:c1:hi:once:hi:c1:again"));
+            CHECK(has_line(out, "conn:true:false:true:false:Connection"));
+            CHECK(has_line(out, "bind:be1:5:42:BindableEvent:BindableFunction"));
+            CHECK(has_line(out, "dead:false:false:false:false:1:BindableEvent"));
+            sb.cleanup();
+        }
+        {
+            // 7b. Signal:Wait delivery + timeout + bindable Event:Wait via delay.
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_signals_wait.luau", 1, &caps));
+            const bool ok = sb.load_source(R"LUAU(
+local sigA = services.Shared.Events.SigWaitA
+local sigB = services.Shared.Events.SigWaitB
+local be = Instance.new("BindableEvent")
+local got_a, got_b, got_c = "unset", "unset", "unset"
+local b_done, c_done, printed = false, false, false
+task.spawn(function() got_a = sigA:Wait(5) end)
+task.spawn(function()
+  got_b = sigB:Wait(0.5)
+  b_done = true
+end)
+task.spawn(function()
+  got_c = be.Event:Wait(5)
+  c_done = true
+end)
+task.delay(0.25, function() be:Fire("z") end)
+function on_tick(dt)
+  if not printed and got_a ~= "unset" and b_done and c_done then
+    printed = true
+    print("wait:" .. tostring(got_a) .. ":" .. tostring(got_b) .. ":" .. tostring(got_c))
+  end
+end
+)LUAU", "m1_signals_wait");
+            if (!ok) std::cerr << "[test] m1_signals_wait load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(drain(sb).empty());
+            sb.dispatch_event("SigWaitA", luau::ScriptValue::make_string("hi"));
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(drain(sb).empty());
+            sb.host_ctx.clock_seconds = 0.5;
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(drain(sb).empty());
+            CHECK(sb.execute_on_tick(0.05));
+            auto out = drain(sb);
+            if (!has_line(out, "wait:hi:nil:z")) {
+                std::cerr << "[test] m1_signals_wait output mismatch\n";
+                for (const auto& l : out) std::cerr << "  line: " << l.text << "\n";
+            }
+            CHECK(has_line(out, "wait:hi:nil:z"));
+            sb.cleanup();
+        }
+        {
+            // 7c. TweenService: Position/Scale via Linear, Completed, PlaybackState,
+            //     Destroy, and Create validation errors.
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_tween.luau", 1, &caps));
+            const bool ok = sb.load_source(R"LUAU(
+local tp = services.World:CreateChild("Part", {Name = "TweenThing"})
+local tw = TweenService:Create(tp, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut), {Position = {x = 10, y = 0, z = 0}})
+local tws = TweenService:Create(tp, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In), {Scale = {x = 2, y = 2, z = 2}})
+local completed = 0
+tw.Completed:Connect(function() completed = completed + 1 end)
+local s0 = tw.PlaybackState
+local last = ""
+tw:Play()
+tws:Play()
+function on_tick(dt)
+  local x = tp.Transform.Position.x
+  local st = tw.PlaybackState
+  local line = string.format("%.2f", x) .. ":" .. st .. ":" .. completed .. ":" .. s0
+  if line ~= last then
+    last = line
+    print("tween:" .. line)
+  end
+  if completed == 1 then
+    assert(math.abs(tp.Transform.Scale.x - 2) < 1e-4, "scale=" .. tostring(tp.Transform.Scale.x))
+  end
+end
+local ok1 = pcall(function() return TweenService:Create(tp, TweenInfo.new(1), {}) end)
+local ok2 = pcall(function() return TweenService:Create(tp, TweenInfo.new(1), {Bogus = 1}) end)
+local ok3 = pcall(function() return TweenService:Create("nope", TweenInfo.new(1), {Position = {x = 1, y = 0, z = 0}}) end)
+local ok4 = pcall(function() return TweenService:Create(tp, TweenInfo.new(1), {Position = {x = math.huge, y = 0, z = 0}}) end)
+local twd = TweenService:Create(tp, TweenInfo.new(1), {Position = {x = 1, y = 0, z = 0}})
+twd:Destroy()
+local ok5 = pcall(function() return twd.PlaybackState end)
+print("terr:" .. tostring(ok1) .. ":" .. tostring(ok2) .. ":" .. tostring(ok3) .. ":" .. tostring(ok4) .. ":" .. tostring(ok5))
+)LUAU", "m1_tween");
+            if (!ok) std::cerr << "[test] m1_tween load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(has_line(drain(sb), "terr:false:false:false:false:false"));
+            std::vector<std::string> lines;
+            auto tick = [&](double clock) {
+                sb.host_ctx.clock_seconds = clock;
+                CHECK(sb.execute_on_tick(0.05));
+                for (const auto& l : drain(sb)) lines.push_back(l.text);
+            };
+            tick(0.0);
+            tick(0.5);
+            tick(0.5);
+            tick(1.0);
+            tick(1.0);
+            tick(1.0);
+            if (lines.size() != 3 || lines[0] != "tween:0.00:Playing:0:Idle" ||
+                lines[1] != "tween:5.00:Playing:0:Idle" || lines[2] != "tween:10.00:Completed:1:Idle") {
+                std::cerr << "[test] m1_tween output mismatch (" << lines.size() << " lines)\n";
+                for (const auto& l : lines) std::cerr << "  line: " << l << "\n";
+            }
+            CHECK(lines.size() == 3);
+            if (lines.size() == 3) {
+                CHECK(lines[0] == "tween:0.00:Playing:0:Idle");
+                CHECK(lines[1] == "tween:5.00:Playing:0:Idle");
+                CHECK(lines[2] == "tween:10.00:Completed:1:Idle");
+            }
+            sb.cleanup();
+        }
+        {
+            // 7d. TweenService Pause / Play (resume) / Cancel states.
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_tween_pause.luau", 1, &caps));
+            const bool ok = sb.load_source(R"LUAU(
+local tp = services.World:CreateChild("Part", {Name = "TweenPause"})
+local info = TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.In)
+local tw = TweenService:Create(tp, info, {Position = {x = 10, y = 0, z = 0}})
+local phase = 0
+local last = ""
+tw:Play()
+function on_tick(dt)
+  local t = time()
+  if phase == 0 and t >= 0.5 then
+    tw:Pause()
+    phase = 1
+  elseif phase == 1 and t >= 0.75 then
+    tw:Play()
+    phase = 2
+  elseif phase == 2 and t >= 1.0 then
+    tw:Cancel()
+    phase = 3
+  end
+  local x = tp.Transform.Position.x
+  local line = string.format("%.2f", x) .. ":" .. tw.PlaybackState
+  if line ~= last then
+    last = line
+    print("twp:" .. line)
+  end
+end
+)LUAU", "m1_tween_pause");
+            if (!ok) std::cerr << "[test] m1_tween_pause load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            std::vector<std::string> lines;
+            auto tick = [&](double clock) {
+                sb.host_ctx.clock_seconds = clock;
+                CHECK(sb.execute_on_tick(0.05));
+                for (const auto& l : drain(sb)) lines.push_back(l.text);
+            };
+            tick(0.0);
+            tick(0.25);
+            tick(0.5);
+            tick(0.6);
+            tick(0.75);
+            tick(0.8);
+            tick(1.0);
+            tick(2.0);
+            const std::vector<std::string> want{
+                "twp:0.00:Playing", "twp:2.50:Paused", "twp:2.50:Playing",
+                "twp:5.00:Playing", "twp:5.50:Cancelled"};
+            if (lines != want) {
+                std::cerr << "[test] m1_tween_pause output mismatch (" << lines.size() << " lines)\n";
+                for (const auto& l : lines) std::cerr << "  line: " << l << "\n";
+            }
+            CHECK(lines == want);
+            sb.cleanup();
+        }
+        {
+            // 7e. Service display names, game:GetService consistency, LocalPlayer.
+            const entt::entity local_user = reg.create(static_cast<entt::entity>(7));
+            idmap[7] = local_user;
+            reg.emplace<crumblt::ecs::Name>(local_user, "LocalUser");
+            reg.emplace<crumblt::ecs::Placement>(local_user, crumblt::ecs::Placement{0, false, "Players"});
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_services.luau", 1, &caps));
+            CHECK(sb.execute_on_user_enter(7));
+            const bool ok = sb.load_source(R"LUAU(
+local ws = services.World
+assert(ws.Name == "World" and services.Workspace.Name == "World")
+assert(services.Shared.Name == "Shared" and services.ReplicatedStorage.Name == "Shared")
+assert(services.Atmosphere.Name == "Atmosphere" and services.Lighting.Name == "Atmosphere")
+assert(services.ServerModules.Name == "ServerModules" and services.ServerScriptStorage.Name == "ServerModules")
+assert(services.ServerVault.Name == "ServerVault" and services.ServerStorage.Name == "ServerVault")
+assert(game:GetService("Workspace") == ws)
+assert(game:GetService("Workspace").Name == "World")
+assert(game:GetService("ReplicatedStorage") == services.Shared)
+assert(game:GetService("ReplicatedStorage").Name == "Shared")
+assert(game:GetService("TweenService") == TweenService)
+assert(game:GetService("TweenService") == services.TweenService)
+local players = game:GetService("Players")
+assert(players == services.Players)
+local lp = players.LocalPlayer
+assert(lp ~= nil and lp.Name == "LocalUser")
+assert(lp == services.Players.LocalPlayer)
+assert(lp == players:FindFirstChild("LocalUser"))
+local ok, err = pcall(function() return game:GetService("DataStoreService") end)
+assert(not ok and string.find(tostring(err), "unknown or unavailable service", 1, true) ~= nil)
+local ok2 = pcall(function() return game:GetService(42) end)
+assert(not ok2)
+print("svc-ok")
+)LUAU", "m1_services");
+            if (!ok) std::cerr << "[test] m1_services load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(has_line(drain(sb), "svc-ok"));
+            sb.cleanup();
+        }
+        {
+            // 7f. WaitForChild + ChildAdded/DescendantAdded/Removed & Destroy order.
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_child_events.luau", 1, &caps));
+            const bool ok = sb.load_source(R"LUAU(
+local world = services.World
+local log = {}
+local function rec(kind)
+  return function(inst) log[#log + 1] = kind .. ":" .. inst.Name end
+end
+world.ChildAdded:Connect(rec("w-child"))
+world.DescendantAdded:Connect(rec("w-desc"))
+local gotName = "none"
+local printed = false
+task.spawn(function()
+  local f = world:WaitForChild("SigGroup")
+  local c = f:WaitForChild("SigThing", 2)
+  gotName = c.Name
+end)
+local folder = world:CreateChild("Folder", {Name = "SigGroup"})
+folder.ChildAdded:Connect(rec("f-child"))
+folder.DescendantAdded:Connect(rec("f-desc"))
+folder.ChildRemoved:Connect(function(inst) log[#log + 1] = "f-crem:" .. inst.Name end)
+folder.DescendantRemoved:Connect(function(inst) log[#log + 1] = "f-drem:" .. inst.Name end)
+world.ChildRemoved:Connect(function(inst) log[#log + 1] = "w-crem:" .. inst.Name end)
+world.DescendantRemoved:Connect(function(inst) log[#log + 1] = "w-drem:" .. inst.Name end)
+local thing = folder:CreateChild("Entity", {Name = "SigThing"})
+function on_tick(dt)
+  if printed or gotName == "none" then return end
+  printed = true
+  thing:Destroy()
+  print("wfc:" .. gotName)
+  print("wev:" .. table.concat(log, ","))
+end
+)LUAU", "m1_child_events");
+            if (!ok) std::cerr << "[test] m1_child_events load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(sb.execute_on_tick(0.05)); // pump resumes WaitForChild waiter
+            CHECK(drain(sb).empty());
+            CHECK(sb.execute_on_tick(0.05)); // on_tick destroys thing, then prints
+            auto out = drain(sb);
+            const std::string wantLog = "w-child:SigGroup,w-desc:SigGroup,f-child:SigThing,f-desc:SigThing,w-desc:SigThing,f-crem:SigThing,f-drem:SigThing,w-drem:SigThing";
+            if (!has_line(out, "wfc:SigThing") || !has_line(out, "wev:" + wantLog)) {
+                std::cerr << "[test] m1_child_events output mismatch\n";
+                for (const auto& l : out) std::cerr << "  line: " << l.text << "\n";
+            }
+            CHECK(has_line(out, "wfc:SigThing"));
+            CHECK(has_line(out, "wev:" + wantLog));
+            sb.cleanup();
+        }
+        {
+            // 7g. ChildAdded rate limit: 64 listened events per tick, one warning.
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_child_rate.luau", 1, &caps, 400000, 100));
+            const bool ok = sb.load_source(R"LUAU(
+local world = services.World
+local folder = world:CreateChild("Folder", {Name = "Flood"})
+local count = 0
+folder.ChildAdded:Connect(function() count = count + 1 end)
+for i = 1, 70 do
+  folder:CreateChild("Entity", {Name = "Flood" .. tostring(i)})
+end
+print("flood:" .. tostring(count))
+)LUAU", "m1_child_rate");
+            if (!ok) std::cerr << "[test] m1_child_rate load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            auto out = drain(sb);
+            if (!has_line(out, "flood:64") || !has_line(out, "instance event rate limit exceeded (64 per tick)")) {
+                std::cerr << "[test] m1_child_rate output mismatch\n";
+                for (const auto& l : out) std::cerr << "  line(" << l.level << "): " << l.text << "\n";
+            }
+            CHECK(has_line(out, "flood:64"));
+            CHECK(has_line(out, "instance event rate limit exceeded (64 per tick)"));
+            int warnings = 0;
+            for (const auto& l : out) if (l.text == "instance event rate limit exceeded (64 per tick)") ++warnings;
+            CHECK(warnings == 1);
+            sb.cleanup();
+        }
+        {
+            // 7h. Child events propagate to bridge peers (server -> replicated).
+            luau::ScriptBridge bridge;
+            LuauSandbox srv;
+            CHECK(make_sb(srv, "scripts/m1_bridge_srv.luau", 1, &caps));
+            srv.caller_context = "Server";
+            srv.bind_bridge(&bridge, 40, "ServerScriptStorage", true);
+            const bool ok_srv = srv.load_source(R"LUAU(
+services.World.ChildAdded:Connect(function(inst) print("srv-child:" .. inst.Name) end)
+function on_tick(dt)
+  services.World:CreateChild("Entity", {Name = "PeerThing"})
+end
+)LUAU", "m1_bridge_srv");
+            if (!ok_srv) std::cerr << "[test] m1_bridge_srv load failed: " << srv.last_error << "\n";
+            CHECK(ok_srv);
+
+            LuauSandbox peer;
+            CHECK(make_sb(peer, "scripts/m1_bridge_peer.luau", 1, &caps));
+            peer.caller_context = "Replicated";
+            peer.bind_bridge(&bridge, 41, "ReplicatedStorage", true);
+            const bool ok_peer = peer.load_source(R"LUAU(
+services.World.ChildAdded:Connect(function(inst) print("peer-child:" .. inst.Name) end)
+)LUAU", "m1_bridge_peer");
+            if (!ok_peer) std::cerr << "[test] m1_bridge_peer load failed: " << peer.last_error << "\n";
+            CHECK(ok_peer);
+
+            CHECK(srv.execute_on_tick(0.05));
+            auto srv_out = drain(srv);
+            auto peer_out = drain(peer);
+            if (!has_line(srv_out, "srv-child:PeerThing") || !has_line(peer_out, "peer-child:PeerThing")) {
+                std::cerr << "[test] m1_bridge child event mismatch\n";
+                for (const auto& l : srv_out) std::cerr << "  srv line: " << l.text << "\n";
+                for (const auto& l : peer_out) std::cerr << "  peer line: " << l.text << "\n";
+            }
+            CHECK(has_line(srv_out, "srv-child:PeerThing"));
+            CHECK(has_line(peer_out, "peer-child:PeerThing"));
+            srv.cleanup();
+            peer.cleanup();
+        }
+        {
+            // 7i. TweenService capability denial: hierarchy_read only, no set_transform.
+            std::unordered_set<std::string> read_only{"hierarchy_read"};
+            const entt::entity tp = reg.create(static_cast<entt::entity>(6001));
+            idmap[6001] = tp;
+            reg.emplace<crumblt::ecs::Name>(tp, "TP");
+            reg.emplace<crumblt::ecs::Placement>(tp, crumblt::ecs::Placement{0, false, "Workspace"});
+            reg.emplace<crumblt::ecs::Transform>(tp, crumblt::math::Vec3(0.0f, 0.0f, 0.0f),
+                                                 crumblt::math::Quat::identity(),
+                                                 crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/m1_tween_denied.luau", 1, &read_only));
+            const bool ok = sb.load_source(R"LUAU(
+function on_tick(dt)
+  local tp = services.World.TP
+  TweenService:Create(tp, TweenInfo.new(1), {Position = {x = 1, y = 0, z = 0}})
+end
+)LUAU", "m1_tween_denied");
+            if (!ok) std::cerr << "[test] m1_tween_denied load failed: " << sb.last_error << "\n";
+            CHECK(ok);
+            CHECK(!sb.execute_on_tick(0.05));
+            if (sb.last_error.find("ERR_CAPABILITY capability denied: set_transform") == std::string::npos) {
+                std::cerr << "[test] m1_tween_denied last_error: " << sb.last_error << "\n";
+            }
+            CHECK(sb.last_error.find("ERR_CAPABILITY capability denied: set_transform") != std::string::npos);
+            CHECK(sb.host_ctx.logged_capability_denials.size() == 1);
+            sb.cleanup();
+        }
+    }
+
 std::cout << "all tests passed\n";
     return 0;
 }

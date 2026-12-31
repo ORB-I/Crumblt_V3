@@ -83,8 +83,13 @@ Host imports (all under `env`):
 | `get_owned_entity` | `(param i32) (result i32)` | Owned entity id by index (sorted), or `0` out of range |
 | `get_entity_x` / `_y` / `_z` | `(param i32) (result f32)` | Entity position component, or `0.0` if none |
 
-| `log` | `(param i32 i32 i32)` (level, ptr, len) | — | Writes a UTF-8 message from linear memory to the structured host log |
+| `log` | `(param i32 i32 i32)` (level, ptr, len) | – | Writes a UTF-8 message from linear memory to the structured host log |
 | `api_version` | `(result i32)` | Host ABI version (currently `2`) |
+| `clock_ms` | `(result i64)` | Elapsed host clock in whole milliseconds (deterministic runtime clock, see §8.3) |
+| `clock_seconds` | `(result f64)` | Elapsed host clock in seconds (same clock as Luau `time()`) |
+| `json_encode` | `(param i32 i32 i32 i32) (result i32)` (ptr, len, out_ptr, out_cap) | Validate UTF-8 JSON in linear memory and write compact canonical JSON; returns the byte count required, or `-1` if invalid/too large. Input/output capped at 64 KiB, nesting depth 32 |
+| `json_decode` | same signature as `json_encode` | Same canonicalise/validate operation (JSON text in, canonical JSON out) |
+| `raycast` | `(param i32 i32 f32 i32 i32) (result i32)` (origin_ptr, dir_ptr, max_distance, ignore_entity, out_ptr) | `1` on hit, `0` on miss/invalid. Writes 32 bytes at `out_ptr`: position xyz, normal xyz, distance (7 × f32), then hit entity id (i32 at offset 28). Requires capability `raycast`; max distance 1000 |
 
 `env.log` levels are `0=debug, 1=info, 2=warn, 3=error` (out-of-range
 values clamp). Both runtimes emit the same log line shape:
@@ -201,6 +206,9 @@ call.
 | `get_owned_count` | `-> i32` | `-> count` | Entities owned by this script instance. |
 | `get_owned_entity` | `(i32) -> i32` | `(index) -> id` | Owned entity id by sorted index, or `0` if out of range. |
 | `get_entity_x/y/z` | `(i32) -> f32` | `(id) -> number` | Read-only position component; `0` if the entity has no transform. |
+| `raycast` | `env.raycast(origin_ptr, dir_ptr, max_distance, ignore_entity, out_ptr) -> i32` | `env.raycast(ox, oy, oz, dx, dy, dz [, max_distance]) -> hit \| nil` | Ray query against the shared Jolt world. Requires capability `raycast`. Luau hit is `{instance, position, normal, distance}`; `max_distance` defaults to 1000 and is clamped to 0..1000. Non-finite values raise an error. |
+
+The M1 WASM parity imports (`clock_ms`, `clock_seconds`, `json_encode`, `json_decode`, `raycast`) are listed in §2; Luau exposes the same clock, JSON and raycast semantics via `time()`, `JSONEncode`/`JSONDecode` and `env.raycast`.
 
 Prop types for `spawn_prop`:
 
@@ -358,5 +366,217 @@ generation). The rules are identical in both runtimes:
   capabilities and limits as the embedded server; a legacy Play session
   with no manifest keeps the seven legacy defaults.
 
+## 8. Luau runtime library (M1)
+
+The M1 runtime additions are deterministic and host-controlled: the same
+script with the same inputs produces the same results on server, client
+and Studio Play.
+
+### 8.1 Types and constructors
+
+| Global | Summary |
+|---|---|
+| `Vector3` | `Vector3.new(x, y, z)`; `.x/.y/.z` (and `.X/.Y/.Z`), `Magnitude`, `Unit`; `+ - * /` and unary `-`; `==`; `:Dot`, `:Cross`, `:Lerp`, `:Floor`, `:Ceil`, `:Abs`, `:Max`, `:Min`, `:FuzzyEq` |
+| `Vector2` | `Vector2.new(x, y)`; `.x/.y`, `Magnitude`, `Unit`; `:Dot`, `:Cross`, `:Lerp` |
+| `Color3` | `Color3.new(r, g, b)`; `fromRGB(r, g, b)` (0..255), `fromHex("#rrggbb" / "#rgb")`, `fromHSV(h, s, v)`; `.r/.g/.b`; `:Lerp`, `:ToHSV` |
+| `CFrame` | `CFrame.new(x, y, z)` or `CFrame.new(Vector3)`; `.x/.y/.z`, `.Position`, `.p`, `.LookVector`; `*` (CFrame×CFrame, CFrame×Vector3); `:Inverse`, `:Lerp`, `:ToEulerAnglesXYZ`; `CFrame.lookAt(from, to)`, `CFrame.fromAxisAngle(axis, radians)`, `CFrame.Angles(rx, ry, rz)` (radians) |
+| `UDim` | `UDim.new(scale, offset)`; `.Scale/.Offset`; `+ -`, unary `-`, `==`, `:Lerp` |
+| `UDim2` | `UDim2.new(xScale, xOffset, yScale, yOffset)` or `(UDim, UDim)`; `fromScale(sx, sy)`, `fromOffset(ox, oy)`; `.X/.Y/.Width/.Height`; `+ -`, unary `-`, `==` |
+| `Enum` | `Enum.EasingStyle` (Linear=0, Sine=1, Back=2, Quad=3, Quart=4, Quint=5, Bounce=6, Elastic=7, Exponential=8, Circular=9, Cubic=10), `Enum.EasingDirection` (In=0, Out=1, InOut=2), `Enum.RaycastFilterType` (Exclude=0, Include=1), `Enum.Material`, `Enum.KeyCode`, `Enum.UserInputType`, `Enum.Font`, `Enum.HumanoidStateType`, `Enum.NormalId`. Items expose read-only `.Name`/`.Value`, compare by identity, and `tostring` gives e.g. `Enum.EasingStyle.Linear` |
+| `TweenInfo` | `TweenInfo.new([time=1, style=Quad, direction=Out, repeatCount=0, reverses=false, delayTime=0])`; fields `Time`, `EasingStyle`, `EasingDirection`, `RepeatCount`, `Reverses`, `DelayTime` |
+| `RaycastParams` | `RaycastParams.new()`; fields `FilterDescendantsInstances` (list, default `{}`), `FilterType` (default `Exclude`), `IgnoreWater` (false), `RespectCanCollide` (true), `CollisionGroup` ("Default"), `BruteForceAllSlow` (false); `:AddToFilter(inst)`, `:RemoveFromFilter(inst)`; `tostring` is `"RaycastParams"` |
+| `Random` | `Random.new([seed])`; `:NextNumber([min=0, max=1])`, `:NextInteger(min, max)`, `:NextUnitVector()`, `:Clone()`, `:Shuffle(t)` (in place). `NextInteger(min, max)` with `min > max` raises an error |
+| `Instance` | `Instance.new("BindableEvent")` / `Instance.new("BindableFunction")` only; any other class raises an error pointing at `CreateChild` for scene objects |
+
+Type fields are read-only (assigning raises an error); build new values with
+constructors and operators.
+
+### 8.2 JSON
+
+- `JSONEncode(value) -> string`: compact canonical JSON (object keys sorted
+  lexicographically, no whitespace). Arrays encode as JSON arrays; `nil`
+  becomes `null`.
+- `JSONDecode(text) -> value`: `null` decodes to `nil`, objects to string-keyed
+  tables, arrays to `1..n` tables.
+- Limits (enforced in both Luau and the WASM `env.json_encode`/`env.json_decode`
+  imports): **64 KiB** input/output, nesting **depth 32**, non-finite numbers
+  (NaN/±inf) rejected, malformed JSON rejected.
+- Failures raise an error containing `ERR_SERIALIZE` (Luau) or return `-1`
+  (WASM).
+
+### 8.3 Deterministic clock and randomness
+
+- `time()`, `tick()` and `os.clock()` all return the host's injectable script
+  clock in seconds and agree within a tick. On the room server and the Studio
+  embedded server it is `server_tick / 20.0`; on the client runtime it is the
+  accumulated positive frame `dt`. `os` only contains `clock` (`os.time`,
+  `os.date`, `os.getenv` are unavailable).
+- `math.random` is seeded per script from `(script id, instance generation)`:
+  identical script id + generation reproduces the same sequence, different
+  scripts or generations diverge. `math.randomseed` is removed (`nil`).
+  `Random.new(seed)` gives an independent explicitly seeded generator.
+
+### 8.4 Task scheduler
+
+| Call | Semantics |
+|---|---|
+| `task.wait([seconds])` | Yields the current script coroutine until the host clock has advanced by `seconds` (default 0 = next pump), then returns the elapsed seconds. Must be called from a script coroutine; calling it from `init`/`on_tick`/the main chunk raises a "script coroutine" error |
+| `task.spawn(fn, ...)` | Runs `fn(...)` immediately in a new script coroutine until it yields or returns |
+| `task.delay(seconds, fn, ...)` | Runs `fn(...)` in a later pump once the delay has elapsed on the host clock |
+| `task.defer(fn, ...)` | Runs `fn(...)` in the next pump (same tick, after `on_tick`) |
+
+Limits and timing:
+
+- The scheduler pump runs **after** `on_tick` every tick (including for scripts
+  with no `on_tick`), so effects of woken coroutines are observed by
+  `on_tick` on the following tick.
+- At most **64 resumes per tick**; at most **128 suspended or scheduled
+  coroutines** per script. Exceeding the coroutine cap raises
+  `ERR_LIMIT_SPAWN task scheduler limit reached (128 suspended or scheduled coroutines)`.
+- Each resume runs under the standard per-call Luau instruction budget.
+- Unloading/reloading a script cancels and discards all its pending coroutines.
+
+### 8.5 Signals, bindables and `Instance.new`
+
+Signals available to Luau scripts:
+
+| Signal | Guarding capability |
+|---|---|
+| `node.ChildAdded`, `node.ChildRemoved`, `node.DescendantAdded`, `node.DescendantRemoved` | `instance_events` |
+| `services.Shared.Events.<Name>` (event hub, crosses scripts/clients) | `call_scripts` |
+| `BindableEvent.Event`, `BindableFunction` callbacks, `Tween.Completed` | `call_scripts` |
+
+Signal methods:
+
+- `:Connect(fn) -> Connection`, `:Once(fn) -> Connection` (listener is removed
+  before it runs).
+- `:Wait([timeout])` — only from a script coroutine. Resumes with the values
+  passed to `Fire`, or a single `nil` if the timeout (finite, non-negative
+  seconds; default = no timeout) elapses first. `Fire` wakes **all** waiters
+  on that signal with the same arguments.
+- `:Fire(...)` — event hub takes one payload argument; bindable events accept
+  up to 8 arguments (more raises `Fire: too many arguments (max 8)`).
+- `Connection`: `:Disconnect()`, read-only `Connected` (assigning raises
+  `Connection.Connected is read-only`), `tostring(conn) == "Connection"`.
+
+Bindables:
+
+```luau
+local be = Instance.new("BindableEvent")
+be.Name = "be1"
+be.Event:Connect(function(v) print(v) end)
+be:Fire(5)
+
+local bf = Instance.new("BindableFunction")
+bf.OnInvoke = function(x) return x * 2 end
+local result = bf:Invoke(21)   -- 42
+```
+
+- `BindableEvent`: `.Event`, `:Fire(...)`, `:Destroy()`. After `Destroy`, use
+  raises `BindableEvent has been destroyed`.
+- `BindableFunction`: `.OnInvoke` callback, `:Invoke(...)` (synchronous,
+  returns the callback's result), `:Destroy()`. Unset callback raises
+  `BindableFunction: OnInvoke callback is not set`; after `Destroy`,
+  `BindableFunction has been destroyed`.
+- `Instance.new` rejects every other class with
+  `Instance.new: unsupported class '<name>' (M1 supports BindableEvent, BindableFunction; use CreateChild for scene objects)`.
+
+Child events and `WaitForChild`:
+
+- Creating a child fires `ChildAdded` on the direct parent and
+  `DescendantAdded` on all ancestors (parent first, then ancestors). Destroying
+  fires `ChildRemoved` on the direct parent and `DescendantRemoved` on
+  ancestors, children before parents.
+- Rate limit: at most **64 listened instance events per script per tick**.
+  Excess events in the tick are dropped and a single warning
+  `instance event rate limit exceeded (64 per tick)` is emitted for that tick.
+  Only events that reach at least one listener consume the budget.
+- `node:WaitForChild(name [, timeout])` returns the existing child immediately,
+  otherwise yields the current script coroutine until a child with that name is
+  added (returns it) or the finite non-negative timeout elapses (returns `nil`).
+  It cannot yield outside a script coroutine.
+
+### 8.6 Services and `game:GetService`
+
+`services` is a global table of service nodes. Each service has a canonical
+alias and a display name:
+
+| Aliases | `.Name` |
+|---|---|
+| `services.World`, `services.Workspace` | `World` |
+| `services.Atmosphere`, `services.Lighting` | `Atmosphere` |
+| `services.Shared`, `services.ReplicatedStorage` | `Shared` |
+| `services.ServerVault`, `services.ServerStorage` | `ServerVault` |
+| `services.ServerModules`, `services.ServerScriptStorage` | `ServerModules` |
+| `services.Players`, `services.StarterGui`, `services.StarterPlayer`, `services.PlayerGui` | same as the field name |
+
+Hidden services on a client are `nil`. `services.Shared.Events.<Name>` is the
+event hub (`:Fire(payload)` relays across the script bridge).
+
+- `game:GetService("Workspace")` / `game:GetService("TweenService")` etc.
+  returns the same node as the matching `services.*` field (its `.Name` is the
+  display name, e.g. `"World"`). Unknown or unavailable services raise
+  `GetService: unknown or unavailable service '<name>'`; a non-string argument
+  is an error.
+- `services.Players.LocalPlayer` is the local user's entity node when the host
+  has one (equal to `Players:FindFirstChild("<name>")`).
+- Node methods on service and instance nodes: `FindFirstChild(name[, recursive])`,
+  `WaitForChild(name[, timeout])`, `GetChildren()`, `GetDescendants()`, `IsA(class)`,
+  `GetFullName()`, `GetAttribute`, `SetAttribute`, `CreateChild(class, props)`,
+  `Destroy()`, `Raycast(origin, direction, params)` (Workspace nodes).
+
+### 8.7 TweenService
+
+```luau
+local info = TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.InOut)
+local tw = TweenService:Create(part, info, {Position = {x = 10, y = 0, z = 0}})
+tw.Completed:Connect(function() print("done") end)
+tw:Play()
+```
+
+- Available as the `TweenService` global and `game:GetService("TweenService")`
+  / `services.TweenService` (all compare equal).
+- `TweenService:Create(target, info, goals)`:
+  - Supported target properties: `Position`, `Scale` (Transform);
+    `Color`, `Intensity`, `Enabled`, `Range`, `ConeAngle` (Light);
+    `Color`, `Visible` (Mesh); `Color`, `Intensity` (Sun); `Enabled`, `Strength`
+    (PostEffect); `Gravity`, `MaxOccupants` (Space). Unsupported properties
+    raise `TweenService: unsupported property '<name>'`.
+  - `Position`/`Scale` require the `set_transform` capability (ownership-scoped
+    to the target); all other properties require `hierarchy_write`; `Create`
+    always requires `hierarchy_read`.
+  - Goal values must be finite; non-finite values raise
+    `TweenService: property '<name>' has an invalid value type`.
+  - Empty goals raise `TweenService:Create: goals table is empty`; a non-node
+    target raises `TweenService:Create: target must be an instance node`; an
+    unresolvable target raises `TweenService:Create: target is not a valid instance`.
+- Methods: `:Play()` (restarts from the beginning if idle/completed/cancelled),
+  `:Pause()` (freezes progress; `:Play()` resumes from there), `:Cancel()`
+  (stops and leaves the current value), `:Destroy()` (later access raises
+  `Tween has been destroyed`). Signal: `Completed`.
+- Properties: `PlaybackState` — one of `"Idle"`, `"Playing"`, `"Paused"`,
+  `"Completed"`, `"Cancelled"`; `Completed` fires when the tween finishes.
+  `TweenInfo` delay/reverse/repeat settings are honoured.
+- Tweens advance in the per-tick pump (after `on_tick`), so a script observes
+  the new value on the next `on_tick`; completed tweens fire `Completed` in the
+  pump.
+
+### 8.8 Raycast
+
+- `workspace:Raycast(origin, direction, params)` (requires `hierarchy_read`,
+  and the `raycast` capability) and `env.raycast(ox, oy, oz, dx, dy, dz [, maxDistance])`
+  (requires `raycast`) query the shared Jolt physics world and return a hit
+  table `{instance, position, normal, distance}` or `nil`.
+- `maxDistance` defaults to 1000 and is clamped to 0..1000. Non-finite origin,
+  direction or distance raise an error (`env.raycast: origin and direction must
+  be finite numbers`, `... max_distance must be finite`).
+- `RaycastParams` `FilterType = Exclude` ignores the listed instances;
+  `Include` only hits listed instances. Avatars are not hit; a zero-length
+  direction misses. Capability denial raises
+  `ERR_CAPABILITY capability denied: raycast`.
+- WASM parity: `env.raycast(origin_ptr, dir_ptr, max_distance, ignore_entity, out_ptr) -> i32`
+  (see §2).
+
+---
 See also `scripts/demo_ugc.wat` and `scripts/demo_ugc.luau` for complete
 examples, and `Spike_Findings.md` §12–§17 for implementation notes.
