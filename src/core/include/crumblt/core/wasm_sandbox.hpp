@@ -8,12 +8,14 @@
 #include <unordered_set>
 #include <optional>
 #include <functional>
+#include <memory>
 
 #include <wasmtime.h>
 
 #include "crumblt/core/room_state.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/script_errors.hpp"
+#include "crumblt/core/gui_script.hpp"
 
 namespace crumblt::physics { class PhysicsWorld; }
 namespace crumblt::remotes { class RemoteRuntime; }
@@ -81,6 +83,12 @@ struct HostContext {
     std::unordered_set<uint32_t> connected_remotes;
     std::unordered_set<uint32_t>* pending_remote_invokes{nullptr};
 
+    // M5 GUI scripting: shared GUI runtime (document/layout/events) and the
+    // per-guest scripting facade (opaque i32 handles, ownership, caps). Both
+    // are null when no GUI is bound; env.gui_* then reports ERR_INVALID_STATE.
+    crumblt::gui::GuiRuntime* gui_runtime{nullptr};
+    crumblt::gui::GuiScriptHost* gui_host{nullptr};
+
     // True the first time a capability denial is seen for this script
     // instance, so repeated denials of the same capability log only once.
     bool note_capability_denial(const char* cap) const;
@@ -145,6 +153,8 @@ struct WasmSandbox {
     int guest_call_depth{0};
     bool flushing_deferred_remote{false};
     HostContext host_ctx;
+    // Owned per-instance GUI scripting host created by bind_gui().
+    std::unique_ptr<crumblt::gui::GuiScriptHost> gui_host_storage;
     // Blob captured by the previous instance, restored before init (item 3).
     std::vector<uint8_t> pending_restore_blob;
     std::vector<uint32_t> owned_entity_ids;
@@ -196,6 +206,14 @@ struct WasmSandbox {
     void resolve_remote_invoke(uint32_t cid, bool ok, const std::string& result_json,
                                const std::string& error);
     void flush_deferred_remote_calls();
+    // M5 GUI scripting bindings. bind_gui installs a GuiScriptHost owned by
+    // owner_script for the given runtime (caps come from the capabilities
+    // pointer passed to init()); unbind_gui drops it. pump_gui advances the
+    // host for one tick and delivers queued runtime events to this guest.
+    void bind_gui(crumblt::gui::GuiRuntime* runtime, uint32_t owner_script);
+    void unbind_gui();
+    size_t pump_gui(int64_t tick, double dt_seconds);
+
     bool execute_on_tick(uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_enter(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);
     bool execute_on_user_leave(uint32_t user_entity_id, uint64_t fuel_to_grant = kDefaultFuelLimit);

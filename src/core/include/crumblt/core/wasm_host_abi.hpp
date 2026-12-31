@@ -78,4 +78,47 @@ wasm_trap_t* host_avatar_set_loop(void* env, wasmtime_caller_t* caller, const wa
 wasm_trap_t* host_avatar_set_speed(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_avatar_set_crossfade(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_avatar_set_authority(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+// M5 GUI scripting ABI parity (A6). Handles are opaque i32 values scoped to
+// the calling guest instance (slot + generation); 0 is null. Calls return 0
+// on success, negative -GuiScriptError on failure, or the handle/count/bytes
+// where noted. Strings are UTF-8 in guest linear memory: (ptr, len) inputs
+// are copied immediately and bounded; getters write into a caller buffer
+// (ptr, cap) and return bytes written. Event poll writes a JSON object to
+// (ptr, cap) and returns bytes written, 0 when the queue is empty.
+wasm_trap_t* host_gui_abi_version(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_class_id(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_prop_id(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_root(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_create(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_destroy(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_clone(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_parent(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_f32(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_i32(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_bool(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_color(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_vec2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_udim2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_set_string(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_f32(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_i32(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_bool(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_color(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_vec2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_udim2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_string(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_class_name(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_child_count(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_child(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_find_child(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_get_parent(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_connect_event(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_disconnect_event(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_capture_focus(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_release_focus(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_is_focused(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_tween_f32(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_tween_color(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_tween_udim2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_gui_poll_event(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 } // namespace crumblt::wasm::host_abi

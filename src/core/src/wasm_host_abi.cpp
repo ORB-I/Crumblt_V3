@@ -4,6 +4,7 @@
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/physics.hpp"
 #include "crumblt/core/remotes.hpp"
+#include "crumblt/core/gui_script.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1695,4 +1696,580 @@ wasm_trap_t* host_avatar_set_authority(void* env, wasmtime_caller_t*, const wasm
     return nullptr;
 }
 
+
+// --- M5 GUI scripting ABI (A6) ----------------------------------------------
+// All imports are bound with an i32 (or f32 for gui_get_f32) result. Errors
+// are returned as negative -GuiScriptError values rather than traps so a
+// guest can branch on them; malformed pointers/lengths return
+// -ERR_INVALID_ARG instead of trapping.
+
+namespace gui = crumblt::gui;
+
+namespace {
+
+struct GuiCall {
+    HostContext* ctx{nullptr};
+    gui::GuiScriptHost* host{nullptr};
+};
+
+void gui_i32(wasmtime_val_t* results, size_t nresults, int32_t v) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_I32;
+        results[0].of.i32 = v;
+    }
+}
+
+void gui_f32_result(wasmtime_val_t* results, size_t nresults, float v) {
+    if (nresults >= 1) {
+        results[0].kind = WASMTIME_F32;
+        results[0].of.f32 = v;
+    }
+}
+
+int32_t gui_code(gui::GuiScriptError e) { return -static_cast<int32_t>(e); }
+
+GuiCall gui_begin(void* env) {
+    GuiCall c;
+    c.ctx = static_cast<HostContext*>(env);
+    if (c.ctx && c.ctx->gui_host && c.ctx->gui_runtime) c.host = c.ctx->gui_host;
+    return c;
+}
+
+bool gui_read_arg(wasmtime_caller_t* caller, uint32_t ptr, uint32_t len, uint32_t max_len, std::string& out) {
+    if (len > max_len) return false;
+    return read_guest_bytes(caller, ptr, len, out);
+}
+
+int32_t gui_write_string(wasmtime_caller_t* caller, uint32_t ptr, uint32_t cap, const std::string& s) {
+    if (s.size() > cap) return gui_code(gui::GuiScriptError::Limit);
+    if (s.empty()) return 0;
+    uint8_t* p = nullptr;
+    if (!guest_range(caller, ptr, static_cast<uint32_t>(s.size()), p)) {
+        return gui_code(gui::GuiScriptError::InvalidArg);
+    }
+    std::memcpy(p, s.data(), s.size());
+    return static_cast<int32_t>(s.size());
+}
+
+int32_t gui_write_floats(wasmtime_caller_t* caller, uint32_t ptr, const float* vals, size_t count) {
+    uint8_t* p = nullptr;
+    if (!guest_range(caller, ptr, static_cast<uint32_t>(count * sizeof(float)), p)) {
+        return gui_code(gui::GuiScriptError::InvalidArg);
+    }
+    std::memcpy(p, vals, count * sizeof(float));
+    return 0;
+}
+
+gui::GuiScriptError gui_resolve_prop(gui::GuiScriptHost* host, int32_t handle, int32_t prop_id,
+                                     std::string& out) {
+    if (prop_id <= 0) return gui::GuiScriptError::UnknownProperty;
+    if (!host->handle_alive(handle)) return gui::GuiScriptError::InvalidHandle;
+    const uint32_t node = host->node_of(handle);
+    const gui::GuiNode* n = host->runtime() ? host->runtime()->document().find(node) : nullptr;
+    if (!n) return gui::GuiScriptError::InvalidHandle;
+    const char* name = gui::gui_property_name_by_id(n->cls, prop_id);
+    if (!name) return gui::GuiScriptError::UnknownProperty;
+    out = name;
+    return gui::GuiScriptError::Ok;
+}
+
+} // namespace
+
+wasm_trap_t* host_gui_abi_version(void*, wasmtime_caller_t*, const wasmtime_val_t*, size_t,
+                                  wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui::kGuiAbiVersion);
+    return nullptr;
+}
+
+// env.gui_class_id(ptr, len) -> stable GuiClass id (0 = unknown)
+wasm_trap_t* host_gui_class_id(void*, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                               size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, 0);
+    if (nargs < 2) return nullptr;
+    std::string name;
+    if (!gui_read_arg(caller, static_cast<uint32_t>(args[0].of.i32), static_cast<uint32_t>(args[1].of.i32), 64, name)) {
+        return nullptr;
+    }
+    gui_i32(results, nresults, static_cast<int32_t>(gui::gui_class_from_name(name)));
+    return nullptr;
+}
+
+// env.gui_prop_id(ptr, len) -> global property id (0 = unknown)
+wasm_trap_t* host_gui_prop_id(void*, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                              size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, 0);
+    if (nargs < 2) return nullptr;
+    std::string name;
+    if (!gui_read_arg(caller, static_cast<uint32_t>(args[0].of.i32), static_cast<uint32_t>(args[1].of.i32), 64, name)) {
+        return nullptr;
+    }
+    gui_i32(results, nresults, gui::gui_property_id_any(name));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_root(void* env, wasmtime_caller_t*, const wasmtime_val_t*, size_t,
+                           wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    gui_i32(results, nresults, c.host->root_handle());
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_create(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                             wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 2) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg));
+        return nullptr;
+    }
+    const int32_t cls_id = args[0].of.i32;
+    if (cls_id <= 0 || cls_id >= static_cast<int32_t>(gui::GuiClass::Count)) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::UnknownClass));
+        return nullptr;
+    }
+    const char* cname = gui::gui_class_name(static_cast<gui::GuiClass>(cls_id));
+    if (!cname) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::UnknownClass));
+        return nullptr;
+    }
+    gui_i32(results, nresults, c.host->create(cname, args[1].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_destroy(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                              wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->destroy(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_clone(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                            wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->clone(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_parent(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                 wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 2) return nullptr;
+    gui_i32(results, nresults, c.host->set_parent(args[0].of.i32, args[1].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_f32(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                              wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui_i32(results, nresults, c.host->set_number(args[0].of.i32, prop, static_cast<double>(args[2].of.f32)));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_i32(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                              wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui_i32(results, nresults, c.host->set_int(args[0].of.i32, prop, args[2].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_bool(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                               wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui_i32(results, nresults, c.host->set_bool(args[0].of.i32, prop, args[2].of.i32 != 0));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_color(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 5) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiColor3 col{args[2].of.f32, args[3].of.f32, args[4].of.f32};
+    gui_i32(results, nresults, c.host->set_color(args[0].of.i32, prop, col));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_vec2(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                               wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 4) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiVec2 v{args[2].of.f32, args[3].of.f32};
+    gui_i32(results, nresults, c.host->set_vec2(args[0].of.i32, prop, v));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_udim2(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 6) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiUDim2 v;
+    v.x = {args[2].of.f32, args[3].of.f32};
+    v.y = {args[4].of.f32, args[5].of.f32};
+    gui_i32(results, nresults, c.host->set_udim2(args[0].of.i32, prop, v));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_set_string(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                 size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 4) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop, value;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    if (!gui_read_arg(caller, static_cast<uint32_t>(args[2].of.i32), static_cast<uint32_t>(args[3].of.i32), 65536, value)) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg));
+        return nullptr;
+    }
+    gui_i32(results, nresults, c.host->set_string(args[0].of.i32, prop, value));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_f32(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                              wasmtime_val_t* results, size_t nresults) {
+    gui_f32_result(results, nresults, 0.0f);
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 2) return nullptr;
+    std::string prop;
+    if (gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop) != gui::GuiScriptError::Ok) return nullptr;
+    double v = 0.0;
+    if (c.host->get_number(args[0].of.i32, prop, &v) != 0) return nullptr;
+    gui_f32_result(results, nresults, static_cast<float>(v));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_i32(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                              wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 2) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    double v = 0.0;
+    const int32_t rc = c.host->get_number(args[0].of.i32, prop, &v);
+    gui_i32(results, nresults, rc != 0 ? rc : static_cast<int32_t>(std::llround(v)));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_bool(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                               wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 2) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    bool b = false;
+    const int32_t rc = c.host->get_bool(args[0].of.i32, prop, &b);
+    gui_i32(results, nresults, rc != 0 ? rc : (b ? 1 : 0));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_color(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiColor3 col;
+    const int32_t rc = c.host->get_color(args[0].of.i32, prop, &col);
+    if (rc != 0) { gui_i32(results, nresults, rc); return nullptr; }
+    const float vals[3] = {col.r, col.g, col.b};
+    gui_i32(results, nresults, gui_write_floats(caller, static_cast<uint32_t>(args[2].of.i32), vals, 3));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_vec2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs,
+                               wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiVec2 v;
+    const int32_t rc = c.host->get_vec2(args[0].of.i32, prop, &v);
+    if (rc != 0) { gui_i32(results, nresults, rc); return nullptr; }
+    const float vals[2] = {v.x, v.y};
+    gui_i32(results, nresults, gui_write_floats(caller, static_cast<uint32_t>(args[2].of.i32), vals, 2));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_udim2(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiUDim2 v;
+    const int32_t rc = c.host->get_udim2(args[0].of.i32, prop, &v);
+    if (rc != 0) { gui_i32(results, nresults, rc); return nullptr; }
+    const float vals[4] = {v.x.scale, v.x.offset, v.y.scale, v.y.offset};
+    gui_i32(results, nresults, gui_write_floats(caller, static_cast<uint32_t>(args[2].of.i32), vals, 4));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_string(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs,
+                                 wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 4) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    std::string value;
+    const int32_t rc = c.host->get_string(args[0].of.i32, prop, &value);
+    if (rc != 0) { gui_i32(results, nresults, rc); return nullptr; }
+    gui_i32(results, nresults, gui_write_string(caller, static_cast<uint32_t>(args[2].of.i32),
+                                                static_cast<uint32_t>(args[3].of.i32), value));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_class_name(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                     size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    const std::string name = c.host->class_name(args[0].of.i32);
+    if (name.empty()) {
+        if (!c.host->handle_alive(args[0].of.i32)) {
+            gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidHandle));
+        } else {
+            auto err = c.host->last_error_code();
+            gui_i32(results, nresults, gui_code(err == gui::GuiScriptError::Ok ? gui::GuiScriptError::InvalidArg : err));
+        }
+        return nullptr;
+    }
+    gui_i32(results, nresults, gui_write_string(caller, static_cast<uint32_t>(args[1].of.i32),
+                                                static_cast<uint32_t>(args[2].of.i32), name));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_child_count(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                      wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->child_count(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_child(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 2) return nullptr;
+    gui_i32(results, nresults, c.host->child(args[0].of.i32, args[1].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_find_child(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs,
+                                 wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string name;
+    if (!gui_read_arg(caller, static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), 256, name)) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg));
+        return nullptr;
+    }
+    gui_i32(results, nresults, c.host->find_child(args[0].of.i32, name));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_get_parent(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                 wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->parent_handle(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_connect_event(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                    size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 3) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string name;
+    if (!gui_read_arg(caller, static_cast<uint32_t>(args[1].of.i32), static_cast<uint32_t>(args[2].of.i32), 64, name)) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg));
+        return nullptr;
+    }
+    gui_i32(results, nresults, c.host->connect(args[0].of.i32, name));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_disconnect_event(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                       wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->disconnect(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_capture_focus(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                    wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->capture_focus(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_release_focus(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                    wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    gui_i32(results, nresults, c.host->release_focus(args[0].of.i32));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_is_focused(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                 wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host || nargs < 1) return nullptr;
+    bool focused = false;
+    const int32_t rc = c.host->is_focused(args[0].of.i32, &focused);
+    gui_i32(results, nresults, rc != 0 ? rc : (focused ? 1 : 0));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_tween_f32(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 4) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui_i32(results, nresults, c.host->tween_number(args[0].of.i32, prop,
+                                                    static_cast<double>(args[2].of.f32),
+                                                    static_cast<double>(args[3].of.f32)));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_tween_color(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                  wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 6) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiColor3 col{args[2].of.f32, args[3].of.f32, args[4].of.f32};
+    gui_i32(results, nresults, c.host->tween_color(args[0].of.i32, prop, col,
+                                                   static_cast<double>(args[5].of.f32)));
+    return nullptr;
+}
+
+wasm_trap_t* host_gui_tween_udim2(void* env, wasmtime_caller_t*, const wasmtime_val_t* args, size_t nargs,
+                                  wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 7) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    std::string prop;
+    const gui::GuiScriptError pe = gui_resolve_prop(c.host, args[0].of.i32, args[1].of.i32, prop);
+    if (pe != gui::GuiScriptError::Ok) { gui_i32(results, nresults, gui_code(pe)); return nullptr; }
+    gui::GuiUDim2 v;
+    v.x = {args[2].of.f32, args[3].of.f32};
+    v.y = {args[4].of.f32, args[5].of.f32};
+    gui_i32(results, nresults, c.host->tween_value(args[0].of.i32, prop,
+                                                   gui::GuiValue::make_udim2(v),
+                                                   static_cast<double>(args[6].of.f32)));
+    return nullptr;
+}
+
+// env.gui_poll_event(ptr, cap) -> bytes written (0 = empty queue) or -code.
+// Writes a JSON object: {handle,name,button,x,y,scroll_delta,text,property,tick}.
+wasm_trap_t* host_gui_poll_event(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args,
+                                 size_t nargs, wasmtime_val_t* results, size_t nresults) {
+    gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidState));
+    GuiCall c = gui_begin(env);
+    if (!c.host) return nullptr;
+    if (nargs < 2) { gui_i32(results, nresults, gui_code(gui::GuiScriptError::InvalidArg)); return nullptr; }
+    gui::GuiScriptEvent se;
+    if (!c.host->pop_event(se)) { gui_i32(results, nresults, 0); return nullptr; }
+    crumblt::json::Value obj = crumblt::json::Value::make_object();
+    obj["handle"] = crumblt::json::Value::make_integer(se.handle);
+    obj["name"] = crumblt::json::Value::make_string(se.name);
+    obj["button"] = crumblt::json::Value::make_integer(se.button);
+    obj["x"] = crumblt::json::Value::make_number(se.x);
+    obj["y"] = crumblt::json::Value::make_number(se.y);
+    obj["scroll_delta"] = crumblt::json::Value::make_number(se.scroll_delta);
+    obj["text"] = crumblt::json::Value::make_string(se.text);
+    obj["property"] = crumblt::json::Value::make_string(se.property);
+    obj["tick"] = crumblt::json::Value::make_integer(se.tick);
+    const std::string js = obj.dump();
+    const uint32_t cap = static_cast<uint32_t>(args[1].of.i32);
+    if (js.size() > cap) {
+        gui_i32(results, nresults, gui_code(gui::GuiScriptError::Limit));
+        return nullptr;
+    }
+    gui_i32(results, nresults, gui_write_string(caller, static_cast<uint32_t>(args[0].of.i32), cap, js));
+    return nullptr;
+}
+
 } // namespace crumblt::wasm::host_abi
+

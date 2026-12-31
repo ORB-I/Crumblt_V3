@@ -553,6 +553,14 @@ int gui_property_id(GuiClass cls, const std::string& prop) {
     return 0;
 }
 
+int gui_property_id_any(const std::string& prop) {
+    const auto& table = prop_table();
+    for (size_t i = 0; i < table.size(); ++i) {
+        if (table[i].name == prop) return static_cast<int>(i) + 1;
+    }
+    return 0;
+}
+
 const char* gui_property_name_by_id(GuiClass cls, int prop_id) {
     if (prop_id <= 0) return nullptr;
     const auto& table = prop_table();

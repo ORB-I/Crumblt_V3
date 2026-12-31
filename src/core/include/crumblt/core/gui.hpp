@@ -126,6 +126,10 @@ GuiValue gui_property_default(GuiClass cls, const std::string& prop);
 // Stable numeric id for WASM property access (0 = unknown for this class).
 int gui_property_id(GuiClass cls, const std::string& prop);
 const char* gui_property_name_by_id(GuiClass cls, int prop_id);
+// Global property id lookup (1-based index in the shared property table,
+// valid for every class that has the property; 0 = unknown name). Used by the
+// WASM ABI so a guest can resolve "Size" once without knowing the class.
+int gui_property_id_any(const std::string& prop);
 
 struct GuiLimits {
     size_t max_elements{2000};

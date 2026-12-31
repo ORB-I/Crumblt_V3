@@ -8531,6 +8531,300 @@ print('CE2:' .. tostring(err2))
             }
         }
 
+        // 13a. WASM GUI ABI parity: handles, properties, queries, events, stale
+        // handles, bounds, capability denial and unbound state.
+        {
+            namespace gui = crumblt::gui;
+            // Core lookup added for the ABI.
+            CHECK(gui::gui_property_id_any("Size") > 0);
+            CHECK(gui::gui_property_id_any("BogusProp") == 0);
+            CHECK(gui::gui_property_id_any("Text") == gui::gui_property_id(gui::GuiClass::TextLabel, "Text"));
+
+            const char* wat = R"WAT((module
+  (import "env" "gui_abi_version" (func $abi (result i32)))
+  (import "env" "gui_class_id" (func $class_id (param i32 i32) (result i32)))
+  (import "env" "gui_prop_id" (func $prop_id (param i32 i32) (result i32)))
+  (import "env" "gui_root" (func $root (result i32)))
+  (import "env" "gui_create" (func $create (param i32 i32) (result i32)))
+  (import "env" "gui_set_parent" (func $set_parent (param i32 i32) (result i32)))
+  (import "env" "gui_destroy" (func $destroy (param i32) (result i32)))
+  (import "env" "gui_set_f32" (func $set_f32 (param i32 i32 f32) (result i32)))
+  (import "env" "gui_set_i32" (func $set_i32 (param i32 i32 i32) (result i32)))
+  (import "env" "gui_set_bool" (func $set_bool (param i32 i32 i32) (result i32)))
+  (import "env" "gui_set_color" (func $set_color (param i32 i32 f32 f32 f32) (result i32)))
+  (import "env" "gui_set_udim2" (func $set_udim2 (param i32 i32 f32 f32 f32 f32) (result i32)))
+  (import "env" "gui_set_string" (func $set_string (param i32 i32 i32 i32) (result i32)))
+  (import "env" "gui_get_f32" (func $get_f32 (param i32 i32) (result f32)))
+  (import "env" "gui_get_i32" (func $get_i32 (param i32 i32) (result i32)))
+  (import "env" "gui_get_bool" (func $get_bool (param i32 i32) (result i32)))
+  (import "env" "gui_get_color" (func $get_color (param i32 i32 i32) (result i32)))
+  (import "env" "gui_get_udim2" (func $get_udim2 (param i32 i32 i32) (result i32)))
+  (import "env" "gui_get_string" (func $get_string (param i32 i32 i32 i32) (result i32)))
+  (import "env" "gui_get_class_name" (func $get_class_name (param i32 i32 i32) (result i32)))
+  (import "env" "gui_get_child_count" (func $get_child_count (param i32) (result i32)))
+  (import "env" "gui_get_child" (func $get_child (param i32 i32) (result i32)))
+  (import "env" "gui_find_child" (func $find_child (param i32 i32 i32) (result i32)))
+  (import "env" "gui_connect_event" (func $connect (param i32 i32 i32) (result i32)))
+  (import "env" "gui_disconnect_event" (func $disconnect (param i32) (result i32)))
+  (import "env" "gui_poll_event" (func $poll (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 400) "ScreenGui")
+  (data (i32.const 420) "Frame")
+  (data (i32.const 440) "Size")
+  (data (i32.const 450) "Rotation")
+  (data (i32.const 460) "Visible")
+  (data (i32.const 470) "BackgroundColor3")
+  (data (i32.const 490) "Name")
+  (data (i32.const 500) "Panel")
+  (data (i32.const 510) "TextLabel")
+  (data (i32.const 530) "Text")
+  (data (i32.const 540) "Hello")
+  (data (i32.const 560) "activated")
+  (data (i32.const 580) "ZIndex")
+  (data (i32.const 590) "ClipsDescendants")
+  (data (i32.const 610) "BogusProp")
+  (func (export "init")
+    (local $root i32) (local $screen i32) (local $frame i32) (local $label i32)
+    (i32.store (i32.const 8) (call $abi))
+    (i32.store (i32.const 12) (call $class_id (i32.const 400) (i32.const 9)))
+    (i32.store (i32.const 16) (call $class_id (i32.const 420) (i32.const 5)))
+    (i32.store (i32.const 20) (call $prop_id (i32.const 440) (i32.const 4)))
+    (i32.store (i32.const 24) (call $prop_id (i32.const 450) (i32.const 8)))
+    (i32.store (i32.const 28) (call $prop_id (i32.const 460) (i32.const 7)))
+    (i32.store (i32.const 32) (call $prop_id (i32.const 470) (i32.const 16)))
+    (i32.store (i32.const 36) (call $prop_id (i32.const 490) (i32.const 4)))
+    (i32.store (i32.const 40) (call $prop_id (i32.const 530) (i32.const 4)))
+    (i32.store (i32.const 44) (call $prop_id (i32.const 580) (i32.const 6)))
+    (i32.store (i32.const 48) (call $prop_id (i32.const 590) (i32.const 16)))
+    (local.set $root (call $root))
+    (i32.store (i32.const 52) (local.get $root))
+    (local.set $screen (call $create (i32.const 3) (local.get $root)))
+    (i32.store (i32.const 56) (local.get $screen))
+    (local.set $frame (call $create (i32.const 4) (local.get $screen)))
+    (i32.store (i32.const 60) (local.get $frame))
+    (local.set $label (call $create (i32.const 8) (local.get $frame)))
+    (i32.store (i32.const 64) (local.get $label))
+    ;; Name = "Panel"
+    (i32.store (i32.const 68)
+      (call $set_string (local.get $frame) (i32.load (i32.const 36)) (i32.const 500) (i32.const 5)))
+    ;; Size = {0.5, 0, 0, 100}
+    (i32.store (i32.const 72)
+      (call $set_udim2 (local.get $frame) (i32.load (i32.const 20)) (f32.const 0.5) (f32.const 0) (f32.const 0) (f32.const 100)))
+    ;; Rotation = 15
+    (i32.store (i32.const 76) (call $set_f32 (local.get $frame) (i32.load (i32.const 24)) (f32.const 15)))
+    ;; ZIndex = 7
+    (i32.store (i32.const 80) (call $set_i32 (local.get $frame) (i32.load (i32.const 44)) (i32.const 7)))
+    ;; Visible = false
+    (i32.store (i32.const 84) (call $set_bool (local.get $frame) (i32.load (i32.const 28)) (i32.const 0)))
+    ;; BackgroundColor3 = (0.25, 0.5, 0.75)
+    (i32.store (i32.const 88)
+      (call $set_color (local.get $frame) (i32.load (i32.const 32)) (f32.const 0.25) (f32.const 0.5) (f32.const 0.75)))
+    ;; Label text = "Hello" (multi-byte text is tested in C++ host path)
+    (i32.store (i32.const 232)
+      (call $set_string (local.get $label) (i32.load (i32.const 40)) (i32.const 540) (i32.const 5)))
+    ;; getters
+    (f32.store (i32.const 92) (call $get_f32 (local.get $frame) (i32.load (i32.const 24))))
+    (i32.store (i32.const 96) (call $get_i32 (local.get $frame) (i32.load (i32.const 44))))
+    (i32.store (i32.const 100) (call $get_bool (local.get $frame) (i32.load (i32.const 28))))
+    (i32.store (i32.const 116) (call $get_color (local.get $frame) (i32.load (i32.const 32)) (i32.const 104)))
+    (i32.store (i32.const 136) (call $get_udim2 (local.get $frame) (i32.load (i32.const 20)) (i32.const 120)))
+    (i32.store (i32.const 140) (call $get_string (local.get $frame) (i32.load (i32.const 36)) (i32.const 700) (i32.const 32)))
+    (i32.store (i32.const 180) (call $get_class_name (local.get $frame) (i32.const 720) (i32.const 32)))
+    (i32.store (i32.const 220) (call $get_child_count (local.get $screen)))
+    (i32.store (i32.const 224) (call $get_child (local.get $screen) (i32.const 0)))
+    (i32.store (i32.const 228) (call $find_child (local.get $screen) (i32.const 500) (i32.const 5)))
+    ;; connect / disconnect
+    (i32.store (i32.const 236) (call $connect (local.get $frame) (i32.const 560) (i32.const 9)))
+    (i32.store (i32.const 240) (call $disconnect (i32.const 0)))
+    (i32.store (i32.const 240) (call $disconnect (i32.load (i32.const 236))))
+    ;; error cases
+    (i32.store (i32.const 332) (call $set_f32 (local.get $frame) (i32.const 9999) (f32.const 1)))
+    (i32.store (i32.const 336) (call $set_string (local.get $frame) (i32.load (i32.const 36)) (i32.const -16) (i32.const 100)))
+    (i32.store (i32.const 340) (call $set_string (local.get $root) (i32.load (i32.const 36)) (i32.const 500) (i32.const 5)))
+    ;; destroy frame subtree, then stale handle write
+    (i32.store (i32.const 324) (call $destroy (local.get $frame)))
+    (i32.store (i32.const 328) (call $set_f32 (local.get $frame) (i32.load (i32.const 24)) (f32.const 2)))
+    (i32.store (i32.const 344) (call $destroy (local.get $frame)))
+    ;; poll with empty queue
+    (i32.store (i32.const 244) (call $poll (i32.const 760) (i32.const 400)))
+  )
+  (func (export "poll_events")
+    (i32.store (i32.const 244) (call $poll (i32.const 760) (i32.const 400)))
+  )
+)
+)WAT";
+
+            gui::GuiRuntime rt;
+            {
+                gui::GuiDocument doc;
+                doc.reset(gui::GuiClass::PlayerGui);
+                rt.set_document(std::move(doc));
+            }
+            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween"};
+            crumblt::wasm::WasmSandbox sb;
+            const bool inited = sb.init(nullptr, 400000, 8u * 1024u * 1024u, nullptr, nullptr, nullptr,
+                                        &caps, nullptr, "scripts/wasm_gui_abi.wat", 1, false, 0, 8);
+            CHECK(inited);
+            sb.bind_gui(&rt, 900);
+            CHECK(sb.host_ctx.gui_host != nullptr && sb.host_ctx.gui_runtime == &rt);
+            const bool loaded = sb.load_wat(wat, "WasmGuiAbi");
+            if (!loaded) std::cerr << "[test] WASM GUI ABI load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            const uint8_t* mem = wasmtime_memory_data(sb.context, &sb.memory);
+            CHECK(mem != nullptr);
+            auto rd_i32 = [&](int off) { int32_t v = 0; std::memcpy(&v, mem + off, 4); return v; };
+            auto rd_f32 = [&](int off) { float v = 0; std::memcpy(&v, mem + off, 4); return v; };
+            CHECK(rd_i32(8) == gui::kGuiAbiVersion);
+            CHECK(rd_i32(12) == static_cast<int32_t>(gui::GuiClass::ScreenGui));
+            CHECK(rd_i32(16) == static_cast<int32_t>(gui::GuiClass::Frame));
+            CHECK(rd_i32(20) == gui::gui_property_id_any("Size"));
+            CHECK(rd_i32(24) == gui::gui_property_id_any("Rotation"));
+            CHECK(rd_i32(28) == gui::gui_property_id_any("Visible"));
+            CHECK(rd_i32(32) == gui::gui_property_id_any("BackgroundColor3"));
+            CHECK(rd_i32(36) == gui::gui_property_id_any("Name"));
+            CHECK(rd_i32(40) == gui::gui_property_id_any("Text"));
+            CHECK(rd_i32(44) == gui::gui_property_id_any("ZIndex"));
+            CHECK(rd_i32(48) == gui::gui_property_id_any("ClipsDescendants"));
+            const int32_t root_h = rd_i32(52);
+            const int32_t screen_h = rd_i32(56);
+            const int32_t frame_h = rd_i32(60);
+            const int32_t label_h = rd_i32(64);
+            CHECK(root_h > 0 && screen_h > 0 && frame_h > 0 && label_h > 0);
+            CHECK(rd_i32(68) == 0 && rd_i32(72) == 0 && rd_i32(76) == 0 && rd_i32(80) == 0 && rd_i32(84) == 0 && rd_i32(88) == 0);
+            CHECK(rd_i32(232) == 0);
+            CHECK(std::fabs(rd_f32(92) - 15.0f) < 1e-4f);
+            CHECK(rd_i32(96) == 7);
+            CHECK(rd_i32(100) == 0);
+            CHECK(rd_i32(116) == 0);
+            CHECK(std::fabs(rd_f32(104) - 0.25f) < 1e-4f);
+            CHECK(std::fabs(rd_f32(108) - 0.5f) < 1e-4f);
+            CHECK(std::fabs(rd_f32(112) - 0.75f) < 1e-4f);
+            CHECK(rd_i32(136) == 0);
+            CHECK(std::fabs(rd_f32(120) - 0.5f) < 1e-4f);
+            CHECK(std::fabs(rd_f32(124) - 0.0f) < 1e-4f);
+            CHECK(std::fabs(rd_f32(128) - 0.0f) < 1e-4f);
+            CHECK(std::fabs(rd_f32(132) - 100.0f) < 1e-4f);
+            CHECK(rd_i32(140) == 5 && std::string(reinterpret_cast<const char*>(mem + 700), 5) == "Panel");
+            CHECK(rd_i32(180) == 5 && std::string(reinterpret_cast<const char*>(mem + 720), 5) == "Frame");
+            CHECK(rd_i32(220) == 1);
+            CHECK(rd_i32(224) == frame_h);
+            CHECK(rd_i32(228) == frame_h);
+            CHECK(rd_i32(236) > 0);
+            CHECK(rd_i32(240) == 0);
+            CHECK(rd_i32(332) == -static_cast<int32_t>(gui::GuiScriptError::UnknownProperty));
+            CHECK(rd_i32(336) == -static_cast<int32_t>(gui::GuiScriptError::InvalidArg));
+            CHECK(rd_i32(340) == -static_cast<int32_t>(gui::GuiScriptError::Protected));
+            CHECK(rd_i32(324) == 0); // destroy frame + label subtree (1 root destroyed)
+            CHECK(rd_i32(328) == -static_cast<int32_t>(gui::GuiScriptError::InvalidHandle));
+            CHECK(rd_i32(344) == -static_cast<int32_t>(gui::GuiScriptError::InvalidHandle));
+            CHECK(rd_i32(244) == 0); // empty queue
+            // The document has only the ScreenGui left under the root.
+            CHECK(rt.document().children_of(rt.document().root()).size() == 1);
+            CHECK(rt.document().children_of(rt.document().root())[0] == sb.host_ctx.gui_host->node_of(screen_h));
+            CHECK(rt.document().find(sb.host_ctx.gui_host->node_of(screen_h))->children.empty());
+            CHECK(sb.host_ctx.gui_host->node_of(frame_h) == 0);
+
+            // Event delivery through the runtime -> host -> poll JSON.
+            CHECK(sb.host_ctx.gui_host->connect(screen_h, "activated") > 0);
+            const uint32_t screen_node = sb.host_ctx.gui_host->node_of(screen_h);
+            sb.host_ctx.gui_host->begin_tick(5);
+            sb.host_ctx.gui_host->deliver_event(gui::GuiEvent{screen_node, "activated", 5, 0, 10.5f, 20.5f, 0.0f, "Hi \xC3\xA9", ""});
+            wasmtime_extern_t item;
+            CHECK(wasmtime_instance_export_get(sb.context, &sb.instance, "poll_events", 11, &item));
+            CHECK(item.kind == WASMTIME_EXTERN_FUNC);
+            if (item.kind == WASMTIME_EXTERN_FUNC) {
+                CHECK(sb.call_export(item.of.func, nullptr, 0, 100000, "poll_events"));
+                const int32_t n = rd_i32(244);
+                CHECK(n > 0);
+                const std::string js(reinterpret_cast<const char*>(mem + 760), n > 0 ? static_cast<size_t>(n) : 0);
+                crumblt::json::Value ev;
+                std::string jerr;
+                CHECK(crumblt::json::Value::parse(js, ev, jerr));
+                CHECK(ev.contains("handle") && ev.contains("name") && ev.contains("tick") && ev.contains("text"));
+                CHECK(ev.find("name") && ev.find("name")->as_string() == "activated");
+                CHECK(ev.find("handle") && ev.find("handle")->as_int64() == screen_h);
+                CHECK(ev.find("tick") && ev.find("tick")->as_int64() == 5);
+                CHECK(ev.find("text") && ev.find("text")->as_string() == std::string("Hi \xC3\xA9"));
+                CHECK(ev.find("x") && std::fabs(ev.find("x")->as_number() - 10.5) < 1e-4);
+                // Queue is now empty.
+                CHECK(sb.call_export(item.of.func, nullptr, 0, 100000, "poll_events"));
+                CHECK(rd_i32(244) == 0);
+            }
+            sb.unbind_gui();
+            CHECK(sb.host_ctx.gui_host == nullptr);
+            sb.cleanup();
+
+            // Capability denial: read-only guest cannot create; root read works.
+            {
+                const char* wat_cap = R"WAT((module
+  (import "env" "gui_root" (func $root (result i32)))
+  (import "env" "gui_create" (func $create (param i32 i32) (result i32)))
+  (import "env" "gui_get_child_count" (func $count (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "init")
+    (local $r i32)
+    (local.set $r (call $root))
+    (i32.store (i32.const 8) (local.get $r))
+    (i32.store (i32.const 12) (call $create (i32.const 3) (local.get $r)))
+    (i32.store (i32.const 16) (call $count (i32.const 1)))
+  )
+)
+)WAT";
+                std::unordered_set<std::string> ro_caps{"gui_read"};
+                gui::GuiRuntime rt2;
+                {
+                    gui::GuiDocument doc;
+                    doc.reset(gui::GuiClass::PlayerGui);
+                    rt2.set_document(std::move(doc));
+                }
+                crumblt::wasm::WasmSandbox rb;
+                CHECK(rb.init(nullptr, 200000, 8u * 1024u * 1024u, nullptr, nullptr, nullptr,
+                              &ro_caps, nullptr, "scripts/wasm_gui_ro.wat", 1, false, 0, 8));
+                rb.bind_gui(&rt2, 901);
+                const bool rok = rb.load_wat(wat_cap, "WasmGuiRo");
+                if (!rok) std::cerr << "[test] WASM GUI RO load failed: " << rb.last_error << "\n";
+                CHECK(rok);
+                const uint8_t* rmem = wasmtime_memory_data(rb.context, &rb.memory);
+                int32_t rroot = 0, rcreate = 0, rcount = 0;
+                std::memcpy(&rroot, rmem + 8, 4);
+                std::memcpy(&rcreate, rmem + 12, 4);
+                std::memcpy(&rcount, rmem + 16, 4);
+                CHECK(rroot > 0);
+                CHECK(rcreate == -static_cast<int32_t>(gui::GuiScriptError::Capability));
+                CHECK(rcount == -static_cast<int32_t>(gui::GuiScriptError::InvalidHandle)); // handle 1 is not this host's
+                rb.cleanup();
+            }
+            // Unbound guest: state error, abi version still available.
+            {
+                const char* wat_none = R"WAT((module
+  (import "env" "gui_abi_version" (func $abi (result i32)))
+  (import "env" "gui_root" (func $root (result i32)))
+  (import "env" "gui_poll_event" (func $poll (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "init")
+    (i32.store (i32.const 8) (call $abi))
+    (i32.store (i32.const 12) (call $root))
+    (i32.store (i32.const 16) (call $poll (i32.const 64) (i32.const 32)))
+  )
+)
+)WAT";
+                crumblt::wasm::WasmSandbox nb;
+                CHECK(nb.init(nullptr, 100000, 8u * 1024u * 1024u));
+                const bool nok = nb.load_wat(wat_none, "WasmGuiUnbound");
+                if (!nok) std::cerr << "[test] WASM GUI unbound load failed: " << nb.last_error << "\n";
+                CHECK(nok);
+                const uint8_t* nmem = wasmtime_memory_data(nb.context, &nb.memory);
+                int32_t abi = 0, rroot = 0, rpoll = 0;
+                std::memcpy(&abi, nmem + 8, 4);
+                std::memcpy(&rroot, nmem + 12, 4);
+                std::memcpy(&rpoll, nmem + 16, 4);
+                CHECK(abi == gui::kGuiAbiVersion);
+                CHECK(rroot == -static_cast<int32_t>(gui::GuiScriptError::InvalidState));
+                CHECK(rpoll == -static_cast<int32_t>(gui::GuiScriptError::InvalidState));
+                nb.cleanup();
+            }
+        }
+
 std::cout << "all tests passed\n";
     return 0;
 }

@@ -639,6 +639,66 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
             if (!bind_avatar("avatar_set_crossfade", { I(), F() }, I(), host_abi::host_avatar_set_crossfade)) return false;
             if (!bind_avatar("avatar_set_authority", { I(), I() }, I(), host_abi::host_avatar_set_authority)) return false;
         }
+        // M5 GUI scripting imports (env.gui_*). Handles are opaque i32
+        // values; calls return 0 on success, negative -GuiScriptError on
+        // failure, or the handle/byte count/count where noted.
+        {
+            auto bind_gui_fn = [&](const char* name, const std::vector<wasm_valtype_t*>& p_types,
+                                   wasm_valtype_t* result_type, wasmtime_func_callback_t cb) -> bool {
+                wasm_valtype_vec_t p_vec;
+                wasm_valtype_vec_new(&p_vec, p_types.size(), p_types.empty() ? nullptr : p_types.data());
+                wasm_valtype_t* r_types[1] = { result_type };
+                wasm_valtype_vec_t r_vec;
+                wasm_valtype_vec_new(&r_vec, 1, r_types);
+                wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+                error = wasmtime_linker_define_func(linker, "env", 3, name, std::strlen(name), ft, cb, &host_ctx, nullptr);
+                wasm_functype_delete(ft);
+                if (error) {
+                    last_error = format_error(error, (std::string("wasmtime_linker_define_func ") + name).c_str());
+                    std::cout << last_error << "\n";
+                    return false;
+                }
+                return true;
+            };
+            auto I = []() { return wasm_valtype_new_i32(); };
+            auto F = []() { return wasm_valtype_new_f32(); };
+            if (!bind_gui_fn("gui_abi_version", {}, I(), host_abi::host_gui_abi_version)) return false;
+            if (!bind_gui_fn("gui_class_id", { I(), I() }, I(), host_abi::host_gui_class_id)) return false;
+            if (!bind_gui_fn("gui_prop_id", { I(), I() }, I(), host_abi::host_gui_prop_id)) return false;
+            if (!bind_gui_fn("gui_root", {}, I(), host_abi::host_gui_root)) return false;
+            if (!bind_gui_fn("gui_create", { I(), I() }, I(), host_abi::host_gui_create)) return false;
+            if (!bind_gui_fn("gui_destroy", { I() }, I(), host_abi::host_gui_destroy)) return false;
+            if (!bind_gui_fn("gui_clone", { I() }, I(), host_abi::host_gui_clone)) return false;
+            if (!bind_gui_fn("gui_set_parent", { I(), I() }, I(), host_abi::host_gui_set_parent)) return false;
+            if (!bind_gui_fn("gui_set_f32", { I(), I(), F() }, I(), host_abi::host_gui_set_f32)) return false;
+            if (!bind_gui_fn("gui_set_i32", { I(), I(), I() }, I(), host_abi::host_gui_set_i32)) return false;
+            if (!bind_gui_fn("gui_set_bool", { I(), I(), I() }, I(), host_abi::host_gui_set_bool)) return false;
+            if (!bind_gui_fn("gui_set_color", { I(), I(), F(), F(), F() }, I(), host_abi::host_gui_set_color)) return false;
+            if (!bind_gui_fn("gui_set_vec2", { I(), I(), F(), F() }, I(), host_abi::host_gui_set_vec2)) return false;
+            if (!bind_gui_fn("gui_set_udim2", { I(), I(), F(), F(), F(), F() }, I(), host_abi::host_gui_set_udim2)) return false;
+            if (!bind_gui_fn("gui_set_string", { I(), I(), I(), I() }, I(), host_abi::host_gui_set_string)) return false;
+            if (!bind_gui_fn("gui_get_f32", { I(), I() }, F(), host_abi::host_gui_get_f32)) return false;
+            if (!bind_gui_fn("gui_get_i32", { I(), I() }, I(), host_abi::host_gui_get_i32)) return false;
+            if (!bind_gui_fn("gui_get_bool", { I(), I() }, I(), host_abi::host_gui_get_bool)) return false;
+            if (!bind_gui_fn("gui_get_color", { I(), I(), I() }, I(), host_abi::host_gui_get_color)) return false;
+            if (!bind_gui_fn("gui_get_vec2", { I(), I(), I() }, I(), host_abi::host_gui_get_vec2)) return false;
+            if (!bind_gui_fn("gui_get_udim2", { I(), I(), I() }, I(), host_abi::host_gui_get_udim2)) return false;
+            if (!bind_gui_fn("gui_get_string", { I(), I(), I(), I() }, I(), host_abi::host_gui_get_string)) return false;
+            if (!bind_gui_fn("gui_get_class_name", { I(), I(), I() }, I(), host_abi::host_gui_get_class_name)) return false;
+            if (!bind_gui_fn("gui_get_child_count", { I() }, I(), host_abi::host_gui_get_child_count)) return false;
+            if (!bind_gui_fn("gui_get_child", { I(), I() }, I(), host_abi::host_gui_get_child)) return false;
+            if (!bind_gui_fn("gui_find_child", { I(), I(), I() }, I(), host_abi::host_gui_find_child)) return false;
+            if (!bind_gui_fn("gui_get_parent", { I() }, I(), host_abi::host_gui_get_parent)) return false;
+            if (!bind_gui_fn("gui_connect_event", { I(), I(), I() }, I(), host_abi::host_gui_connect_event)) return false;
+            if (!bind_gui_fn("gui_disconnect_event", { I() }, I(), host_abi::host_gui_disconnect_event)) return false;
+            if (!bind_gui_fn("gui_capture_focus", { I() }, I(), host_abi::host_gui_capture_focus)) return false;
+            if (!bind_gui_fn("gui_release_focus", { I() }, I(), host_abi::host_gui_release_focus)) return false;
+            if (!bind_gui_fn("gui_is_focused", { I() }, I(), host_abi::host_gui_is_focused)) return false;
+            if (!bind_gui_fn("gui_tween_f32", { I(), I(), F(), F() }, I(), host_abi::host_gui_tween_f32)) return false;
+            if (!bind_gui_fn("gui_tween_color", { I(), I(), F(), F(), F(), F() }, I(), host_abi::host_gui_tween_color)) return false;
+            if (!bind_gui_fn("gui_tween_udim2", { I(), I(), F(), F(), F(), F(), F() }, I(), host_abi::host_gui_tween_udim2)) return false;
+            if (!bind_gui_fn("gui_poll_event", { I(), I() }, I(), host_abi::host_gui_poll_event)) return false;
+        }
 
         return true;
     }
@@ -1293,7 +1353,35 @@ size_t WasmSandbox::despawn_owned(crumblt::Registry& registry,
         return removed;
     }
 
+void WasmSandbox::bind_gui(crumblt::gui::GuiRuntime* runtime, uint32_t owner_script) {
+        gui_host_storage.reset();
+        host_ctx.gui_runtime = runtime;
+        host_ctx.gui_host = nullptr;
+        if (runtime && owner_script != 0) {
+            gui_host_storage = std::make_unique<crumblt::gui::GuiScriptHost>(
+                runtime, owner_script, host_ctx.capabilities);
+            host_ctx.gui_host = gui_host_storage.get();
+        }
+    }
+
+void WasmSandbox::unbind_gui() {
+        gui_host_storage.reset();
+        host_ctx.gui_host = nullptr;
+        host_ctx.gui_runtime = nullptr;
+    }
+
+size_t WasmSandbox::pump_gui(int64_t tick, double dt_seconds) {
+        if (!host_ctx.gui_runtime || !host_ctx.gui_host) return 0;
+        host_ctx.gui_host->begin_tick(tick);
+        host_ctx.gui_host->advance(dt_seconds);
+        std::vector<crumblt::gui::GuiEvent> evs;
+        host_ctx.gui_runtime->drain_events(evs);
+        for (const auto& ev : evs) host_ctx.gui_host->deliver_event(ev);
+        return evs.size();
+    }
+
 void WasmSandbox::cleanup() {
+        unbind_gui();
         if (linker) { wasmtime_linker_delete(linker); linker = nullptr; }
         if (store) { wasmtime_store_delete(store); store = nullptr; context = nullptr; }
         if (engine) { wasm_engine_delete(engine); engine = nullptr; }
