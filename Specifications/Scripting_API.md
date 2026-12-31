@@ -1035,3 +1035,164 @@ ships with the room. Missing clips warn once and keep the previous animation.
 - Release packaging verifies the bundled rig's SHA-256
   (`5ef07510...3e68e9f`) and ships it with its NOTICE in client/Studio
   stages; the self-host server bundle does not include the client-only rig.
+
+## 12. GUI scripting (M5)
+
+GUI scripts create and manipulate elements in a per-client `GuiDocument`
+(see `src/core/include/crumblt/core/gui.hpp`). The same document model backs
+Luau and WASM guests through `GuiScriptHost` (opaque i32 handles, ownership,
+capabilities, budgets, listeners, focus and tweens). Only the scripting
+surface is documented here; layout, renderer and Studio details live in the
+M5 sections of `Task_Progress.md` and `Spike_Findings.md` (§26–§29).
+
+### 12.1 Capabilities and limits
+
+| Capability | Grants |
+|---|---|
+| `gui_create` | `Instance.new` / `gui_create`, `Clone`, `gui_set_parent` |
+| `gui_read` | root/child queries, `ClassName`, property reads, attribute reads |
+| `gui_write` | property writes, `SetAttribute`, tween target validation and writes |
+| `gui_events` | `Connect` / `gui_connect_event` on element signals |
+| `gui_focus` | TextBox `CaptureFocus` / `ReleaseFocus` / `IsFocused` |
+| `gui_tween` | `TweenService:Create` on GUI instances / `gui_tween_*` |
+
+Missing capabilities fail with `ERR_CAPABILITY: <capability>`. Root
+(PlayerGui/StarterGui) writes fail with `ERR_PROTECTED`. Handles from another
+host, or handles to destroyed nodes, fail with `ERR_INVALID_HANDLE`. A script
+may read nodes owned by another script (with `gui_read`) but writes, deletes,
+reparenting and tweens on them fail with `ERR_OWNERSHIP`.
+
+Limits (defaults from `GuiLimits`, copied into the host at bind time):
+
+| Limit | Default |
+|---|---|
+| Elements per document | 2000 |
+| Depth (root excluded) | 32 |
+| Text per element / total | 4 KB / 64 KB |
+| Image assets per ScreenGui / image dimension | 64 / 2048 px |
+| ScreenGuis | 32 |
+| Listeners per script | 256 |
+| Mutations per script per tick | 128 |
+| Events delivered per script per tick | 64 |
+| Active tweens per script | 16 |
+| Document JSON | 2 MB |
+
+The host keeps a pending-event queue of up to 1024 events; events beyond the
+per-tick budget are dropped with `ERR_RATE_LIMIT` (Luau surfaces the `ERR_*`
+text as a script error, WASM returns the negative code).
+
+Error codes (negative results in WASM, `ERR_*` prefixes in Luau):
+`ERR_INVALID_CLASS`, `ERR_INVALID_PARENT`, `ERR_NOT_FOUND`, `ERR_DEPTH`,
+`ERR_CYCLE`, `ERR_PROTECTED`, `ERR_LIMIT`, `ERR_TYPE`,
+`ERR_UNKNOWN_PROPERTY`, `ERR_NON_FINITE`, `ERR_RANGE`, `ERR_TEXT_TOTAL`,
+`ERR_INVALID_IMAGE`, `ERR_CORRUPT`, `ERR_UNKNOWN_CLASS`,
+`ERR_INVALID_HANDLE`, `ERR_CAPABILITY`, `ERR_OWNERSHIP`, `ERR_RATE_LIMIT`,
+`ERR_INVALID_ARG`, `ERR_INVALID_EVENT`, `ERR_INVALID_STATE`.
+
+### 12.2 Luau API
+
+**Classes.** `Instance.new(className[, parent])` supports `PlayerGui`,
+`StarterGui`, `ScreenGui`, `Frame`, `ScrollingFrame`, `CanvasGroup`,
+`ViewportFrame`, `TextLabel`, `TextButton`, `TextBox`, `ImageLabel`,
+`ImageButton`, `UIListLayout`, `UIGridLayout`, `UIPadding`,
+`UIAspectRatioConstraint`, `UISizeConstraint` and `UIScale`.
+`PlayerGui` and `StarterGui` return the bound root only when its class
+matches. A `ScreenGui` with no parent is parented to the root; every other
+class requires a GUI instance table as the second argument. Layout classes
+are only valid under GUI elements; `ScreenGui` is only valid under the root.
+In an unbound sandbox GUI classes raise `Instance.new: GUI is not available`.
+
+**Instances.** A GUI instance exposes `ClassName`, `Parent` (get/set),
+`Name` and every class property; enums read as `Enum.<Type>.<Item>` and only
+accept the matching enum type. Unknown properties raise
+`ERR_UNKNOWN_PROPERTY`. Non-finite numbers raise `ERR_NON_FINITE`; ranges
+are validated and clamped by the document (for example transparency and
+colour channels 0..1, font size 1..256).
+
+Methods: `Destroy()` (fires `Destroying` across the live subtree, enforces
+ownership, invalidates handles), `IsA(className)` (exact class plus
+`GuiObject`, `GuiBase2d`, `UILayout`),
+`FindFirstChild(name[, recursive])`, `GetChildren()`,
+`GetDescendants()`, `Clone()`, `SetAttribute(name, value)`,
+`GetAttribute(name)`, `GetPropertyChangedSignal(property)`, `GetFullName()`,
+`CaptureFocus()` / `ReleaseFocus()` / `IsFocused()` (TextBox only).
+
+**Signals.** `Connect(fn)`, `Once(fn)` and `Disconnect()` on:
+
+| Field | Event | Listener arguments |
+|---|---|---|
+| `Activated` | `activated` | – |
+| `MouseEnter` / `MouseLeave` | `mouse_entered` / `mouse_left` | – |
+| `MouseButton1Down` / `MouseButton1Up` | `mouse_down` / `mouse_up` | button |
+| `Focused` / `FocusLost` | `focus_gained` / `focus_lost` | – |
+| `TextChanged` / `TextSubmitted` | `text_changed` / `text_submitted` | text |
+| `Scrolled` | `scroll` | scroll delta |
+| `SelectionChanged` | `selection_changed` | – |
+| `CanvasPositionChanged` | `canvas_position_changed` | – |
+| `Destroying` | `destroying` | – |
+| `Changed` | `property_changed` | property name |
+
+`GetPropertyChangedSignal(prop)` fires only when that property changes.
+`property_changed` is emitted for every script write (even if the value is
+unchanged) and consumes event budget. Listener errors are isolated per
+listener and reported as `<key> listener error: ...` output lines; other
+listeners still run. Event dispatch is queued and drained on the next tick,
+bounded by `events_per_script_per_tick`.
+
+**PlayerGui.** `Players.LocalPlayer.PlayerGui`,
+`LocalPlayer:WaitForChild("PlayerGui")` and the global
+`gui.get_player_gui()` return the bound root (requires `gui_read`; otherwise
+`PlayerGui` resolves to nil).
+
+**Tweens.** `TweenService:Create(guiInstance, TweenInfo, goals)` returns a
+GUI Tween object with `Play()`, `Pause()`, `Cancel()`, `Destroy()`,
+`Completed` (signal, no arguments) and `PlaybackState` (Idle, Playing,
+Paused, Completed, Cancelled). It requires `gui_tween`, `gui_read` and
+`gui_write` and ownership of the target. `goals` is a non-empty table of
+tweenable properties (Bool, Number, Color3, Vector2, UDim, UDim2); each goal
+is validated/normalised through a scratch document copy. TweenInfo fields
+(`Time`, `Delay`, `RepeatCount`, `Reverses`, `EasingStyle`, `EasingDirection`)
+and the shared easing math apply; writes go through the host mutation budget.
+Tweens are driven by the sandbox clock and capped at `max_tweens_per_script`.
+
+### 12.3 WASM ABI (`env` imports)
+
+All imports are bound unconditionally and return `i32` except `gui_get_f32`
+(`f32`). Errors are negative `-GuiScriptError` values, never traps; bad
+pointers/lengths return `-ERR_INVALID_ARG`; calls on an unbound sandbox
+return `-ERR_INVALID_STATE` except `gui_abi_version()`, which always returns
+`kGuiAbiVersion` (1). Handles are opaque `i32` values
+(`generation << 12 | slot`) and never collide across hosts.
+
+`GuiScriptHost` is wired into `HostContext::gui_runtime` /
+`HostContext::gui_host`; `WasmSandbox::bind_gui(runtime, owner_script)`,
+`unbind_gui()` and `pump_gui(tick, dt)` mirror the Luau lifecycle and
+`cleanup()` unbinds.
+
+| Import | Result |
+|---|---|
+| `gui_abi_version()` | ABI version (1) |
+| `gui_class_id(name_ptr, name_len)` | 1-based class id or negative error |
+| `gui_prop_id(class_or_0, name_ptr, name_len)` | property id or negative error |
+| `gui_root()` | root handle (needs `gui_read`) |
+| `gui_create(class_id, parent_handle)` | new node handle |
+| `gui_destroy(handle)` / `gui_clone(handle)` | 0 / new handle |
+| `gui_set_parent(handle, new_parent)` | 0 |
+| `gui_set_{f32,i32,bool,color,vec2,udim2,string}(handle, prop, ...)` | 0 |
+| `gui_get_{f32,i32,bool,color,vec2,udim2,string,class_name}(handle, prop, ...)` | value / length written |
+| `gui_get_child_count(handle)` / `gui_get_child(handle, index)` | count / child handle |
+| `gui_find_child(handle, name_ptr, name_len)` | handle or 0 |
+| `gui_get_parent(handle)` | handle or 0 |
+| `gui_connect_event(handle, name_ptr, name_len)` / `gui_disconnect_event(conn)` | connection handle / 0 |
+| `gui_capture_focus(handle)` / `gui_release_focus(handle)` / `gui_is_focused(handle)` | 0 / 1 |
+| `gui_tween_f32(handle, prop, value, duration)` | 0 |
+| `gui_tween_color(handle, prop, r, g, b, duration)` | 0 |
+| `gui_tween_udim2(handle, prop, xs, xo, ys, yo, duration)` | 0 |
+| `gui_poll_event(ptr, cap)` | bytes written, 0 when empty, or negative error |
+
+String setters and `gui_find_child` read UTF-8 from guest memory; string
+getters write bytes and return the length written (or `-ERR_LIMIT` when the
+buffer is too small). `gui_poll_event` pops one pending `GuiScriptEvent`
+and writes the JSON object
+`{handle,name,button,x,y,scroll_delta,text,property,tick}`; it returns
+`-ERR_LIMIT` when the payload does not fit `cap`.

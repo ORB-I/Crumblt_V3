@@ -242,6 +242,25 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
   - Capabilities `gui_create/gui_read/gui_write/gui_events/gui_focus/gui_tween` (nullptr set = all allowed); per-tick limits copied from document limits at `bind` (`mutations_per_script_per_tick`, `events_per_script_per_tick`, `max_listeners_per_script`, `max_tweens_per_script` → `ERR_RATE_LIMIT`/`ERR_LIMIT`); event queue capped (1024 pending, `dropped_events()`); `set_value` emits `property_changed`; tweens only Number/Color3/Vector2/UDim/UDim2, replace per (node, prop), 0-duration immediate; destroy cleans handles/listeners/tweens for subtree.
 - Tests 12h in `tests/tests.cpp` (handles/creation/props/queries/ownership/stale handles, clone, caps, limits, focus, cleanup).
 
+### Shipped (stage 3: WASM GUI ABI — 04d9fab)
+- `env.gui_*` imports in `src/core/src/wasm_sandbox.cpp` + `src/core/src/wasm_host_abi.cpp`, backed by a per-guest `GuiScriptHost` exposed on `HostContext::gui_runtime`/`gui_host`.
+  - `WasmSandbox::bind_gui(runtime, owner_script)` / `unbind_gui()` / `pump_gui(tick, dt)` (begin_tick + advance + drain runtime events → host `deliver_event`); `cleanup()` unbinds. All imports are bound unconditionally; an unbound guest gets `-ERR_INVALID_STATE` from handle operations while `gui_abi_version()` still answers.
+  - Imports (i32 results except `gui_get_f32`): `gui_abi_version`, `gui_class_id`, `gui_prop_id`, `gui_root`, `gui_create`, `gui_destroy`, `gui_clone`, `gui_set_parent`, `gui_set_{f32,i32,bool,color,vec2,udim2,string}`, `gui_get_{f32,i32,bool,color,vec2,udim2,string,class_name}`, `gui_get_child_count`, `gui_get_child`, `gui_find_child`, `gui_get_parent`, `gui_connect_event`, `gui_disconnect_event`, `gui_capture_focus`, `gui_release_focus`, `gui_is_focused`, `gui_tween_{f32,color,udim2}`, `gui_poll_event`.
+  - Errors are negative `-GuiScriptError` results (not traps); malformed ptr/len → `-ERR_INVALID_ARG`. `gui_poll_event(ptr, cap)` pops one pending event and writes JSON `{handle,name,button,x,y,scroll_delta,text,property,tick}`, returning bytes written (0 = empty queue) or `-ERR_LIMIT` when it does not fit the buffer.
+  - New core helper `gui_property_id_any(name)` (class-agnostic property lookup used by the ABI).
+- Tests 13a in `tests/tests.cpp` (WAT fixture: class/property ids, root/create/set_parent, set/get of all value types, child queries, connect/disconnect, poll_event JSON, invalid/bogus property and stale-handle errors, capability-denied host, unbound guest, host-level event delivery + pump).
+
+### Shipped (stage 4: Luau GUI API — d97ce53)
+- Luau GUI API in `src/core/src/luau_sandbox.cpp` (+ GUI fields/declarations in `luau_sandbox.hpp`, GUI enum types in `luau_stdlib.cpp`):
+  - `Instance.new` for all GUI classes: PlayerGui/StarterGui return the bound root (class must match); ScreenGui defaults to the root parent; other classes require a GUI parent as arg 2; unbound sandboxes raise "Instance.new: GUI is not available".
+  - GUI instance tables (cached per host handle under `node_refs["gui:<handle>"]`, raw `__crumblt_gui` / `__crumblt_gui_handle` / `__attributes`): `ClassName`, `Parent` (get/set GUI instance), typed property get/set through `gui_property_kind`; enum properties surface as `Enum.<Type>.<Item>` and only accept the matching enum type; unknown property → `ERR_UNKNOWN_PROPERTY`; value conversion accepts Color3/Vector2/UDim/UDim2 tables or userdata and EnumItems.
+  - Signals: `Activated`, `MouseEnter`, `MouseLeave`, `MouseButton1Down`, `MouseButton1Up`, `Focused`, `FocusLost`, `TextChanged`, `TextSubmitted`, `Scrolled`, `SelectionChanged`, `CanvasPositionChanged`, `Destroying`, `Changed` (property_changed) with `Connect`/`Once`/`Disconnect`; one host connection per (handle, event), listener cap = `max_listeners_per_script` (counts `gui:` listeners); listener exceptions are isolated and reported as output lines (remaining listeners still run). Dispatch args: mouse_down/up → button, text_changed/submitted → text, scroll → delta, property_changed → property name. `GetPropertyChangedSignal(prop)` fires only for that property.
+  - Methods: `Destroy` (ownership-checked, fires `destroying` on the live subtree, calls host destroy, drops handles/listeners/tweens/cached refs), `IsA` (exact class + GuiObject/GuiBase2d/UILayout), `FindFirstChild(name[, recursive])`, `GetChildren`, `GetDescendants`, `Clone`, `SetAttribute`/`GetAttribute` (raw Lua values stored on the instance table; nil removes; non-finite numbers/functions/threads rejected; requires ownership + gui_write), `GetPropertyChangedSignal`, `CaptureFocus`/`ReleaseFocus`/`IsFocused` (TextBox only), `GetFullName`.
+  - `Players.LocalPlayer.PlayerGui` and `WaitForChild("PlayerGui")` resolve to the bound GUI root; `gui.get_player_gui()` convenience global.
+  - `TweenService:Create(guiInstance, TweenInfo, goals)` → GUI Tween object (`Play`/`Pause`/`Cancel`/`Destroy`, `Completed` signal, `PlaybackState` = Idle/Playing/Paused/Completed/Cancelled); goals are validated/normalised through a scratch document copy (Bool/Number/Color3/Vector2/UDim/UDim2 only, non-empty table); active cap `max_tweens_per_script`; driven by `pump_gui` off the sandbox clock and shared easing math; property writes go through the host (mutation budget applies).
+  - `LuauSandbox::bind_gui(runtime, owner_script)` / `unbind_gui()` / `pump_gui(tick, dt)`; `cleanup()` unbinds; GUI listener state, tweens and node refs are dropped on unbind.
+- Tests 13b in `tests/tests.cpp` (creation/properties/enums/methods/attributes/clone/PlayerGui, signals + runtime pointer/focus/typing/text/property events + Once/Disconnect/listener isolation/Destroying/stale handles, TweenService interpolation/Completed/Cancel/validation, cross-script ownership errors, read-only capability denial, unbound sandbox).
+
 ### Decisions (M5 core)
 - `set_parent` checks cycles before parent-kind rules (so reparenting a ScreenGui under its own descendant reports `ERR_CYCLE`).
 - ScreenGui counts as a GUI element toward `max_elements`; the root does not.
@@ -256,15 +275,17 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 ### Remaining M5 stages (not started)
 1. 2D GL renderer after world pass: batched quads, scissor clipping, rounded corners/borders (SDF or 9-slice), gradients, text via a bundled bitmap/cached font atlas + redistributable licence notice (no font asset or stb_truetype in repo yet — decision needed), images through the asset pipeline whitelist, TextBox caret/selection, offscreen FBO path for world-space (M6), host overlays above ScreenGui, perf target 500 elements + 50 texts ≤ 2 ms CPU and ≤64 draw calls typical.
 2. ScreenGui/PlayerGui/StarterGui wiring: room `ui` section (StarterGui) in room document/package + `gui_v1` capability gating; per-client PlayerGui cloned from StarterGui; client input routed to runtime; existing overlays unaffected.
-3. Luau GUI API: `Instance.new` for GUI classes, property proxies (UDim/UDim2/Vector2/Color3/Enum/TweenInfo), signals (Connect/Disconnect/Once, event names from A4), `:Destroy/:IsA/:FindFirstChild/:GetChildren/:GetDescendants/:SetAttribute/:GetAttribute/:Clone/:GetPropertyChangedSignal`, `Players.LocalPlayer`/PlayerGui/`gui.get_player_gui()`, TweenService on GUI props, TextBox `:CaptureFocus/:ReleaseFocus/:IsFocused`, script ownership/cleanup, caps gui_create/read/write/events/focus/tween, 128 mutations + 64 events + 16 tweens per script/tick.
-4. WASM ABI parity: `env.gui_*` (opaque i32 handles + generation, `ERR_INVALID_HANDLE`, `gui_abi_version()`, create/destroy/clone/set_parent/set_*/get_*/child queries/connect_event/disconnect_event/capture_focus/release_focus/tween/on_gui_event or gui_poll_event), `.wat` fixtures.
-5. Studio integration: insert palette, Explorer entries, visual editor, property inspector, live preview, console `gui tree|inspect|dump|click|type|validate`, Play hot reload; headless integration tests.
-6. Renderer golden/manual checklist, perf benchmark (500 elements + 50 texts ≤ 2 ms), docs (`Specifications/Scripting_API.md` GUI section, `Spike_Findings.md` §27+).
+3. Studio integration: insert palette, Explorer entries, visual editor, property inspector, live preview, console `gui tree|inspect|dump|click|type|validate`, Play hot reload; headless integration tests.
+4. Renderer golden/manual checklist, perf benchmark (500 elements + 50 texts ≤ 2 ms), docs final (`Specifications/Scripting_API.md` §12 GUI section added for stages 3–4; `Spike_Findings.md` §28–§29 added).
+
+### Done (previously listed as remaining)
+- Luau GUI API (stage 4, d97ce53) and WASM ABI parity (stage 3, 04d9fab) — see shipped sections above.
 
 ### Tests run / results (stage 1)
 - `cmake --build build --target crumblt-tests -j 4` succeeded (only pre-existing warnings).
 - `crumblt-tests.exe` full suite: no `FAIL line` in stdout/stderr, stdout ends `all tests passed`; `ctest --test-dir build --output-on-failure`: 1/1 passed.
 - Not yet re-run for M5 stage 1: Studio headless, client gravity self-test, tunnel/handshake scripts (no host changes yet; rerun after host integration).
+- Stages 3–4 (`04d9fab`, `d97ce53`): `crumblt-tests` rebuilt and full suite run after each commit — 0 `FAIL line`, stdout ends `all tests passed`, `ctest --test-dir build` 1/1 passed. No server/client/Studio changes yet in these stages.
 
 ### Open issues / notes (M5)
 - Test files must `#undef near` / avoid identifiers `near`/`far` because Windows headers define them as empty macros (caused compile failures in the first M5 test build).
@@ -287,7 +308,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
 - M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
-- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h.
+- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h; 04d9fab WASM env.gui_* ABI (opaque handles, props, queries, events, focus, tweens) + HostContext/WasmSandbox GUI binding + tests 13a; d97ce53 Luau GUI API (Instance.new, properties/enums, signals, focus, TweenService, PlayerGui) + tests 13b.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
