@@ -1817,6 +1817,141 @@ bool GuiDocument::from_json(const std::string& text, GuiDocument& out, std::stri
     return true;
 }
 
+// ---- Room/StarterGui helpers ------------------------------------------------
+
+namespace {
+
+uint32_t clone_subtree_rec(const GuiDocument& src, uint32_t src_id, GuiDocument& dst,
+                           uint32_t dst_parent, uint32_t owner_override, std::string* error,
+                           std::string& err) {
+    const GuiNode* sn = src.find(src_id);
+    if (!sn) {
+        err = "ERR_NOT_FOUND: source node missing";
+        return 0;
+    }
+    const uint32_t owner = owner_override != 0 ? owner_override : sn->owner_script;
+    uint32_t new_id = dst.create(sn->cls, dst_parent, owner, &err);
+    if (new_id == 0) return 0;
+    for (const auto& [name, value] : sn->props) {
+        if (!dst.set_property(new_id, name, value, &err)) {
+            dst.destroy(new_id);
+            return 0;
+        }
+    }
+    for (uint32_t child : sn->children) {
+        if (clone_subtree_rec(src, child, dst, new_id, owner_override, nullptr, err) == 0) {
+            dst.destroy(new_id);
+            return 0;
+        }
+    }
+    return new_id;
+}
+
+} // namespace
+
+uint32_t gui_clone_subtree(const GuiDocument& src, uint32_t src_id, GuiDocument& dst,
+                           uint32_t dst_parent, uint32_t owner_script, std::string* error) {
+    std::string err;
+    uint32_t id = clone_subtree_rec(src, src_id, dst, dst_parent, owner_script, error, err);
+    if (id == 0 && error) *error = err.empty() ? "ERR_CORRUPT: clone failed" : err;
+    return id;
+}
+
+size_t gui_apply_starter_gui(const GuiDocument& starter, GuiDocument& dst,
+                             bool respawn, std::string* error) {
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return static_cast<size_t>(0);
+    };
+    if (starter.root_class() != GuiClass::StarterGui) {
+        return fail("ERR_INVALID_CLASS: starter document root must be StarterGui");
+    }
+    if (dst.root() == 0) return fail("ERR_INVALID_STATE: destination document has no root");
+    // Remove previous room clones of the affected kind (owner_script 0 only;
+    // script-owned GUI and persistent screens are untouched).
+    std::vector<uint32_t> to_remove;
+    for (uint32_t cid : dst.children_of(dst.root())) {
+        const GuiNode* n = dst.find(cid);
+        if (!n || n->cls != GuiClass::ScreenGui || n->owner_script != 0) continue;
+        if (respawn && !dst.get_bool(cid, "ResetOnSpawn", false)) continue;
+        to_remove.push_back(cid);
+    }
+    for (uint32_t cid : to_remove) {
+        std::string derr;
+        if (!dst.destroy(cid, &derr)) return fail(derr);
+    }
+    size_t applied = 0;
+    for (uint32_t sid : starter.children_of(starter.root())) {
+        const GuiNode* sn = starter.find(sid);
+        if (!sn || sn->cls != GuiClass::ScreenGui) continue;
+        if (respawn && !starter.get_bool(sid, "ResetOnSpawn", false)) continue;
+        std::string cerr;
+        if (gui_clone_subtree(starter, sid, dst, dst.root(), 0, &cerr) == 0) {
+            return fail(cerr);
+        }
+        ++applied;
+    }
+    return applied;
+}
+
+bool gui_room_ui_from_json(const std::string& room_json, GuiDocument& out,
+                           bool& present, std::string* error) {
+    present = false;
+    auto fail = [&](const std::string& msg) {
+        if (error) *error = msg;
+        return false;
+    };
+    json::Value root;
+    std::string perr;
+    if (!json::Value::parse(room_json, root, perr)) return fail("ERR_JSON: " + perr);
+    if (!root.is_object()) return fail("ERR_JSON: room document must be an object");
+    const json::Value* ui = root.find("ui");
+    if (!ui) return true;
+    if (!ui->is_object()) return fail("ERR_CORRUPT: ui section must be an object");
+    const json::Value* ver = ui->find("version");
+    if (!ver || !ver->is_number() || ver->as_number() != 1.0) {
+        return fail("ERR_UNSUPPORTED_VERSION: ui section version must be 1");
+    }
+    const json::Value* doc = ui->find("document");
+    if (!doc) return fail("ERR_CORRUPT: ui section missing document");
+    std::string doc_text;
+    if (doc->is_string()) {
+        doc_text = doc->as_string();
+    } else if (doc->is_object()) {
+        doc_text = doc->dump();
+    } else {
+        return fail("ERR_CORRUPT: ui document must be an object or JSON string");
+    }
+    GuiDocument parsed;
+    std::string derr;
+    if (!GuiDocument::from_json(doc_text, parsed, &derr)) return fail(derr);
+    if (parsed.root_class() != GuiClass::StarterGui) {
+        return fail("ERR_INVALID_CLASS: room ui document root must be StarterGui");
+    }
+    out = std::move(parsed);
+    present = true;
+    return true;
+}
+
+std::string gui_room_ui_embed(const std::string& room_json, const GuiDocument* ui) {
+    json::Value root;
+    std::string perr;
+    if (!json::Value::parse(room_json, root, perr) || !root.is_object()) return {};
+    if (!ui) {
+        root.as_object().erase("ui");
+        return root.dump();
+    }
+    if (ui->root_class() != GuiClass::StarterGui) return {};
+    std::string derr;
+    std::string doc = ui->to_json(&derr);
+    if (doc.empty()) return {};
+    json::Value section = json::Value::make_object();
+    section["version"] = json::Value::make_unsigned(1);
+    section["document"] = json::Value::make_string(std::move(doc));
+    root["ui"] = std::move(section);
+    return root.dump();
+}
+
 // ---- Layout ----------------------------------------------------------------
 
 namespace {

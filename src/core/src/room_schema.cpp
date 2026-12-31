@@ -1,6 +1,7 @@
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "crumblt/core/gui.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -422,6 +423,16 @@ bool validate_room_json(const std::string& text, std::string& error, RoomSummary
                              has_space, max_occupants)) {
             return false;
         }
+    }
+
+    if (root.find("ui")) {
+        bool present = false;
+        std::string uerr;
+        crumblt::gui::GuiDocument tmp;
+        if (!crumblt::gui::gui_room_ui_from_json(text, tmp, present, &uerr)) {
+            return fail(error, "ui", uerr);
+        }
+        if (!present) return fail(error, "ui", "expected object");
     }
 
     if (summary) {

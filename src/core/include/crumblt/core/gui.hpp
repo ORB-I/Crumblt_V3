@@ -225,6 +225,36 @@ private:
     void destroy_subtree(uint32_t id);
 };
 
+// ---- Room/StarterGui helpers --------------------------------------------
+
+// Clones src_id (and its whole subtree) from src under dst_parent in dst.
+// Property values are preserved; ids are reassigned by dst. owner_script
+// overrides the source owner when non-zero. Returns the new root id or 0 on
+// failure (error gets an ERR_* message and partial nodes are removed).
+uint32_t gui_clone_subtree(const GuiDocument& src, uint32_t src_id, GuiDocument& dst,
+                           uint32_t dst_parent, uint32_t owner_script = 0,
+                           std::string* error = nullptr);
+
+// Copies ScreenGuis (with descendants) from a StarterGui document into dst's
+// root (normally a PlayerGui). Existing room clones (owner_script 0) are
+// replaced first: all ScreenGuis when respawn is false, or only those with
+// ResetOnSpawn=true when respawn is true (and only those are re-applied).
+// Returns the number of ScreenGuis applied.
+size_t gui_apply_starter_gui(const GuiDocument& starter, GuiDocument& dst,
+                             bool respawn = false, std::string* error = nullptr);
+
+// Room document "ui" section: {"version":1,"document":<GuiDocument JSON>}
+// stored under the top-level "ui" key (document is the JSON text; an
+// embedded object is also accepted on read). A missing section is valid and
+// leaves present false. When present, out holds the parsed StarterGui
+// document (root class must be StarterGui).
+bool gui_room_ui_from_json(const std::string& room_json, GuiDocument& out,
+                           bool& present, std::string* error = nullptr);
+
+// Returns room_json with its "ui" section replaced by ui (or removed when
+// ui == nullptr). Preserves all other top-level fields.
+std::string gui_room_ui_embed(const std::string& room_json, const GuiDocument* ui);
+
 // ---- Text helpers --------------------------------------------------------
 
 // Strips control characters except '\n' and '\t', replaces invalid UTF-8

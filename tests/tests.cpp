@@ -9222,6 +9222,105 @@ print("gui-unbound-ok")
             }
         }
 
+        // 12i. Room UI helpers: ui section embed/extract, schema validation, clone, StarterGui apply/respawn.
+        {
+            using namespace crumblt::gui;
+            GuiDocument starter;
+            CHECK(starter.reset(GuiClass::StarterGui));
+            uint32_t sg = starter.create(GuiClass::ScreenGui, starter.root(), 0);
+            CHECK(sg != 0);
+            CHECK(starter.set_string(sg, "Name", "MainMenu"));
+            CHECK(starter.set_bool(sg, "ResetOnSpawn", true));
+            uint32_t fr = starter.create(GuiClass::Frame, sg, 0);
+            CHECK(fr != 0);
+            CHECK(starter.set_string(fr, "Name", "Panel"));
+            CHECK(starter.set_number(fr, "Rotation", 15.0));
+
+            const std::string room = "{\"schema_version\":2,\"room_name\":\"R\",\"entities\":[{\"id\":1}]}";
+            std::string with_ui = gui_room_ui_embed(room, &starter);
+            CHECK(!with_ui.empty());
+            GuiDocument extracted;
+            bool present = false;
+            std::string err;
+            CHECK(gui_room_ui_from_json(with_ui, extracted, present, &err));
+            CHECK(present);
+            CHECK(extracted.root_class() == GuiClass::StarterGui);
+            auto sgc = extracted.children_of(extracted.root());
+            CHECK(sgc.size() == 1);
+            CHECK(extracted.get_string(sgc[0], "Name") == "MainMenu");
+            CHECK(extracted.children_of(sgc[0]).size() == 1);
+            CHECK(extracted.to_json() == starter.to_json());
+
+            GuiDocument none;
+            bool none_present = true;
+            CHECK(gui_room_ui_from_json(room, none, none_present, &err));
+            CHECK(!none_present);
+            std::string stripped = gui_room_ui_embed(with_ui, nullptr);
+            CHECK(!stripped.empty());
+            bool stripped_present = true;
+            CHECK(gui_room_ui_from_json(stripped, none, stripped_present, &err));
+            CHECK(!stripped_present);
+
+            CHECK(crumblt::room::validate_room_json(room, err));
+            CHECK(crumblt::room::validate_room_json(with_ui, err));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1}],\"ui\":{\"version\":1,\"document\":\"not json\"}}", err));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1}],\"ui\":{\"version\":2,\"document\":\"{}\"}}", err));
+            CHECK(!crumblt::room::validate_room_json(
+                "{\"schema_version\":2,\"entities\":[{\"id\":1}],\"ui\":\"bad\"}", err));
+
+            GuiDocument pg;
+            CHECK(pg.reset(GuiClass::PlayerGui));
+            std::string cerr;
+            uint32_t dummy_sg = pg.create(GuiClass::ScreenGui, pg.root(), 0);
+            CHECK(dummy_sg == sg);
+            uint32_t cloned = gui_clone_subtree(starter, sg, pg, pg.root(), 0, &cerr);
+            CHECK(cloned != 0);
+            CHECK(cloned != sg);
+            CHECK(pg.get_string(cloned, "Name") == "MainMenu");
+            CHECK(pg.children_of(cloned).size() == 1);
+            const GuiNode* cfr = pg.find(pg.children_of(cloned)[0]);
+            CHECK(cfr && cfr->cls == GuiClass::Frame);
+            CHECK(cfr && pg.get_number(cfr->id, "Rotation") == 15.0);
+            uint32_t cloned_owned = gui_clone_subtree(starter, sg, pg, pg.root(), 77, &cerr);
+            CHECK(cloned_owned != 0);
+            const GuiNode* cn = pg.find(cloned_owned);
+            CHECK(cn && cn->owner_script == 77);
+            const GuiNode* ccn = pg.find(pg.children_of(cloned_owned)[0]);
+            CHECK(ccn && ccn->owner_script == 77);
+
+            GuiDocument pg2;
+            CHECK(pg2.reset(GuiClass::PlayerGui));
+            CHECK(gui_apply_starter_gui(starter, pg2, false, &cerr) == 1);
+            CHECK(pg2.children_of(pg2.root()).size() == 1);
+            CHECK(gui_apply_starter_gui(starter, pg2, false, &cerr) == 1);
+            CHECK(pg2.children_of(pg2.root()).size() == 1);
+            CHECK(gui_apply_starter_gui(starter, pg2, true, &cerr) == 1);
+            CHECK(pg2.children_of(pg2.root()).size() == 1);
+
+            uint32_t sg2 = starter.create(GuiClass::ScreenGui, starter.root(), 0);
+            CHECK(sg2 != 0);
+            CHECK(starter.set_string(sg2, "Name", "Hud"));
+            CHECK(starter.set_bool(sg2, "ResetOnSpawn", false));
+            CHECK(gui_apply_starter_gui(starter, pg2, true, &cerr) == 1);
+            CHECK(pg2.children_of(pg2.root()).size() == 1);
+            CHECK(gui_apply_starter_gui(starter, pg2, false, &cerr) == 2);
+            CHECK(pg2.children_of(pg2.root()).size() == 2);
+
+            uint32_t owned_sg = pg2.create(GuiClass::ScreenGui, pg2.root(), 55);
+            CHECK(owned_sg != 0);
+            CHECK(pg2.set_string(owned_sg, "Name", "ScriptOwned"));
+            CHECK(gui_apply_starter_gui(starter, pg2, false, &cerr) == 2);
+            CHECK(pg2.has(owned_sg));
+            CHECK(pg2.children_of(pg2.root()).size() == 3);
+
+            GuiDocument wrong_root;
+            CHECK(wrong_root.reset(GuiClass::PlayerGui));
+            CHECK(gui_apply_starter_gui(wrong_root, pg2, false, &cerr) == 0);
+            CHECK(!cerr.empty());
+        }
+
 std::cout << "all tests passed\n";
     return 0;
 }
