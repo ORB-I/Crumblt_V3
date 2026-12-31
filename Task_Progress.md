@@ -15,7 +15,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 | M2 Remote/event hardening | DONE | RemoteEvent/RemoteFunction entities, payload validation, rate limits, reliable/unreliable hints, Luau + WASM remote APIs, server/client/Studio Play wiring, tests 8a–8i, API docs §9 |
 | M3 Animated avatar loader + core math | DONE | rig loader/import/hash/cache, skinning + animation sampling, 12-joint rig, tests 9a–9i, API §10 |
 | M4 Avatar rendering + replication + state machine + Studio inspector | DONE | ECS/snapshot/replication, state machine, GL skinning renderer, Luau+WASM APIs, Studio inspector/console/package, tests 10–11, API §11 |
-| M5 GUI core + renderer + input | IN PROGRESS | core (docs/layout/hit-test/runtime/JSON) done in 8d06655 with tests 12a–12g; renderer, ScreenGui host wiring, Luau/WASM API, room `ui` section, Studio console/editor, perf benchmark still to do |
+| M5 GUI core + renderer + input | IN PROGRESS | core (docs/layout/hit-test/runtime/JSON) done in 8d06655 + tests 12a–12g; scripting host `GuiScriptHost` done in ca56587 + tests 12h; host wiring (WASM/Luau), renderer, room `ui` section, Studio console/editor, perf benchmark still to do |
 | M6 GUI world-space + Studio editor | pending | |
 | M7 Polish/stretch/docs/release prep | pending | |
 | M8 Studio plugins | planned (post-M7) | fleshed out 2026-12-31 as Task.md Addendum D + C8 bullet; depends on M0 manifests/capabilities + M1 scheduler/signals |
@@ -233,6 +233,15 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
   - JSON serialization: `{"version":1,"next_id":N,"root_class":…,"root":{id,class,owner_script?,props,children}}`, typed by schema, deterministic (sorted object keys, exact float round-trip), validation on load, caps via `GuiLimits` (defaults 2000 elements, depth 32, 4096 text bytes/element, 64 KiB total text, 64 image assets, 32 ScreenGuis, 256 per-script elements, 2 MiB document).
 - Tests 12a–12g in `tests/tests.cpp` (schema/properties/validation, parenting/ownership, limits/adversarial, text/rich-text, layout/hit-test/clip/z-order/list/grid/padding/constraints/scale/autosize/deep nesting, runtime events/focus/typing/scrolling/queue/viewport, JSON round-trip/error cases).
 
+### Shipped (stage 2: scripting host — ca56587)
+- `crumblt::gui::GuiScriptHost` in `src/core/include/crumblt/core/gui_script.hpp` + `src/core/src/gui_script.cpp`: per-script scripting facade over `GuiRuntime`.
+  - Opaque i32 handles `(generation << 12) | slot` (12 slot bits, slot 0 reserved, generation increments on release), per-host introspective `node_of`; stale/cross-host handles `ERR_INVALID_HANDLE`; `GuiScriptError` enum + `gui_script_error_name`/`gui_script_error_from_string` with `ERR_*` strings.
+  - Return convention: handle-returning `> 0` / `-code`; ops `0` / `-code`; counts/children `>= 0` / `-code`.
+  - APIs: `root_handle`, `create`, `destroy`, `clone`, `set_parent`, `intern_node`, typed `set_*`/`get_*` (value/number/bool/int/string/color/vec2/udim/udim2), `class_name`, `child_count`, `child`, `find_child`, `parent_handle`, `connect`/`disconnect`, `capture_focus`/`release_focus`/`is_focused`, `tween_value`/`tween_number`/`tween_color`, `advance(dt)`, `deliver_event`, `pop_event`, `begin_tick`, `forget_node`, `bind`, `set_limits`.
+  - Ownership: writes/destroy/clone/tween require `node.owner_script == owner_script` (nonzero, non-root); root `ERR_PROTECTED`; reads allowed with `gui_read` on any valid handle.
+  - Capabilities `gui_create/gui_read/gui_write/gui_events/gui_focus/gui_tween` (nullptr set = all allowed); per-tick limits copied from document limits at `bind` (`mutations_per_script_per_tick`, `events_per_script_per_tick`, `max_listeners_per_script`, `max_tweens_per_script` → `ERR_RATE_LIMIT`/`ERR_LIMIT`); event queue capped (1024 pending, `dropped_events()`); `set_value` emits `property_changed`; tweens only Number/Color3/Vector2/UDim/UDim2, replace per (node, prop), 0-duration immediate; destroy cleans handles/listeners/tweens for subtree.
+- Tests 12h in `tests/tests.cpp` (handles/creation/props/queries/ownership/stale handles, clone, caps, limits, focus, cleanup).
+
 ### Decisions (M5 core)
 - `set_parent` checks cycles before parent-kind rules (so reparenting a ScreenGui under its own descendant reports `ERR_CYCLE`).
 - ScreenGui counts as a GUI element toward `max_elements`; the root does not.
@@ -278,7 +287,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
 - M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
-- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g.
+- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
