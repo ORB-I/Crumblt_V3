@@ -1252,9 +1252,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                 preview, viewport_width, viewport_height,
                 viewport_x, gui_top, framebuffer_width, framebuffer_height));
 
-            // Editor overlay: device-preset frame, safe-area guide and the
-            // selected element's bounds + anchor/pivot cross. Drawn in a
-            // top-left pixel ortho so it lines up with the GUI pass.
+            // Editor overlay: selected element's bounds + anchor/pivot cross.
+            // Drawn in a top-left pixel ortho so it lines up with the GUI pass.
             if (project->gui_show_guides) {
                 glDisable(GL_DEPTH_TEST);
                 glDisable(GL_TEXTURE_2D);
@@ -1276,25 +1275,6 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                     glVertex2f(x0, y1); glVertex2f(x0, y0);
                     glEnd();
                 };
-                // Device frame with the preset aspect ratio, centered in the viewport.
-                const float dw = static_cast<float>(std::max(1, project->gui_device_w));
-                const float dh = static_cast<float>(std::max(1, project->gui_device_h));
-                float fx0 = static_cast<float>(viewport_x);
-                float fy0 = static_cast<float>(viewport_y);
-                float fw_vp = static_cast<float>(viewport_width);
-                float fh_vp = static_cast<float>(viewport_height);
-                float box_w = fw_vp, box_h = fw_vp * dh / dw;
-                if (box_h > fh_vp) { box_h = fh_vp; box_w = fh_vp * dw / dh; }
-                const float bx0 = fx0 + (fw_vp - box_w) * 0.5f;
-                const float by0 = fy0 + (fh_vp - box_h) * 0.5f;
-                const float bx1 = bx0 + box_w;
-                const float by1 = by0 + box_h;
-                glColor4f(0.45f, 0.74f, 1.0f, 0.9f);
-                rect_lines(bx0, by0, bx1, by1);
-                // Safe area inset 5%.
-                glColor4f(0.35f, 0.9f, 0.55f, 0.75f);
-                rect_lines(bx0 + box_w * 0.05f, by0 + box_h * 0.05f,
-                           bx1 - box_w * 0.05f, by1 - box_h * 0.05f);
                 // Selected element outline + anchor cross.
                 if (project->gui_selected_node != 0 &&
                     project->starter_gui.has(project->gui_selected_node)) {
