@@ -255,6 +255,10 @@ bool gui_room_ui_from_json(const std::string& room_json, GuiDocument& out,
 // ui == nullptr). Preserves all other top-level fields.
 std::string gui_room_ui_embed(const std::string& room_json, const GuiDocument* ui);
 
+// Relative image asset path rules (no URLs/drive letters/absolute paths,
+// no ".." segments, ASCII whitelist). Empty path is valid (no image).
+bool gui_validate_image_path(const std::string& path, std::string* error = nullptr);
+
 // ---- Text helpers --------------------------------------------------------
 
 // Strips control characters except '\n' and '\t', replaces invalid UTF-8

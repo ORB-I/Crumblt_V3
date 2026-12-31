@@ -444,6 +444,15 @@ bool normalize_property_value(GuiClass cls, const PropDef& def, GuiValue& v, con
 
 } // namespace
 
+bool gui_validate_image_path(const std::string& path, std::string* error) {
+    std::string err;
+    if (!validate_image_path(path, err)) {
+        if (error) *error = err;
+        return false;
+    }
+    return true;
+}
+
 // ---- Class helpers --------------------------------------------------------
 
 const char* gui_class_name(GuiClass cls) {

@@ -27,6 +27,9 @@
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/gui.hpp"
 #include "crumblt/core/gui_script.hpp"
+#include "crumblt/core/gui_render.hpp"
+#include <chrono>
+#include <cstdlib>
 #include "crumblt/core/raytrace_gl.hpp"
 #include <filesystem>
 #include <fstream>
@@ -9319,6 +9322,489 @@ print("gui-unbound-ok")
             CHECK(wrong_root.reset(GuiClass::PlayerGui));
             CHECK(gui_apply_starter_gui(wrong_root, pg2, false, &cerr) == 0);
             CHECK(!cerr.empty());
+        }
+
+
+        // 14a. 2D GUI renderer: font atlas, display list, clipping, rich text,
+        // text box caret/placeholder, images, draw-call batching, golden dump.
+        {
+            using namespace crumblt::gui;
+            // Font mapping and atlas coverage.
+            CHECK(gui_font_codepoint('a') == 'A');
+            CHECK(gui_font_codepoint('z') == 'Z');
+            CHECK(gui_font_codepoint(0x00E9) == '?');
+            CHECK(gui_font_codepoint(7) == '?');
+            CHECK(gui_font_atlas_index('A') == 'A' - 32);
+            CHECK(std::string(gui_font_glyph_rows('A')).size() == 15);
+            const std::vector<uint8_t> atlas = build_gui_font_atlas();
+            const size_t gaz_w = static_cast<size_t>(kGuiFontAtlasCols * kGuiFontCellW);
+            const size_t gaz_h = static_cast<size_t>(kGuiFontAtlasRows * kGuiFontCellH);
+            CHECK(atlas.size() == gaz_w * gaz_h);
+            {
+                const int wcx = (kGuiFontWhiteCell % kGuiFontAtlasCols) * kGuiFontCellW;
+                const int wcy = (kGuiFontWhiteCell / kGuiFontAtlasCols) * kGuiFontCellH;
+                bool white_ok = true;
+                for (int y = 0; y < kGuiFontCellH; ++y)
+                    for (int x = 0; x < kGuiFontCellW; ++x)
+                        if (atlas[static_cast<size_t>(wcy + y) * gaz_w + static_cast<size_t>(wcx + x)] != 255)
+                            white_ok = false;
+                CHECK(white_ok);
+                bool space_blank = true;
+                for (int y = 0; y < kGuiFontCellH; ++y)
+                    for (int x = 0; x < kGuiFontCellW; ++x)
+                        if (atlas[static_cast<size_t>(y) * gaz_w + static_cast<size_t>(x)] != 0) space_blank = false;
+                CHECK(space_blank);
+                int ink = 0;
+                const int idx = gui_font_atlas_index('A');
+                const int ax = (idx % kGuiFontAtlasCols) * kGuiFontCellW;
+                const int ay = (idx / kGuiFontAtlasCols) * kGuiFontCellH;
+                for (int y = 0; y < kGuiFontCellH; ++y)
+                    for (int x = 0; x < kGuiFontCellW; ++x)
+                        if (atlas[static_cast<size_t>(ay + y) * gaz_w + static_cast<size_t>(ax + x)] != 0) ++ink;
+                CHECK(ink == 40);
+            }
+            for (uint32_t cp = 33; cp <= 126; ++cp) {
+                if (cp >= 'a' && cp <= 'z') continue; // folded to uppercase
+                const char* rows = gui_font_glyph_rows(cp);
+                int ink = 0;
+                for (int i = 0; i < 15; ++i) {
+                    CHECK(rows[i] == '#' || rows[i] == '.');
+                    if (rows[i] == '#') ++ink;
+                }
+                CHECK(ink > 0);
+            }
+
+            // Image path whitelist.
+            std::string ierr;
+            CHECK(gui_validate_image_path("textures/ui/button.png", &ierr));
+            CHECK(gui_validate_image_path("", &ierr));
+            CHECK(!gui_validate_image_path("http://example.com/x.png", &ierr));
+            CHECK(!gui_validate_image_path("https://example.com/x.png", &ierr));
+            CHECK(!gui_validate_image_path("../secret.png", &ierr));
+            CHECK(!gui_validate_image_path("C:/abs.png", &ierr));
+            CHECK(!gui_validate_image_path("/abs.png", &ierr));
+            CHECK(!gui_validate_image_path("a b.png", &ierr));
+
+            // Basic scene: panel + label, rounded corners, border, draw order.
+            auto build_scene = [](GuiRuntime& rt, uint32_t* out_panel = nullptr, uint32_t* out_label = nullptr) {
+                GuiDocument& d = rt.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                d.set_property(sg, "IgnoreGuiInset", GuiValue::make_bool(true), &err);
+                const uint32_t panel = d.create(GuiClass::Frame, sg);
+                d.set_udim2(panel, "Position", GuiUDim2{{0, 100}, {0, 100}}, &err);
+                d.set_udim2(panel, "Size", GuiUDim2{{0, 400}, {0, 200}}, &err);
+                d.set_color(panel, "BackgroundColor3", GuiColor3{0.1f, 0.2f, 0.3f}, &err);
+                d.set_color(panel, "BorderColor3", GuiColor3{1, 1, 1}, &err);
+                d.set_number(panel, "BorderSizePixel", 2.0, &err);
+                d.set_property(panel, "CornerRadius", GuiValue::make_udim(GuiUDim{0, 12}), &err);
+                const uint32_t label = d.create(GuiClass::TextLabel, panel);
+                d.set_udim2(label, "Position", GuiUDim2{{0, 10}, {0, 10}}, &err);
+                d.set_udim2(label, "Size", GuiUDim2{{0, 380}, {0, 60}}, &err);
+                d.set_number(label, "BackgroundTransparency", 1.0, &err);
+                d.set_number(label, "BorderSizePixel", 0.0, &err);
+                d.set_string(label, "Text", "Hi!", &err);
+                d.set_number(label, "FontSize", 20.0, &err);
+                d.set_color(label, "TextColor3", GuiColor3{1.0f, 0.8f, 0.2f}, &err);
+                d.set_number(label, "TextXAlignment", 0.0, &err);
+                d.set_number(label, "TextYAlignment", 0.0, &err);
+                if (out_panel) *out_panel = panel;
+                if (out_label) *out_label = label;
+            };
+            GuiRuntime rt;
+            rt.set_viewport(1600.0f, 900.0f, 1.0f);
+            uint32_t panel_id = 0, label_id = 0;
+            build_scene(rt, &panel_id, &label_id);
+            const GuiDisplayList list = build_gui_display_list(rt);
+            CHECK(list.stats.elements_drawn == 2);
+            CHECK(list.stats.text_elements == 1);
+            CHECK(list.stats.glyphs == 3);
+            CHECK(list.stats.rounded == 1);
+            CHECK(list.stats.borders == 1);
+            CHECK(list.stats.images == 0);
+            CHECK(list.viewport.scale == 1.0f && list.viewport.offset_x == 0.0f);
+            bool finite_ok = true;
+            for (const auto& p : list.primitives) {
+                if (!std::isfinite(p.rect.x) || !std::isfinite(p.rect.y) || !std::isfinite(p.rect.w) ||
+                    !std::isfinite(p.rect.h) || !std::isfinite(p.alpha) || !std::isfinite(p.color.r)) {
+                    finite_ok = false;
+                }
+            }
+            CHECK(finite_ok);
+            // Draw order: panel primitives first, then the label glyphs.
+            CHECK(!list.primitives.empty());
+            CHECK(list.primitives.front().node_id == panel_id);
+            CHECK(list.primitives.back().node_id == label_id);
+            // Rounded panel background at the laid-out rect.
+            const GuiLayoutEntry* pe = rt.layout().find(panel_id);
+            CHECK(pe != nullptr);
+            CHECK(list.primitives.front().kind == GuiPrimitiveKind::RoundedRect);
+            CHECK(std::fabs(list.primitives.front().rect.x - 100.0f) < 0.01f);
+            CHECK(std::fabs(list.primitives.front().rect.y - 100.0f) < 0.01f);
+            CHECK(std::fabs(list.primitives.front().rect.w - 400.0f) < 0.01f);
+            CHECK(std::fabs(list.primitives.front().rect.h - 200.0f) < 0.01f);
+            CHECK(std::fabs(list.primitives.front().radius - 12.0f) < 0.01f);
+            // Glyphs are the folded characters "HI!" at fontSize 20 in order.
+            std::string glyph_seq;
+            for (const auto& p : list.primitives) {
+                if (p.kind == GuiPrimitiveKind::Glyph) glyph_seq.push_back(static_cast<char>(p.codepoint));
+            }
+            CHECK(glyph_seq == "HI!");
+            for (const auto& p : list.primitives) {
+                if (p.kind != GuiPrimitiveKind::Glyph) continue;
+                CHECK(std::fabs(p.rect.w - 11.0f) < 0.01f); // 0.55 * 20
+                CHECK(std::fabs(p.rect.h - 20.0f) < 0.01f);
+                CHECK(std::fabs(p.rect.y - (100.0f + 10.0f + (24.0f - 20.0f) * 0.5f)) < 0.01f);
+            }
+            // Common UI (no images, one clip rect) batches into a single draw call.
+            CHECK(count_gui_draw_calls(list) == 1);
+            // Deterministic JSON dump round-trips as valid JSON.
+            const std::string dump_a = list.to_json();
+            const std::string dump_b = build_gui_display_list(rt).to_json();
+            CHECK(dump_a == dump_b);
+            CHECK(dump_a.find("\"kind\":\"glyph\"") != std::string::npos);
+            CHECK(dump_a.find("\"kind\":\"rounded_rect\"") != std::string::npos);
+            crumblt::json::Value parsed_dump;
+            std::string jerr;
+            CHECK(crumblt::json::Value::parse(dump_a, parsed_dump, jerr));
+            // Golden display list file (update with CRUMBLT_UPDATE_GUI_GOLDEN=1).
+            {
+                std::string golden_path;
+                for (const char* cand : {"tests/golden/gui_display_list_basic.json",
+                                         "../tests/golden/gui_display_list_basic.json",
+                                         "../../tests/golden/gui_display_list_basic.json"}) {
+                    if (std::filesystem::exists(cand)) {
+                        golden_path = cand;
+                        break;
+                    }
+                }
+                const char* upd = std::getenv("CRUMBLT_UPDATE_GUI_GOLDEN");
+                if (upd && upd[0] == '1') {
+                    std::filesystem::create_directories("tests/golden");
+                    std::ofstream gf("tests/golden/gui_display_list_basic.json", std::ios::binary);
+                    gf << dump_a;
+                    golden_path = "tests/golden/gui_display_list_basic.json";
+                }
+                CHECK(!golden_path.empty());
+                if (!golden_path.empty()) {
+                    std::ifstream gf(golden_path, std::ios::binary);
+                    std::stringstream gs;
+                    gs << gf.rdbuf();
+                    CHECK(gs.str() == dump_a);
+                }
+            }
+
+            // Rich text: bold / italic / underline / color tags.
+            {
+                GuiRuntime r2;
+                r2.set_viewport(1600.0f, 900.0f, 1.0f);
+                GuiDocument& d = r2.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                const uint32_t lbl = d.create(GuiClass::TextLabel, sg);
+                d.set_udim2(lbl, "Position", GuiUDim2{{0, 0}, {0, 0}}, &err);
+                d.set_udim2(lbl, "Size", GuiUDim2{{0, 800}, {0, 60}}, &err);
+                d.set_number(lbl, "BackgroundTransparency", 1.0, &err);
+                d.set_number(lbl, "BorderSizePixel", 0.0, &err);
+                d.set_bool(lbl, "RichText", true, &err);
+                d.set_bool(lbl, "TextWrapped", false, &err);
+                d.set_string(lbl, "Text", "<b>Bo</b><i>ld</i><u>u</u><color=#ff0000>r</color>", &err);
+                d.set_number(lbl, "FontSize", 20.0, &err);
+                d.set_number(lbl, "TextXAlignment", 0.0, &err);
+                const GuiDisplayList rl = build_gui_display_list(r2);
+                int glyphs = 0, underline_rules = 0, bold = 0, italic = 0;
+                GuiColor3 last_color{};
+                std::string seq;
+                for (const auto& p : rl.primitives) {
+                    if (p.kind == GuiPrimitiveKind::Glyph) {
+                        ++glyphs;
+                        seq.push_back(static_cast<char>(p.codepoint));
+                        if (p.bold) ++bold;
+                        if (p.italic) ++italic;
+                        last_color = p.color;
+                    } else if (p.kind == GuiPrimitiveKind::TextRule) {
+                        ++underline_rules;
+                        CHECK(p.alpha > 0.99f);
+                    }
+                }
+                CHECK(seq == "BOLDUR");
+                CHECK(glyphs == 6);
+                CHECK(bold == 2);
+                CHECK(italic == 2);
+                CHECK(underline_rules == 1);
+                CHECK(std::fabs(last_color.r - 1.0f) < 0.01f && std::fabs(last_color.g) < 0.01f &&
+                      std::fabs(last_color.b) < 0.01f);
+            }
+
+            // TextBox: placeholder, focus caret, typing, release focus.
+            {
+                GuiRuntime r3;
+                r3.set_viewport(1600.0f, 900.0f, 1.0f);
+                GuiDocument& d = r3.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                const uint32_t tb = d.create(GuiClass::TextBox, sg);
+                d.set_udim2(tb, "Position", GuiUDim2{{0, 20}, {0, 30}}, &err);
+                d.set_udim2(tb, "Size", GuiUDim2{{0, 300}, {0, 40}}, &err);
+                d.set_number(tb, "BackgroundTransparency", 1.0, &err);
+                d.set_number(tb, "BorderSizePixel", 0.0, &err);
+                d.set_string(tb, "PlaceholderText", "Type here", &err);
+                d.set_number(tb, "FontSize", 20.0, &err);
+                d.set_number(tb, "TextXAlignment", 0.0, &err);
+                d.set_number(tb, "TextYAlignment", 0.0, &err);
+                d.set_color(tb, "TextColor3", GuiColor3{1, 1, 1}, &err);
+                auto count_text_rules = [](const GuiDisplayList& l) {
+                    size_t n = 0;
+                    for (const auto& p : l.primitives)
+                        if (p.kind == GuiPrimitiveKind::TextRule) ++n;
+                    return n;
+                };
+                auto glyph_count = [](const GuiDisplayList& l) {
+                    size_t n = 0;
+                    for (const auto& p : l.primitives)
+                        if (p.kind == GuiPrimitiveKind::Glyph) ++n;
+                    return n;
+                };
+                // Unfocused empty TextBox: placeholder only, no caret.
+                {
+                    const GuiDisplayList l = build_gui_display_list(r3);
+                    CHECK(glyph_count(l) == 8); // "Typehere"
+                    CHECK(count_text_rules(l) == 0);
+                }
+                r3.focus_node(tb);
+                {
+                    const GuiDisplayList l = build_gui_display_list(r3);
+                    // "Type here" has one space skipped -> 8 glyphs, caret at the start (placeholder).
+                    CHECK(glyph_count(l) == 8);
+                    CHECK(count_text_rules(l) == 1);
+                    float caret_x = 0.0f;
+                    for (const auto& p : l.primitives)
+                        if (p.kind == GuiPrimitiveKind::TextRule) caret_x = p.rect.x;
+                    CHECK(std::fabs(caret_x - 20.5f) < 0.01f); // block left + 0.5 caret inset
+                }
+                r3.set_text_box_text(tb, "ab");
+                {
+                    const GuiDisplayList l = build_gui_display_list(r3);
+                    CHECK(glyph_count(l) == 2);
+                    CHECK(count_text_rules(l) == 1);
+                    float caret_x = 0.0f;
+                    for (const auto& p : l.primitives)
+                        if (p.kind == GuiPrimitiveKind::TextRule) caret_x = p.rect.x;
+                    // 20 + 2 * 0.55 * 20 + 0.5
+                    CHECK(std::fabs(caret_x - (20.0f + 22.0f + 0.5f)) < 0.01f);
+                }
+                r3.key_char("c");
+                CHECK(r3.text_box_text(tb) == "abc");
+                CHECK(glyph_count(build_gui_display_list(r3)) == 3);
+                r3.key_escape();
+                CHECK(r3.focused() == 0);
+                {
+                    const GuiDisplayList l = build_gui_display_list(r3);
+                    CHECK(glyph_count(l) == 3);
+                    CHECK(count_text_rules(l) == 0);
+                }
+                // Caret hidden for non-editable TextBox.
+                d.set_bool(tb, "TextEditable", false, &err);
+                r3.focus_node(tb);
+                CHECK(count_text_rules(build_gui_display_list(r3)) == 0);
+            }
+
+            // Line wrapping matches measure_text_size and produces two rows.
+            {
+                GuiRuntime r4;
+                r4.set_viewport(1600.0f, 900.0f, 1.0f);
+                GuiDocument& d = r4.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                const uint32_t lbl = d.create(GuiClass::TextLabel, sg);
+                d.set_udim2(lbl, "Position", GuiUDim2{{0, 0}, {0, 0}}, &err);
+                d.set_udim2(lbl, "Size", GuiUDim2{{0, 80}, {0, 100}}, &err);
+                d.set_number(lbl, "BackgroundTransparency", 1.0, &err);
+                d.set_number(lbl, "BorderSizePixel", 0.0, &err);
+                d.set_number(lbl, "FontSize", 20.0, &err);
+                d.set_bool(lbl, "TextWrapped", true, &err);
+                d.set_bool(lbl, "RichText", false, &err);
+                d.set_number(lbl, "TextXAlignment", 0.0, &err);
+                d.set_number(lbl, "TextYAlignment", 0.0, &err);
+                d.set_string(lbl, "Text", "aaa bbb ccc", &err);
+                const GuiVec2 measured = measure_text_size("aaa bbb ccc", 20, true, 80.0f, 1.0f);
+                CHECK(std::fabs(measured.y - 48.0f) < 0.01f); // two lines * 1.2 * 20
+                const GuiDisplayList l = build_gui_display_list(r4);
+                float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+                int glyphs = 0;
+                for (const auto& p : l.primitives) {
+                    if (p.kind != GuiPrimitiveKind::Glyph) continue;
+                    ++glyphs;
+                    min_x = std::min(min_x, p.rect.x);
+                    max_x = std::max(max_x, p.rect.x + p.rect.w);
+                    min_y = std::min(min_y, p.rect.y);
+                    max_y = std::max(max_y, p.rect.y + p.rect.h);
+                }
+                CHECK(glyphs == 9); // "aaabbbccc"
+                CHECK(max_x - min_x <= 80.0f + 0.01f);
+                CHECK(std::fabs((max_y - min_y) - (48.0f - (24.0f - 20.0f))) < 0.01f);
+            }
+
+            // Clipping, rotation, images, TextScaled, MaxVisibleGraphemes.
+            {
+                GuiRuntime r5;
+                r5.set_viewport(1600.0f, 900.0f, 1.0f);
+                GuiDocument& d = r5.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                const uint32_t scroll = d.create(GuiClass::ScrollingFrame, sg);
+                d.set_udim2(scroll, "Position", GuiUDim2{{0, 50}, {0, 50}}, &err);
+                d.set_udim2(scroll, "Size", GuiUDim2{{0, 100}, {0, 100}}, &err);
+                d.set_bool(scroll, "ClipsDescendants", true, &err);
+                d.set_number(scroll, "BackgroundTransparency", 1.0, &err);
+                d.set_number(scroll, "BorderSizePixel", 0.0, &err);
+                const uint32_t child = d.create(GuiClass::Frame, scroll);
+                d.set_udim2(child, "Position", GuiUDim2{{0, 0}, {0, 80}}, &err);
+                d.set_udim2(child, "Size", GuiUDim2{{0, 50}, {0, 50}}, &err);
+                d.set_color(child, "BackgroundColor3", GuiColor3{1, 0, 0}, &err);
+                d.set_number(child, "BorderSizePixel", 0.0, &err);
+                d.set_number(child, "Rotation", 30.0, &err);
+                const uint32_t img_ok = d.create(GuiClass::ImageLabel, sg);
+                d.set_udim2(img_ok, "Size", GuiUDim2{{0, 64}, {0, 64}}, &err);
+                d.set_number(img_ok, "BackgroundTransparency", 1.0, &err);
+                d.set_number(img_ok, "BorderSizePixel", 0.0, &err);
+                d.set_string(img_ok, "Image", "textures/ui/missing_but_allowed.png", &err);
+                const uint32_t img_bad = d.create(GuiClass::ImageLabel, sg);
+                d.set_udim2(img_bad, "Size", GuiUDim2{{0, 64}, {0, 64}}, &err);
+                d.set_number(img_bad, "BackgroundTransparency", 1.0, &err);
+                d.set_number(img_bad, "BorderSizePixel", 0.0, &err);
+                // Rejected remote URL (property set fails; Image stays empty).
+                CHECK(!d.set_string(img_bad, "Image", "https://example.com/a.png", &err));
+                CHECK(!d.set_string(img_bad, "Image", "../escape.png", &err));
+                d.set_string(img_bad, "Image", "anim.gif", &err); // valid path, unsupported ext
+                const uint32_t big_label = d.create(GuiClass::TextLabel, sg);
+                d.set_udim2(big_label, "Size", GuiUDim2{{0, 60}, {0, 18}}, &err);
+                d.set_number(big_label, "BackgroundTransparency", 1.0, &err);
+                d.set_number(big_label, "BorderSizePixel", 0.0, &err);
+                d.set_string(big_label, "Text", "LONG TEXT", &err);
+                d.set_number(big_label, "FontSize", 40.0, &err);
+                d.set_bool(big_label, "TextScaled", true, &err);
+                const uint32_t short_label = d.create(GuiClass::TextLabel, sg);
+                d.set_udim2(short_label, "Size", GuiUDim2{{0, 200}, {0, 40}}, &err);
+                d.set_number(short_label, "BackgroundTransparency", 1.0, &err);
+                d.set_number(short_label, "BorderSizePixel", 0.0, &err);
+                d.set_string(short_label, "Text", "abcdef", &err);
+                d.set_number(short_label, "FontSize", 20.0, &err);
+                d.set_number(short_label, "MaxVisibleGraphemes", 3.0, &err);
+
+                const GuiDisplayList l = build_gui_display_list(r5);
+                const GuiLayoutEntry* ce = r5.layout().find(child);
+                const GuiLayoutEntry* se = r5.layout().find(scroll);
+                CHECK(ce != nullptr && se != nullptr);
+                CHECK(l.stats.images == 2);
+                CHECK(l.stats.images_unique == 1);
+                CHECK(l.stats.images_missing == 1);
+                CHECK(l.stats.image_paths.size() == 1 && l.stats.image_paths[0] == "textures/ui/missing_but_allowed.png");
+                CHECK(l.stats.missing_image_paths.size() == 1 && l.stats.missing_image_paths[0] == "anim.gif");
+                bool child_seen = false, bad_seen = false, ok_seen = false;
+                float max_scaled_fs = 0.0f;
+                int short_glyphs = 0, big_glyphs = 0;
+                for (const auto& p : l.primitives) {
+                    if (p.node_id == child) {
+                        child_seen = true;
+                        CHECK(p.rotation == 30.0f);
+                        CHECK(std::fabs(p.pivot.x - ce->pivot.x) < 0.01f);
+                        CHECK(p.clip_active);
+                        CHECK(std::fabs(p.clip_rect.x - 50.0f) < 0.01f);
+                        CHECK(std::fabs(p.clip_rect.y - 50.0f) < 0.01f);
+                        CHECK(std::fabs(p.clip_rect.w - 100.0f) < 0.01f);
+                        CHECK(std::fabs(p.clip_rect.h - 100.0f) < 0.01f);
+                    }
+                    if (p.kind == GuiPrimitiveKind::Image && p.node_id == img_bad) {
+                        bad_seen = true;
+                        CHECK(p.image_missing);
+                    }
+                    if (p.kind == GuiPrimitiveKind::Image && p.node_id == img_ok) {
+                        ok_seen = true;
+                        CHECK(!p.image_missing);
+                    }
+                    if (p.kind == GuiPrimitiveKind::Glyph && p.node_id == big_label) {
+                        ++big_glyphs;
+                        max_scaled_fs = std::max(max_scaled_fs, p.font_size);
+                    }
+                    if (p.kind == GuiPrimitiveKind::Glyph && p.node_id == short_label) ++short_glyphs;
+                }
+                CHECK(child_seen && bad_seen && ok_seen);
+                CHECK(big_glyphs == 8); // "LONGTEXT"
+                CHECK(max_scaled_fs < 40.0f && max_scaled_fs >= 1.0f);
+                CHECK(short_glyphs == 3);
+                // Image primitives split the batch; bounded count.
+                CHECK(count_gui_draw_calls(l) <= 6);
+            }
+
+            // Performance: 500 elements + 50 text labels, display list <= 2 ms.
+            {
+                GuiRuntime perf;
+                perf.set_viewport(1920.0f, 1080.0f, 1.0f);
+                GuiDocument& d = perf.document();
+                d.reset(GuiClass::PlayerGui);
+                std::string err;
+                const uint32_t sg = d.create(GuiClass::ScreenGui, d.root());
+                size_t elements = 0, texts = 0;
+                int row = 0;
+                for (int r = 0; r < 9; ++r) {
+                    for (int c = 0; c < 10; ++c) {
+                        const uint32_t cell = d.create(GuiClass::Frame, sg);
+                        d.set_udim2(cell, "Position",
+                                    GuiUDim2{{0, static_cast<float>(20 + c * 155)}, {0, static_cast<float>(20 + r * 100)}},
+                                    &err);
+                        d.set_udim2(cell, "Size", GuiUDim2{{0, 140}, {0, 84}}, &err);
+                        ++elements;
+                        for (int k = 0; k < 4; ++k) {
+                            const uint32_t bar = d.create(GuiClass::Frame, cell);
+                            d.set_udim2(bar, "Position", GuiUDim2{{0, 4}, {0, static_cast<float>(24 + k * 12)}}, &err);
+                            d.set_udim2(bar, "Size", GuiUDim2{{0, 120}, {0, 8}}, &err);
+                            ++elements;
+                        }
+                        if (row < 50) {
+                            const uint32_t lbl = d.create(GuiClass::TextLabel, cell);
+                            d.set_udim2(lbl, "Position", GuiUDim2{{0, 4}, {0, 4}}, &err);
+                            d.set_udim2(lbl, "Size", GuiUDim2{{0, 130}, {0, 20}}, &err);
+                            d.set_number(lbl, "BackgroundTransparency", 1.0, &err);
+                            d.set_number(lbl, "BorderSizePixel", 0.0, &err);
+                            d.set_string(lbl, "Text", "Item label", &err);
+                            d.set_number(lbl, "FontSize", 14.0, &err);
+                            ++texts;
+                            ++elements;
+                        }
+                        ++row;
+                    }
+                }
+                CHECK(elements == 500);
+                CHECK(texts == 50);
+                CHECK(perf.document().node_count() == 1 + 1 + 500); // root + ScreenGui + elements
+                (void)perf.layout(); // warm layout cache; benchmark the per-frame display list
+                const GuiDisplayList warm = build_gui_display_list(perf);
+                CHECK(warm.stats.elements_drawn == 500);
+                CHECK(warm.stats.text_elements == 50);
+                CHECK(warm.stats.glyphs >= 50 * 9);
+                const size_t perf_calls = count_gui_draw_calls(warm);
+                CHECK(perf_calls <= 64);
+                const int iters = 100;
+                const auto t0 = std::chrono::steady_clock::now();
+                size_t sink = 0;
+                for (int i = 0; i < iters; ++i) {
+                    const GuiDisplayList l = build_gui_display_list(perf);
+                    sink += l.primitives.size();
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                CHECK(sink > 0);
+                const double avg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                std::cout << "[gui_render] 500 elements + 50 texts: display list avg " << avg_ms
+                          << " ms, primitives " << warm.primitives.size() << ", draw calls " << perf_calls
+                          << "\n";
+                CHECK(avg_ms <= 2.0);
+            }
         }
 
 std::cout << "all tests passed\n";

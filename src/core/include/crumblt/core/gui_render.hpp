@@ -1,0 +1,156 @@
+#pragma once
+// M5 2D GUI renderer: deterministic CPU display-list builder (no GL needed,
+// unit-testable) plus a fixed-function OpenGL 1.1 painter that draws the
+// display list after the 3D world pass. Text uses an original 3x5 bitmap font
+// bundled in code (CC0, see assets/fonts/LICENSE-crumblt-bitmap.txt) rasterised
+// into a cached 11x20-cell alpha atlas; glyph advances and line heights match
+// measure_text_size() in gui.hpp so layout and pixels agree.
+#include "crumblt/core/gui.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace crumblt::gui {
+
+// ---- Bitmap font ---------------------------------------------------------
+
+// Maps a Unicode codepoint to the glyph actually drawn: ASCII lowercase folds
+// to uppercase; unsupported codepoints fall back to '?'.
+uint32_t gui_font_codepoint(uint32_t cp);
+// The 5 rows of a glyph; each row has 3 columns, '#' = ink, ' ' = empty.
+const char* gui_font_glyph_rows(uint32_t mapped_codepoint);
+// Atlas geometry (COLUMNS x ROWS cells, cell width/height in texels).
+inline constexpr int kGuiFontAtlasCols = 16;
+inline constexpr int kGuiFontAtlasRows = 8;
+inline constexpr int kGuiFontCellW = 11;
+inline constexpr int kGuiFontCellH = 20;
+inline constexpr uint32_t kGuiFontWhiteCell = 95; // alpha atlas cell filled white
+int gui_font_atlas_index(uint32_t cp);
+// Rasterises the alpha atlas (8-bit coverage, COLS*CELL_W x ROWS*CELL_H).
+std::vector<uint8_t> build_gui_font_atlas();
+
+// ---- Display list ---------------------------------------------------------
+
+enum class GuiPrimitiveKind : uint8_t {
+    Rect = 0,       // solid axis-aligned quad (rotation may still apply)
+    RoundedRect,    // solid quad with quad-approximated rounded corners
+    Border,         // outline drawn as four bars (sharp corners)
+    Glyph,          // one text glyph quad sampled from the font atlas
+    TextRule,       // textured white rule (underline / caret) in the font batch
+    Image,          // image quad (or 9-slice source described by fields)
+};
+
+struct GuiPrimitive {
+    GuiPrimitiveKind kind{GuiPrimitiveKind::Rect};
+    uint32_t node_id{0};
+    GuiRect rect{};            // virtual coordinates
+    float rotation{0.0f};      // clockwise degrees about pivot (inherited from element)
+    GuiVec2 pivot{0.0f, 0.0f}; // virtual coordinates
+    GuiColor3 color{1.0f, 1.0f, 1.0f};
+    float alpha{1.0f};
+    float radius{0.0f};        // RoundedRect corner radius (virtual px)
+    float border_width{0.0f};  // Border bar thickness (virtual px)
+    // Glyph / TextRule
+    uint32_t codepoint{0};
+    float font_size{14.0f};
+    bool bold{false};
+    bool italic{false};
+    bool underline{false};
+    // Image
+    std::string image_path;
+    float image_rect_offset_x{0.0f};
+    float image_rect_offset_y{0.0f};
+    float image_rect_w{0.0f};  // 0 = full source image
+    float image_rect_h{0.0f};
+    int scale_type{0};         // enums::ScaleType_*
+    float slice_l{0.0f}, slice_t{0.0f}, slice_r{0.0f}, slice_b{0.0f};
+    float slice_scale{1.0f};
+    bool image_missing{false};
+    // Scissor state for this primitive (virtual coordinates).
+    bool clip_active{false};
+    GuiRect clip_rect{};
+};
+
+struct GuiDisplayListStats {
+    size_t elements_visited{0};
+    size_t elements_drawn{0};
+    size_t elements_skipped_hidden{0};
+    size_t text_elements{0};
+    size_t glyphs{0};           // glyph primitives (includes stroke shadow copies)
+    size_t images{0};
+    size_t images_unique{0};
+    size_t images_missing{0};
+    size_t rounded{0};
+    size_t borders{0};
+    size_t clipped{0};
+    std::vector<std::string> image_paths;         // unique, first-use order
+    std::vector<std::string> missing_image_paths; // unique, first-use order
+};
+
+struct GuiDisplayList {
+    GuiVirtualViewport viewport;
+    std::vector<GuiPrimitive> primitives;
+    GuiDisplayListStats stats;
+    // Deterministic JSON dump used by golden tests and the Studio "gui dump"
+    // console command. Floats are rounded to 3 decimals.
+    std::string to_json() const;
+};
+
+struct GuiRenderOptions {
+    bool draw_text{true};
+    bool draw_carets{true};
+    bool draw_placeholders{true};
+    bool draw_images{true};
+    float caret_blink_seconds{0.0f}; // 0 = caret solid (deterministic default)
+};
+
+// Builds the display list for the current runtime layout. The runtime layout
+// is refreshed if dirty. Primitives are emitted in draw order (back to front)
+// and never contain non-finite coordinates.
+GuiDisplayList build_gui_display_list(const GuiRuntime& runtime,
+                                      const GuiRenderOptions& options = {});
+
+// Estimated GL draw calls if rendered as-is: contiguous primitives sharing a
+// clip rectangle and a texture (solid / font / one image) form one batch.
+size_t count_gui_draw_calls(const GuiDisplayList& list);
+
+// ---- GL painter -----------------------------------------------------------
+
+// Fixed-function GL 1.1 renderer with a pimpl (no GL headers in this file).
+// Rendering uses device-pixel scissor clipping and a full-window ortho
+// projection; it saves/restores the GL state it touches.
+class GuiRenderer {
+public:
+    GuiRenderer();
+    ~GuiRenderer();
+    GuiRenderer(const GuiRenderer&) = delete;
+    GuiRenderer& operator=(const GuiRenderer&) = delete;
+
+    // Base directory for relative image paths (empty = process CWD). Only
+    // validated relative images with .png/.jpg/.jpeg/.bmp extensions load.
+    void set_asset_root(const std::string& root);
+    const std::string& asset_root() const;
+
+    // Draws the display list into the current GL context with viewport
+    // dimensions width x height (device pixels). Does not clear the target,
+    // and leaves GL state restored. Returns the number of GL draw batches.
+    size_t draw(const GuiDisplayList& list, int width, int height);
+
+    // Convenience: build the display list from the runtime and draw it.
+    size_t draw_runtime(const GuiRuntime& runtime, int width, int height,
+                        const GuiRenderOptions& options = {});
+
+    // Frees cached GPU textures (font atlas + images). Safe to call anytime.
+    void release();
+    // Image cache diagnostics (for tests/console).
+    size_t cached_image_count() const;
+    size_t missing_image_count() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace crumblt::gui

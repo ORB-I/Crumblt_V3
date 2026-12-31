@@ -1,0 +1,17 @@
+Crumblt bitmap font (gui_render.cpp)
+====================================
+
+The GUI 2D renderer ships an original 3x5 pixel font defined entirely as
+source data in src/core/src/gui_render.cpp (kGlyphBits). It was created for
+this project and contains no third-party font outlines or font files.
+
+License: CC0 1.0 Universal (public domain dedication)
+https://creativecommons.org/publicdomain/zero/1.0/
+
+To the extent possible under law, the Crumblt authors have waived all
+copyright and related or neighboring rights to this font. You may copy,
+modify, distribute and use it, including commercially, without asking
+permission. The font is provided "as is", without warranty of any kind.
+
+Image decoding in the GUI renderer uses stb_image (see third_party/stb,
+MIT License / public domain, (c) Sean Barrett).
