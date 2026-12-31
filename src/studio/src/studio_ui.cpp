@@ -1,6 +1,8 @@
 #include "studio_all.hpp"
 #include "crumblt/core/ecs/component_schema.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include <fstream>
 #include <SDL3/SDL.h>
@@ -183,6 +185,205 @@ void draw_studio_dockspace() {
     ImGui::PopStyleColor();
     ImGui::End();
 }
+
+namespace {
+// M4 Studio inspector card: animated avatar appearance + animator intent +
+// per-user preview controls (rigged model picker, clip preview, scrub, bones).
+void draw_avatar_inspector_section(crumblt::Registry& registry, entt::entity entity,
+                                   ProjectState& project, DeveloperConsole& console, bool playing) {
+    auto* avatar = registry.try_get<crumblt::ecs::Avatar>(entity);
+    auto* appearance = registry.try_get<crumblt::ecs::AvatarAppearance>(entity);
+    auto* animator = registry.try_get<crumblt::ecs::AvatarAnimator>(entity);
+    if (!avatar && !appearance && !animator) return;
+
+    static AssetListing avatar_models;
+    static std::chrono::steady_clock::time_point last_scan{};
+    const auto scan_now = std::chrono::steady_clock::now();
+    if (last_scan.time_since_epoch().count() == 0 || scan_now - last_scan > std::chrono::seconds(2)) {
+        avatar_models = scan_assets();
+        last_scan = scan_now;
+    }
+
+    ImGui::SeparatorText("Avatar (Animated Rig)");
+    std::string asset_error;
+    std::vector<std::string> clips;
+    const std::string model_asset = appearance ? appearance->model_asset : std::string{};
+    const std::string model_hash = appearance ? appearance->model_hash : std::string{};
+    const bool asset_ok = !model_asset.empty() &&
+        crumblt::avatar::AvatarRenderer::model_available(model_asset, model_hash, &asset_error, &clips);
+    if (!model_asset.empty() && !asset_ok) {
+        static std::unordered_set<std::string> warned;
+        const std::string key = std::to_string(static_cast<uint32_t>(entity)) + "|" + model_asset + "|" + model_hash;
+        if (warned.insert(key).second) {
+            console.emit_line(ConsoleLevel::Warn, "Avatar asset warning: " + asset_error);
+        }
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Asset warning: %s", asset_error.c_str());
+    } else if (model_asset.empty()) {
+        ImGui::TextDisabled("No model asset: renders the capsule fallback (legacy v1.5.0 compatible).");
+    } else {
+        ImGui::TextDisabled("Rig OK: %zu clips, skinned skeleton present.", clips.size());
+    }
+
+    ImGui::BeginDisabled(playing);
+    if (!appearance) {
+        if (ImGui::Button("Add Avatar Appearance")) {
+            appearance = &registry.emplace<crumblt::ecs::AvatarAppearance>(entity, crumblt::avatar::default_animated_appearance());
+            project.dirty = true;
+        }
+    }
+    if (appearance) {
+        ImGui::PushItemWidth(-120.0f);
+        const char* current_label = appearance->model_asset.empty() ? "(capsule only)" : appearance->model_asset.c_str();
+        if (ImGui::BeginCombo("Model Asset", current_label)) {
+            if (ImGui::Selectable("(capsule only)", appearance->model_asset.empty())) {
+                appearance->model_asset.clear();
+                appearance->model_hash.clear();
+                project.dirty = true;
+            }
+            for (const auto& m : avatar_models.models) {
+                std::string err;
+                if (!crumblt::avatar::AvatarRenderer::model_available(m.path, std::string(), &err)) continue; // rigged only
+                const bool sel = appearance->model_asset == m.path;
+                if (ImGui::Selectable(m.path.c_str(), sel)) {
+                    appearance->model_asset = m.path;
+                    appearance->model_hash = crumblt::avatar::AvatarRenderer::model_resolved_hash(m.path);
+                    project.dirty = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::InputText("Model Path", &appearance->model_asset)) project.dirty = true;
+        if (ImGui::DragFloat("Avatar Scale", &appearance->scale, 0.02f, 0.1f, 5.0f)) project.dirty = true;
+        if (ImGui::DragFloat("Avatar Height", &appearance->height, 0.02f, 0.2f, 5.0f)) project.dirty = true;
+        float tint[3] = {appearance->tint.x, appearance->tint.y, appearance->tint.z};
+        if (ImGui::ColorEdit3("Tint", tint)) { appearance->tint = crumblt::math::Vec3(tint[0], tint[1], tint[2]); project.dirty = true; }
+        float body[3] = {appearance->body_color.x, appearance->body_color.y, appearance->body_color.z};
+        if (ImGui::ColorEdit3("Body Color", body)) { appearance->body_color = crumblt::math::Vec3(body[0], body[1], body[2]); project.dirty = true; }
+        float shirt[3] = {appearance->shirt_color.x, appearance->shirt_color.y, appearance->shirt_color.z};
+        if (ImGui::ColorEdit3("Shirt Color", shirt)) { appearance->shirt_color = crumblt::math::Vec3(shirt[0], shirt[1], shirt[2]); project.dirty = true; }
+        float pants[3] = {appearance->pants_color.x, appearance->pants_color.y, appearance->pants_color.z};
+        if (ImGui::ColorEdit3("Pants Color", pants)) { appearance->pants_color = crumblt::math::Vec3(pants[0], pants[1], pants[2]); project.dirty = true; }
+        if (ImGui::InputText("Model Hash", &appearance->model_hash)) project.dirty = true;
+        if (ImGui::Button("Use Default Rig")) {
+            *appearance = crumblt::avatar::default_animated_appearance();
+            project.dirty = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Compute Hash")) {
+            appearance->model_hash = crumblt::avatar::AvatarRenderer::model_resolved_hash(appearance->model_asset);
+            project.dirty = true;
+        }
+        ImGui::PopItemWidth();
+    }
+
+    if (!animator) {
+        if (ImGui::Button("Add Avatar Animator")) {
+            animator = &registry.emplace<crumblt::ecs::AvatarAnimator>(entity, crumblt::avatar::default_avatar_animator());
+            project.dirty = true;
+        }
+    }
+    if (animator) {
+        ImGui::PushItemWidth(-120.0f);
+        ImGui::SeparatorText("Animator Intent (replicated)");
+        const char* clip_label = animator->current_clip.empty() ? "(none / locomotion)" : animator->current_clip.c_str();
+        if (ImGui::BeginCombo("Animator Clip", clip_label)) {
+            if (ImGui::Selectable("(none / locomotion)", animator->current_clip.empty())) {
+                animator->current_clip.clear();
+                project.dirty = true;
+            }
+            for (const auto& c : clips) {
+                if (ImGui::Selectable(c.c_str(), animator->current_clip == c)) {
+                    animator->current_clip = c;
+                    project.dirty = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::DragFloat("Animator Speed", &animator->speed, 0.02f, 0.1f, 3.0f)) project.dirty = true;
+        if (ImGui::Checkbox("Animator Loop", &animator->loop)) project.dirty = true;
+        if (ImGui::Checkbox("Animator Paused", &animator->paused)) project.dirty = true;
+        int auth = animator->playback_authority == 1 ? 1 : 0;
+        if (ImGui::Combo("Playback Authority", &auth, "Server Authoritative Owning Client Cosmetic ")) {
+            animator->playback_authority = static_cast<uint8_t>(auth);
+            project.dirty = true;
+        }
+        ImGui::PopItemWidth();
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SeparatorText("Preview");
+    auto& pv = project.avatar_preview;
+    if (pv.preview_entity != entity) {
+        if (ImGui::Button("Preview This Avatar")) {
+            pv.preview_entity = entity;
+            pv.time = 0.0f;
+            pv.playing = true;
+            if (pv.clip.empty()) pv.clip = "Idle";
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("(viewport preview pinned to another entity)");
+    } else {
+        ImGui::TextDisabled("Pinned preview for this entity in the Studio viewport.");
+    }
+    auto pin_here = [&]() {
+        if (pv.preview_entity != entity) {
+            pv.preview_entity = entity;
+            pv.time = 0.0f;
+        }
+    };
+    if (ImGui::BeginCombo("Preview Clip", pv.clip.c_str())) {
+        for (const auto& c : clips) {
+            const bool sel = pv.clip == c;
+            if (ImGui::Selectable(c.c_str(), sel)) {
+                pin_here();
+                pv.clip = c;
+                pv.time = 0.0f;
+                pv.playing = true;
+            }
+        }
+        if (clips.empty()) ImGui::TextDisabled("No clips (asset unavailable)");
+        ImGui::EndCombo();
+    }
+    float pv_speed = pv.speed;
+    if (ImGui::SliderFloat("Preview Speed", &pv_speed, 0.1f, 3.0f)) {
+        pin_here();
+        pv.speed = pv_speed;
+    }
+    if (ImGui::Checkbox("Loop##avatar_preview", &pv.loop)) pin_here();
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Bones##avatar_preview", &pv.show_bones)) {
+        pin_here();
+        pv.bones_entity = pv.show_bones ? entity : entt::null;
+    }
+    if (!pv.show_bones && pv.bones_entity == entity) pv.bones_entity = entt::null;
+    if (ImGui::Button(pv.playing ? "Pause" : "Play")) {
+        pin_here();
+        pv.playing = !pv.playing;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Restart")) {
+        pin_here();
+        pv.time = 0.0f;
+        pv.playing = true;
+    }
+    float duration = 4.0f;
+    if (auto* rt = crumblt::avatar::shared_renderer().runtime_for(static_cast<uint32_t>(entity))) {
+        if (const auto* model = rt->model()) {
+            const int idx = rt->resolve_script_clip(pv.clip);
+            if (idx >= 0 && static_cast<size_t>(idx) < model->clips.size() &&
+                model->clips[static_cast<size_t>(idx)].duration > 0.0f) {
+                duration = model->clips[static_cast<size_t>(idx)].duration;
+            }
+        }
+    }
+    float scrub = std::max(0.0f, std::min(pv.time, duration));
+    if (ImGui::SliderFloat("Preview Time", &scrub, 0.0f, duration)) {
+        pin_here();
+        pv.time = scrub;
+    }
+    ImGui::TextDisabled("Preview controls are per-user editor settings; appearance/animator save with the room.");
+}
+} // namespace
 
 void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& selected_entity, PlaySession& session, Camera& camera, float dt, ViewportRect& viewport_rect, ProjectState& project, GizmoState& gizmo, entt::entity& hovered_entity, DeveloperConsole& console) {
     if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false) &&
@@ -1163,6 +1364,26 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                         }
                         ImGui::EndMenu();
                     }
+                    auto add_avatar_like = [&](const char* base) {
+                        const float sx = std::round(camera.target.x);
+                        const float sz = std::round(camera.target.z);
+                        entt::entity created = create_avatar_entity(
+                            registry, next_unique_entity_name(registry, base),
+                            crumblt::math::Vec3{sx, crumblt::physics::kPlayerGroundY, sz}, svc);
+                        std::string err;
+                        if (set_entity_parent(registry, created, eid, err)) {
+                            selected_entity = created;
+                            project.dirty = true;
+                            project.atmosphere_selected = false;
+                            project.selected_service.clear();
+                            project.status_message = std::string("Added ") + base + " under " + label;
+                        } else {
+                            delete_entity(registry, created);
+                            project.status_message = std::string("Add ") + base + " rejected: " + err;
+                        }
+                    };
+                    if (ImGui::MenuItem("Add Avatar")) add_avatar_like("Avatar");
+                    if (ImGui::MenuItem("Add Dummy")) add_avatar_like("Dummy");
                     if (ImGui::MenuItem("Add WASM Server Script")) add_script("wasm", "Server", false);
                     if (ImGui::MenuItem("Add Luau Server Script")) add_script("luau", "Server", false);
                     if (ImGui::MenuItem("Add WASM Client Script")) add_script("wasm", "Client", false);
@@ -1265,6 +1486,30 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                     project.dirty = true;
                     project.status_message = "Added Part to " + display + " (" + std::string(svc) + ")";
                     begin_rename(created);
+                }
+                if (ImGui::MenuItem("Add Avatar")) {
+                    const float spawn_x = std::round(camera.target.x);
+                    const float spawn_z = std::round(camera.target.z);
+                    entt::entity created = create_avatar_entity(
+                        registry, next_unique_entity_name(registry, "Avatar"),
+                        crumblt::math::Vec3{spawn_x, crumblt::physics::kPlayerGroundY, spawn_z}, svc);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.atmosphere_selected = false;
+                    project.dirty = true;
+                    project.status_message = "Added Avatar to " + display + " (" + std::string(svc) + ")";
+                }
+                if (ImGui::MenuItem("Add Dummy")) {
+                    const float spawn_x = std::round(camera.target.x);
+                    const float spawn_z = std::round(camera.target.z);
+                    entt::entity created = create_avatar_entity(
+                        registry, next_unique_entity_name(registry, "Dummy"),
+                        crumblt::math::Vec3{spawn_x, crumblt::physics::kPlayerGroundY, spawn_z}, svc);
+                    selected_entity = created;
+                    project.selected_service.clear();
+                    project.atmosphere_selected = false;
+                    project.dirty = true;
+                    project.status_message = "Added Dummy to " + display + " (" + std::string(svc) + ")";
                 }
                 ImGui::EndDisabled();
                 // Light has a Transform so it is rejected in Lighting (Atmosphere).
@@ -1662,6 +1907,7 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             }
         }
         }
+        draw_avatar_inspector_section(registry, selected_entity, project, console, session.is_playing.load());
         ImGui::EndDisabled();
         ImGui::PopItemWidth();
     } else {
@@ -1687,7 +1933,12 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
             int max_occ = static_cast<int>(rs.max_occupants);
             if (ImGui::InputInt("Max Occupants", &max_occ)) { rs.max_occupants = static_cast<uint32_t>(std::clamp(max_occ, 1, 100000)); rs_changed = true; }
             if (ImGui::DragFloat("Interest Radius", &rs.interest_radius, 0.5f, 0.0f, 100000.0f)) rs_changed = true;
+            bool animated_preview = project.avatar_preview.animated_preview;
+            if (ImGui::Checkbox("Animated Avatar Preview", &animated_preview)) {
+                project.avatar_preview.animated_preview = animated_preview;
+            }
             ImGui::PopItemWidth();
+            ImGui::TextDisabled("Animated Avatar Preview: on = skinned rig in Studio; off = capsule-only preview. Play Mode always uses the animated rig.");
             ImGui::EndDisabled();
             if (rs_changed) { crumblt::ecs::set_room_settings(registry, rs); project.dirty = true; }
             ImGui::Separator();

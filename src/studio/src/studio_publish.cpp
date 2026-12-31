@@ -5,13 +5,17 @@
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/room_schema.hpp"
 #include "crumblt/core/supabase_client.hpp"
+#include "crumblt/core/assets.hpp"
+#include "crumblt/core/avatar_render.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 #include <ctime>
+#include <unordered_set>
 
 // Studio room upload + choosable local save location.
 //
@@ -255,6 +259,56 @@ bool sign_out_account() {
     return true;
 }
 
+namespace {
+std::string lower_ascii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+bool unsafe_logical_asset_path(const std::string& logical) {
+    if (logical.empty()) return true;
+    if (logical[0] == '/' || logical[0] == '\\') return true;
+    if (logical.size() >= 2 && logical[1] == ':') return true;
+    if (logical.find("..") != std::string::npos) return true;
+    return false;
+}
+// Checks every avatar rig referenced by room JSON: the asset must resolve
+// locally and match its recorded hash. On success fills assets with unique
+// (logical path, hash) pairs.
+bool validate_room_avatar_assets(const std::string& room_json,
+                                 std::vector<std::pair<std::string, std::string>>* out_refs,
+                                 std::string& error) {
+    if (out_refs) out_refs->clear();
+    crumblt::json::Value root;
+    std::string perr;
+    if (!crumblt::json::Value::parse(room_json, root, perr) || !root.is_object()) return true; // later validation reports parse errors
+    const crumblt::json::Value* ents = root.find("entities");
+    if (!ents || !ents->is_array()) return true;
+    std::unordered_set<std::string> seen;
+    for (const auto& ent : ents->as_array()) {
+        if (!ent.is_object()) continue;
+        const crumblt::json::Value* ap = ent.find("avatar_appearance");
+        if (!ap || !ap->is_object()) continue;
+        const crumblt::json::Value* ma = ap->find("model_asset");
+        if (!ma || !ma->is_string() || ma->as_string().empty()) continue;
+        const std::string asset = ma->as_string();
+        const crumblt::json::Value* mh = ap->find("model_hash");
+        const std::string hash = (mh && mh->is_string()) ? mh->as_string() : std::string();
+        // Key by (asset, hash): the same rig referenced by several avatars must
+        // still be validated against every recorded hash.
+        const std::string key = asset + "\n" + lower_ascii(hash);
+        if (seen.insert(key).second) {
+            if (out_refs) out_refs->push_back({asset, hash});
+            std::string aerr;
+            if (!crumblt::avatar::AvatarRenderer::model_available(asset, hash, &aerr)) {
+                error = "avatar asset validation failed for " + asset + ": " + aerr;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+} // namespace
+
 std::string serialize_room_json(const crumblt::Registry& registry,
                                 const std::string& room_name,
                                 const std::string& error_out_unused) {
@@ -262,6 +316,87 @@ std::string serialize_room_json(const crumblt::Registry& registry,
     const std::string name = room_name.empty() ? "Room-Alpha" : room_name;
     crumblt::WorldSnapshot snap = crumblt::WorldSnapshot::capture(registry, 0, name);
     return snap.to_json();
+}
+
+bool write_room_package(const crumblt::Registry& registry,
+                        const std::string& room_name,
+                        const std::string& out_dir,
+                        std::vector<RoomPackageAsset>* assets_out,
+                        std::string& error) {
+    error.clear();
+    if (assets_out) assets_out->clear();
+    namespace fs = std::filesystem;
+    const std::string name = room_name.empty() ? std::string("Room-Alpha") : room_name;
+    const std::string stem = sanitize_file_stem(name);
+    if (stem.empty() || out_dir.empty()) { error = "invalid room package name or output folder"; return false; }
+    const fs::path dir(out_dir);
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) { error = "cannot create package folder: " + out_dir; return false; }
+
+    const std::string room_json = serialize_room_json(registry, name);
+    std::vector<std::pair<std::string, std::string>> refs;
+    if (!validate_room_avatar_assets(room_json, &refs, error)) return false;
+
+    std::vector<RoomPackageAsset> assets;
+    std::unordered_set<std::string> copied_paths;
+    crumblt::json::Value asset_arr = crumblt::json::Value::make_array();
+    for (const auto& ref : refs) {
+        const std::string& logical = ref.first;
+        if (!copied_paths.insert(logical).second) continue; // already packaged once
+        if (unsafe_logical_asset_path(logical)) { error = "invalid avatar asset path: " + logical; return false; }
+        const std::string resolved = crumblt::avatar::resolve_avatar_asset_path(logical);
+        if (resolved.empty()) { error = "missing avatar asset: " + logical; return false; }
+        std::string sha, herr;
+        if (!crumblt::assets::compute_model_asset_hash(resolved, sha, herr)) {
+            error = "cannot hash avatar asset " + logical + ": " + herr; return false;
+        }
+        const fs::path src(resolved);
+        const fs::path dst = dir / fs::path(logical);
+        fs::create_directories(dst.parent_path(), ec);
+        if (ec) { error = "cannot create package asset folder: " + dst.parent_path().generic_string(); return false; }
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+        if (ec) { error = "cannot copy avatar asset " + logical + ": " + ec.message(); return false; }
+        // .gltf models reference sibling buffers/images: copy them alongside.
+        if (lower_ascii(src.extension().string()) != ".glb") {
+            for (const auto& entry : fs::directory_iterator(src.parent_path(), ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                if (entry.path().filename() == src.filename()) continue;
+                const fs::path dep_dst = dst.parent_path() / entry.path().filename();
+                fs::copy_file(entry.path(), dep_dst, fs::copy_options::overwrite_existing, ec);
+                if (ec) { error = "cannot copy avatar asset file " + entry.path().filename().string(); return false; }
+            }
+        }
+        RoomPackageAsset a;
+        a.path = logical;
+        a.sha256 = sha;
+        a.bytes = static_cast<uint64_t>(fs::file_size(dst, ec));
+        assets.push_back(a);
+        crumblt::json::Value item = crumblt::json::Value::make_object();
+        item["path"] = crumblt::json::Value::make_string(logical);
+        item["sha256"] = crumblt::json::Value::make_string(sha);
+        item["bytes"] = crumblt::json::Value::make_unsigned(a.bytes);
+        asset_arr.push_back(item);
+    }
+
+    const std::string room_file = stem + ".json";
+    {
+        std::ofstream out(dir / room_file, std::ios::binary);
+        if (!out) { error = "cannot write " + room_file; return false; }
+        out << room_json;
+        if (!out.good()) { error = "failed writing " + room_file; return false; }
+    }
+    crumblt::json::Value manifest = crumblt::json::Value::make_object();
+    manifest["room"] = crumblt::json::Value::make_string(room_file);
+    manifest["assets"] = asset_arr;
+    {
+        std::ofstream out(dir / "package_manifest.json", std::ios::binary);
+        if (!out) { error = "cannot write package_manifest.json"; return false; }
+        out << manifest.dump(2);
+        if (!out.good()) { error = "failed writing package_manifest.json"; return false; }
+    }
+    if (assets_out) *assets_out = assets;
+    return true;
 }
 
 bool upload_room_json(const std::string& supervisor_url,
@@ -275,6 +410,14 @@ bool upload_room_json(const std::string& supervisor_url,
                       std::string* listing_note_out) {
     room_id_out.clear(); uploader_out.clear();
     if (listing_note_out) listing_note_out->clear();
+    // M4: publishing validates that every referenced avatar rig resolves
+    // locally and matches its recorded hash before any upload work starts.
+    {
+        std::string avatar_error;
+        if (!validate_room_avatar_assets(room_json, nullptr, avatar_error)) {
+            error = avatar_error; return false;
+        }
+    }
     std::string resolve_error;
     const std::string base = resolve_supervisor_base(supervisor_url, resolve_error);
     if (base.empty()) { error = resolve_error.empty() ? "invalid supervisor URL" : resolve_error; return false; }

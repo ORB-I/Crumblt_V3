@@ -25,6 +25,25 @@ bool restore_account(AccountInfo& out);
 bool sign_out_account();
 std::string shared_session_path();
 
+// One avatar/asset entry recorded in a room package manifest.
+struct RoomPackageAsset {
+    std::string path;    // logical asset path (e.g. assets/models/avatar/avatar_animated_v3.glb)
+    std::string sha256;  // content hash of the copied file
+    uint64_t bytes{0};
+};
+
+// Writes a self-contained room package directory:
+//   <out_dir>/<room>.json           room snapshot (avatar fields included)
+//   <out_dir>/<asset logical path>  every referenced avatar model (+ siblings for .gltf)
+//   <out_dir>/package_manifest.json {"room": ..., "assets": [{path, sha256, bytes}]}
+// Fails when a referenced avatar asset is missing, unsafe, unreadable or does
+// not match the model_hash recorded on the avatar.
+bool write_room_package(const crumblt::Registry& registry,
+                        const std::string& room_name,
+                        const std::string& out_dir,
+                        std::vector<RoomPackageAsset>* assets_out,
+                        std::string& error);
+
 // Serializes the registry to room JSON under an explicit room name
 // (tick 0, same snapshot the local save writes). The unused parameter is
 // kept for symmetry with future validation hooks.

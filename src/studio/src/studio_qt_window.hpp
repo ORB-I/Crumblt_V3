@@ -218,6 +218,7 @@ private:
     // Scene commands (studio_qt_window.cpp).
     entt::entity addPart(const std::string& service, uint32_t parentId, const std::string& parentLabel, bool startRename);
     entt::entity addLight(const std::string& service, uint32_t parentId, const std::string& parentLabel);
+    entt::entity addAvatar(const std::string& service, uint32_t parentId, const std::string& parentLabel, bool dummy);
     entt::entity addSun(const std::string& service, uint32_t parentId, const std::string& parentLabel);
     entt::entity addPostEffect(const std::string& service, const std::string& kind, uint32_t parentId, const std::string& parentLabel);
     entt::entity addScript(const std::string& service, const std::string& runtime, const std::string& context, bool isModule, uint32_t parentId, const std::string& parentLabel);
@@ -227,6 +228,7 @@ private:
 
     // Inspector builders (studio_qt_panels.cpp).
     void buildEntityInspector(entt::entity entity, QVBoxLayout* layout);
+    void buildAvatarInspectorCard(entt::entity entity, QVBoxLayout* layout, bool playing);
     void buildServiceInspector(const std::string& service, QVBoxLayout* layout);
     void addSchemaComponent(entt::entity entity, const crumblt::ecs::ComponentSchema& schema, void* comp, QVBoxLayout* layout);
     void addFieldRow(QFormLayout* form, const crumblt::ecs::FieldSchema& field, void* comp, entt::entity entity);

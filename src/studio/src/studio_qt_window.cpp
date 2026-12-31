@@ -681,6 +681,7 @@ void StudioWindow::buildDocks() {
     };
     auto* addPartBtn = mkBtn(QStringLiteral("+ Part"), QStringLiteral("Add a Part to Workspace"), QStringLiteral("hierarchyAddPart"), "");
     auto* addLightBtn = mkBtn(QStringLiteral("+ Light"), QStringLiteral("Add a Light to Workspace"), QStringLiteral("hierarchyAddLight"), "");
+    auto* addAvatarBtn = mkBtn(QStringLiteral("+ Avatar"), QStringLiteral("Add an animated Avatar to Workspace"), QStringLiteral("hierarchyAddAvatar"), "");
     auto* addSunBtn = mkBtn(QStringLiteral("+ Sun"), QStringLiteral("Add a Sun to Atmosphere"), QStringLiteral("hierarchyAddSun"), "");
     auto* dupBtn = mkBtn(QStringLiteral("Dup"), QStringLiteral("Duplicate selection (Ctrl+D)"), QStringLiteral("hierarchyDup"), "");
     auto* delBtn = mkBtn(QStringLiteral("Del"), QStringLiteral("Delete selection"), QStringLiteral("hierarchyDel"), "");
@@ -692,6 +693,9 @@ void StudioWindow::buildDocks() {
     });
     connect(addLightBtn, &QPushButton::clicked, this, [this]() {
         addLight(QStringLiteral("Workspace").toStdString(), 0, std::string());
+    });
+    connect(addAvatarBtn, &QPushButton::clicked, this, [this]() {
+        addAvatar(QStringLiteral("Workspace").toStdString(), 0, std::string(), false);
     });
     connect(addSunBtn, &QPushButton::clicked, this, [this]() {
         addSun(QStringLiteral("Lighting").toStdString(), 0, std::string());
@@ -1542,6 +1546,34 @@ entt::entity StudioWindow::addLight(const std::string& service, uint32_t parentI
     project.atmosphere_selected = false;
     markDirty(parentLabel.empty() ? ("Added Light to " + disp + " (no physical body; position + aim are on its Transform)")
                                   : ("Added Light under " + parentLabel));
+    selectEntity(created, true);
+    afterSceneChanged(true, false);
+    setStatus(project.status_message);
+    return created;
+}
+
+entt::entity StudioWindow::addAvatar(const std::string& service, uint32_t parentId, const std::string& parentLabel, bool dummy) {
+    if (session.is_playing.load()) return entt::null;
+    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string("Workspace") : service);
+    const float sx = std::round(camera.target.x);
+    const float sz = std::round(camera.target.z);
+    const std::string base = dummy ? "Dummy" : "Avatar";
+    entt::entity created = create_avatar_entity(
+        registry, next_unique_entity_name(registry, base),
+        crumblt::math::Vec3{sx, crumblt::physics::kPlayerGroundY, sz}, svc);
+    if (!parentLabel.empty()) {
+        std::string err;
+        if (!set_entity_parent(registry, created, parentId, err)) {
+            delete_entity(registry, created);
+            setStatus("Add " + base + " rejected: " + err);
+            return entt::null;
+        }
+    }
+    const std::string disp = crumblt::ecs::service_display_name(svc);
+    project.selected_service.clear();
+    project.atmosphere_selected = false;
+    markDirty(parentLabel.empty() ? ("Added " + base + " to " + disp + " (" + svc + ")")
+                                  : ("Added " + base + " under " + parentLabel));
     selectEntity(created, true);
     afterSceneChanged(true, false);
     setStatus(project.status_message);

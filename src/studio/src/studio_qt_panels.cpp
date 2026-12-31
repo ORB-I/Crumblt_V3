@@ -33,8 +33,11 @@
 #include <QVBoxLayout>
 
 #include "crumblt/core/aa_gl.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -812,6 +815,16 @@ QMenu* StudioWindow::buildHierarchyContextMenu(QTreeWidgetItem* item) {
     connect(addSunAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
         addSun(svc, parentId, parentLabel);
     });
+    QAction* addAvatarAct = menu->addAction(QStringLiteral("Add Avatar"));
+    addAvatarAct->setEnabled(!playing && canParentChildren);
+    connect(addAvatarAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
+        addAvatar(svc, parentId, parentLabel, false);
+    });
+    QAction* addDummyAct = menu->addAction(QStringLiteral("Add Dummy"));
+    addDummyAct->setEnabled(!playing && canParentChildren);
+    connect(addDummyAct, &QAction::triggered, this, [this, svc, parentId, parentLabel]() {
+        addAvatar(svc, parentId, parentLabel, true);
+    });
 
     QMenu* fxMenu = menu->addMenu(QStringLiteral("Add Post FX"));
     fxMenu->setEnabled(!playing && canAddEffects);
@@ -1138,6 +1151,7 @@ void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout
     };
     addComponentSection(true, QStringLiteral("BASE COMPONENTS"));
     addComponentSection(false, QStringLiteral("ATTACHED COMPONENTS"));
+    buildAvatarInspectorCard(entity, layout, playing);
 
     // Script file actions.
     if (auto* script = registry.try_get<Script>(entity)) {
@@ -1190,6 +1204,398 @@ void StudioWindow::buildEntityInspector(entt::entity entity, QVBoxLayout* layout
         connect(openBtn, &QPushButton::clicked, this, [this, entity]() { openScriptEditor(entity); });
         scl->addWidget(openBtn);
     }
+}
+
+void StudioWindow::buildAvatarInspectorCard(entt::entity entity, QVBoxLayout* layout, bool playing) {
+    using namespace crumblt::ecs;
+    auto* avatar = registry.try_get<Avatar>(entity);
+    auto* appearance = registry.try_get<AvatarAppearance>(entity);
+    auto* animator = registry.try_get<AvatarAnimator>(entity);
+    if (!avatar && !appearance && !animator) return;
+
+    static AssetListing avatar_models;
+    static std::chrono::steady_clock::time_point last_scan{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_scan.time_since_epoch().count() == 0 || now - last_scan > std::chrono::seconds(2)) {
+        avatar_models = crumblt::studio_project::scan_assets();
+        last_scan = now;
+    }
+
+    const std::string model_asset = appearance ? appearance->model_asset : std::string{};
+    const std::string model_hash = appearance ? appearance->model_hash : std::string{};
+    std::string asset_error;
+    std::vector<std::string> clips;
+    const bool asset_ok = !model_asset.empty() &&
+        crumblt::avatar::AvatarRenderer::model_available(model_asset, model_hash, &asset_error, &clips);
+    if (!model_asset.empty() && !asset_ok) {
+        static std::unordered_set<std::string> warned;
+        const std::string key = std::to_string(static_cast<uint32_t>(entity)) + "|" + model_asset + "|" + model_hash;
+        if (warned.insert(key).second) console.warn("Avatar asset warning: " + asset_error);
+    }
+
+    QFrame* card = addCard(layout, QStringLiteral("Avatar (Animated Rig)"),
+        QStringLiteral("Appearance + animation intent replicate with the room. Preview controls are per-user editor settings."));
+    QVBoxLayout* body = cardBody(card);
+    QFormLayout* form = addForm(body, card);
+
+    auto* assetStatus = new QLabel(card);
+    assetStatus->setWordWrap(true);
+    assetStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    if (model_asset.empty()) {
+        assetStatus->setObjectName(QStringLiteral("cardHint"));
+        assetStatus->setText(QStringLiteral("No model asset: renders the capsule fallback (legacy v1.5.0 compatible)."));
+    } else if (!asset_ok) {
+        assetStatus->setObjectName(QStringLiteral("warningText"));
+        assetStatus->setText(QStringLiteral("Asset warning: %1").arg(qs(asset_error)));
+    } else {
+        assetStatus->setObjectName(QStringLiteral("cardHint"));
+        assetStatus->setText(QStringLiteral("Rig OK: %1 clips, skinned skeleton present.").arg(clips.size()));
+    }
+    body->addWidget(assetStatus);
+
+    auto refreshSoon = [this]() {
+        QTimer::singleShot(0, this, [this]() { refreshInspector(); });
+    };
+    auto touchRoom = [this]() {
+        markDirty();
+        afterSceneChanged(false, false);
+        if (viewport_) viewport_->update();
+    };
+
+    // Appearance: model asset / hash / transform / colours.
+    if (!appearance) {
+        auto* addBtn = new QPushButton(QStringLiteral("Add Avatar Appearance"), card);
+        connect(addBtn, &QPushButton::clicked, this, [this, entity, refreshSoon]() {
+            if (!registry.valid(entity) || registry.try_get<AvatarAppearance>(entity)) return;
+            registry.emplace<AvatarAppearance>(entity, crumblt::avatar::default_animated_appearance());
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        body->addWidget(addBtn);
+    } else {
+        auto* modelCombo = new QComboBox(card);
+        modelCombo->addItem(QStringLiteral("(capsule only)"), QString());
+        int modelIdx = appearance->model_asset.empty() ? 0 : -1;
+        for (size_t i = 0; i < avatar_models.models.size(); ++i) {
+            const std::string& path = avatar_models.models[i].path;
+            std::string err;
+            if (!crumblt::avatar::AvatarRenderer::model_available(path, std::string(), &err)) continue;
+            modelCombo->addItem(qs(path), qs(path));
+            if (path == appearance->model_asset) modelIdx = modelCombo->count() - 1;
+        }
+        if (modelIdx < 0 && !appearance->model_asset.empty()) {
+            modelCombo->addItem(qs(appearance->model_asset), qs(appearance->model_asset));
+            modelIdx = modelCombo->count() - 1;
+        }
+        modelCombo->setCurrentIndex(std::max(0, modelIdx));
+        connect(modelCombo, &QComboBox::currentIndexChanged, this, [this, modelCombo, appearance, refreshSoon](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            const std::string next = ss(modelCombo->itemData(idx).toString());
+            if (next == appearance->model_asset) return;
+            appearance->model_asset = next;
+            appearance->model_hash = next.empty() ? std::string() :
+                crumblt::avatar::AvatarRenderer::model_resolved_hash(next);
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        form->addRow(QStringLiteral("Model Asset"), modelCombo);
+
+        auto* pathEdit = new QLineEdit(qs(appearance->model_asset), card);
+        pathEdit->setPlaceholderText(QStringLiteral("assets/models/..."));
+        connect(pathEdit, &QLineEdit::editingFinished, this, [this, pathEdit, appearance, refreshSoon]() {
+            if (inspector_updating_) return;
+            const std::string next = ss(pathEdit->text());
+            if (next == appearance->model_asset) return;
+            appearance->model_asset = next;
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        form->addRow(QStringLiteral("Model Path"), pathEdit);
+
+        auto* hashEdit = new QLineEdit(qs(appearance->model_hash), card);
+        hashEdit->setPlaceholderText(QStringLiteral("(optional SHA-256)"));
+        connect(hashEdit, &QLineEdit::editingFinished, this, [this, hashEdit, appearance, refreshSoon]() {
+            if (inspector_updating_) return;
+            const std::string next = ss(hashEdit->text());
+            if (next == appearance->model_hash) return;
+            appearance->model_hash = next;
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        form->addRow(QStringLiteral("Model Hash"), hashEdit);
+
+        auto* scaleSpin = makeDoubleSpin(appearance->scale, 0.1, 5.0, 0.02, 3, {}, card);
+        connect(scaleSpin, &QDoubleSpinBox::valueChanged, this, [this, appearance, touchRoom](double val) {
+            if (inspector_updating_) return;
+            appearance->scale = static_cast<float>(val);
+            touchRoom();
+        });
+        form->addRow(QStringLiteral("Avatar Scale"), scaleSpin);
+        auto* heightSpin = makeDoubleSpin(appearance->height, 0.2, 5.0, 0.02, 3, {}, card);
+        connect(heightSpin, &QDoubleSpinBox::valueChanged, this, [this, appearance, touchRoom](double val) {
+            if (inspector_updating_) return;
+            appearance->height = static_cast<float>(val);
+            touchRoom();
+        });
+        form->addRow(QStringLiteral("Avatar Height"), heightSpin);
+
+        auto addColorRow = [&](const QString& label, crumblt::math::Vec3& vec) {
+            QDoubleSpinBox* sx = nullptr; QDoubleSpinBox* sy = nullptr; QDoubleSpinBox* sz = nullptr; QPushButton* pick = nullptr;
+            QWidget* editor = makeColorEditor(card, vec,
+                [this, &vec, touchRoom](const crumblt::math::Vec3& next) {
+                    if (inspector_updating_) return;
+                    vec = next;
+                    touchRoom();
+                }, sx, sy, sz, pick);
+            (void)sx; (void)sy; (void)sz; (void)pick;
+            form->addRow(label, editor);
+        };
+        addColorRow(QStringLiteral("Tint"), appearance->tint);
+        addColorRow(QStringLiteral("Body Color"), appearance->body_color);
+        addColorRow(QStringLiteral("Shirt Color"), appearance->shirt_color);
+        addColorRow(QStringLiteral("Pants Color"), appearance->pants_color);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(6);
+        auto* defaultBtn = new QPushButton(QStringLiteral("Use Default Rig"), card);
+        auto* hashBtn = new QPushButton(QStringLiteral("Compute Hash"), card);
+        hashBtn->setToolTip(QStringLiteral("Resolve and record the model asset SHA-256"));
+        btnRow->addWidget(defaultBtn);
+        btnRow->addWidget(hashBtn);
+        btnRow->addStretch(1);
+        body->addLayout(btnRow);
+        connect(defaultBtn, &QPushButton::clicked, this, [this, appearance, refreshSoon]() {
+            *appearance = crumblt::avatar::default_animated_appearance();
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        connect(hashBtn, &QPushButton::clicked, this, [this, appearance, refreshSoon]() {
+            appearance->model_hash = crumblt::avatar::AvatarRenderer::model_resolved_hash(appearance->model_asset);
+            markDirty();
+            afterSceneChanged(false, false);
+            refreshSoon();
+        });
+    }
+
+    // Animator intent (replicated with the room).
+    body->addWidget(makeSectionTitle(QStringLiteral("ANIMATOR INTENT (REPLICATED)"), card));
+    if (!animator) {
+        auto* addBtn = new QPushButton(QStringLiteral("Add Avatar Animator"), card);
+        connect(addBtn, &QPushButton::clicked, this, [this, entity, refreshSoon]() {
+            if (!registry.valid(entity) || registry.try_get<AvatarAnimator>(entity)) return;
+            registry.emplace<AvatarAnimator>(entity, crumblt::avatar::default_avatar_animator());
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        body->addWidget(addBtn);
+    } else {
+        QFormLayout* animForm = addForm(body, card);
+        auto* clipCombo = new QComboBox(card);
+        clipCombo->addItem(QStringLiteral("(none / locomotion)"), QString());
+        int clipIdx = animator->current_clip.empty() ? 0 : -1;
+        for (const auto& c : clips) {
+            clipCombo->addItem(qs(c), qs(c));
+            if (c == animator->current_clip) clipIdx = clipCombo->count() - 1;
+        }
+        if (clipIdx < 0 && !animator->current_clip.empty()) {
+            clipCombo->addItem(qs(animator->current_clip), qs(animator->current_clip));
+            clipIdx = clipCombo->count() - 1;
+        }
+        clipCombo->setCurrentIndex(std::max(0, clipIdx));
+        connect(clipCombo, &QComboBox::currentIndexChanged, this, [this, clipCombo, animator](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            const std::string next = ss(clipCombo->itemData(idx).toString());
+            if (next == animator->current_clip) return;
+            animator->current_clip = next;
+            animator->clip_time = 0.0f;
+            markDirty();
+            afterSceneChanged(false, false);
+            if (viewport_) viewport_->update();
+        });
+        animForm->addRow(QStringLiteral("Animator Clip"), clipCombo);
+
+        auto* speedSpin = makeDoubleSpin(animator->speed, 0.1, 3.0, 0.02, 3, {}, card);
+        connect(speedSpin, &QDoubleSpinBox::valueChanged, this, [this, animator, touchRoom](double val) {
+            if (inspector_updating_) return;
+            animator->speed = static_cast<float>(val);
+            touchRoom();
+        });
+        animForm->addRow(QStringLiteral("Animator Speed"), speedSpin);
+
+        auto* loopCheck = new QCheckBox(QStringLiteral("Loop animation"), card);
+        loopCheck->setChecked(animator->loop);
+        connect(loopCheck, &QCheckBox::toggled, this, [this, animator, touchRoom](bool on) {
+            if (inspector_updating_) return;
+            animator->loop = on;
+            touchRoom();
+        });
+        animForm->addRow(QStringLiteral("Animator Loop"), loopCheck);
+
+        auto* pausedCheck = new QCheckBox(QStringLiteral("Pause animation"), card);
+        pausedCheck->setChecked(animator->paused);
+        connect(pausedCheck, &QCheckBox::toggled, this, [this, animator, touchRoom](bool on) {
+            if (inspector_updating_) return;
+            animator->paused = on;
+            touchRoom();
+        });
+        animForm->addRow(QStringLiteral("Animator Paused"), pausedCheck);
+
+        auto* authCombo = new QComboBox(card);
+        authCombo->addItem(QStringLiteral("Server Authoritative"), 0);
+        authCombo->addItem(QStringLiteral("Owning Client Cosmetic"), 1);
+        authCombo->setCurrentIndex(animator->playback_authority == 1 ? 1 : 0);
+        connect(authCombo, &QComboBox::currentIndexChanged, this, [this, authCombo, animator, touchRoom](int idx) {
+            if (inspector_updating_ || idx < 0) return;
+            const int next = authCombo->itemData(idx).toInt();
+            if (next == (animator->playback_authority == 1 ? 1 : 0)) return;
+            animator->playback_authority = static_cast<uint8_t>(next);
+            touchRoom();
+        });
+        animForm->addRow(QStringLiteral("Playback Authority"), authCombo);
+    }
+
+    // Editor preview controls (per-user, not saved with the room).
+    auto& pv = project.avatar_preview;
+    body->addWidget(makeSectionTitle(QStringLiteral("PREVIEW (EDITOR ONLY)"), card));
+    auto* pinLabel = new QLabel(pv.preview_entity == entity
+        ? QStringLiteral("Pinned preview for this entity in the Studio viewport.")
+        : QStringLiteral("Viewport preview is pinned to another entity."), card);
+    pinLabel->setObjectName(QStringLiteral("cardHint"));
+    pinLabel->setWordWrap(true);
+    body->addWidget(pinLabel);
+    QFormLayout* pvForm = addForm(body, card);
+    auto pinHere = [&pv, entity]() {
+        if (pv.preview_entity != entity) {
+            pv.preview_entity = entity;
+            pv.time = 0.0f;
+        }
+    };
+
+    auto* previewClipCombo = new QComboBox(card);
+    {
+        std::vector<std::string> preview_clips = clips;
+        if (preview_clips.empty() && !pv.clip.empty()) preview_clips.push_back(pv.clip);
+        int idx = 0;
+        for (size_t i = 0; i < preview_clips.size(); ++i) {
+            previewClipCombo->addItem(qs(preview_clips[i]), qs(preview_clips[i]));
+            if (preview_clips[i] == pv.clip) idx = static_cast<int>(i);
+        }
+        if (previewClipCombo->count() == 0) {
+            previewClipCombo->addItem(QStringLiteral("(no clips - asset unavailable)"), QString());
+        }
+        previewClipCombo->setCurrentIndex(idx);
+        connect(previewClipCombo, &QComboBox::currentIndexChanged, this, [this, previewClipCombo, refreshSoon, entity](int sel) {
+            if (inspector_updating_ || sel < 0) return;
+            const std::string next = ss(previewClipCombo->itemData(sel).toString());
+            if (next.empty()) return;
+            auto& state = project.avatar_preview;
+            state.preview_entity = entity;
+            state.clip = next;
+            state.time = 0.0f;
+            state.playing = true;
+            if (viewport_) viewport_->update();
+            refreshSoon();
+        });
+        pvForm->addRow(QStringLiteral("Preview Clip"), previewClipCombo);
+    }
+
+    auto* pvSpeedSpin = makeDoubleSpin(pv.speed, 0.1, 3.0, 0.05, 2, {}, card);
+    connect(pvSpeedSpin, &QDoubleSpinBox::valueChanged, this, [this, pinHere](double val) {
+        if (inspector_updating_) return;
+        pinHere();
+        project.avatar_preview.speed = static_cast<float>(val);
+        if (viewport_) viewport_->update();
+    });
+    pvForm->addRow(QStringLiteral("Preview Speed"), pvSpeedSpin);
+
+    auto* pvLoopCheck = new QCheckBox(QStringLiteral("Loop preview"), card);
+    pvLoopCheck->setChecked(pv.loop);
+    connect(pvLoopCheck, &QCheckBox::toggled, this, [this, pinHere](bool on) {
+        if (inspector_updating_) return;
+        pinHere();
+        project.avatar_preview.loop = on;
+        if (viewport_) viewport_->update();
+    });
+    pvForm->addRow(QStringLiteral("Preview Loop"), pvLoopCheck);
+
+    auto* pvBonesCheck = new QCheckBox(QStringLiteral("Show bones"), card);
+    pvBonesCheck->setChecked(pv.show_bones && pv.bones_entity == entity);
+    connect(pvBonesCheck, &QCheckBox::toggled, this, [this, pinHere, entity, refreshSoon](bool on) {
+        if (inspector_updating_) return;
+        auto& state = project.avatar_preview;
+        pinHere();
+        state.show_bones = on;
+        if (on) state.bones_entity = entity;
+        else if (state.bones_entity == entity) state.bones_entity = entt::null;
+        if (viewport_) viewport_->update();
+        refreshSoon();
+    });
+    pvForm->addRow(QStringLiteral("Bones Overlay"), pvBonesCheck);
+
+    auto* pvBtnRow = new QHBoxLayout();
+    pvBtnRow->setSpacing(6);
+    auto* pvPinBtn = new QPushButton(QStringLiteral("Preview This Avatar"), card);
+    auto* pvPlayBtn = new QPushButton(pv.playing ? QStringLiteral("Pause") : QStringLiteral("Play"), card);
+    auto* pvRestartBtn = new QPushButton(QStringLiteral("Restart"), card);
+    pvBtnRow->addWidget(pvPinBtn);
+    pvBtnRow->addWidget(pvPlayBtn);
+    pvBtnRow->addWidget(pvRestartBtn);
+    pvBtnRow->addStretch(1);
+    body->addLayout(pvBtnRow);
+    connect(pvPinBtn, &QPushButton::clicked, this, [this, entity, refreshSoon]() {
+        auto& state = project.avatar_preview;
+        state.preview_entity = entity;
+        state.time = 0.0f;
+        state.playing = true;
+        if (state.clip.empty()) state.clip = "Idle";
+        if (viewport_) viewport_->update();
+        refreshSoon();
+    });
+    connect(pvPlayBtn, &QPushButton::clicked, this, [this, pinHere, refreshSoon]() {
+        pinHere();
+        project.avatar_preview.playing = !project.avatar_preview.playing;
+        if (viewport_) viewport_->update();
+        refreshSoon();
+    });
+    connect(pvRestartBtn, &QPushButton::clicked, this, [this, pinHere]() {
+        pinHere();
+        project.avatar_preview.time = 0.0f;
+        project.avatar_preview.playing = true;
+        if (viewport_) viewport_->update();
+    });
+
+    float duration = 4.0f;
+    if (auto* rt = crumblt::avatar::shared_renderer().runtime_for(static_cast<uint32_t>(entity))) {
+        if (const auto* model = rt->model()) {
+            const int idx = rt->resolve_script_clip(pv.clip);
+            if (idx >= 0 && static_cast<size_t>(idx) < model->clips.size() &&
+                model->clips[static_cast<size_t>(idx)].duration > 0.0f) {
+                duration = model->clips[static_cast<size_t>(idx)].duration;
+            }
+        }
+    }
+    auto* pvTimeSpin = makeDoubleSpin(std::clamp(pv.time, 0.0f, duration), 0.0, duration, 0.02, 3, {}, card);
+    connect(pvTimeSpin, &QDoubleSpinBox::valueChanged, this, [this, pinHere](double val) {
+        if (inspector_updating_) return;
+        pinHere();
+        project.avatar_preview.time = static_cast<float>(val);
+        if (viewport_) viewport_->update();
+    });
+    pvForm->addRow(QStringLiteral("Preview Time"), pvTimeSpin);
+
+    if (playing) card->setEnabled(false);
 }
 
 void StudioWindow::addSchemaComponent(entt::entity entity, const crumblt::ecs::ComponentSchema& schema, void* comp, QVBoxLayout* layout) {
@@ -1461,6 +1867,20 @@ void StudioWindow::buildServiceInspector(const std::string& service, QVBoxLayout
             commitRoomSettings();
         });
         form->addRow(QStringLiteral("Interest Radius"), interestSpin);
+
+        auto* animPrevCheck = new QCheckBox(QStringLiteral("Animated Avatar Preview"), rules);
+        animPrevCheck->setChecked(project.avatar_preview.animated_preview);
+        animPrevCheck->setToolTip(QStringLiteral("On = skinned rig in Studio; off = capsule-only preview. Play Mode always uses the animated rig."));
+        connect(animPrevCheck, &QCheckBox::toggled, this, [this](bool on) {
+            if (inspector_updating_) return;
+            project.avatar_preview.animated_preview = on;
+            if (viewport_) viewport_->update();
+        });
+        form->addRow(QStringLiteral("Animated Avatars"), animPrevCheck);
+        auto* animPrevHint = new QLabel(QStringLiteral("Animated Avatar Preview toggles the Studio edit preview only; Play Mode always renders the animated rig."), rules);
+        animPrevHint->setObjectName(QStringLiteral("cardHint"));
+        animPrevHint->setWordWrap(true);
+        cardBody(rules)->addWidget(animPrevHint);
 
         // Quick add row.
         auto* quickRow = new QHBoxLayout();

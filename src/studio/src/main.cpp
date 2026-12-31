@@ -609,7 +609,7 @@ while (g_running) {
         render_scene_3d(registry, asset_cache, camera, display_w, display_h,
                         vx, vy_gl, vw, vh,
                         session.is_playing.load(), session.my_avatar_id,
-                        selected_entity, hovered_entity, &session);
+                        selected_entity, hovered_entity, &session, &project);
     }
 
     // 5. Draw ImGui windows/controls on top of the 3D scene

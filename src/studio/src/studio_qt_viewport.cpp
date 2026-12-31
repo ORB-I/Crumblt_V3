@@ -83,7 +83,7 @@ void ViewportWidget::paintGL() {
         fw, fh, 0, 0, fw, fh,
         playing, owner_->session.my_avatar_id,
         owner_->selected_entity, owner_->hovered_entity,
-        &owner_->session);
+        &owner_->session, &owner_->project);
     drawGizmo();
 }
 

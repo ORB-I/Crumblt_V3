@@ -1,4 +1,6 @@
 #include "studio_all.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/remotes.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include <GL/gl.h>
@@ -180,7 +182,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                      bool hide_local_avatar, uint32_t local_avatar_id,
                          entt::entity selected_entity,
                          entt::entity hovered_entity,
-                         PlaySession* play_session) {
+                         PlaySession* play_session,
+                         ProjectState* project) {
     if (framebuffer_width <= 0 || framebuffer_height <= 0) return;
     if (viewport_width <= 0 || viewport_height <= 0) return;
 
@@ -223,6 +226,137 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
     crumblt::studio_render::apply_post_state(crumblt::studio_render::resolve_post_state(&snap_now));
     crumblt::studio_render::apply_light_state(&snap_now);
     setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
+
+    // --- M4 animated avatars: per-frame clock, preview pin, render info ----
+    static uint32_t s_avatar_frame_counter = 0;
+    static std::chrono::steady_clock::time_point s_avatar_last_frame_time{};
+    static std::unordered_map<uint32_t, crumblt::math::Vec3> s_avatar_prev_pos;
+    static AvatarPreviewState s_default_avatar_preview;
+    const uint32_t avatar_frame_id = ++s_avatar_frame_counter;
+    const auto avatar_now = std::chrono::steady_clock::now();
+    float avatar_dt = 0.016f;
+    if (s_avatar_last_frame_time.time_since_epoch().count() != 0) {
+        const double delta = std::chrono::duration<double>(avatar_now - s_avatar_last_frame_time).count();
+        if (delta > 1e-4) avatar_dt = static_cast<float>(std::max(0.001, std::min(0.1, delta)));
+    }
+    s_avatar_last_frame_time = avatar_now;
+    AvatarPreviewState* avatar_preview = project ? &project->avatar_preview : &s_default_avatar_preview;
+    const bool avatar_edit_mode = !(play_session && play_session->is_playing.load());
+
+    struct StudioAvatarFrameInfo {
+        crumblt::ecs::Transform render_tf;
+        crumblt::math::Vec3 velocity{};
+        bool grounded{true};
+    };
+    std::unordered_map<uint32_t, StudioAvatarFrameInfo> avatar_frame_info;
+    {
+        std::unordered_map<uint32_t, crumblt::math::Vec3> next_prev;
+        for (auto entity : registry.view<const crumblt::ecs::Transform>()) {
+            const uint32_t eid = static_cast<uint32_t>(entity);
+            const auto& tf = registry.get<const crumblt::ecs::Transform>(entity);
+            StudioAvatarFrameInfo info;
+            info.render_tf = tf;
+            if (play_session && play_session->is_playing.load()) {
+                crumblt::ecs::Transform interp_tf;
+                if (play_interp_transform(*play_session, eid, interp_tf, avatar_now)) {
+                    info.render_tf = interp_tf;
+                }
+                if (eid == local_avatar_id) {
+                    info.grounded = play_session->player_body.grounded;
+                } else if (const auto* av = registry.try_get<crumblt::ecs::Avatar>(entity)) {
+                    info.grounded = av->is_grounded;
+                }
+            }
+            auto prev = s_avatar_prev_pos.find(eid);
+            if (prev != s_avatar_prev_pos.end()) {
+                const float inv = 1.0f / std::max(avatar_dt, 1e-4f);
+                info.velocity = crumblt::math::Vec3(
+                    (info.render_tf.position.x - prev->second.x) * inv,
+                    (info.render_tf.position.y - prev->second.y) * inv,
+                    (info.render_tf.position.z - prev->second.z) * inv);
+                // Guard against teleport/seek spikes feeding bogus locomotion.
+                const float speed = info.velocity.length();
+                if (!std::isfinite(speed) || speed > 40.0f) info.velocity = crumblt::math::Vec3{};
+            }
+            next_prev[eid] = info.render_tf.position;
+            avatar_frame_info.emplace(eid, info);
+        }
+        s_avatar_prev_pos.swap(next_prev);
+    }
+    // Studio edit-mode preview clock: advance the pinned clip time.
+    if (avatar_edit_mode && avatar_preview->playing) {
+        float duration = 0.0f;
+        const uint32_t pid = static_cast<uint32_t>(avatar_preview->preview_entity);
+        if (auto* rt = crumblt::avatar::shared_renderer().runtime_for(pid)) {
+            if (const auto* model = rt->model()) {
+                const int idx = rt->resolve_script_clip(avatar_preview->clip);
+                if (idx >= 0 && static_cast<size_t>(idx) < model->clips.size()) {
+                    duration = model->clips[static_cast<size_t>(idx)].duration;
+                }
+            }
+        }
+        const float spd = std::isfinite(avatar_preview->speed) ? avatar_preview->speed : 1.0f;
+        float next_time = avatar_preview->time + avatar_dt * spd;
+        if (duration > 0.0f) {
+            if (avatar_preview->loop) {
+                next_time = std::fmod(next_time, duration);
+                if (next_time < 0.0f) next_time += duration;
+            } else if (next_time >= duration) {
+                next_time = duration;
+                avatar_preview->playing = false;
+            }
+        } else if (next_time > 3600.0f) {
+            next_time = 0.0f;
+        }
+        avatar_preview->time = std::max(0.0f, next_time);
+    }
+    // Workspace "Animated Avatar Preview" toggles the Studio edit preview;
+    // Play Mode always renders the animated rig the room ships with.
+    const bool use_animated_avatars = avatar_preview->animated_preview || !avatar_edit_mode;
+    auto avatar_draw_scale = [](float s) {
+        if (!std::isfinite(s) || s <= 0.0f) return 1.0f;
+        return std::max(0.01f, std::min(100.0f, s));
+    };
+    auto make_avatar_draw_input = [&](uint32_t entity_id,
+                                      const crumblt::ecs::AvatarAppearance& ap,
+                                      const crumblt::ecs::AvatarAnimator* anim,
+                                      const crumblt::ecs::Mesh* mesh,
+                                      const crumblt::ecs::Transform& rtf,
+                                      const crumblt::math::Vec3& velocity,
+                                      bool grounded) {
+        crumblt::avatar::AvatarDrawInput in;
+        in.entity_id = entity_id;
+        in.frame_id = avatar_frame_id;
+        in.asset_path = ap.model_asset;
+        in.expected_hash = ap.model_hash;
+        in.position = rtf.position;
+        in.rotation = rtf.rotation;
+        in.entity_scale = rtf.scale;
+        in.appearance_scale = avatar_draw_scale(ap.scale);
+        in.has_appearance = true;
+        in.has_animator = anim != nullptr;
+        if (anim) in.animator = *anim;
+        in.tint = ap.tint;
+        in.body_color = ap.body_color;
+        in.shirt_color = ap.shirt_color;
+        in.pants_color = ap.pants_color;
+        in.grounded = grounded;
+        in.velocity = velocity;
+        in.server_tick = play_session ? static_cast<uint64_t>(play_session->server_tick.load()) : 0ull;
+        in.dt = avatar_dt;
+        in.visible = true;
+        in.cast_shadows = mesh ? mesh->cast_shadows : true;
+        in.preview = avatar_edit_mode && avatar_preview->preview_entity == static_cast<entt::entity>(entity_id) &&
+                     !avatar_preview->clip.empty();
+        in.preview_clip = avatar_preview->clip;
+        in.preview_time = avatar_preview->time;
+        in.preview_speed = avatar_preview->speed;
+        in.preview_loop = avatar_preview->loop;
+        in.preview_paused = !avatar_preview->playing;
+        in.draw_bones = avatar_preview->show_bones &&
+                        avatar_preview->bones_entity == static_cast<entt::entity>(entity_id);
+        return in;
+    };
 
     // Ray Traced tier: trace the whole captured scene (interpolated in Play
     // Mode, local avatar hidden in first person) in one fragment-shader pass.
@@ -350,7 +484,7 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             out_b = eff.base_color.z * m.tint_color.z;
         }
     };
-    auto draw_scene_entities = [&](bool depth_only) {
+    auto draw_scene_entities = [&](bool depth_only, bool avatars_only = false) {
     auto view = registry.view<crumblt::ecs::Transform>();
     for (auto entity : view) {
         // Light entities have no physical object: never rasterized (in either
@@ -359,10 +493,17 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         if (depth_only) {
             const auto* cmesh = registry.try_get<crumblt::ecs::Mesh>(entity);
             const auto* cavatar = registry.try_get<crumblt::ecs::Avatar>(entity);
-            const bool caster = cmesh && cmesh->is_visible && cmesh->cast_shadows &&
-                static_cast<uint32_t>(entity) != 0;
+            const auto* capp = registry.try_get<crumblt::ecs::AvatarAppearance>(entity);
             const auto* cname = registry.try_get<crumblt::ecs::Name>(entity);
-            if (!caster || !(cavatar || cmesh->cast_shadows) || (cname && cname->value == "Baseplate")) continue;
+            const bool mesh_caster = cmesh && cmesh->is_visible && cmesh->cast_shadows &&
+                static_cast<uint32_t>(entity) != 0;
+            // Animated avatar entities cast skinned shadows even without a
+            // visible legacy capsule mesh (mesh.cast_shadows=false opts out).
+            const bool animated_caster = use_animated_avatars && capp &&
+                !capp->model_asset.empty() && cavatar != nullptr &&
+                (!cmesh || cmesh->cast_shadows) &&
+                static_cast<uint32_t>(entity) != 0;
+            if ((!mesh_caster && !animated_caster) || (cname && cname->value == "Baseplate")) continue;
             // Depth replay: draw the primitive shape directly (imported-model 
             // replay under the shadow FBO is unreliable); imported models 
             // fall back to their unit cube for shadow purposes.
@@ -378,18 +519,29 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         auto& tf = registry.get<crumblt::ecs::Transform>(entity);
         auto* avatar = registry.try_get<crumblt::ecs::Avatar>(entity);
         auto* mesh = registry.try_get<crumblt::ecs::Mesh>(entity);
+        const auto* appearance = registry.try_get<crumblt::ecs::AvatarAppearance>(entity);
+        const auto* animator = registry.try_get<crumblt::ecs::AvatarAnimator>(entity);
+        const uint32_t entity_id = static_cast<uint32_t>(entity);
+        const bool has_appearance = appearance && !appearance->model_asset.empty();
+        const bool is_avatar_entity = avatar != nullptr || entity_id == local_avatar_id ||
+            has_appearance || (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
         if (!avatar && mesh && !mesh->is_visible) {
             continue;
         }
+        if (avatars_only && !is_avatar_entity) continue;
         // Play Mode remote interpolation (50 ms behind): script-driven and
         // remote transforms render smoothly between the last two
-        // authoritative samples instead of stepping at 20 Hz.
+        // authoritative samples instead of stepping at 20 Hz. Frame info was
+        // computed once per render call so shadow/color passes agree.
         crumblt::ecs::Transform render_tf = tf;
-        if (play_session && play_session->is_playing.load()) {
-            crumblt::ecs::Transform interp_tf;
-            if (play_interp_transform(*play_session, static_cast<uint32_t>(entity),
-                                      interp_tf, std::chrono::steady_clock::now())) {
-                render_tf = interp_tf;
+        crumblt::math::Vec3 render_velocity(0.0f, 0.0f, 0.0f);
+        bool render_grounded = avatar ? avatar->is_grounded : true;
+        {
+            auto fi = avatar_frame_info.find(entity_id);
+            if (fi != avatar_frame_info.end()) {
+                render_tf = fi->second.render_tf;
+                render_velocity = fi->second.velocity;
+                render_grounded = fi->second.grounded;
             }
         }
 
@@ -404,6 +556,21 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         // avatar_capsule mesh -- and always draws the client capsule primitive,
         // never the orange fallback cube. Local teal, remote green (client colors).
         if (depth_only) {
+            if (use_animated_avatars && has_appearance && is_avatar_entity &&
+                avatar != nullptr && (mesh == nullptr || mesh->cast_shadows) &&
+                entity_id != 0) {
+                crumblt::avatar::AvatarDrawInput in = make_avatar_draw_input(
+                    entity_id, *appearance, animator, mesh, render_tf, render_velocity, render_grounded);
+                glPushMatrix();
+                glScalef(in.appearance_scale, in.appearance_scale, in.appearance_scale);
+                const bool drew_shadow = crumblt::avatar::shared_renderer().draw(
+                    in, crumblt::avatar::AvatarDrawPass::Shadow);
+                glPopMatrix();
+                if (drew_shadow) {
+                    glPopMatrix();
+                    continue;
+                }
+            }
             // Caster replay: same shape the lit pass draws, depth only.
             if (avatar) {
                 draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight, 0.9f, 0.9f, 0.9f);
@@ -423,16 +590,29 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
             glPopMatrix();
             continue;
         }
-        const bool is_avatar = avatar != nullptr ||
-            static_cast<uint32_t>(entity) == local_avatar_id ||
-            (mesh && mesh->mesh_asset.find("avatar") != std::string::npos);
+        const bool is_avatar = is_avatar_entity;
         if (is_avatar) {
-            if (static_cast<uint32_t>(entity) == local_avatar_id) {
-                draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
-                             0.1f, 0.9f, 0.8f);
-            } else {
-                draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
-                             0.2f, 0.85f, 0.4f);
+            // M4: skinned animated avatar via the shared renderer; capsule
+            // remains the fallback for legacy rooms, missing/mismatched
+            // assets, unskinned models, cap hits and frame-budget limits.
+            bool drew_avatar_model = false;
+            if (use_animated_avatars && has_appearance) {
+                crumblt::avatar::AvatarDrawInput in = make_avatar_draw_input(
+                    entity_id, *appearance, animator, mesh, render_tf, render_velocity, render_grounded);
+                glPushMatrix();
+                glScalef(in.appearance_scale, in.appearance_scale, in.appearance_scale);
+                drew_avatar_model = crumblt::avatar::shared_renderer().draw(
+                    in, crumblt::avatar::AvatarDrawPass::Color);
+                glPopMatrix();
+            }
+            if (!drew_avatar_model) {
+                if (entity_id == local_avatar_id) {
+                    draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                 0.1f, 0.9f, 0.8f);
+                } else {
+                    draw_capsule(crumblt::physics::kCapsuleRadius, crumblt::physics::kCapsuleHeight,
+                                 0.2f, 0.85f, 0.4f);
+                }
             }
         } else if (mesh) {
             AssetCache::ModelEntry* imported = nullptr;
@@ -486,6 +666,46 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
         draw_scene_entities(false);
         if (lit_ok) crumblt::studio_render::lit_end_frame();
         if (shadow_pass) crumblt::studio_render::shadow_remove_receiver();
+    } else {
+        // Ray-traced tier: CPU-skinned avatars render through the raster pass
+        // on top of the traced scene (documented M4 limitation: traced
+        // geometry does not occlude raster avatars).
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        gluLookAt(
+            camera.pos.x, camera.pos.y, camera.pos.z,
+            camera.target.x, camera.target.y, camera.target.z,
+            0.0, 1.0, 0.0);
+        setup_model_lighting(crumblt::ecs::room_settings_or_default(registry), &camera.pos, &camera.target);
+        draw_scene_entities(false, true);
+    }
+    // M4: dispatch animation events (animation_started/finished/looped) to
+    // Studio Play client scripts, then drop renderer state for avatars no
+    // longer in the scene.
+    if (play_session && play_session->client_scripts) {
+        for (auto entity : registry.view<const crumblt::ecs::AvatarAppearance>()) {
+            const uint32_t eid = static_cast<uint32_t>(entity);
+            const auto& ap = registry.get<const crumblt::ecs::AvatarAppearance>(entity);
+            if (ap.model_asset.empty() || !use_animated_avatars) continue;
+            auto* rt = crumblt::avatar::shared_renderer().runtime_for(eid);
+            if (!rt) continue;
+            for (const auto& ev : rt->frame_events()) {
+                const std::string ev_name = crumblt::avatar::animation_event_name(ev.kind);
+                if (ev_name.empty()) continue;
+                play_session->client_scripts->dispatch_event(
+                    ev_name, crumblt::avatar::animation_event_payload_json(eid, ev));
+            }
+        }
+    }
+    {
+        std::unordered_set<uint32_t> live_avatars;
+        for (auto entity : registry.view<const crumblt::ecs::AvatarAppearance>()) {
+            const auto& ap = registry.get<const crumblt::ecs::AvatarAppearance>(entity);
+            if (use_animated_avatars && !ap.model_asset.empty()) {
+                live_avatars.insert(static_cast<uint32_t>(entity));
+            }
+        }
+        crumblt::avatar::shared_renderer().prune(live_avatars);
     }
     glDisable(GL_TEXTURE_2D);
 
@@ -1316,6 +1536,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                     srv_reg.emplace_or_replace<crumblt::ecs::Transform>(av_entity, crumblt::math::Vec3(px, py, pz));
                                     srv_reg.emplace_or_replace<crumblt::ecs::Mesh>(av_entity, "models/avatar_capsule.obj", "materials/player.mat");
                                     srv_reg.emplace_or_replace<crumblt::ecs::Avatar>(av_entity, "StudioUser", "StudioPlayer", 1u);
+                                    srv_reg.emplace_or_replace<crumblt::ecs::AvatarAppearance>(av_entity, crumblt::avatar::default_animated_appearance());
+                                    srv_reg.emplace_or_replace<crumblt::ecs::AvatarAnimator>(av_entity, crumblt::avatar::default_avatar_animator());
                                     id_to_entity[avatar_id] = av_entity;
                                     online_user_ids.push_back(avatar_id);
                                     {
@@ -1593,6 +1815,14 @@ void sync_local_play_avatar(crumblt::Registry& registry, const PlaySession& sess
     registry.emplace_or_replace<crumblt::ecs::Avatar>(
         entity, "StudioUser", "StudioPlayer", 1u);
     registry.emplace_or_replace<crumblt::ecs::Name>(entity, "StudioPlayer");
+    // M4: Play Mode avatars use the default animated rig; the capsule Mesh
+    // above stays as fallback. Existing components (script overrides) win.
+    if (registry.try_get<crumblt::ecs::AvatarAppearance>(entity) == nullptr) {
+        registry.emplace<crumblt::ecs::AvatarAppearance>(entity, crumblt::avatar::default_animated_appearance());
+    }
+    if (registry.try_get<crumblt::ecs::AvatarAnimator>(entity) == nullptr) {
+        registry.emplace<crumblt::ecs::AvatarAnimator>(entity, crumblt::avatar::default_avatar_animator());
+    }
     crumblt::ecs::Placement pl;
     pl.service = "Workspace";
     pl.has_parent = false;
@@ -1610,6 +1840,8 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     // Capture the edit-time scene so Play Mode runtime mutations can be rolled back on Stop.
     session.edit_snapshot = crumblt::WorldSnapshot::capture(current_reg, 0, "StudioLiveState");
     session.has_edit_snapshot = true;
+    // Fresh avatar renderer runtimes/textures for the Play session.
+    crumblt::avatar::shared_renderer().clear();
     // The embedded server filters server-only services off the wire;
     // remember those ids so filtered play snapshots preserve (rather
     // than delete) the editor hierarchy's script entities.
@@ -1811,6 +2043,10 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
         av.mesh = crumblt::ecs::Mesh("models/avatar_capsule.obj", "materials/player.mat");
         av.has_avatar = true;
         av.avatar = crumblt::ecs::Avatar("StudioUser", "StudioPlayer", 1u);
+        av.has_appearance = true;
+        av.appearance = crumblt::avatar::default_animated_appearance();
+        av.has_animator = true;
+        av.animator = crumblt::avatar::default_avatar_animator();
         av.service = "Workspace";
         initial_snap.entities.push_back(av);
     }
@@ -1987,6 +2223,7 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     }
     session.has_edit_snapshot = false;
     session.edit_snapshot = crumblt::WorldSnapshot{};
+    crumblt::avatar::shared_renderer().clear();
     session.is_playing = false;
     session.script_specs.clear();
     session.preserved_play_entity_ids.clear();

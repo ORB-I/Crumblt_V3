@@ -4,6 +4,8 @@
 #include <cstring>
 #include "ImGuizmo.h"
 #include "crumblt/core/io.hpp"
+#include "crumblt/core/avatar_render.hpp"
+#include "crumblt/core/sha256.hpp"
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -2299,6 +2301,107 @@ call $set_transform))
         con.execute("time");
         con.execute("perf");
         const bool diagnostics_ok = console_has("Perf:") && console_has("memory_mb=");
+
+        // --- M4 avatar console commands + room package/publish validation ---
+        console_clear();
+        con.execute("avatar clips assets/models/avatar/avatar_animated_v3.glb");
+        const bool avatar_clips_ok = console_has("Clips (5)") && console_has("Idle") && console_has("Run");
+
+        const std::string avatar_name = next_unique_entity_name(con_reg, "Avatar");
+        entt::entity avatar_e = create_avatar_entity(con_reg, avatar_name, crumblt::math::Vec3(2.0f, 0.0f, -3.0f));
+        const bool avatar_create_ok = avatar_e != entt::null && avatar_name == "Avatar" &&
+            con_reg.try_get<crumblt::ecs::Avatar>(avatar_e) != nullptr &&
+            con_reg.try_get<crumblt::ecs::AvatarAppearance>(avatar_e) != nullptr &&
+            con_reg.try_get<crumblt::ecs::AvatarAnimator>(avatar_e) != nullptr;
+        entt::entity avatar_e2 = create_avatar_entity(con_reg, next_unique_entity_name(con_reg, "Avatar"),
+                                                      crumblt::math::Vec3(-2.0f, 0.0f, -3.0f));
+        const bool avatar_unique_ok = avatar_e2 != entt::null &&
+            entity_display_name(con_reg, avatar_e2) == "Avatar 2";
+
+        console_clear();
+        con.execute("avatar info \"" + avatar_name + "\"");
+        const bool avatar_info_ok = console_has("Avatar #") &&
+            console_has("model_asset: assets/models/avatar/avatar_animated_v3.glb") &&
+            console_has("asset: ok") && console_has("clips (5)");
+
+        con_project.avatar_preview = AvatarPreviewState{};
+        con_project.dirty = false;
+        console_clear();
+        con.execute("avatar play \"" + avatar_name + "\" Run 1.5");
+        const bool avatar_play_ok = console_has("Playing clip 'Run'") &&
+            static_cast<uint32_t>(con_project.avatar_preview.preview_entity) == static_cast<uint32_t>(avatar_e) &&
+            con_project.avatar_preview.clip == "Run" &&
+            std::fabs(con_project.avatar_preview.speed - 1.5f) < 1e-4f &&
+            con_reg.get<crumblt::ecs::AvatarAnimator>(avatar_e).current_clip == "Run" &&
+            con_project.dirty;
+
+        console_clear();
+        con.execute("avatar play \"" + avatar_name + "\" Nope");
+        const bool avatar_play_refused_ok = console_has("play refused") &&
+            con_project.avatar_preview.clip == "Run" &&
+            con_reg.get<crumblt::ecs::AvatarAnimator>(avatar_e).current_clip == "Run";
+
+        console_clear();
+        con.execute("avatar bones \"" + avatar_name + "\"");
+        const bool avatar_bones_on = console_has("Bones overlay on") &&
+            con_project.avatar_preview.show_bones &&
+            static_cast<uint32_t>(con_project.avatar_preview.bones_entity) == static_cast<uint32_t>(avatar_e);
+        console_clear();
+        con.execute("avatar bones \"" + avatar_name + "\"");
+        const bool avatar_bones_off = console_has("Bones overlay off") && !con_project.avatar_preview.show_bones &&
+            con_project.avatar_preview.bones_entity == entt::null;
+
+        console_clear();
+        con.execute("avatar stop \"" + avatar_name + "\"");
+        const bool avatar_stop_ok = console_has("Stopped preview/override") &&
+            con_reg.get<crumblt::ecs::AvatarAnimator>(avatar_e).current_clip.empty() &&
+            con_project.avatar_preview.clip == "Idle";
+
+        const std::string pkg_room = "Headless Package Test";
+        const fs::path pkg_dir = fs::path("rooms") / "packages" / pkg_room;
+        fs::remove_all(pkg_dir, ec);
+        console_clear();
+        con.execute("room package \"" + pkg_room + "\"");
+        const fs::path pkg_json = pkg_dir / (pkg_room + ".json");
+        const fs::path pkg_manifest = pkg_dir / "package_manifest.json";
+        const fs::path pkg_glb = pkg_dir / "assets" / "models" / "avatar" / "avatar_animated_v3.glb";
+        bool pkg_sha_ok = false;
+        std::string manifest_text;
+        if (fs::exists(pkg_json, ec) && fs::exists(pkg_glb, ec)) {
+            std::ifstream gf(pkg_glb, std::ios::binary);
+            const std::string gbytes((std::istreambuf_iterator<char>(gf)), std::istreambuf_iterator<char>());
+            pkg_sha_ok = crumblt::crypto::sha256_hex(gbytes) ==
+                "5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f";
+            std::ifstream mf(pkg_manifest);
+            manifest_text.assign((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        }
+        const bool pkg_ok = console_has("Packaged room") && console_has("sha256=") &&
+            fs::exists(pkg_json, ec) && fs::exists(pkg_manifest, ec) && pkg_sha_ok &&
+            manifest_text.find("avatar_animated_v3.glb") != std::string::npos &&
+            manifest_text.find("5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f") != std::string::npos;
+
+        auto& ap_ref = con_reg.get<crumblt::ecs::AvatarAppearance>(avatar_e);
+        const std::string saved_hash = ap_ref.model_hash;
+        ap_ref.model_hash = "deadbeef";
+        console_clear();
+        con.execute("room package \"" + pkg_room + "\"");
+        const bool pkg_mismatch_ok = console_has("Room package failed") && console_has("avatar asset validation failed");
+        const std::string bad_json = crumblt::studio_publish::serialize_room_json(con_reg, "Headless Upload Test");
+        std::string up_room_id, up_uploader, up_error;
+        const bool upload_rejected = !crumblt::studio_publish::upload_room_json(
+            "http://127.0.0.1:1", "Headless Upload Test", bad_json, "test-bearer", false, "", "",
+            up_room_id, up_uploader, up_error) &&
+            up_error.find("avatar asset validation failed") != std::string::npos;
+        ap_ref.model_hash = saved_hash;
+        fs::remove_all(pkg_dir, ec);
+
+        const bool avatar_command_ok = avatar_clips_ok && avatar_create_ok && avatar_unique_ok &&
+            avatar_info_ok && avatar_play_ok && avatar_play_refused_ok &&
+            avatar_bones_on && avatar_bones_off && avatar_stop_ok;
+        const bool avatar_package_ok = pkg_ok && pkg_mismatch_ok && upload_rejected;
+        std::cout << "[Studio] Avatar console/packaging: commands=" << (avatar_command_ok ? "ok" : "FAIL")
+                  << ", package/upload=" << (avatar_package_ok ? "ok" : "FAIL")
+                  << " (pkg=" << pkg_ok << " mismatch=" << pkg_mismatch_ok << " upload=" << upload_rejected << ").\n";
 
         const bool inspection_ok = space_ok && entities_ok && inspect_ok && select_ok && focus_ok && gizmo_ok;
         const bool editing_ok = spawn_ok && move_ok && rotate_ok && scale_ok && rename_ok &&

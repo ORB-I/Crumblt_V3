@@ -1,4 +1,5 @@
 #include "studio_all.hpp"
+#include "crumblt/core/avatar_animation.hpp"
 #include <GL/gl.h>
 #include <cmath>
 #include <iostream>
@@ -291,6 +292,24 @@ std::string next_script_name(const crumblt::Registry& registry, bool is_module) 
     return base;
 }
 
+std::string next_unique_entity_name(const crumblt::Registry& registry, const std::string& base) {
+    const std::string stem = base.empty() ? std::string{"Entity"} : base;
+    auto name_view = registry.view<const crumblt::ecs::Name>();
+    auto name_taken = [&](const std::string& candidate) {
+        for (auto [entity, name] : name_view.each()) {
+            (void)entity;
+            if (name.value == candidate) return true;
+        }
+        return false;
+    };
+    if (!name_taken(stem)) return stem;
+    for (int index = 2; index < 100000; ++index) {
+        const std::string candidate = stem + " " + std::to_string(index);
+        if (!name_taken(candidate)) return candidate;
+    }
+    return stem;
+}
+
 void name_script_from_class(crumblt::Registry& registry, entt::entity entity, bool is_module) {
     if (entity == entt::null || !registry.valid(entity)) return;
     auto* name = registry.try_get<crumblt::ecs::Name>(entity);
@@ -488,6 +507,21 @@ entt::entity create_part(crumblt::Registry& registry, const std::string& name, c
     registry.emplace<crumblt::ecs::Mesh>(entity);
     registry.emplace<crumblt::ecs::BoxCollider>(entity);
     registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, service});
+    return entity;
+}
+
+entt::entity create_avatar_entity(crumblt::Registry& registry, const std::string& name,
+                                  const crumblt::math::Vec3& position,
+                                  const std::string& service) {
+    entt::entity entity = registry.create();
+    registry.emplace<crumblt::ecs::Name>(entity, name);
+    registry.emplace<crumblt::ecs::Transform>(entity, position);
+    registry.emplace<crumblt::ecs::Avatar>(entity, std::string{}, name, 0u);
+    registry.emplace<crumblt::ecs::AvatarAppearance>(entity, crumblt::avatar::default_animated_appearance());
+    registry.emplace<crumblt::ecs::AvatarAnimator>(entity, crumblt::avatar::default_avatar_animator());
+    registry.emplace<crumblt::ecs::Mesh>(entity, "models/avatar_capsule.obj", "materials/player.mat");
+    const std::string svc = crumblt::ecs::canonical_service_name(service.empty() ? std::string{"Workspace"} : service);
+    registry.emplace<crumblt::ecs::Placement>(entity, crumblt::ecs::Placement{0, false, svc});
     return entity;
 }
 

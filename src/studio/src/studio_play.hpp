@@ -4,6 +4,7 @@ namespace crumblt::studio_play {
 using crumblt::studio_types::AssetCache;
 using crumblt::studio_types::Camera;
 using crumblt::studio_types::PlaySession;
+using crumblt::studio_types::ProjectState;
 using crumblt::studio_types::g_last_draw_calls;
 bool play_debug_enabled();
 void queue_play_script_reload(PlaySession& session, const crumblt::Registry& registry);
@@ -19,7 +20,8 @@ void render_scene_3d(crumblt::Registry& registry, AssetCache& assets, const Came
                      bool hide_local_avatar = false, uint32_t local_avatar_id = 0,
                      entt::entity selected_entity = entt::null,
                      entt::entity hovered_entity = entt::null,
-                     PlaySession* play_session = nullptr);
+                     PlaySession* play_session = nullptr,
+                     ProjectState* project = nullptr);
 void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_t avatar_id, crumblt::WorldSnapshot initial_state, PlaySession& session);
 uint32_t choose_avatar_entity_id(const crumblt::WorldSnapshot& initial_snap, uint32_t start_id = 888, uint32_t limit = 100000u);
 // Link the local Play Mode avatar entity to the predicted player position:

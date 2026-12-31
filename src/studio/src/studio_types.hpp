@@ -131,6 +131,19 @@ struct Ray {
 };
 struct ProjectState;
 struct Mat4;
+// Studio edit-mode animated avatar preview state (inspector controls +
+// viewport pinning for one selected/preview entity).
+struct AvatarPreviewState {
+    bool animated_preview{true}; // false = legacy capsule rendering in Studio
+    entt::entity preview_entity{entt::null};
+    std::string clip{"Idle"};
+    float time{0.0f};
+    float speed{1.0f};
+    bool loop{true};
+    bool playing{true};
+    bool show_bones{false};
+    entt::entity bones_entity{entt::null};
+};
 struct ProjectState {
     std::string current_path;
     std::string project_name{"Untitled Project"};
@@ -143,6 +156,7 @@ struct ProjectState {
     // lit by exactly what the room will ship with.
     crumblt::ecs::RoomSettings room_settings{};
     bool atmosphere_selected{false}; // Inspector shows Atmosphere singleton editor
+    AvatarPreviewState avatar_preview{};
     std::string selected_service; // Hierarchy service selection (empty = none); services are structural nodes, not entities
     std::string status_message;
     bool dirty{false};

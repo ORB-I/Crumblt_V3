@@ -1,4 +1,6 @@
 #include "studio_all.hpp"
+#include "crumblt/core/avatar_animation.hpp"
+#include "crumblt/core/avatar_render.hpp"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -73,7 +75,13 @@ void DeveloperConsole::emit_help(const std::string& topic) {
         {"gravity <x> <y> <z>", "Update gravity on all Space components."},
         {"perf", "Show frame stats, entity count, draw calls, memory, and WASM activity."},
         {"nancheck [name|id]", "Detect NaN/inf Transform values."},
-        {"validate", "Sanity-check bounds, gravity, transforms, and script paths."}
+        {"validate", "Sanity-check bounds, gravity, transforms, and script paths."},
+        {"room package [name]", "Write a portable room package (room JSON + avatar GLBs + hash manifest)."},
+        {"avatar info <name|id>", "Show Avatar/Appearance/Animator state, model asset/hash, clips and preview state."},
+        {"avatar clips <asset>", "List animation clip names in a rigged glTF/GLB avatar asset."},
+        {"avatar play <name|id> <clip> [speed]", "Pin and play an animation clip on an avatar (edit-mode preview)."},
+        {"avatar stop <name|id>", "Clear an avatar's preview pin and animator clip override."},
+        {"avatar bones <name|id>", "Toggle the skeleton/bone overlay for an avatar."}
     };
     std::string key = lower_copy(trim_copy(topic));
     if (key.empty()) {
@@ -633,6 +641,161 @@ void DeveloperConsole::execute(const std::string& raw_line) {
     }
 
 
+    // --- Animated Avatars (M4) ----------------------------------------------
+    if (cmd == "avatar") {
+        const std::string sub = tokens.size() > 1 ? lower_copy(tokens[1]) : std::string("info");
+        if (sub == "clips") {
+            if (tokens.size() < 3) { error("Usage: avatar clips <asset>"); return; }
+            const std::string asset = tokens[2];
+            std::vector<std::string> names = crumblt::avatar::AvatarRenderer::model_clip_names(asset);
+            bool used_alt = false;
+            if (names.empty() && asset.rfind("assets/", 0) != 0 && asset.rfind("models/", 0) != 0) {
+                names = crumblt::avatar::AvatarRenderer::model_clip_names("assets/models/" + asset);
+                used_alt = !names.empty();
+            } else if (names.empty() && asset.rfind("models/", 0) == 0) {
+                names = crumblt::avatar::AvatarRenderer::model_clip_names("assets/" + asset);
+                used_alt = !names.empty();
+            }
+            if (names.empty()) { error("No rigged clips for asset: " + asset); return; }
+            info("Clips (" + std::to_string(names.size()) + ") for " + (used_alt ? std::string("assets/models/") + asset : asset) + ":");
+            for (const auto& n : names) info("  " + n);
+            return;
+        }
+        if (sub == "info" || sub == "bones" || sub == "play" || sub == "stop") {
+            if (tokens.size() < 3 || (sub == "play" && tokens.size() < 4)) {
+                error("Usage: avatar " + sub + " <name|id>" + (sub == "play" ? " <clip> [speed]" : ""));
+                return;
+            }
+            const entt::entity entity = find_entity(tokens[2]);
+            if (entity == entt::null) { error("Entity not found: " + tokens[2]); return; }
+            const uint32_t eid = static_cast<uint32_t>(entity);
+            const std::string ename = entity_display_name(*registry, entity);
+            auto* avatar = registry->try_get<crumblt::ecs::Avatar>(entity);
+            auto* ap = registry->try_get<crumblt::ecs::AvatarAppearance>(entity);
+            auto* an = registry->try_get<crumblt::ecs::AvatarAnimator>(entity);
+            if (!avatar && !ap && !an) {
+                error("Entity has no Avatar/AvatarAppearance/AvatarAnimator: " + ename);
+                return;
+            }
+            if (sub == "info") {
+                const std::string asset = ap ? ap->model_asset : std::string{};
+                const std::string hash = ap ? ap->model_hash : std::string{};
+                std::string err;
+                std::vector<std::string> clips;
+                const bool ok = !asset.empty() &&
+                    crumblt::avatar::AvatarRenderer::model_available(asset, hash, &err, &clips);
+                info("Avatar #" + std::to_string(eid) + " '" + ename + "'");
+                info("  model_asset: " + (asset.empty() ? std::string("(capsule fallback)") : asset));
+                info("  model_hash: " + (hash.empty() ? std::string("(none)") : hash));
+                if (!asset.empty()) info(std::string("  asset: ") + (ok ? std::string("ok") : ("ERROR: " + err)));
+                if (ap) {
+                    info("  scale: " + std::to_string(ap->scale) + " height: " + std::to_string(ap->height));
+                }
+                if (an) {
+                    info("  animator.current_clip: " + (an->current_clip.empty() ? std::string("(locomotion)") : an->current_clip));
+                    info("  animator.locomotion_state: " + std::to_string(an->locomotion_state) +
+                         " speed: " + std::to_string(an->speed) + (an->loop ? " loop" : " once") +
+                         (an->paused ? " paused" : ""));
+                    info("  animator.queued_one_shot: " + (an->queued_one_shot.empty() ? std::string("(none)") : an->queued_one_shot));
+                }
+                if (auto* rt = crumblt::avatar::shared_renderer().runtime_for(eid)) {
+                    info("  runtime.active_clip: " + rt->active_clip_name() +
+                         " time: " + std::to_string(rt->active_clip_time()) +
+                         " state: " + std::string(crumblt::avatar::locomotion_state_name(rt->locomotion_state())) +
+                         (rt->preview_active() ? " [preview pinned]" : ""));
+                }
+                if (project) {
+                    const auto& pv = project->avatar_preview;
+                    if (static_cast<uint32_t>(pv.preview_entity) == eid) {
+                        info("  preview: clip=" + pv.clip + " time=" + std::to_string(pv.time) +
+                             (pv.playing ? " playing" : " paused") + (pv.loop ? " loop" : " once") +
+                             (pv.show_bones && static_cast<uint32_t>(pv.bones_entity) == eid ? " bones" : ""));
+                    }
+                }
+                if (!clips.empty()) info("  clips (" + std::to_string(clips.size()) + "): " + join_strings(clips));
+                return;
+            }
+            if (!require_edit()) return;
+            if (sub == "play") {
+                if (!ap || ap->model_asset.empty()) {
+                    error("Entity has no animated AvatarAppearance model: " + ename);
+                    return;
+                }
+                const std::string clip = tokens[3];
+                float speed = 1.0f;
+                if (tokens.size() > 4) {
+                    try { speed = std::stof(tokens[4]); } catch (...) { speed = 1.0f; }
+                }
+                if (!std::isfinite(speed) || speed <= 0.0f) speed = 1.0f;
+                speed = std::max(0.1f, std::min(5.0f, speed));
+                const std::vector<std::string> names = crumblt::avatar::AvatarRenderer::model_clip_names(ap->model_asset);
+                if (!names.empty()) {
+                    bool known = false;
+                    for (const auto& n : names) {
+                        if (lower_copy(n) == lower_copy(clip)) { known = true; break; }
+                    }
+                    if (!known) {
+                        warn("Clip '" + clip + "' not found in " + ap->model_asset + "; play refused.");
+                        return;
+                    }
+                }
+                if (!an) an = &registry->emplace<crumblt::ecs::AvatarAnimator>(entity, crumblt::avatar::default_avatar_animator());
+                an->current_clip = clip;
+                an->speed = speed;
+                an->loop = true;
+                an->paused = false;
+                an->clip_time = 0.0f;
+                if (project) {
+                    auto& pv = project->avatar_preview;
+                    pv.preview_entity = entity;
+                    pv.clip = clip;
+                    pv.time = 0.0f;
+                    pv.speed = speed;
+                    pv.loop = true;
+                    pv.playing = true;
+                }
+                project->dirty = true;
+                info("Playing clip '" + clip + "' on #" + std::to_string(eid) + " " + ename +
+                     " at " + std::to_string(speed) + "x (preview pinned).");
+                return;
+            }
+            if (sub == "stop") {
+                if (an) { an->current_clip.clear(); an->clip_time = 0.0f; }
+                if (project) {
+                    auto& pv = project->avatar_preview;
+                    if (static_cast<uint32_t>(pv.preview_entity) == eid) {
+                        pv.clip = "Idle";
+                        pv.time = 0.0f;
+                        pv.playing = true;
+                    }
+                }
+                project->dirty = true;
+                info("Stopped preview/override on #" + std::to_string(eid) + " " + ename + ".");
+                return;
+            }
+            if (sub == "bones") {
+                if (!project) { error("No project state available."); return; }
+                auto& pv = project->avatar_preview;
+                if (pv.show_bones && static_cast<uint32_t>(pv.bones_entity) == eid) {
+                    pv.show_bones = false;
+                    pv.bones_entity = entt::null;
+                    info("Bones overlay off.");
+                } else {
+                    pv.bones_entity = entity;
+                    pv.show_bones = true;
+                    if (static_cast<uint32_t>(pv.preview_entity) != eid) {
+                        pv.preview_entity = entity;
+                        pv.time = 0.0f;
+                    }
+                    info("Bones overlay on for #" + std::to_string(eid) + " " + ename + ".");
+                }
+                return;
+            }
+        }
+        error("Usage: avatar <info|clips|play|stop|bones> ...");
+        return;
+    }
+
     // --- Scripting / WASM --------------------------------------------------
     if (cmd == "script") {
         cmd_script(tokens, force, trimmed);
@@ -645,6 +808,28 @@ void DeveloperConsole::execute(const std::string& raw_line) {
 
     // --- Room / Persistence -------------------------------------------------
     if (cmd == "room") {
+        if (tokens.size() > 1 && lower_copy(tokens[1]) == "package") {
+            std::string name;
+            for (size_t i = 2; i < tokens.size(); ++i) {
+                if (!name.empty()) name += ' ';
+                name += tokens[i];
+            }
+            if (name.empty()) name = project->room_name.empty() ? project->project_name : project->room_name;
+            if (name.empty()) name = "Room-Alpha";
+            const std::string stem = sanitize_file_stem(name);
+            const std::string out_dir = std::string(kRoomsDirectory) + "/packages/" + (stem.empty() ? std::string("room") : stem);
+            std::vector<crumblt::studio_publish::RoomPackageAsset> assets;
+            std::string err;
+            if (!crumblt::studio_publish::write_room_package(*registry, name, out_dir, &assets, err)) {
+                error("Room package failed: " + err);
+                return;
+            }
+            info("Packaged room '" + name + "' -> " + out_dir);
+            info("  room: " + stem + ".json");
+            for (const auto& a : assets) info("  asset " + a.path + " sha256=" + a.sha256);
+            if (assets.empty()) info("  (no avatar assets referenced)");
+            return;
+        }
         if (tokens.size() > 1 && lower_copy(tokens[1]) != "info") {
             if (!require_edit()) return;
             std::string raw;
@@ -1386,7 +1571,7 @@ std::string DeveloperConsole::complete(const std::string& line) const {
             "select", "deselect", "selection", "focus", "gizmo",
             "script", "tick", "room", "save", "load", "new", "autosave",
             "play", "stop", "restart", "time", "gravity", "perf",
-            "validate", "nancheck", "confirm", "cancel"
+            "avatar", "validate", "nancheck", "confirm", "cancel"
         };
         for (const auto& c : commands) add_candidate(c);
         for (const auto& kv : aliases) add_candidate(kv.first);
@@ -1426,6 +1611,17 @@ std::string DeveloperConsole::complete(const std::string& line) const {
         } else if (first == "gizmo") {
             for (const char* arg : {"move", "rotate", "scale", "world", "local", "on", "off", "snap"}) {
                 add_candidate(arg);
+            }
+        } else if (first == "avatar") {
+            if (tokens_before.size() == 1) {
+                for (const char* sub : {"info", "clips", "play", "stop", "bones"}) add_candidate(sub);
+            } else if (tokens_before.size() == 2) {
+                const std::string sub = lower_copy(tokens_before[1]);
+                if (sub == "info" || sub == "play" || sub == "stop" || sub == "bones") {
+                    add_entity_candidates();
+                }
+            } else if (tokens_before.size() == 3 && lower_copy(tokens_before[1]) == "play") {
+                for (const char* clip : {"Idle", "Walk", "Run", "Jump", "Fall"}) add_candidate(clip);
             }
         } else if (first == "autosave") {
             add_candidate("on");

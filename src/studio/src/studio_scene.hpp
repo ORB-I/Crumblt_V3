@@ -19,6 +19,8 @@ crumblt::math::Vec3 viewport_ground_point(const Camera& camera, const ViewportRe
 std::string entity_display_name(const crumblt::Registry& registry, entt::entity entity);
 std::string sanitize_entity_name(const std::string& raw);
 std::string next_entity_name(const crumblt::Registry& registry);
+// Unique display name for a newly added entity: base if free, else base 2/3/...
+std::string next_unique_entity_name(const crumblt::Registry& registry, const std::string& base);
 // Default display name for a newly added script: "Script" or "ModuleScript",
 // with a numeric suffix ("Script 2", ...) when the base name is already used.
 std::string next_script_name(const crumblt::Registry& registry, bool is_module);
@@ -41,6 +43,11 @@ entt::entity create_post_effect(crumblt::Registry& registry, const std::string& 
 // Light entities have no physical geometry: only Name, Transform (position +
 // aim through rotation; local -Z is the emission direction), Light and
 // Placement. Lives in Workspace by default (Lighting rejects Transforms).
+// Animated avatar entity: Name, Transform, Avatar, default AvatarAppearance
+// and AvatarAnimator, plus the legacy capsule Mesh fallback, in Workspace.
+entt::entity create_avatar_entity(crumblt::Registry& registry, const std::string& name,
+                                  const crumblt::math::Vec3& position,
+                                  const std::string& service = "Workspace");
 entt::entity create_light(crumblt::Registry& registry, const std::string& name,
                           const crumblt::math::Vec3& position,
                           const std::string& service = "Workspace",
