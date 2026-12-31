@@ -349,6 +349,8 @@ int main(int argc, char* argv[]) {
         bool jump_pending_seq_valid{false};
     };
     std::unordered_map<uint32_t, ServerPlayerSim> player_sim;
+    // Persistent Jolt simulation for unanchored (BoxCollider Static off) parts.
+    crumblt::physics::DynamicSimulation dynamic_sim;
     uint32_t next_ugc_id = 500;
     std::vector<uint32_t> online_user_ids;
 
@@ -1328,6 +1330,7 @@ int main(int argc, char* argv[]) {
         status_dirty = true;
         online_user_ids.clear();
         player_sim.clear();
+        dynamic_sim.reset();
 
         // Stop old script instances before the registry contents change.
         for (auto& rt : ugc_runtimes) {
@@ -1855,15 +1858,17 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // 2. Authoritative player-capsule physics, ECS mutation & WASM Sandbox execution at 20Hz.
-        // Only player avatars are dynamic capsules; placed props and the
-        // baseplate are static AABB colliders and never fall.
+        // 2. Authoritative physics, ECS mutation & WASM Sandbox execution at 20Hz.
+        // Player avatars are dynamic capsules; placed props with BoxCollider
+        // Static on (and the baseplate) are fixed colliders, while parts with
+        // Static off are dynamic Jolt bodies simulated by dynamic_sim.
         room.tick++;
         tick_count++;
 
         {
             const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(world_registry);
-            const auto colliders = crumblt::physics::collect_static_colliders(world_registry);
+            dynamic_sim.step(world_registry, 0.05f);
+            const auto colliders = crumblt::physics::collect_solid_colliders(world_registry);
             for (auto [entity, avatar, tf] :
                  world_registry.view<crumblt::ecs::Avatar, crumblt::ecs::Transform>().each()) {
                 auto& sim = player_sim[static_cast<uint32_t>(entity)];
@@ -1902,6 +1907,8 @@ int main(int argc, char* argv[]) {
                 sim.jump_pending = false;
                 crumblt::physics::step_player(sim.body, tf.position, gravity, 0.05f,
                                               jump, colliders, delta);
+                // Unanchored parts touched by a moving capsule get shoved.
+                dynamic_sim.push_from_capsule(tf.position, delta, 0.05f);
                 avatar.is_grounded = sim.body.grounded;
                 // Phase 2b ack: publish last applied input for reconciliation.
                 // Delta mode acks the newest queued seq; chase mode acks the

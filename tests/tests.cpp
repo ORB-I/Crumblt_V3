@@ -2661,6 +2661,93 @@ end
         }
     }
 
+    // Dynamic prop simulation: unanchored BoxCollider parts (Static off)
+    // fall under gravity, rest on static colliders, stay put when static, and
+    // can be pushed by a moving player capsule.
+    {
+        using crumblt::physics::DynamicSimulation;
+        crumblt::Registry reg;
+        const entt::entity floor = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            floor, crumblt::math::Vec3(0.0f, -0.5f, 0.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(20.0f, 1.0f, 20.0f));
+        reg.emplace<crumblt::ecs::Mesh>(floor, "models/primitive_cube.obj", "materials/default.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(floor);
+
+        const entt::entity fixed = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            fixed, crumblt::math::Vec3(5.0f, 2.0f, 0.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+        reg.emplace<crumblt::ecs::Mesh>(fixed, "models/primitive_cube.obj", "materials/default.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(fixed);
+
+        const entt::entity dyn = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            dyn, crumblt::math::Vec3(0.0f, 4.0f, 0.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+        reg.emplace<crumblt::ecs::Mesh>(dyn, "models/primitive_cube.obj", "materials/default.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(
+            dyn, crumblt::math::Vec3(0.0f, 0.0f, 0.0f), crumblt::math::Vec3(0.5f, 0.5f, 0.5f),
+            false);
+
+        // Solid collider set includes the unanchored part at its current pose.
+        CHECK(crumblt::physics::collect_static_colliders(reg).size() == 2);
+        CHECK(crumblt::physics::collect_solid_colliders(reg).size() == 3);
+
+        DynamicSimulation sim;
+        sim.step(reg, 0.05f);
+        CHECK(sim.body_count() == 1);
+
+        bool fell = false;
+        for (int i = 0; i < 120; ++i) {
+            const float prev_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
+            sim.step(reg, 0.05f);
+            if (reg.get<crumblt::ecs::Transform>(dyn).position.y < prev_y - 1e-4f) fell = true;
+        }
+        CHECK(fell);
+        const float dyn_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
+        CHECK(dyn_y > 0.40f && dyn_y < 0.70f); // rests on the floor top (center 0.5)
+        // Static part never moved.
+        CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(fixed).position.y - 2.0f) < 1e-5f);
+
+        // Re-anchoring (Static on) removes the dynamic body and freezes it.
+        reg.get<crumblt::ecs::BoxCollider>(dyn).is_static = true;
+        sim.step(reg, 0.05f);
+        CHECK(sim.body_count() == 0);
+        const float frozen_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
+        for (int i = 0; i < 10; ++i) sim.step(reg, 0.05f);
+        CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.y - frozen_y) < 1e-5f);
+
+        // Un-anchoring again picks it up; an external teleport moves the body.
+        reg.get<crumblt::ecs::BoxCollider>(dyn).is_static = false;
+        reg.get<crumblt::ecs::Transform>(dyn).position = crumblt::math::Vec3(0.0f, 0.5f, 0.0f);
+        sim.step(reg, 0.05f);
+        CHECK(sim.body_count() == 1);
+        CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.y - 0.5f) < 0.05f);
+        for (int i = 0; i < 20; ++i) sim.step(reg, 0.05f);
+
+        // A player capsule walking into the box shoves it along +X.
+        const float x_before = reg.get<crumblt::ecs::Transform>(dyn).position.x;
+        sim.push_from_capsule(crumblt::math::Vec3(-0.9f, 1.0f, 0.0f),
+                              crumblt::math::Vec3(0.4f, 0.0f, 0.0f), 0.05f);
+        for (int i = 0; i < 10; ++i) sim.step(reg, 0.05f);
+        const float x_after = reg.get<crumblt::ecs::Transform>(dyn).position.x;
+        CHECK(x_after > x_before + 0.05f);
+        CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.z) < 0.2f);
+
+        // Rotation/offset collider round-trips through the body simulation.
+        sim.reset();
+        CHECK(sim.body_count() == 0);
+        reg.get<crumblt::ecs::BoxCollider>(dyn).center = crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
+        reg.get<crumblt::ecs::Transform>(dyn).position = crumblt::math::Vec3(0.0f, 3.0f, 0.0f);
+        sim.step(reg, 0.05f);
+        for (int i = 0; i < 120; ++i) sim.step(reg, 0.05f);
+        // Collider center is +1 above the entity origin; the box rests on the
+        // floor with its center at y=0.5, so the entity origin settles at -0.5.
+        const float off_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
+        CHECK(off_y > -0.7f && off_y < -0.3f);
+    }
+
 std::cout << "all tests passed\n";
     return 0;
 }

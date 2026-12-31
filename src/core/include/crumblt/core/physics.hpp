@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <vector>
 #include <cmath>
 #include <entt/entt.hpp>
@@ -30,13 +31,66 @@ math::Vec3 world_gravity(const entt::registry& registry);
 // Avatar component are dynamic player capsules and never static colliders.
 bool static_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out);
 
+// Builds the world-space AABB for a non-static ("unanchored") BoxCollider
+// entity: a part with BoxCollider::is_static == false. Avatar entities are
+// never props.
+bool dynamic_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out);
+
 // Collects all static colliders (baseplate and placed props/UGC props).
 std::vector<AABB> collect_static_colliders(const entt::registry& registry);
 
-// The player capsule is the only dynamic body. position is the capsule center.
+// Collects every solid collider for the player capsule: static colliders plus
+// non-static (dynamic) BoxCollider parts at their current ECS transforms.
+// Used by client and Studio prediction so predicted movement is blocked by
+// unanchored props as well as static geometry.
+std::vector<AABB> collect_solid_colliders(const entt::registry& registry);
+
+// The player capsule is the only player body. position is the capsule center.
 struct PlayerBody {
     float vertical_velocity{0.0f};
     bool grounded{false};
+};
+
+// Persistent Jolt simulation for non-static ("unanchored") BoxCollider parts.
+// A part with BoxCollider::is_static == false becomes a dynamic rigid body:
+// it falls under gravity, collides with static colliders and other dynamic
+// parts, and can be pushed by the player capsule. Each step() reconciles the
+// bodies with the registry, advances the simulation, and writes the simulated
+// position/rotation back onto the ECS Transform so snapshots replicate it.
+//
+// One instance is owned per authoritative simulation (a server room or the
+// Studio Play Mode embedded server). Not thread-safe; call from one thread.
+class DynamicSimulation {
+public:
+    DynamicSimulation();
+    ~DynamicSimulation();
+    DynamicSimulation(const DynamicSimulation&) = delete;
+    DynamicSimulation& operator=(const DynamicSimulation&) = delete;
+
+    // Reconciles bodies with the registry (adds new unanchored parts, removes
+    // parts that were deleted or re-anchored, picks up external transform moves
+    // such as script teleports), advances dynamic bodies by dt seconds using
+    // the registry's gravity, and writes transforms back.
+    void step(entt::registry& registry, float dt);
+
+    // Pushes dynamic bodies touched by a moving player capsule. Call after the
+    // player step for the same tick with the player's capsule center, the
+    // horizontal displacement applied this tick, and the tick dt.
+    void push_from_capsule(const math::Vec3& player_position,
+                           const math::Vec3& player_delta,
+                           float dt,
+                           float radius = kCapsuleRadius,
+                           float height = kCapsuleHeight);
+
+    // Removes all bodies (e.g., when leaving Play Mode or switching rooms).
+    void reset();
+
+    // Number of active dynamic bodies (for diagnostics/tests).
+    std::size_t body_count() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 // --- Render interpolation helpers (display only; never feed physics) ------
@@ -58,7 +112,7 @@ inline math::Vec3 smooth_damp_position(const math::Vec3& current,
 // Normalized lerp between two quaternions (shortest path).
 inline math::Quat nlerp_rotation(const math::Quat& a, const math::Quat& b, float t);
 
-// Resolves horizontal capsule movement against static AABBs, including rounded
+// Resolves horizontal capsule movement against colliders, including rounded
 // capsule footprint at box corners. Mutates position.x/z only.
 void move_player_horizontal(math::Vec3& position, const math::Vec3& horizontal_delta,
                             const std::vector<AABB>& colliders,

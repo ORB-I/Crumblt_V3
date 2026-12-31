@@ -107,9 +107,12 @@ struct Space {
         : space_id(std::move(id)), name(std::move(space_name)) {}
 };
 
-// 6. BoxCollider Component: local-space area of a static box/AABB collider.
-// The final world AABB is derived from the entity's Transform scale/rotation.
-// Player capsules are the only dynamic body and are not stored in the ECS.
+// 6. BoxCollider Component: local-space box collider. The final world AABB is
+// derived from the entity's Transform scale/rotation.
+// is_static == true (inspector "Static" checked) anchors the part in place.
+// is_static == false makes it a dynamic body in Play Mode: it falls under
+// gravity, collides with static and other dynamic parts, and can be pushed by
+// players. Player capsules are dynamic too but are not stored as BoxColliders.
 struct BoxCollider {
     math::Vec3 center{0.0f, 0.0f, 0.0f};
     math::Vec3 half_extents{0.5f, 0.5f, 0.5f};

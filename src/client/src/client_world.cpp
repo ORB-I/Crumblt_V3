@@ -383,7 +383,7 @@ void WorldRuntime::Impl::correct_local_toward_server() {
             replay_body.grounded = false;
         }
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
-        const auto colliders = crumblt::physics::collect_static_colliders(client_registry);
+        const auto colliders = crumblt::physics::collect_solid_colliders(client_registry);
         for (const auto& pend : pending_inputs) {
             if (pend.seq <= acked) continue;
             crumblt::physics::step_player(replay_body, replay_pos, gravity, pend.dt,
@@ -602,10 +602,10 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
         }
     }
 
-    // Local capsule physics against the shared static colliders.
+    // Local capsule physics against static + unanchored (dynamic) colliders.
     if (processed_count > 0) {
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
-        const auto colliders = crumblt::physics::collect_static_colliders(client_registry);
+        const auto colliders = crumblt::physics::collect_solid_colliders(client_registry);
         const crumblt::math::Vec3 before = player_pos;
         crumblt::physics::step_player(player_body, player_pos, gravity, dt, jump_requested,
                                       colliders, move_delta);

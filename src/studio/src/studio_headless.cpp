@@ -343,9 +343,22 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
         gravity_reg.emplace<crumblt::ecs::Mesh>(
             probe, "models/primitive_cube.obj", "materials/default.mat");
         gravity_reg.emplace<crumblt::ecs::BoxCollider>(probe);
+        // Same part but with BoxCollider Static unchecked: Play Mode must
+        // simulate it as a dynamic body that falls onto the baseplate.
+        const entt::entity dyn_probe = gravity_reg.create();
+        gravity_reg.emplace<crumblt::ecs::Name>(dyn_probe, "Dynamic Collider Probe");
+        gravity_reg.emplace<crumblt::ecs::Transform>(
+            dyn_probe, crumblt::math::Vec3(-2.0f, 5.0f, 2.0f),
+            crumblt::math::Quat::identity(), crumblt::math::Vec3(1.0f, 1.0f, 1.0f));
+        gravity_reg.emplace<crumblt::ecs::Mesh>(
+            dyn_probe, "models/primitive_cube.obj", "materials/default.mat");
+        gravity_reg.emplace<crumblt::ecs::BoxCollider>(
+            dyn_probe, crumblt::math::Vec3(0.0f, 0.0f, 0.0f),
+            crumblt::math::Vec3(0.5f, 0.5f, 0.5f), false);
 
         const bool edit_unchanged =
-            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f;
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f &&
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(dyn_probe).position.y - 5.0f) < 1e-4f;
 
         PlaySession gravity_session;
         start_play_mode(gravity_session, gravity_reg);
@@ -411,10 +424,21 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
         } else {
             prop_static = true; // removed from registry would also mean it was not simulated/moved
         }
+        pump(40); // give the falling probe extra ticks to settle
+        bool dynamic_prop_fell = false;
+        if (const auto* tf = gravity_reg.try_get<crumblt::ecs::Transform>(dyn_probe)) {
+            // Baseplate top is y=0, box half-extent 0.5 -> center rests at 0.5;
+            // it must have fallen from 5 and not blown sideways.
+            dynamic_prop_fell = tf->position.y < 2.0f && tf->position.y > 0.2f &&
+                                std::fabs(tf->position.x + 2.0f) < 0.05f &&
+                                std::fabs(tf->position.z - 2.0f) < 0.05f;
+        }
 
         stop_play_mode(gravity_session, &gravity_reg);
         const bool restored = gravity_reg.valid(probe) &&
-            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f;
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(probe).position.y - 5.0f) < 1e-4f &&
+            gravity_reg.valid(dyn_probe) &&
+            std::fabs(gravity_reg.get<crumblt::ecs::Transform>(dyn_probe).position.y - 5.0f) < 1e-4f;
 
         // Shared capsule-vs-AABB checks (same core used by server/client/Studio).
         using crumblt::physics::AABB;
@@ -478,6 +502,7 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
         std::cout << "[Studio] Play Mode gravity: edit_unchanged="
                   << (edit_unchanged ? "ok" : "FAIL")
                   << ", prop_static=" << (prop_static ? "ok" : "FAIL")
+                  << ", dynamic_prop=" << (dynamic_prop_fell ? "ok" : "FAIL")
                   << ", player_fell=" << (player_fell ? "ok" : "FAIL")
                   << ", player_landed=" << ((player_landed && player_grounded) ? "ok" : "FAIL")
                   << ", restored=" << (restored ? "ok" : "FAIL") << ".\n";
