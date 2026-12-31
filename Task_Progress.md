@@ -234,7 +234,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M2: 85cd005 remote/event hardening: typed RemoteEvent/RemoteFunction RPC with payload validation, rate limits, WASM/Luau APIs, transport wiring, tests and API docs; c6e3fd2 docs: Task_Progress M2 section + Spike_Findings §23.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
-- M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage.
+- M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
