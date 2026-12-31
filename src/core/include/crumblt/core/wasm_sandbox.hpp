@@ -19,6 +19,7 @@
 
 namespace crumblt::physics { class PhysicsWorld; }
 namespace crumblt::remotes { class RemoteRuntime; }
+namespace crumblt::datastore { class DataStore; }
 
 namespace crumblt::wasm {
 inline constexpr uint64_t kDefaultFuelLimit = 10000;
@@ -68,6 +69,8 @@ struct HostContext {
     // for Workspace:Raycast / env.raycast. Both may be null/zero in unit tests.
     double clock_seconds{0.0};
     crumblt::physics::PhysicsWorld* physics_world{nullptr};
+    // M7 room-scoped datastore (server-machine hosts only; capability "datastore").
+    crumblt::datastore::DataStore* datastore{nullptr};
 
     // M4 avatar scripting: per-entity mutation rate limit (10 calls / second,
     // fixed 1 s window) keyed by entity id and timed from clock_seconds.

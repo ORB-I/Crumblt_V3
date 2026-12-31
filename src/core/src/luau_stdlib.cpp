@@ -2277,9 +2277,29 @@ bool json_value_depth_ok(const crumblt::json::Value& v, int depth) {
     return true;
 }
 
-// Pushes a decoded JSON value. Objects become string-keyed tables (JSON null
-// members are omitted because Lua tables cannot hold nil), arrays become 1..n
-// tables, and JSON null decoded at top level becomes nil.
+} // namespace
+
+bool encode_lua_json(lua_State* L, int idx, std::string& out, std::string& err, size_t max_bytes) {
+    out.clear();
+    try {
+        crumblt::json::Value v;
+        if (!encode_value(L, idx, 0, v, err)) return false;
+        out = v.dump(0);
+        if (out.size() > max_bytes) {
+            err = "encoded JSON exceeds " + std::to_string(max_bytes) + " bytes";
+            out.clear();
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("encode failed: ") + e.what();
+    } catch (...) {
+        err = "encode failed";
+    }
+    out.clear();
+    return false;
+}
+
 void push_json_value(lua_State* L, const crumblt::json::Value& v) {
     using JV = crumblt::json::Value;
     switch (v.type()) {
@@ -2320,6 +2340,8 @@ void push_json_value(lua_State* L, const crumblt::json::Value& v) {
     }
     lua_pushnil(L);
 }
+
+namespace {
 
 int fn_json_decode(lua_State* L) {
     std::string err;

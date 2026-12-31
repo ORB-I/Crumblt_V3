@@ -28,6 +28,7 @@
 #include "crumblt/core/gui.hpp"
 #include "crumblt/core/gui_script.hpp"
 #include "crumblt/core/gui_render.hpp"
+#include "crumblt/core/datastore.hpp"
 #include <chrono>
 #include <cstdlib>
 #include "crumblt/core/raytrace_gl.hpp"
@@ -10612,6 +10613,153 @@ print("gui-world-luau-ok")
             sb.cleanup();
         }
 
+
+        // 16a. M7 DataStore: room-scoped persistent KV store, limits, Luau
+        // API gating (capability "datastore") and file persistence.
+        {
+            using crumblt::datastore::DataStore;
+            using crumblt::luau::LuauSandbox;
+            const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "crumblt_m7_datastore_test";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            std::filesystem::create_directories(tmp_dir, ec);
+            const std::string file = (tmp_dir / "datastore.json").string();
+
+            DataStore ds(file);
+            std::string err;
+            CHECK(ds.load(err));
+            CHECK(ds.bytes_used() == 0);
+            std::string out; bool found = false;
+            CHECK(ds.get("room", "missing", out, found, err) && !found);
+            CHECK(ds.set("room", "greeting", "\"hello\"", err));
+            CHECK(ds.set("room", "score", "42", err));
+            double inc = 0.0;
+            CHECK(ds.increment("room", "score", 8.0, inc, err) && std::fabs(inc - 50.0) < 1e-9);
+            CHECK(ds.increment("room", "fresh", 2.5, inc, err) && std::fabs(inc - 2.5) < 1e-9);
+            CHECK(!ds.increment("room", "greeting", 1.0, inc, err));
+            CHECK(err.find("ERR_INVALID_ARG") != std::string::npos);
+            CHECK(!ds.set("room", "badjson", "{oops", err));
+            CHECK(err.find("ERR_SERIALIZE") != std::string::npos);
+            CHECK(!ds.set("room", std::string(129, 'k'), "1", err));
+            CHECK(err.find("ERR_INVALID_ARG") != std::string::npos);
+            CHECK(!ds.set("", "k", "1", err));
+            CHECK(!ds.set("room", "big", "\"" + std::string(70000, 'x') + "\"", err));
+            CHECK(err.find("ERR_LIMIT") != std::string::npos);
+            CHECK(ds.save(err));
+            CHECK(std::filesystem::exists(file));
+
+            // Reload from disk into a fresh store.
+            DataStore ds2(file);
+            CHECK(ds2.load(err));
+            CHECK(ds2.get("room", "greeting", out, found, err) && found && out == "\"hello\"");
+            CHECK(ds2.get("room", "score", out, found, err) && found && out == "50");
+            CHECK(ds2.get("room", "fresh", out, found, err) && found && out == "2.5");
+            std::vector<std::string> keys;
+            CHECK(ds2.list_keys("room", keys, err));
+            CHECK(keys.size() == 3 && keys[0] == "fresh" && keys[1] == "greeting" && keys[2] == "score");
+            bool removed = false;
+            CHECK(ds2.remove("room", "fresh", removed, err) && removed);
+            CHECK(ds2.remove("room", "fresh", removed, err) && !removed);
+            CHECK(ds2.save(err));
+            DataStore ds3(file);
+            CHECK(ds3.load(err));
+            CHECK(ds3.list_keys("room", keys, err) && keys.size() == 2);
+
+            // Corrupt file is rejected with a clear error and leaves the store empty.
+            {
+                std::ofstream f(file, std::ios::binary | std::ios::trunc);
+                f << "{not json";
+            }
+            DataStore ds_bad(file);
+            CHECK(!ds_bad.load(err));
+            CHECK(err.find("not valid JSON") != std::string::npos);
+            CHECK(ds_bad.bytes_used() == 0);
+
+            // Luau binding: capability required; values round-trip as Lua tables.
+            crumblt::Registry reg;
+            std::unordered_map<uint32_t, entt::entity> idmap;
+            uint32_t next_id = 900;
+            std::vector<uint32_t> users;
+            std::unordered_set<std::string> caps{"datastore"};
+            std::filesystem::remove(file, ec);
+            DataStore live(file);
+            CHECK(live.load(err));
+            LuauSandbox sb;
+            CHECK(sb.init(nullptr, 1000000, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                          &caps, &users, "scripts/m7_datastore.luau", 1, false, 0, 4));
+            sb.host_ctx.datastore = &live;
+            CHECK(sb.load_source(R"LUAU(
+local ok = datastore.set("room", "profile", { name = "Ada", level = 3, tags = { "a", "b" } })
+assert(ok == true)
+local p = datastore.get("room", "profile")
+assert(type(p) == "table" and p.name == "Ada" and p.level == 3)
+assert(#p.tags == 2 and p.tags[2] == "b")
+assert(datastore.get("room", "absent") == nil)
+assert(datastore.increment("room", "counter", 1) == 1)
+assert(datastore.increment("room", "counter", 4) == 5)
+assert(datastore.increment("room", "counter", -0.5) == 4.5)
+local listed = datastore.list("room")
+assert(#listed == 2)
+datastore.set("room", "flag", true)
+assert(datastore.get("room", "flag") == true)
+assert(datastore.bytes_used() > 0)
+assert(datastore.remove("room", "flag") == true)
+assert(datastore.remove("room", "flag") == false)
+assert(datastore.get("other", "nothing") == nil)
+-- Error paths throw ERR_* messages caught by pcall.
+local e1 = pcall(function() datastore.set("room", "nilval", nil) end)
+assert(not e1)
+local e2 = pcall(function() datastore.set("room", "fn", function() end) end)
+assert(not e2)
+local e3 = pcall(function() datastore.increment("room", "profile", 1) end)
+assert(not e3)
+local e4 = pcall(function() datastore.set("room", "big", string.rep("x", 70000)) end)
+assert(not e4)
+print("datastore-luau-ok")
+)LUAU", "scripts/m7_datastore_run.luau"));
+            CHECK(sb.last_error.empty());
+            // Persistence across store instances.
+            DataStore after(file);
+            CHECK(after.load(err));
+            CHECK(after.get("room", "profile", out, found, err) && found && out.find("Ada") != std::string::npos);
+            CHECK(after.get("room", "counter", out, found, err) && found && out == "4.5");
+
+            // Without the capability every operation is denied.
+            std::unordered_set<std::string> no_caps{"hierarchy_read"};
+            LuauSandbox sb2;
+            CHECK(sb2.init(nullptr, 1000000, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                           &no_caps, &users, "scripts/m7_datastore_denied.luau", 1, false, 0, 4));
+            sb2.host_ctx.datastore = &after;
+            CHECK(sb2.load_source(R"LUAU(
+local ok, msg = pcall(function() return datastore.get("room", "profile") end)
+assert(not ok)
+assert(string.find(tostring(msg), "ERR_CAPABILITY", 1, true) ~= nil)
+local ok2 = pcall(function() return datastore.set("room", "x", 1) end)
+assert(not ok2)
+print("datastore-denied-ok")
+)LUAU", "scripts/m7_datastore_denied_run.luau"));
+            CHECK(sb2.last_error.empty());
+            CHECK(after.get("room", "x", out, found, err) && !found);
+
+            // No datastore attached to the host -> ERR_INVALID_STATE (not a trap).
+            LuauSandbox sb3;
+            CHECK(sb3.init(nullptr, 1000000, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                           &caps, &users, "scripts/m7_datastore_nohost.luau", 1, false, 0, 4));
+            CHECK(sb3.load_source(R"LUAU(
+local ok, msg = pcall(function() return datastore.get("room", "profile") end)
+assert(not ok and string.find(tostring(msg), "ERR_INVALID_STATE", 1, true) ~= nil)
+)LUAU", "scripts/m7_datastore_nohost_run.luau"));
+            CHECK(sb3.last_error.empty());
+
+            // In-memory store (no file) never touches disk.
+            DataStore mem_store;
+            CHECK(mem_store.load(err));
+            CHECK(mem_store.set("ns", "k", "[1,2,3]", err));
+            CHECK(mem_store.save(err));
+            CHECK(mem_store.get("ns", "k", out, found, err) && found && out == "[1,2,3]");
+
+            std::filesystem::remove_all(tmp_dir, ec);
+        }
 std::cout << "all tests passed\n";
     return 0;
 }

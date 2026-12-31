@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "crumblt/core/math.hpp"
+#include "crumblt/core/json.hpp"
 
 struct lua_State;
 
@@ -88,6 +89,13 @@ struct RaycastQuery {
 // no physics world/hit is available (nothing pushed) or true with one hit
 // table {instance, position, normal, distance} pushed on success.
 bool luau_raycast(lua_State* L, LuauSandbox* sb, const RaycastQuery& query);
+
+// JSON helpers shared with the DataStore / plugin APIs: encode a Lua value at
+// idx to canonical JSON text (max max_bytes; non-finite rejected), and push a
+// parsed JSON value (null -> nil) onto the stack.
+bool encode_lua_json(lua_State* L, int idx, std::string& out, std::string& err,
+                     size_t max_bytes = 65536u);
+void push_json_value(lua_State* L, const crumblt::json::Value& v);
 
 // Hooks implemented in luau_sandbox.cpp (which owns output + node handles).
 void emit_sandbox_output(LuauSandbox* sb, int level, const std::string& text);

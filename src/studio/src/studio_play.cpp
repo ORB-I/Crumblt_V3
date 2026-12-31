@@ -2,6 +2,7 @@
 #include "crumblt/core/avatar_animation.hpp"
 #include "crumblt/core/avatar_render.hpp"
 #include "crumblt/core/remotes.hpp"
+#include "crumblt/core/datastore.hpp"
 #include "crumblt/core/aa_gl.hpp"
 #include <GL/gl.h>
 #include <GL/glu.h>
@@ -1356,6 +1357,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     // Native Jolt world: static colliders, unanchored (BoxCollider Static off)
     // dynamic parts, and player capsules all share one persistent world.
     crumblt::physics::PhysicsWorld physics_world;
+    // M7 datastore for Play Mode: in-memory (Studio Play sessions never write
+    // persistent room data; standalone servers persist next to the room file).
+    crumblt::datastore::DataStore play_datastore;
     uint32_t next_ugc_id = 500;
     std::vector<uint32_t> online_user_ids;
     // Map every room entity id (including script entities that carry no
@@ -1570,10 +1574,12 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 rt.luau_sandbox->host_ctx.current_tick = t;
                 rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(t) / 20.0;
                 rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+                rt.luau_sandbox->host_ctx.datastore = &play_datastore;
             } else if (rt.sandbox) {
                 rt.sandbox->host_ctx.current_tick = t;
                 rt.sandbox->host_ctx.clock_seconds = static_cast<double>(t) / 20.0;
                 rt.sandbox->host_ctx.physics_world = &physics_world;
+                rt.sandbox->host_ctx.datastore = &play_datastore;
             }
         };
         rh.on_event = [&](const std::string& name, const std::string& payload_json, uint32_t caller_id) {
@@ -1690,6 +1696,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             candidate->host_ctx.current_tick = session.server_tick.load();
             candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
             candidate->host_ctx.physics_world = &physics_world;
+            candidate->host_ctx.datastore = &play_datastore;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             candidate->set_remote_runtime(&srv_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
@@ -1784,6 +1791,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         candidate->host_ctx.current_tick = session.server_tick.load();
         candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
         candidate->host_ctx.physics_world = &physics_world;
+            candidate->host_ctx.datastore = &play_datastore;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         candidate->host_ctx.remote_runtime = &srv_remotes;
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
@@ -2037,12 +2045,14 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                             rt.luau_sandbox->host_ctx.current_tick = session.server_tick.load();
                                             rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
                                             rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+                                            rt.luau_sandbox->host_ctx.datastore = &play_datastore;
                                             ok = !rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id);
                                             relay_luau_output(rt, *rt.luau_sandbox);
                                         } else if (rt.sandbox) {
                                             rt.sandbox->host_ctx.current_tick = session.server_tick.load();
                                             rt.sandbox->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
                                             rt.sandbox->host_ctx.physics_world = &physics_world;
+                                            rt.sandbox->host_ctx.datastore = &play_datastore;
                                             ok = !rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id,
                                                 std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel));
                                         }
@@ -2199,6 +2209,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 rt.luau_sandbox->host_ctx.current_tick = tick;
                 rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(tick) / 20.0;
                 rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+                rt.luau_sandbox->host_ctx.datastore = &play_datastore;
                 session.script_ticks++;
                 // execute_on_tick also pumps the task scheduler when on_tick is absent.
                 if (!rt.luau_sandbox->execute_on_tick(0.05)) {
@@ -2212,6 +2223,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 rt.sandbox->host_ctx.current_tick = tick;
                 rt.sandbox->host_ctx.clock_seconds = static_cast<double>(tick) / 20.0;
                 rt.sandbox->host_ctx.physics_world = &physics_world;
+                rt.sandbox->host_ctx.datastore = &play_datastore;
                 if (!rt.sandbox->has_on_tick) continue;
                 session.script_ticks++;
                 if (!rt.sandbox->execute_on_tick(std::min<uint64_t>(rt.fuel_limit, rt.limits.wasm_tick_fuel))) {

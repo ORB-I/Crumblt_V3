@@ -15,6 +15,7 @@
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/capabilities.hpp"
 #include "crumblt/core/remotes.hpp"
+#include "crumblt/core/datastore.hpp"
 
 #include <Luau/Compiler.h>
 #include <lua.h>
@@ -6350,6 +6351,152 @@ void notify_child_removed(LuauSandbox* sb, uint32_t parent_id, uint32_t child_id
     runtime_notify_child(sb, parent_id, child_id, false);
 }
 
+// ---- M7 DataStore (room-scoped persistent key-value store) -----------------
+// Global table `datastore`: get(ns,key), set(ns,key,value), remove(ns,key),
+// increment(ns,key,delta), list(ns), bytes_used(). Requires capability
+// "datastore" (server-machine contexts only, enforced by the capability table)
+// and a DataStore attached to the host. Every mutation saves the backing file
+// atomically (when the host configured one) before returning.
+crumblt::datastore::DataStore* require_datastore(lua_State* L, LuauSandbox* sb) {
+    if (!sb) { luaL_error(L, "ERR_INVALID_STATE datastore unavailable"); return nullptr; }
+    if (!sb->host_ctx.has_capability("datastore")) { deny_object(L, sb, "datastore"); return nullptr; }
+    auto* ds = sb->host_ctx.datastore;
+    if (!ds) { luaL_error(L, "ERR_INVALID_STATE datastore is not attached to this host"); return nullptr; }
+    return ds;
+}
+
+bool datastore_read_args(lua_State* L, std::string& ns, std::string& key) {
+    if (lua_gettop(L) < 2 || lua_type(L, 1) != LUA_TSTRING || lua_type(L, 2) != LUA_TSTRING) {
+        luaL_error(L, "ERR_INVALID_ARG datastore expects string namespace and key");
+        return false;
+    }
+    size_t nlen = 0, klen = 0;
+    const char* n = lua_tolstring(L, 1, &nlen);
+    const char* k = lua_tolstring(L, 2, &klen);
+    ns.assign(n ? n : "", n ? nlen : 0);
+    key.assign(k ? k : "", k ? klen : 0);
+    return true;
+}
+
+int fn_datastore_get(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    std::string ns, key;
+    if (!datastore_read_args(L, ns, key)) return 0;
+    std::string out, err;
+    bool found = false;
+    if (!ds->get(ns, key, out, found, err)) luaL_error(L, "%s", err.c_str());
+    if (!found) { lua_pushnil(L); return 1; }
+    crumblt::json::Value parsed;
+    std::string perr;
+    if (!crumblt::json::Value::parse(out, parsed, perr)) {
+        luaL_error(L, "ERR_SERIALIZE stored datastore value is corrupt");
+        return 0;
+    }
+    push_json_value(L, parsed);
+    return 1;
+}
+
+int fn_datastore_set(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    std::string ns, key;
+    if (!datastore_read_args(L, ns, key)) return 0;
+    if (lua_gettop(L) < 3 || lua_isnil(L, 3)) {
+        luaL_error(L, "ERR_INVALID_ARG datastore.set value must not be nil");
+        return 0;
+    }
+    std::string text, err;
+    if (!encode_lua_json(L, 3, text, err, crumblt::datastore::kMaxValueBytes)) {
+        luaL_error(L, "ERR_SERIALIZE %s", err.c_str());
+        return 0;
+    }
+    if (!ds->set(ns, key, text, err)) luaL_error(L, "%s", err.c_str());
+    if (!ds->save(err)) luaL_error(L, "ERR_SERIALIZE datastore save failed: %s", err.c_str());
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int fn_datastore_remove(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    std::string ns, key;
+    if (!datastore_read_args(L, ns, key)) return 0;
+    bool removed = false;
+    std::string err;
+    if (!ds->remove(ns, key, removed, err)) luaL_error(L, "%s", err.c_str());
+    if (removed && !ds->save(err)) luaL_error(L, "ERR_SERIALIZE datastore save failed: %s", err.c_str());
+    lua_pushboolean(L, removed ? 1 : 0);
+    return 1;
+}
+
+int fn_datastore_increment(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    std::string ns, key;
+    if (!datastore_read_args(L, ns, key)) return 0;
+    if (lua_gettop(L) < 3 || lua_type(L, 3) != LUA_TNUMBER) {
+        luaL_error(L, "ERR_INVALID_ARG datastore.increment expects a number delta");
+        return 0;
+    }
+    double out = 0.0;
+    std::string err;
+    if (!ds->increment(ns, key, lua_tonumber(L, 3), out, err)) luaL_error(L, "%s", err.c_str());
+    if (!ds->save(err)) luaL_error(L, "ERR_SERIALIZE datastore save failed: %s", err.c_str());
+    lua_pushnumber(L, out);
+    return 1;
+}
+
+int fn_datastore_list(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    if (lua_gettop(L) < 1 || lua_type(L, 1) != LUA_TSTRING) {
+        luaL_error(L, "ERR_INVALID_ARG datastore.list expects a string namespace");
+        return 0;
+    }
+    size_t nlen = 0;
+    const char* n = lua_tolstring(L, 1, &nlen);
+    std::vector<std::string> keys;
+    std::string err;
+    if (!ds->list_keys(std::string(n ? n : "", n ? nlen : 0), keys, err)) luaL_error(L, "%s", err.c_str());
+    lua_newtable(L);
+    int i = 1;
+    for (const auto& k : keys) {
+        lua_pushlstring(L, k.data(), k.size());
+        lua_rawseti(L, -2, i++);
+    }
+    return 1;
+}
+
+int fn_datastore_bytes_used(lua_State* L) {
+    LuauSandbox* sb = static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
+    auto* ds = require_datastore(L, sb);
+    if (!ds) return 0;
+    lua_pushnumber(L, static_cast<double>(ds->bytes_used()));
+    return 1;
+}
+
+void install_datastore_table(lua_State* L, LuauSandbox* sb) {
+    lua_newtable(L);
+    struct Entry { const char* name; lua_CFunction fn; };
+    const Entry entries[] = {
+        {"get", fn_datastore_get}, {"set", fn_datastore_set}, {"remove", fn_datastore_remove},
+        {"increment", fn_datastore_increment}, {"list", fn_datastore_list},
+        {"bytes_used", fn_datastore_bytes_used},
+    };
+    for (const auto& e : entries) {
+        lua_pushlightuserdata(L, sb);
+        lua_pushcclosure(L, e.fn, e.name, 1);
+        lua_setfield(L, -2, e.name);
+    }
+    lua_setglobal(L, "datastore");
+}
+
 void install_runtime_extensions(lua_State* L, LuauSandbox* sb) {
     if (!L) return;
     // Override Instance.new (installed by install_stdlib) with the M1 stage 2
@@ -6386,6 +6533,9 @@ void install_runtime_extensions(lua_State* L, LuauSandbox* sb) {
     lua_pushcclosure(L, fn_gui_get_player_gui, "get_player_gui", 1);
     lua_setfield(L, -2, "get_player_gui");
     lua_setglobal(L, "gui");
+
+    // M7 DataStore (capability-checked; server-machine contexts only).
+    install_datastore_table(L, sb);
 }
 
 bool pump_runtime_events(lua_State* L, LuauSandbox* sb) {
