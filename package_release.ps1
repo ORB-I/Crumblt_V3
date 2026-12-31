@@ -25,6 +25,9 @@
 #   LGPLv3 / GPLv3 texts + QT-NOTICE.txt
 # Pass -LegacyClient to keep bundling build\src\client (pre-Qt client).
 #
+# Avatar rig (M4): both zips include assets\models\avatar\avatar_animated_v3.glb
+# plus its NOTICE file; the SHA-256 is verified before staging.
+#
 # Launcher setup zip: both launcher exes plus the MinGW runtime DLLs they
 # import (libgcc_s_seh-1, libstdc++-6, libwinpthread-1) from
 # -LauncherCompilerBin (default C:\mingw64\bin, the compiler for build\).
@@ -134,6 +137,25 @@ if ($useQtClient) {
   $clientExeSrc = Join-Path $clientStage 'crumblt-client.exe'
 } else {
   $clientExeSrc = Join-Path $root 'build\src\client\crumblt-client.exe'
+}
+
+# ---- Avatar rig assets (M4) ---------------------------------------------
+# Client/Studio packages ship the animated avatar rig + notice under
+# assets\models\avatar next to the exes so the runtime resolves
+# "assets/models/avatar/..." from the package root without the repo or
+# third_party/. The hash check keeps a stale/modified rig out of releases.
+$avatarSrc = Join-Path $root 'assets\models\avatar'
+$avatarFiles = @('avatar_animated_v3.glb','avatar_animated_v3.NOTICE.txt')
+foreach ($f in $avatarFiles) {
+  if (-not (Test-Path (Join-Path $avatarSrc $f))) { throw "missing avatar asset assets\models\avatar\$f" }
+}
+$expectedAvatarHash = '5EF075108BE3E425ABA0EBE6DCBAD3239CA37912C5343605D701DDBDC3E68E9F'
+$actualAvatarHash = (Get-FileHash (Join-Path $avatarSrc 'avatar_animated_v3.glb') -Algorithm SHA256).Hash
+if ($actualAvatarHash -ne $expectedAvatarHash) { throw "avatar rig hash mismatch: expected $expectedAvatarHash got $actualAvatarHash" }
+foreach ($stageDir in @($clientStage, $studioStage)) {
+  $dst = Join-Path $stageDir 'assets\models\avatar'
+  if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
+  foreach ($f in $avatarFiles) { Copy-Item (Join-Path $avatarSrc $f) (Join-Path $dst $f) -Force }
 }
 
 Zip-Stage $clientStage (Join-Path $outRoot "crumblt-client-v$Version-win64.zip") $clientExeSrc

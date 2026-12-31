@@ -7,6 +7,9 @@
 # The supervisor auto-discovers crumblt-server.exe next to itself, so both
 # exes must be in the same folder (as they are in the zip).
 # Rebuild crumblt-server/crumblt-supervisor first when code changed.
+# Avatar rigs are NOT bundled here: animated avatar assets are client/studio
+# side (and inside room packages written by Studio "room package"); the
+# self-host zip stays supervisor + room server + runtime only.
 param(
   [string]$Version = '1.5.0',
   [string]$ServerExe = 'build\src\server\crumblt-server.exe',
