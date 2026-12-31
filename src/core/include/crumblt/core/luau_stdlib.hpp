@@ -1,0 +1,74 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "crumblt/core/math.hpp"
+
+struct lua_State;
+
+namespace crumblt::luau {
+
+struct LuauSandbox;
+
+// M1 runtime foundations for the Luau sandbox, in one installable module:
+//   - stdlib types: Vector3, Vector2, Color3, CFrame, UDim, UDim2,
+//     TweenInfo, RaycastParams, Enum, Random (userdata/table with metatables)
+//   - deterministic task scheduler: task.wait / spawn / delay / defer
+//   - clock: time(), tick(), os.clock() backed by HostContext::clock_seconds
+//   - JSONEncode / JSONDecode (strict, bounded, ERR_SERIALIZE on failure)
+//   - deterministic per-script math.random / Random.new (splitmix64)
+//   - raycast capability bridge (env.raycast, Workspace:Raycast)
+//
+// install_stdlib() must run after bind_host() and before the global freeze
+// loop in LuauSandbox::init_inner().
+
+// Installs every table/global listed above into the sandbox state.
+void install_stdlib(lua_State* L, LuauSandbox* sb);
+
+// Runs one pass of due suspended coroutines (task.wait/delay/defer/spawn)
+// against HostContext::clock_seconds. Returns false if a resumed coroutine
+// errored (the error is emitted via the sandbox output and kept in
+// sb->last_error) or an internal exception occurred; true otherwise.
+bool pump_task_scheduler(lua_State* L, LuauSandbox* sb);
+
+// Invokes a script export (init/on_tick/on_user_enter/...) on a managed
+// coroutine so it may call task.wait without blocking the host tick. Same
+// error contract as the previous pcall_global: "<label>: <err>" in
+// sb->last_error, emitted at level 2, returns false on failure. After the
+// callback finishes or yields, pumps due coroutines.
+bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has_arg, const char* label);
+
+// Drops all scheduled/suspended coroutines (called from cleanup() before
+// lua_close while the state is still valid). Safe to call with L == nullptr.
+void cancel_task_scheduler(lua_State* L);
+
+// Shared Vector3 helpers (userdata or {x,y,z} table in; new Vector3 out).
+// Also used by other runtime modules that need the same representation.
+void push_vector3(lua_State* L, double x, double y, double z);
+bool read_vector3_value(lua_State* L, int idx, double& x, double& y, double& z);
+
+// Raycast request crossing the sandbox boundary. Used by env.raycast and
+// Workspace:Raycast. max_distance is clamped to (0, 1000]; include_filter
+// approximates Roblox's Include filter by ignoring every collidable entity
+// not listed in filter_ids.
+struct RaycastQuery {
+    crumblt::math::Vec3 origin{0.0f, 0.0f, 0.0f};
+    crumblt::math::Vec3 direction{0.0f, 0.0f, -1.0f};
+    double max_distance{1000.0};
+    std::vector<uint32_t> filter_ids;
+    bool include_filter{false};
+};
+
+// Executes one raycast. Checks the "raycast" capability (logs and raises
+// "ERR_CAPABILITY capability denied: raycast" on denial), returns false when
+// no physics world/hit is available (nothing pushed) or true with one hit
+// table {instance, position, normal, distance} pushed on success.
+bool luau_raycast(lua_State* L, LuauSandbox* sb, const RaycastQuery& query);
+
+// Hooks implemented in luau_sandbox.cpp (which owns output + node handles).
+void emit_sandbox_output(LuauSandbox* sb, int level, const std::string& text);
+void push_node_handle(lua_State* L, LuauSandbox* sb, uint32_t entity_id);
+
+} // namespace crumblt::luau

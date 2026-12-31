@@ -142,6 +142,9 @@ struct LuauSandbox {
     size_t memory_used{0};
     bool memory_exceeded{false};
     uint64_t instructions_used{0};
+    // Deterministic default RNG state seeded per (script_id, generation) by
+    // luau::install_stdlib(); zeroed by init_inner()/cleanup().
+    uint64_t stdlib_rng_state{0};
 
     LuauSandbox() = default;
     ~LuauSandbox();

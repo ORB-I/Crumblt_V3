@@ -912,7 +912,8 @@ int main() {
             CHECK(sb.load_source(
                 "function init()\n"
                 "  if io ~= nil then error('io present') end\n"
-                "  if os ~= nil then error('os present') end\n"
+                "  if type(os) ~= 'table' or type(os.clock) ~= 'function' then error('os.clock missing') end\n"
+                "  if os.time ~= nil or os.date ~= nil then error('os wall clock present') end\n"
                 "  if package ~= nil then error('package present') end\n"
                 "  if type(require) ~= 'function' then error('require missing') end\n"
                 "  if loadstring ~= nil then error('loadstring present') end\n"

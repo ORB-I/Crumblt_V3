@@ -1,4 +1,5 @@
 #include "crumblt/core/luau_sandbox.hpp"
+#include "crumblt/core/luau_stdlib.hpp"
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
@@ -460,22 +461,15 @@ bool read_comp_ref(lua_State* L, int idx, CompRef& out) {
 }
 
 bool read_vec3_table(lua_State* L, int idx, crumblt::math::Vec3& out) {
-    if (!lua_istable(L, idx)) return false;
-    const char* names[3] = {"x", "y", "z"};
-    double v[3] = {0.0, 0.0, 0.0};
-    for (int i = 0; i < 3; ++i) {
-        lua_getfield(L, idx, names[i]);
-        if (!lua_isnumber(L, -1)) { lua_pop(L, 1); return false; }
-        v[i] = static_cast<double>(lua_tonumber(L, -1));
-        lua_pop(L, 1);
-    }
-    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) return false;
-    out = crumblt::math::Vec3(static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]));
+    // Accepts Vector3 userdata as well as plain {x, y, z} tables.
+    double x = 0.0, y = 0.0, z = 0.0;
+    if (!read_vector3_value(L, idx, x, y, z)) return false;
+    out = crumblt::math::Vec3(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z));
     return true;
 }
 
 bool read_color_table(lua_State* L, int idx, crumblt::math::Vec3& out) {
-    if (!lua_istable(L, idx)) return false;
+    if (!lua_istable(L, idx) && !lua_isuserdata(L, idx)) return false;
     auto get = [&](const char* a, const char* b, bool& ok) -> double {
         lua_getfield(L, idx, a);
         if (lua_isnumber(L, -1)) { const double v = static_cast<double>(lua_tonumber(L, -1)); lua_pop(L, 1); ok = true; return v; }
@@ -1203,7 +1197,7 @@ bool is_node_method(const char* key) {
     static const char* const methods[] = {
         "FindFirstChild", "GetChildren", "GetDescendants", "IsA",
         "GetFullName", "GetAttribute", "SetAttribute", "GetComponent",
-        "CreateChild", "Destroy", "Fire"
+        "CreateChild", "Destroy", "Fire", "Raycast"
     };
     for (const char* m : methods) if (std::strcmp(key, m) == 0) return true;
     return false;
@@ -1634,6 +1628,76 @@ int fn_node_method(lua_State* L) {
         const char* comp = normalize_component_name(lua_tostring(L, 2));
         if (!comp || !entity_has_component(*reg, e, comp)) { lua_pushnil(L); return 1; }
         push_component_proxy(L, sb, node.id, comp);
+        return 1;
+    }
+    if (method == "Raycast") {
+        // Workspace:Raycast(origin, direction [, params]) -> hit | nil
+        const std::string ws_service = node.is_service ? crumblt::ecs::canonical_service_name(node.service) : std::string();
+        if (!node.is_service || ws_service != "Workspace") {
+            luaL_error(L, "Raycast is only available on the Workspace service");
+            return 0;
+        }
+        double ox = 0.0, oy = 0.0, oz = 0.0, dx = 0.0, dy = 0.0, dz = 0.0;
+        if (!read_vector3_value(L, 2, ox, oy, oz)) {
+            luaL_error(L, "Workspace:Raycast: origin must be a Vector3");
+            return 0;
+        }
+        if (!read_vector3_value(L, 3, dx, dy, dz)) {
+            luaL_error(L, "Workspace:Raycast: direction must be a Vector3");
+            return 0;
+        }
+        const float fox = static_cast<float>(ox), foy = static_cast<float>(oy), foz = static_cast<float>(oz);
+        const float fdx = static_cast<float>(dx), fdy = static_cast<float>(dy), fdz = static_cast<float>(dz);
+        if (!std::isfinite(fox) || !std::isfinite(foy) || !std::isfinite(foz) ||
+            !std::isfinite(fdx) || !std::isfinite(fdy) || !std::isfinite(fdz)) {
+            luaL_error(L, "Workspace:Raycast: origin and direction must be finite");
+            return 0;
+        }
+        RaycastQuery q;
+        q.origin = crumblt::math::Vec3(fox, foy, foz);
+        q.direction = crumblt::math::Vec3(fdx, fdy, fdz);
+        q.max_distance = 1000.0;
+        if (lua_istable(L, 4)) {
+            // FilterType: Enum.RaycastFilterType.Include switches to an
+            // approximate include filter; everything else is Exclude.
+            lua_getfield(L, 4, "FilterType");
+            if (lua_isuserdata(L, -1)) {
+                lua_getfield(L, -1, "Name");
+                if (lua_type(L, -1) == LUA_TSTRING) {
+                    const char* nm = lua_tostring(L, -1);
+                    if (nm && std::strcmp(nm, "Include") == 0) q.include_filter = true;
+                }
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            lua_getfield(L, 4, "FilterDescendantsInstances");
+            if (lua_istable(L, -1)) {
+                const int list = lua_gettop(L);
+                const int n = lua_objlen(L, list);
+                for (int i = 1; i <= n; ++i) {
+                    lua_rawgeti(L, list, i);
+                    if (lua_isnumber(L, -1)) {
+                        const double num = lua_tonumber(L, -1);
+                        if (std::isfinite(num) && num >= 0.0 && num <= 4294967295.0) {
+                            q.filter_ids.push_back(static_cast<uint32_t>(num));
+                        }
+                    } else if (lua_istable(L, -1)) {
+                        NodeInfo filter_node;
+                        if (read_node(L, -1, filter_node)) {
+                            std::vector<uint32_t> desc;
+                            collect_descendant_ids(sb, filter_node, desc, 0);
+                            if (!filter_node.is_service && filter_node.id != 0) q.filter_ids.push_back(filter_node.id);
+                            q.filter_ids.insert(q.filter_ids.end(), desc.begin(), desc.end());
+                        }
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+            lua_pop(L, 1);
+            // IgnoreWater / RespectCanCollide / CollisionGroup / BruteForceAllSlow
+            // are accepted on the params table but not honored by this bridge.
+        }
+        if (!luau_raycast(L, sb, q)) lua_pushnil(L);
         return 1;
     }
     if (method == "CreateChild") {
@@ -2298,31 +2362,11 @@ bool safe_pcall(lua_State* L, int nargs, int nresults, int errfunc, std::string&
 }
 
 bool pcall_global(LuauSandbox* sb, const char* name, double arg, bool has_arg, const char* label) {
-    // Entire body is exception-guarded: under a hard memory cap, Luau
-    // throws lua_exception from allocations anywhere (getglobal, push,
-    // pcall internals); none of it may escape into the server tick.
-    try {
-    lua_State* L = sb->L;
-    if (!L) { sb->last_error = "no Luau state"; return false; }
-    try { lua_getglobal(L, name); } catch (const std::exception& e) { sb->last_error = std::string(label) + ": " + e.what(); return false; }
-    if (!lua_isfunction(L, -1)) { lua_pop(L, 1); sb->last_error = std::string(label) + ": missing export"; return false; }
-    sb->instructions_used = 0;
-    if (has_arg) lua_pushnumber(L, arg);
-    std::string perr;
-    if (!safe_pcall(L, has_arg ? 1 : 0, 0, 0, perr)) {
-        sb->last_error = std::string(label) + ": " + perr;
-        emit_output(sb, 2, sb->last_error);
-        return false;
-    }
-    return true;
-    } catch (const std::exception& e) {
-        sb->last_error = std::string(label) + ": " + e.what();
-        emit_output(sb, 2, sb->last_error);
-        return false;
-    } catch (...) {
-        sb->last_error = std::string(label) + ": unknown Luau exception";
-        return false;
-    }
+    // Callbacks run on a managed coroutine so they may yield via task.wait;
+    // run_script_callback keeps the old "<label>: <err>" error contract,
+    // emits failures at level 2, pumps the task scheduler afterwards, and is
+    // exception-guarded against allocation failures under a hard memory cap.
+    return run_script_callback(sb, name, arg, has_arg, label);
 }
 
 // ModuleScript lookup for require(arg): numeric arg = entity id; string arg =
@@ -2630,6 +2674,14 @@ int fn_require(lua_State* L) {
 
 } // namespace
 
+void emit_sandbox_output(LuauSandbox* sb, int level, const std::string& text) {
+    emit_output(sb, level, text);
+}
+
+void push_node_handle(lua_State* L, LuauSandbox* sb, uint32_t entity_id) {
+    push_node(L, sb, false, "", entity_id);
+}
+
 bool bridge_call_export(ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
                         bool caller_server_instance, uint32_t target_id, const std::string& fn,
                         const ScriptValue& arg, bool has_arg, ScriptValue* out, std::string& error) {
@@ -2796,6 +2848,7 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     node_refs.clear();
     event_refs.clear();
     script_require_refs.clear();
+    stdlib_rng_state = 0;
     last_error.clear(); loaded_path.clear(); module_name.clear(); module_byte_size = 0;
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 
@@ -2823,6 +2876,9 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     luaL_openlibs(L); // base+stdlib; io/os/package were never registered by Luau's openlibs
     strip_globals(L);
     bind_host(L, this);
+    // M1 stdlib (types, task scheduler, clock, JSON, RNG, raycast) installs
+    // after the host hooks and before the global freeze loop below.
+    install_stdlib(L, this);
     // NOTE: intentionally NOT luaL_sandbox(L) -- it freezes the globals
     // table readonly, so a chunk could never define init/on_tick.
     // Instead: freeze the stdlib tables (they stay readable) and keep
@@ -2897,6 +2953,8 @@ bool LuauSandbox::load_source(const std::string& source, const std::string& name
         pending_restore_blob.clear();
     }
     if (run_init && has_init) {
+        // init runs on a managed coroutine: if it calls task.wait/task.spawn
+        // it yields and stays scheduled; load_source still returns success.
         if (!pcall_global(this, "init", 0, false, "init")) return false;
     }
     return true;
@@ -2915,7 +2973,7 @@ bool LuauSandbox::call_global(const char* name, double arg1, bool has_arg, const
 }
 
 bool LuauSandbox::execute_on_tick(double dt_seconds) {
-    if (!has_on_tick) return true;
+    if (!has_on_tick) return L ? pump_task_scheduler(L, this) : true;
     return pcall_global(this, "on_tick", dt_seconds, true, "on_tick");
 }
 
@@ -2977,8 +3035,10 @@ bool LuauSandbox::restore_state_blob(const std::vector<uint8_t>& blob) {
 
 void LuauSandbox::cleanup() {
     unbind_bridge();
-    if (!L) return;
+    if (!L) { stdlib_rng_state = 0; return; }
     if (has_on_serialize) { /* server captures before cleanup; nothing to do here */ }
+    cancel_task_scheduler(L);
+    stdlib_rng_state = 0;
     lua_State* st = L;
     void* alloc_ud = nullptr;
     lua_getallocf(st, &alloc_ud);
