@@ -15,7 +15,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 | M2 Remote/event hardening | DONE | RemoteEvent/RemoteFunction entities, payload validation, rate limits, reliable/unreliable hints, Luau + WASM remote APIs, server/client/Studio Play wiring, tests 8a–8i, API docs §9 |
 | M3 Animated avatar loader + core math | DONE | rig loader/import/hash/cache, skinning + animation sampling, 12-joint rig, tests 9a–9i, API §10 |
 | M4 Avatar rendering + replication + state machine + Studio inspector | DONE | ECS/snapshot/replication, state machine, GL skinning renderer, Luau+WASM APIs, Studio inspector/console/package, tests 10–11, API §11 |
-| M5 GUI core + renderer + input | IN PROGRESS | core (docs/layout/hit-test/runtime/JSON) done in 8d06655 + tests 12a–12g; scripting host `GuiScriptHost` done in ca56587 + tests 12h; host wiring (WASM/Luau), renderer, room `ui` section, Studio console/editor, perf benchmark still to do |
+| M5 GUI core + renderer + input | DONE | core 8d06655 + tests 12a–12g; scripting host ca56587 + 12h; WASM ABI 04d9fab + 13a; Luau API d97ce53 + 13b; room `ui`/PlayerGui + renderer/input b46a8d2; Studio console/Play da13d4f; Qt GUI Editor dock/preview/Play input 4c9dfd1; remaining full-A8 polish + visual inspection tracked in M5 notes |
 | M6 GUI world-space + Studio editor | pending | |
 | M7 Polish/stretch/docs/release prep | pending | |
 | M8 Studio plugins | planned (post-M7) | fleshed out 2026-12-31 as Task.md Addendum D + C8 bullet; depends on M0 manifests/capabilities + M1 scheduler/signals |
@@ -220,7 +220,7 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Avatar rendering/interaction visuals were verified by build + headless self-tests and the CPU skin benchmark; interactive GL frames (client/Studio window) were not manually inspected in this run - verify visually when launching client/Studio.
 - Task.md B11 clip-duration claim still inaccurate (actual durations from M3 docs).
 
-## M5 GUI core + renderer + input (in progress)
+## M5 GUI core + renderer + input (done; remaining full-A8 polish noted below)
 
 ### Shipped (stage 1: core — 8d06655)
 - `crumblt::gui` core in `src/core/include/crumblt/core/gui.hpp` + `src/core/src/gui.cpp` (no GL dependencies):
@@ -261,6 +261,41 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
   - `LuauSandbox::bind_gui(runtime, owner_script)` / `unbind_gui()` / `pump_gui(tick, dt)`; `cleanup()` unbinds; GUI listener state, tweens and node refs are dropped on unbind.
 - Tests 13b in `tests/tests.cpp` (creation/properties/enums/methods/attributes/clone/PlayerGui, signals + runtime pointer/focus/typing/text/property events + Once/Disconnect/listener isolation/Destroying/stale handles, TweenService interpolation/Completed/Cancel/validation, cross-script ownership errors, read-only capability denial, unbound sandbox).
 
+### Shipped (stage 5a: room UI helpers + schema — a1917e5)
+- `src/core/src/gui.cpp` + `src/core/include/crumblt/core/gui.hpp`: `gui_clone_subtree(src, src_id, dst, dst_parent, owner_script, error)` (recursive subtree clone with fresh ids, 0 owner for editor copies) and `gui_apply_starter_gui(starter, dst, respawn, error)` (removes owner_script==0 ScreenGui clones, copies StarterGui ScreenGuis into PlayerGui; respawn=true only clones ResetOnSpawn=true).
+- Room document/schema: top-level optional `"ui"` = `{"version":1,"document":{...GuiDocument JSON...}}`; `room_schema.cpp` validates the optional `ui` section; old rooms without `ui` load unchanged. Tests 12i (room ui round-trip, schema validation/rejection, PlayerGui apply/respawn, clone subtree/limits).
+
+### Shipped (stage 5b: room publish/serve/sync + PlayerGui binding — a1bdf04)
+- Room package/serialization: `serialize_room_json` / `write_room_package` accept optional `const GuiDocument* ui`; server publishes StarterGui in the room package; old clients ignore the new section.
+- Server: `ui_sync` message on channel 0 after `join_accepted` to clients that advertised `gui_v1` (handshake echo; non-opted-in sessions never receive GUI wire data or mask bits).
+- Client: `apply_room_ui`, `respawn_player_gui`, `gui_runtime()`, `has_starter_gui()`; tick drains GUI events and fans them out to every bound client script via `pump_gui_events`; script failure path calls `destroy_owned_by`; stop cleans up runtime/PlayerGui.
+
+### Shipped (stage 6a: 2D GUI renderer — 634dac6)
+- `src/core/include/crumblt/core/gui_render.hpp` + `src/core/src/gui_render.cpp` (GL painter only; display-list builder is GL-free and unit-testable):
+  - Embedded CC0 3x5 bitmap font + atlas + white cell; `gui_font_atlas_index`/glyph lookup; `build_gui_display_list(runtime, options)` emits `GuiPrimitive`s (Rect, RoundedRect, Border, Glyph, TextRule, Image, gradient) honouring layout order, clip rects/scissor, rotation/pivot, transparency, rich-text runs, TextBox caret at text end when focused, ImageLabel/ImageButton whitelisted assets and ScaleType, ImageColor3/tint.
+  - `count_gui_draw_calls(list)` estimates batched GL draw calls; `GuiRenderer` (`set_asset_root`, `draw`, `draw_in_rect`, `draw_runtime`, `draw_runtime_in_rect`, `release`) batches into one vertex buffer + texture atlas + separate image textures, scissor clipping per clip rect, cached/missing image counters; `draw_in_rect`/`draw_runtime_in_rect` use `glViewport(offset_x, target_height - offset_y - height, width, height)` and offset scissor for viewport sub-rects.
+  - Golden display list: `tests/golden/gui_display_list_basic.json` (regenerate with `CRUMBLT_UPDATE_GUI_GOLDEN=1`).
+- Tests 14a: font atlas/rich text/glyph counts, display list ordering/clip/scroll/rounded/text/image/TextBox caret, draw-call count, golden compare, perf fixture 500 elements + 50 texts (display list avg ~0.29–0.46 ms, 1350 primitives, 1 draw call vs ≤2 ms/≤64 targets). Manual/visual checklist: `docs/gui-renderer-checklist.md`.
+
+### Shipped (stage 6b: client input routing + legacy/Qt client draw — db93dd6, b46a8d2)
+- `GuiRuntime::focus_next_text_box(forward)` (Tab/Shift+Tab traversal); `LuauSandbox::pump_gui_events(tick, dt)` multi-script fan-out; `WorldRuntime` GUI pointer/keyboard/wheel API.
+- Legacy SDL client + Qt client route pointer/wheel/keyboard to the GUI runtime after host overlays; Play Mode in Studio/SDL accepts GUI input; existing Session/chat/join overlays remain above ScreenGui.
+- Tests 14b (multi-script GUI event fanout, Tab traversal, TextBox typing/submit/escape, SDL-style input API, failure cleanup) + test fixes.
+
+### Shipped (stage 7a: Studio M5 GUI console/Play integration — da13d4f)
+- `studio_play.cpp`: `serialize_starter_gui`, `apply_starter_gui_json`, `reset_starter_gui`, `invalidate_gui_preview`, `ensure_gui_preview_runtime`, `sync_play_gui`, `play_set_gui_view`, `play_gui_keyboard_captured`, `play_gui_pointer_move/down/up/wheel`, `play_gui_char/backspace/submit/escape/tab_focus`, `gui_resolve_path` (skips root names StarterGui/PlayerGui/game/players/localplayer, supports `#id`/numeric), `gui_node_path` (dotted root-first, fallback class name).
+- Renderer sub-rect overloads wired in the Studio 3D scene after post-process: Play draws live PlayerGui, edit mode draws Preview PlayerGui built from StarterGui.
+- Console `gui tree [player] [--json]`, `gui inspect <path>`, `gui dump`, `gui click <player> <path>`, `gui type <player> <path> <text>`, `gui validate`; edit-mode click/type mirror into StarterGui; validation prints `StarterGui OK (...)` / `PlayerGui OK (...)` / `validation failed.`.
+- `ProjectState` `starter_gui`, `gui_preview_runtime`, `gui_preview_dirty`, `gui_revision`, `gui_selected_node`; sidecar `<room>.ui.json` save/load/new reset via `studio_project.cpp`; `room package` and Qt publish pass `ui`; Play sync merges six `gui_*` caps for validation and client scripts, and calls `sync_play_gui` before `ClientScriptRuntime::sync` so top-level PlayerGui lookups resolve.
+- `validate_script_file` (Luau) now validates GUI scripts against a scratch `GuiRuntime` seeded from `project->starter_gui` with `local_user_entity_id=1` and `sandbox.bind_gui`; `WaitForChild` added to GUI proxy methods.
+- Headless GUI block passes (`[Studio] GUI console/Play: commands=ok, play=ok (...)`), manifest hash unchanged.
+
+### Shipped (stage 7b: Qt Studio GUI Editor dock + guides + Play input — 4c9dfd1)
+- `studio_qt_window.hpp/.cpp`, `studio_qt_panels.cpp`: GUI Editor dock (tabified with Inspector) — insert palette (ScreenGui/Frame/TextLabel/TextButton/TextBox/ImageLabel/ImageButton/ScrollingFrame/CanvasGroup/ViewportFrame/UIListLayout/UIGridLayout/UIPadding/UIAspectRatioConstraint/UISizeConstraint/UIScale); StarterGui tree with class/id/script-owned markers, drag-to-reparent (cycle/owner checks), Del/Dup/Copy/Paste/Up/Down/Undo/Redo (50-deep snapshot stack), clipboard subtree paste; property inspector grouped (Transform/Appearance/Text/Image/Behavior/Layout) with Bool checkbox, Number spin/Enum combo, Color3 hex + picker, String editors (Text/PlaceholderText multi-line, Image path + file picker, others line edit), Vector2, UDim, UDim2 four-field grid, overridden gold labels, per-property reset-to-default; script-owned nodes read-only.
+- Device preset combo (16:9 1600x900, 4:3 1200x900, phone portrait 900x1600, 1080p, 1440p) + Guides toggle stored on `ProjectState` (`gui_device_w/h`, `gui_show_guides`).
+- `render_scene_3d` edit overlay: device aspect frame (blue), 5% safe-area guide (green), selected element outline + anchor cross (gold) mapped from StarterGui to Preview PlayerGui.
+- Qt viewport Play input routing: pointer down/move/up (device-pixel coords, buttons 1/2/3) and wheel → `play_gui_pointer_*`; cursor pointing hand over interactive GUI; keys: Esc releases capture, Tab/Shift+Tab focus traversal, Backspace, Enter submit, printable text via `play_gui_char` when TextBox captured, otherwise keys still feed character movement.
+
 ### Decisions (M5 core)
 - `set_parent` checks cycles before parent-kind rules (so reparenting a ScreenGui under its own descendant reports `ERR_CYCLE`).
 - ScreenGui counts as a GUI element toward `max_elements`; the root does not.
@@ -272,26 +307,36 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - Rich text: '<' followed by whitespace is treated as literal text (not a tag).
 - Deterministic text metrics use a built-in metric heuristic instead of font glyph metrics so layout is identical headless and on every platform.
 
-### Remaining M5 stages (not started)
-1. 2D GL renderer after world pass: batched quads, scissor clipping, rounded corners/borders (SDF or 9-slice), gradients, text via a bundled bitmap/cached font atlas + redistributable licence notice (no font asset or stb_truetype in repo yet — decision needed), images through the asset pipeline whitelist, TextBox caret/selection, offscreen FBO path for world-space (M6), host overlays above ScreenGui, perf target 500 elements + 50 texts ≤ 2 ms CPU and ≤64 draw calls typical.
-2. ScreenGui/PlayerGui/StarterGui wiring: room `ui` section (StarterGui) in room document/package + `gui_v1` capability gating; per-client PlayerGui cloned from StarterGui; client input routed to runtime; existing overlays unaffected.
-3. Studio integration: insert palette, Explorer entries, visual editor, property inspector, live preview, console `gui tree|inspect|dump|click|type|validate`, Play hot reload; headless integration tests.
-4. Renderer golden/manual checklist, perf benchmark (500 elements + 50 texts ≤ 2 ms), docs final (`Specifications/Scripting_API.md` §12 GUI section added for stages 3–4; `Spike_Findings.md` §28–§29 added).
+### Decisions (M5 renderer / integration / Studio)
+- Font: embedded CC0 3x5 bitmap font + atlas (no external TTF/decoder dependency); redistributable notice included in `legal/`/source header. Layout text metrics remain the deterministic 0.55em/1.0em heuristic so headless layout is identical everywhere.
+- Renderer is GL-only; display-list building/clipping/text/layout are GL-free and covered headlessly. Scissor clipping per clip rect; primitive batching gives 1 draw call for the 500-element/50-text perf fixture.
+- Edit-mode preview runtime is a PlayerGui built from `project.starter_gui`; editing in the GUI dock always writes StarterGui, and `gui inspect/click/type` report `PlayerGui.<...>` paths even in edit mode.
+- Play client scripts get the six `gui_*` caps injected when `session.script_capabilities` is non-empty; `sync_play_gui` runs before `ClientScriptRuntime::sync` so top-level `PlayerGui` lookups work. `script validate` seeds a scratch GuiRuntime from StarterGui and binds `gui_*` caps for validation.
+- `gui_resolve_path` skips root names `StarterGui`/`PlayerGui`/`game`/`players`/`localplayer`/`starterplayer`/`coregui` and accepts `#id` or numeric segments.
+- Qt Play input uses device-pixel coordinates (position × `devicePixelRatioF`) to match the render viewport; button ids 1=left, 2=right, 3=middle. Host overlays remain above ScreenGui; TextBox capture suppresses movement-key inserts while captured.
+- Qt GUI dock edits are snapshot-based undo/redo (50 entries) and mark the project dirty via `markDirty`.
 
-### Done (previously listed as remaining)
-- Luau GUI API (stage 4, d97ce53) and WASM ABI parity (stage 3, 04d9fab) — see shipped sections above.
+### Verification (M5 final)
+- **Build:** legacy `build` (Ninja Release MinGW) targets `crumblt-tests`, `crumblt-studio-legacy` link clean; Qt build (`build/qt`, Qt 6.12.1/MinGW) targets `crumblt-studio` and `crumblt-client` link clean (only pre-existing warnings).
+- **crumblt-tests:** full suite green — 0 `FAIL line` in stdout/stderr, stdout ends `all tests passed`; `ctest --test-dir build --output-on-failure` 1/1 passed. Covers tests 12a–12i, 13a, 13b, 14a, 14b.
+- **Perf fixture:** 500 elements + 50 texts, display list avg ~0.29–0.46 ms (target ≤ 2 ms), 1350 primitives, 1 draw call (target ≤ 64).
+- **Golden:** `tests/golden/gui_display_list_basic.json` compared in 14a; regenerate with `CRUMBLT_UPDATE_GUI_GOLDEN=1`.
+- **Studio headless:** no `FAIL` lines, `[Studio] Headless verification complete.`; GUI line `[Studio] GUI console/Play: commands=ok, play=ok (apply=1 bad=1 validate=1 tree=1 inspect=1 dump=1 tree_json=1 type=1 type_persist=1 click=1 image=1 script_validate=1 | play_started=1 play_tree=1 click=1 type=1 hot=1 stop=1).`; `scripts/script_manifest.json` SHA256 unchanged (`291493DA9E01A5F4AA08E7DD161F2D233F1D758C068CB8C9661F1392CEF76700`).
+- **Renderer manual checklist:** `docs/gui-renderer-checklist.md` (automated items ticked; visual inspection of Qt client, legacy SDL client and Studio Play still pending — no windowed run in this headless environment).
+- **Not rerun since pre-M5:** client gravity self-test, tunnel/handshake/limits scripts (scheduled with M7 regression or when launching GUI builds).
 
-### Tests run / results (stage 1)
-- `cmake --build build --target crumblt-tests -j 4` succeeded (only pre-existing warnings).
-- `crumblt-tests.exe` full suite: no `FAIL line` in stdout/stderr, stdout ends `all tests passed`; `ctest --test-dir build --output-on-failure`: 1/1 passed.
-- Not yet re-run for M5 stage 1: Studio headless, client gravity self-test, tunnel/handshake scripts (no host changes yet; rerun after host integration).
-- Stages 3–4 (`04d9fab`, `d97ce53`): `crumblt-tests` rebuilt and full suite run after each commit — 0 `FAIL line`, stdout ends `all tests passed`, `ctest --test-dir build` 1/1 passed. No server/client/Studio changes yet in these stages.
+### Remaining M5 follow-ups / known gaps (full A8 polish)
+- Visual/manual inspection of the 2D renderer and guide overlay in a real window (Qt client, legacy SDL client, Studio Play/edit preview); see `docs/gui-renderer-checklist.md`.
+- Renderer gaps vs A3/A4 wording: TextBox caret has no blink timer, no selection highlight and no IME preedit/drag-selection rendering; rounded corners are a 4-band quad approximation and borders do not follow rounded corners; scrollbars are not drawn; rich-text bold/italic/underline are approximations (second pass/skew/rule); no TrueType font atlas.
+- Full A8 visual editor gaps: viewport drag-move, handle-resize, snapping guides, multi-select, align/distribute, layout reorder via drag in the viewport, insertion of BillboardGui/SurfaceGui (world-space GUI is M6); Explorer uses text markers rather than type icons; palette adds nodes into StarterGui tree only.
+- Room GUI replication is a full `ui_sync` snapshot on join/update; server→client script-driven GUI mutations via remotes/host API remain capability-gated and are covered by core/host APIs rather than a dedicated Studio remote path.
+- Caret/selection: `GuiRuntime` has no caret-index/selection model; the renderer draws a caret at the end of the text when focused (no blink). Placeholder text is rendered at half alpha when `Text` is empty.
 
 ### Open issues / notes (M5)
 - Test files must `#undef near` / avoid identifiers `near`/`far` because Windows headers define them as empty macros (caused compile failures in the first M5 test build).
-- No font asset or TrueType decoder in repo (`assets/` has models/textures only; `third_party/stb` only has `stb_image.h`). Renderer stage must either bundle a redistributable TTF + decoder or embed a bitmap font; the rig licence issue is separate (see M3).
-- `GuiRuntime` currently stores TextBox text in the document `Text` property (placeholder/selection state not yet separately modelled for the renderer).
-- Interactive GL/input rendering not implemented yet.
+- Windows headers define `near`/`far` as empty macros; tests and new headers must avoid those identifiers.
+- `import`/hot reload of script-owned GUI cleans owned subtrees via `destroy_owned_by`; verify flicker-free recreation visually during Play reload.
+- Pre-existing Wasmtime `--run-self-tests` panic still deferred to M7.
 
 ## Sub-agent assignments
 - M0: 3 read-only scouts (scripting/capabilities, avatar/assets/render, build/tests/GUI-input) completed; implementation done by lead (≤4 concurrent rule respected).
@@ -308,8 +353,10 @@ Repo: C:\Users\User\Desktop\Crumblt-Copy, branch master.
 - M3: 7b975d9 animated avatar loader/core math: skinned GLB/glTF loader, skinning/animation sampling, asset hash/import/dedupe, model cache, rig asset + notices, tests 9a–9i; 868ec20 docs: Task_Progress M3 section + Spike_Findings §24 + Scripting API §10.
 
 - M4: dce72ed avatar rendering/replication/state machine/scripting + tests 10-11; bf9efce Studio avatar inspector/Play/console/room package; d6f02a7 packaging rig hash verify/stage; 69865a2 docs: Task_Progress M4 + Spike_Findings section 25 + Scripting API section 11.
-- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h; 04d9fab WASM env.gui_* ABI (opaque handles, props, queries, events, focus, tweens) + HostContext/WasmSandbox GUI binding + tests 13a; d97ce53 Luau GUI API (Instance.new, properties/enums, signals, focus, TweenService, PlayerGui) + tests 13b.
+- M5: 8d06655 GUI core (document/model, property table + validation, layout engine, rotation-aware hit testing, runtime event/focus/scroll, deterministic JSON) + tests 12a–12g; ca56587 GUI scripting host (opaque generation handles, ownership, capabilities, per-tick limits, listeners/events, focus, tweens) + tests 12h; 04d9fab WASM env.gui_* ABI (opaque handles, props, queries, events, focus, tweens) + HostContext/WasmSandbox GUI binding + tests 13a; d97ce53 Luau GUI API (Instance.new, properties/enums, signals, focus, TweenService, PlayerGui) + tests 13b; 1a5cab7 docs stages 3–4 (Scripting_API §12); a1917e5 room ui helpers/schema + tests 12i; a1bdf04 room publish/serve/ui_sync + PlayerGui binding (gui_v1); 634dac6 2D GUI renderer + golden + tests 14a + perf; db93dd6 client GUI input routing/drawing, Tab focus, multi-script event fanout; b46a8d2 tests 14b + test fixes; da13d4f Studio GUI console/Play/preview/validation + renderer sub-rect offsets + headless GUI tests; 4c9dfd1 Qt Studio GUI Editor dock, preview guides, Play GUI input routing.
 
 ## Open issues / blockers
 - Pre-existing: crumblt-server --run-self-tests Wasmtime panic (confirmed pre-existing; M7).
 - M3: rig provenance/license unverified (confirm before public release or replace `avatar_animated_v3.glb`).
+- M5: windowed visual inspection of GUI renderer/guide overlay still pending; full A8 visual-editor polish and TextBox caret/selection/IME gaps tracked in the M5 follow-ups section; world-space GUI (BillboardGui/SurfaceGui offscreen FBO) is M6.
+- M5: client gravity self-test, tunnel/handshake/limits scripts not rerun since pre-M5 (M7 regression).

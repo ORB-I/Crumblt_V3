@@ -1043,7 +1043,7 @@ GUI scripts create and manipulate elements in a per-client `GuiDocument`
 Luau and WASM guests through `GuiScriptHost` (opaque i32 handles, ownership,
 capabilities, budgets, listeners, focus and tweens). Only the scripting
 surface is documented here; layout, renderer and Studio details live in the
-M5 sections of `Task_Progress.md` and `Spike_Findings.md` (§26–§29).
+M5 sections of `Task_Progress.md` and `Spike_Findings.md` (§26–§30).
 
 ### 12.1 Capabilities and limits
 
@@ -1196,3 +1196,44 @@ buffer is too small). `gui_poll_event` pops one pending `GuiScriptEvent`
 and writes the JSON object
 `{handle,name,button,x,y,scroll_delta,text,property,tick}`; it returns
 `-ERR_LIMIT` when the payload does not fit `cap`.
+
+### 12.4 Room UI, PlayerGui lifecycle and Studio console
+
+**Room UI section.** A room document may carry an optional top-level
+`"ui": {"version": 1, "document": <GuiDocument>}` holding the StarterGui
+tree. Older rooms without it load unchanged. The server advertises
+`"gui_v1": 1` in the join handshake only to clients that advertise it,
+echoes it in `join_accepted`, and sends a `ui_sync` snapshot on channel 0
+after the join is accepted. Peers that did not opt in never receive GUI wire
+data. On the client the StarterGui is cloned into the per-client PlayerGui
+(`gui_apply_starter_gui`); elements with `ResetOnSpawn = true` are re-cloned
+on respawn while script-owned nodes (`owner_script != 0`) are cleared on
+respawn/reload via `destroy_owned_by`.
+
+**Node names.** `FindFirstChild(name[, recursive])` matches exact `Name`
+values; `WaitForChild(name)` is accepted on GUI instances as an alias of
+`FindFirstChild` (no yielding wait). `GetFullName()` returns a dotted
+root-first path.
+
+**Studio console (`gui` command).**
+
+| Command | Purpose |
+|---|---|
+| `gui tree [player] [--json]` | Print the StarterGui (edit) or a player's PlayerGui (Play) tree |
+| `gui inspect <path>` | Show class, id, ownership and all properties for a node |
+| `gui dump` | Dump the active GUI document as JSON |
+| `gui click <player> <path>` | Synthesise a pointer click at the node centre and report the hit node |
+| `gui type <player> <path> <text>` | Focus a TextBox and type text (edit mode mirrors into StarterGui) |
+| `gui validate` | Validate StarterGui / PlayerGui against limits and report OK/errors |
+
+Paths may start with `PlayerGui` / `StarterGui` / `game.Players.LocalPlayer`
+(aliases are skipped) and may use `Name` segments, `#id`, or numeric ids;
+in edit mode inspect/click/type report `PlayerGui.<...>` paths because the
+preview runtime is a PlayerGui built from StarterGui. Studio `script
+validate` binds the six `gui_*` capabilities plus a scratch PlayerGui seeded
+from the project's StarterGui, so GUI scripts that look up
+`PlayerGui` / `Players.LocalPlayer.PlayerGui` validate without enabling Play.
+In Play Mode the GUI editor's StarterGui is pushed to the client PlayerGui
+before client scripts initialise, and the six `gui_*` capabilities are
+merged into Play client scripts when the project has script capabilities.
+
