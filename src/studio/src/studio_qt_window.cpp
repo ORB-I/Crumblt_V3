@@ -1789,9 +1789,9 @@ void StudioWindow::stepPlayMovement(float dt) {
         : crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
     const crumblt::math::Vec3 old_pos = camera.pos;
     const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(registry);
-    const auto colliders = crumblt::physics::collect_static_colliders(registry);
-    crumblt::physics::step_player(session.player_body, camera.pos, gravity, dt,
-                                  play_jump_pressed, colliders, horizontal_delta);
+    session.play_world.sync(registry);
+    session.play_world.step_capsule(session.player_body, camera.pos, gravity, dt,
+                                    play_jump_pressed, horizontal_delta);
     if (!session.play_render_pos_init || (camera.pos - session.play_render_pos).length() > 4.0f) {
         session.play_render_pos = camera.pos;
         session.play_render_pos_init = true;

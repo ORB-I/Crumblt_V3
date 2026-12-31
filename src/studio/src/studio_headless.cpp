@@ -177,13 +177,14 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
             send_position(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
             pump(10);
             const auto j_gravity = crumblt::physics::world_gravity(play_reg);
-            const auto j_colliders = crumblt::physics::collect_static_colliders(play_reg);
             for (int frame = 0; frame < 80 && jump_ok; ++frame) {
                 const crumblt::math::Vec3 before = jump_camera.pos;
                 const bool jump_now = (frame == 0);
-                crumblt::physics::step_player(jump_session.player_body, jump_camera.pos,
-                                              j_gravity, 1.0f / 60.0f, jump_now, j_colliders,
-                                              crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+                jump_session.play_world.sync(play_reg);
+                jump_session.play_world.step_capsule(
+                    jump_session.player_body, jump_camera.pos,
+                    j_gravity, 1.0f / 60.0f, jump_now,
+                    crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
                 const crumblt::math::Vec3 predicted = jump_camera.pos;
                 if (predicted.y > crumblt::physics::kPlayerGroundY + 0.05f) saw_airborne = true;
                 const uint64_t seq = ++jump_session.play_input_seq;
@@ -249,12 +250,13 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
                 seed_camera.pos = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 4.0f);
                 seed_camera.target = crumblt::math::Vec3(0.0f, crumblt::physics::kPlayerGroundY, 3.0f);
                 crumblt::math::Vec3 seed_pos = seed_camera.pos;
-                const auto seed_colliders = crumblt::physics::collect_static_colliders(play_reg);
+                seed_session.play_world.sync(play_reg);
                 for (int i = 0; i < 8; ++i) {
                     const bool sj = (i == 0);
-                    crumblt::physics::step_player(seed_session.player_body, seed_pos,
-                                                  j_gravity, 1.0f / 60.0f, sj, seed_colliders,
-                                                  crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+                    seed_session.play_world.step_capsule(
+                        seed_session.player_body, seed_pos,
+                        j_gravity, 1.0f / 60.0f, sj,
+                        crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
                     seed_session.play_pending_inputs.push_back(
                         PlaySession::PlayPendingInput{static_cast<uint64_t>(i + 1),
                                                       crumblt::math::Vec3(0.0f, 0.0f, 0.0f),
@@ -440,23 +442,46 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
             gravity_reg.valid(dyn_probe) &&
             std::fabs(gravity_reg.get<crumblt::ecs::Transform>(dyn_probe).position.y - 5.0f) < 1e-4f;
 
-        // Shared capsule-vs-AABB checks (same core used by server/client/Studio).
-        using crumblt::physics::AABB;
+        // Shared capsule-vs-Jolt checks (same core used by server/client/Studio):
+        // static box entities are synced into one native Jolt world and the
+        // player capsule is stepped against them.
         using crumblt::physics::PlayerBody;
         const crumblt::math::Vec3 gravity = crumblt::physics::kDefaultGravity;
-        const AABB floor{{-10.0f, -1.0f, -10.0f}, {10.0f, 0.0f, 10.0f}};
-        const AABB wall{{1.0f, 0.0f, -10.0f}, {2.0f, 3.0f, 10.0f}};
-        const AABB ceiling{{-10.0f, 3.0f, -10.0f}, {10.0f, 4.0f, 10.0f}};
-        const std::vector<AABB> floor_only{floor};
         const float radius = crumblt::physics::kCapsuleRadius;
         const float height = crumblt::physics::kCapsuleHeight;
+        auto add_box = [](crumblt::Registry& reg, crumblt::math::Vec3 min,
+                          crumblt::math::Vec3 max) {
+            const entt::entity e = reg.create();
+            const crumblt::math::Vec3 center((min.x + max.x) * 0.5f,
+                                             (min.y + max.y) * 0.5f,
+                                             (min.z + max.z) * 0.5f);
+            const crumblt::math::Vec3 half(std::fabs(max.x - min.x) * 0.5f,
+                                           std::fabs(max.y - min.y) * 0.5f,
+                                           std::fabs(max.z - min.z) * 0.5f);
+            reg.emplace<crumblt::ecs::Transform>(e, center);
+            reg.emplace<crumblt::ecs::Mesh>(e, "models/primitive_cube.obj",
+                                            "materials/default.mat");
+            reg.emplace<crumblt::ecs::BoxCollider>(
+                e, crumblt::math::Vec3(0.0f, 0.0f, 0.0f), half, true);
+        };
+        const crumblt::math::Vec3 floor_min{-10.0f, -1.0f, -10.0f};
+        const crumblt::math::Vec3 floor_max{10.0f, 0.0f, 10.0f};
+        const crumblt::math::Vec3 wall_min{1.0f, 0.0f, -10.0f};
+        const crumblt::math::Vec3 wall_max{2.0f, 3.0f, 10.0f};
+        const crumblt::math::Vec3 ceiling_min{-10.0f, 3.0f, -10.0f};
+        const crumblt::math::Vec3 ceiling_max{10.0f, 4.0f, 10.0f};
+
+        crumblt::Registry floor_reg;
+        add_box(floor_reg, floor_min, floor_max);
+        crumblt::physics::PhysicsWorld floor_world;
+        floor_world.sync(floor_reg);
 
         PlayerBody core_body;
         crumblt::math::Vec3 core_pos(0.0f, 4.0f, 0.0f);
         bool core_fell = false;
         for (int i = 0; i < 100; ++i) {
             const float prev_y = core_pos.y;
-            crumblt::physics::step_player(core_body, core_pos, gravity, 0.05f, false, floor_only);
+            floor_world.step_capsule(core_body, core_pos, gravity, 0.05f, false);
             if (core_pos.y < prev_y - 1e-4f) core_fell = true;
         }
         const bool core_landed = core_fell && core_body.grounded &&
@@ -465,35 +490,43 @@ int run_headless_self_tests(crumblt::Registry& registry, AssetCache& asset_cache
         PlayerBody jump_body;
         jump_body.grounded = true;
         crumblt::math::Vec3 jump_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
-        crumblt::physics::step_player(jump_body, jump_pos, gravity, 0.05f, true, floor_only);
+        floor_world.step_capsule(jump_body, jump_pos, gravity, 0.05f, true);
         const bool jump_airborne = jump_pos.y > crumblt::physics::kPlayerGroundY + 1e-4f &&
                                    !jump_body.grounded;
         for (int i = 0; i < 100; ++i) {
-            crumblt::physics::step_player(jump_body, jump_pos, gravity, 0.05f, false, floor_only);
+            floor_world.step_capsule(jump_body, jump_pos, gravity, 0.05f, false);
         }
         const bool jump_grounded = jump_airborne && jump_body.grounded &&
             std::fabs(jump_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f;
 
-        const std::vector<AABB> wall_colliders{floor, wall};
+        crumblt::Registry wall_reg;
+        add_box(wall_reg, floor_min, floor_max);
+        add_box(wall_reg, wall_min, wall_max);
+        crumblt::physics::PhysicsWorld wall_world;
+        wall_world.sync(wall_reg);
         PlayerBody wall_body;
         wall_body.grounded = true;
         crumblt::math::Vec3 wall_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
         for (int i = 0; i < 20; ++i) {
-            crumblt::physics::step_player(wall_body, wall_pos, gravity, 0.05f, false,
-                                          wall_colliders, crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
+            wall_world.step_capsule(wall_body, wall_pos, gravity, 0.05f, false,
+                                    crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
         }
         const bool wall_blocked = std::fabs(wall_pos.x - (1.0f - radius)) < 1e-3f &&
                                   std::fabs(wall_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f;
 
-        const std::vector<AABB> ceil_colliders{floor, ceiling};
+        crumblt::Registry ceil_reg;
+        add_box(ceil_reg, floor_min, floor_max);
+        add_box(ceil_reg, ceiling_min, ceiling_max);
+        crumblt::physics::PhysicsWorld ceil_world;
+        ceil_world.sync(ceil_reg);
         PlayerBody ceil_body;
         ceil_body.grounded = true;
         crumblt::math::Vec3 ceil_pos(0.0f, crumblt::physics::kPlayerGroundY, 0.0f);
         float max_top = 0.0f;
         bool ceiling_hit = false;
-        crumblt::physics::step_player(ceil_body, ceil_pos, gravity, 0.05f, true, ceil_colliders);
+        ceil_world.step_capsule(ceil_body, ceil_pos, gravity, 0.05f, true);
         for (int i = 0; i < 60; ++i) {
-            crumblt::physics::step_player(ceil_body, ceil_pos, gravity, 0.05f, false, ceil_colliders);
+            ceil_world.step_capsule(ceil_body, ceil_pos, gravity, 0.05f, false);
             max_top = std::max(max_top, ceil_pos.y + height * 0.5f);
             if (std::fabs(ceil_pos.y - (3.0f - height * 0.5f)) < 1e-3f) ceiling_hit = true;
         }
@@ -1998,20 +2031,22 @@ drop
     {
         crumblt::Registry cam_reg;
         crumblt::WorldSnapshot::create_default().apply_to(cam_reg);
-        const auto cam_colliders = crumblt::physics::collect_static_colliders(cam_reg);
         const auto cam_gravity = crumblt::physics::world_gravity(cam_reg);
-        bool cam_ok = !cam_colliders.empty();
+        crumblt::physics::PhysicsWorld cam_world;
+        cam_world.sync(cam_reg);
+        const std::size_t cam_colliders = cam_world.static_body_count();
+        bool cam_ok = cam_colliders > 0;
         crumblt::physics::PlayerBody cam_body;
         crumblt::math::Vec3 cam_pos(0.0f, 7.0f, 14.0f);
         for (int i = 0; i < 240 && cam_ok; ++i) {
-            crumblt::physics::step_player(cam_body, cam_pos, cam_gravity, 1.0f / 60.0f, false, cam_colliders);
+            cam_world.step_capsule(cam_body, cam_pos, cam_gravity, 1.0f / 60.0f, false);
             if (!std::isfinite(cam_pos.y)) cam_ok = false;
         }
         cam_ok = cam_ok && cam_body.grounded &&
                  std::fabs(cam_pos.y - crumblt::physics::kPlayerGroundY) < 1e-3f &&
                  std::fabs(cam_pos.x) < 1e-4f && std::fabs(cam_pos.z - 14.0f) < 1e-4f;
         std::cout << "[Studio] Play camera lands: " << (cam_ok ? "ok" : "FAIL")
-                  << " (colliders=" << cam_colliders.size()
+                  << " (colliders=" << cam_colliders
                   << ", y=" << cam_pos.y << ", grounded=" << (cam_body.grounded ? 1 : 0) << ").\n";
     }
 

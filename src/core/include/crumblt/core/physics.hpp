@@ -18,75 +18,74 @@ constexpr float kCapsuleHalfHeight = 0.5f * kCapsuleHeight;
 constexpr float kPlayerGroundY = kCapsuleHalfHeight;
 constexpr float kDefaultJumpSpeed = 6.5f;
 
-struct AABB {
-    math::Vec3 min{0.0f, 0.0f, 0.0f};
-    math::Vec3 max{0.0f, 0.0f, 0.0f};
-};
-
 // Returns the gravity vector from the world's first Space component, or the
 // shared default (-9.81 on Y) when no Space component exists.
 math::Vec3 world_gravity(const entt::registry& registry);
 
-// Builds the world-space AABB for a static collider entity. Entities with an
-// Avatar component are dynamic player capsules and never static colliders.
-bool static_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out);
-
-// Builds the world-space AABB for a non-static ("unanchored") BoxCollider
-// entity: a part with BoxCollider::is_static == false. Avatar entities are
-// never props.
-bool dynamic_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out);
-
-// Collects all static colliders (baseplate and placed props/UGC props).
-std::vector<AABB> collect_static_colliders(const entt::registry& registry);
-
-// Collects every solid collider for the player capsule: static colliders plus
-// non-static (dynamic) BoxCollider parts at their current ECS transforms.
-// Used by client and Studio prediction so predicted movement is blocked by
-// unanchored props as well as static geometry.
-std::vector<AABB> collect_solid_colliders(const entt::registry& registry);
-
-// The player capsule is the only player body. position is the capsule center.
+// Player capsule state. The position passed to PhysicsWorld::step_capsule is
+// the capsule center.
 struct PlayerBody {
     float vertical_velocity{0.0f};
     bool grounded{false};
 };
 
-// Persistent Jolt simulation for non-static ("unanchored") BoxCollider parts.
-// A part with BoxCollider::is_static == false becomes a dynamic rigid body:
-// it falls under gravity, collides with static colliders and other dynamic
-// parts, and can be pushed by the player capsule. Each step() reconciles the
-// bodies with the registry, advances the simulation, and writes the simulated
-// position/rotation back onto the ECS Transform so snapshots replicate it.
-//
-// One instance is owned per authoritative simulation (a server room or the
-// Studio Play Mode embedded server). Not thread-safe; call from one thread.
-class DynamicSimulation {
+// Native Jolt physics world for a room, Studio Play Mode session, or client
+// prediction. Owns one persistent JPH::PhysicsSystem whose bodies are
+// reconciled from the ECS registry:
+//   * Static bodies for visible Mesh entities whose BoxCollider is static
+//     (an entity with no BoxCollider uses the default 1 m static box).
+//   * Dynamic bodies for visible Mesh entities with BoxCollider::is_static
+//     off: they fall under gravity, collide with static and other dynamic
+//     parts, and are shoved by the player capsule.
+//   * Avatar entities are not bodies; players are Jolt CharacterVirtual
+//     capsules stepped against the same world.
+// One instance is owned per authoritative simulation (a server room, the
+// Studio Play Mode embedded server, or a client prediction world). Not
+// thread-safe; call from one thread.
+class PhysicsWorld {
 public:
-    DynamicSimulation();
-    ~DynamicSimulation();
-    DynamicSimulation(const DynamicSimulation&) = delete;
-    DynamicSimulation& operator=(const DynamicSimulation&) = delete;
+    PhysicsWorld();
+    ~PhysicsWorld();
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
 
-    // Reconciles bodies with the registry (adds new unanchored parts, removes
-    // parts that were deleted or re-anchored, picks up external transform moves
-    // such as script teleports), advances dynamic bodies by dt seconds using
-    // the registry's gravity, and writes transforms back.
-    void step(entt::registry& registry, float dt);
+    // Reconciles Jolt bodies with the registry: adds/removes bodies as
+    // entities change, honors BoxCollider Static toggles, recreates bodies
+    // when a collider shape changes, and teleports bodies whose ECS Transform
+    // was moved externally (scripts, editor, snapshots). Does not simulate.
+    void sync(const entt::registry& registry);
 
-    // Pushes dynamic bodies touched by a moving player capsule. Call after the
-    // player step for the same tick with the player's capsule center, the
-    // horizontal displacement applied this tick, and the tick dt.
+    // sync(), then advances dynamic (unanchored) bodies by dt using the
+    // registry's gravity and writes their simulated position/rotation back
+    // onto the ECS Transform components.
+    void step_dynamics(entt::registry& registry, float dt);
+
+    // Advances a player capsule against every static and dynamic body in the
+    // world using a native Jolt CharacterVirtual. position is the capsule
+    // center. Call sync() first when the registry changed since the last call.
+    void step_capsule(PlayerBody& body, math::Vec3& position,
+                      const math::Vec3& gravity, float dt, bool jump_pressed,
+                      const math::Vec3& horizontal_delta = math::Vec3(0.0f, 0.0f, 0.0f),
+                      float radius = kCapsuleRadius,
+                      float height = kCapsuleHeight,
+                      float jump_speed = kDefaultJumpSpeed);
+
+    // Applies a horizontal impulse to dynamic bodies touched by a moving
+    // player capsule. Call after stepping the capsule for the same tick.
     void push_from_capsule(const math::Vec3& player_position,
                            const math::Vec3& player_delta,
                            float dt,
                            float radius = kCapsuleRadius,
                            float height = kCapsuleHeight);
 
-    // Removes all bodies (e.g., when leaving Play Mode or switching rooms).
+    // Removes all static and dynamic bodies (e.g., when leaving Play Mode or
+    // switching rooms). The next sync() rebuilds static bodies from the
+    // registry.
     void reset();
 
-    // Number of active dynamic bodies (for diagnostics/tests).
+    // Number of active dynamic / static bodies (for diagnostics and tests).
     std::size_t body_count() const;
+    std::size_t static_body_count() const;
 
 private:
     struct Impl;
@@ -110,25 +109,6 @@ inline math::Vec3 smooth_damp_position(const math::Vec3& current,
 }
 
 // Normalized lerp between two quaternions (shortest path).
-inline math::Quat nlerp_rotation(const math::Quat& a, const math::Quat& b, float t);
-
-// Resolves horizontal capsule movement against colliders, including rounded
-// capsule footprint at box corners. Mutates position.x/z only.
-void move_player_horizontal(math::Vec3& position, const math::Vec3& horizontal_delta,
-                            const std::vector<AABB>& colliders,
-                            float radius = kCapsuleRadius,
-                            float height = kCapsuleHeight);
-
-// Advances the dynamic player capsule by one physics step: horizontal blocking,
-// jump when grounded, gravity, vertical landing/ceiling resolution, and the
-// grounded flag. Same constants and logic on server and client.
-void step_player(PlayerBody& body, math::Vec3& position, const math::Vec3& gravity,
-                 float dt, bool jump_pressed, const std::vector<AABB>& colliders,
-                 const math::Vec3& horizontal_delta = math::Vec3(0.0f, 0.0f, 0.0f),
-                 float radius = kCapsuleRadius,
-                 float height = kCapsuleHeight,
-                 float jump_speed = kDefaultJumpSpeed);
-
 inline math::Quat nlerp_rotation(const math::Quat& a, const math::Quat& b, float t) {
     math::Quat bb = b;
     const float dot = a.x * bb.x + a.y * bb.y + a.z * bb.z + a.w * bb.w;

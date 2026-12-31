@@ -825,9 +825,9 @@ void render_ui(crumblt::Registry& registry, AssetCache& assets, entt::entity& se
                 : crumblt::math::Vec3(0.0f, 0.0f, 0.0f);
             const crumblt::math::Vec3 old_pos = camera.pos;
             const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(registry);
-            const auto colliders = crumblt::physics::collect_static_colliders(registry);
-            crumblt::physics::step_player(session.player_body, camera.pos, gravity, dt,
-                                          play_jump_pressed, colliders, horizontal_delta);
+            session.play_world.sync(registry);
+            session.play_world.step_capsule(session.player_body, camera.pos, gravity, dt,
+                                            play_jump_pressed, horizontal_delta);
             // Display smoothing toward the predicted camera position
             // (camera.pos is the physics position; the gizmo/render path
             // uses the registry avatar fed below). Keep render copy close:

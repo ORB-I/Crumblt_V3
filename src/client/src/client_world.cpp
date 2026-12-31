@@ -231,6 +231,9 @@ struct WorldRuntime::Impl {
     crumblt::math::Vec3 player_pos{0.0f, crumblt::physics::kPlayerGroundY, 4.0f};
     ClientCamera camera;
     crumblt::physics::PlayerBody player_body;
+    // Native Jolt world for local prediction/reconciliation: static + dynamic
+    // colliders synced from the client registry, capsule stepped against them.
+    crumblt::physics::PhysicsWorld client_physics;
     crumblt::math::Vec3 player_render_pos{0.0f, crumblt::physics::kPlayerGroundY, 4.0f};
     bool player_render_pos_init{false};
     crumblt::math::Vec3 camera_follow_anchor{player_render_pos};
@@ -383,11 +386,11 @@ void WorldRuntime::Impl::correct_local_toward_server() {
             replay_body.grounded = false;
         }
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
-        const auto colliders = crumblt::physics::collect_solid_colliders(client_registry);
+        client_physics.sync(client_registry);
         for (const auto& pend : pending_inputs) {
             if (pend.seq <= acked) continue;
-            crumblt::physics::step_player(replay_body, replay_pos, gravity, pend.dt,
-                                          pend.jump, colliders, pend.delta);
+            client_physics.step_capsule(replay_body, replay_pos, gravity, pend.dt,
+                                        pend.jump, pend.delta);
         }
         const double post_err = (replay_pos - player_pos).length();
         player_pos = replay_pos;
@@ -602,13 +605,14 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
         }
     }
 
-    // Local capsule physics against static + unanchored (dynamic) colliders.
+    // Local capsule physics in the native Jolt world against static and
+    // unanchored (dynamic) colliders.
     if (processed_count > 0) {
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(client_registry);
-        const auto colliders = crumblt::physics::collect_solid_colliders(client_registry);
+        client_physics.sync(client_registry);
         const crumblt::math::Vec3 before = player_pos;
-        crumblt::physics::step_player(player_body, player_pos, gravity, dt, jump_requested,
-                                      colliders, move_delta);
+        client_physics.step_capsule(player_body, player_pos, gravity, dt, jump_requested,
+                                    move_delta);
         const bool moved = (player_pos - before).length() > 1e-4f ||
                            jump_requested || move_delta.length() > 1e-4f;
         if (params.simulate_wasd && wasd_step > 0 && move_delta.length() > 1e-4f) {

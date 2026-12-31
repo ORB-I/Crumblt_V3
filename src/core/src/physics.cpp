@@ -29,7 +29,14 @@ namespace crumblt::physics {
 
 namespace {
 
-constexpr JPH::ObjectLayer kObjectLayerStatic = 0;
+// All bodies and player characters share one layer; the character's default
+// filters collide with every body in the world.
+constexpr JPH::ObjectLayer kObjectLayerDefault = 0;
+
+struct AABB {
+    math::Vec3 min{0.0f, 0.0f, 0.0f};
+    math::Vec3 max{0.0f, 0.0f, 0.0f};
+};
 
 void quat_to_mat3(const math::Quat& q_in, float m[3][3]) {
     math::Quat q = q_in;
@@ -69,8 +76,13 @@ bool finite_vec3(const math::Vec3& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-// Builds the world-space AABB for an explicit collider on a visible, non-avatar
-// entity, honoring Transform scale and rotation (same math as before).
+bool same_box(const AABB& a, const AABB& b) {
+    return a.min.x == b.min.x && a.min.y == b.min.y && a.min.z == b.min.z &&
+           a.max.x == b.max.x && a.max.y == b.max.y && a.max.z == b.max.z;
+}
+
+// Builds the world-space AABB for a box collider on a visible, non-avatar
+// entity, honoring Transform scale and rotation.
 bool build_collider_aabb(const ecs::BoxCollider& collider, const ecs::Transform& tf, AABB& out) {
     const math::Vec3 scale(std::fabs(tf.scale.x), std::fabs(tf.scale.y), std::fabs(tf.scale.z));
     const math::Vec3 local_center(
@@ -109,14 +121,14 @@ void ensure_jolt_initialized() {
     });
 }
 
-class StaticBroadPhaseLayerInterface final : public JPH::BroadPhaseLayerInterface {
+class DefaultBroadPhaseLayerInterface final : public JPH::BroadPhaseLayerInterface {
 public:
     JPH::uint GetNumBroadPhaseLayers() const override { return 1; }
     JPH::BroadPhaseLayer GetBroadPhaseLayer(JPH::ObjectLayer) const override {
         return JPH::BroadPhaseLayer(0);
     }
 #if defined(JPH_EXTERNAL_PROFILE) || defined(JPH_PROFILE_ENABLED)
-    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer) const override { return "STATIC"; }
+    const char* GetBroadPhaseLayerName(JPH::BroadPhaseLayer) const override { return "DEFAULT"; }
 #endif
 };
 
@@ -125,160 +137,13 @@ struct JoltRuntimeGuard {
     JoltRuntimeGuard() { ensure_jolt_initialized(); }
 };
 
-// Only static colliders exist in the player's world; all bodies share one layer.
-class PhysicsWorld {
-public:
-    explicit PhysicsWorld(const std::vector<AABB>& colliders) : mTempAllocator(1024 * 1024) {
-        const JPH::uint body_capacity = static_cast<JPH::uint>(
-            std::max<std::size_t>(colliders.size(), 1));
-        const JPH::uint body_pairs = std::max<JPH::uint>(1024, body_capacity * 2);
-        const JPH::uint contact_constraints = std::max<JPH::uint>(256, body_capacity);
-        mSystem.Init(body_capacity, 0, body_pairs, contact_constraints,
-                     mBroadPhaseLayerInterface, mObjectVsBroadPhaseFilter,
-                     mObjectLayerPairFilter);
-
-        JPH::BodyInterface& bodies = mSystem.GetBodyInterface();
-        mBodies.reserve(colliders.size());
-        for (const AABB& box : colliders) {
-            const float min_x = std::min(box.min.x, box.max.x);
-            const float min_y = std::min(box.min.y, box.max.y);
-            const float min_z = std::min(box.min.z, box.max.z);
-            const float max_x = std::max(box.min.x, box.max.x);
-            const float max_y = std::max(box.min.y, box.max.y);
-            const float max_z = std::max(box.min.z, box.max.z);
-            if (!std::isfinite(min_x) || !std::isfinite(min_y) || !std::isfinite(min_z) ||
-                !std::isfinite(max_x) || !std::isfinite(max_y) || !std::isfinite(max_z)) {
-                continue;
-            }
-            const math::Vec3 half(0.5f * (max_x - min_x),
-                                  0.5f * (max_y - min_y),
-                                  0.5f * (max_z - min_z));
-            if (half.x <= 1e-6f || half.y <= 1e-6f || half.z <= 1e-6f) continue;
-
-            // Zero convex radius keeps the collision volume exactly the AABB
-            // authored by the ECS collider (Jolt's default rounds corners).
-            auto* shape = new JPH::BoxShape(
-                JPH::Vec3(half.x, half.y, half.z), 0.0f);
-            const JPH::BodyCreationSettings settings(
-                shape,
-                JPH::RVec3(0.5f * (min_x + max_x),
-                           0.5f * (min_y + max_y),
-                           0.5f * (min_z + max_z)),
-                JPH::Quat::sIdentity(),
-                JPH::EMotionType::Static,
-                kObjectLayerStatic);
-            mBodies.push_back(bodies.CreateAndAddBody(settings, JPH::EActivation::DontActivate));
-        }
-        mSystem.OptimizeBroadPhase();
-    }
-
-    ~PhysicsWorld() {
-        JPH::BodyInterface& bodies = mSystem.GetBodyInterface();
-        for (const JPH::BodyID id : mBodies) {
-            bodies.RemoveBody(id);
-        }
-    }
-
-    PhysicsWorld(const PhysicsWorld&) = delete;
-    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
-
-    JPH::PhysicsSystem& system() { return mSystem; }
-    JPH::TempAllocator& temp_allocator() { return mTempAllocator; }
-
-private:
-    JoltRuntimeGuard mJoltRuntime;
-    StaticBroadPhaseLayerInterface mBroadPhaseLayerInterface;
-    JPH::ObjectVsBroadPhaseLayerFilter mObjectVsBroadPhaseFilter;
-    JPH::ObjectLayerPairFilter mObjectLayerPairFilter;
-    JPH::PhysicsSystem mSystem;
-    JPH::TempAllocatorImpl mTempAllocator;
-    std::vector<JPH::BodyID> mBodies;
+// A static BoxCollider entity as the physics world sees it.
+struct StaticBox {
+    entt::entity entity{entt::null};
+    AABB box;
 };
 
-bool same_colliders(const std::vector<AABB>& a, const std::vector<AABB>& b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (a[i].min.x != b[i].min.x || a[i].min.y != b[i].min.y || a[i].min.z != b[i].min.z ||
-            a[i].max.x != b[i].max.x || a[i].max.y != b[i].max.y || a[i].max.z != b[i].max.z) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// The public physics API passes the static collider set on every call. Keep one
-// Jolt world per thread per distinct set so stationary rooms do not rebuild the
-// broadphase every tick, while still honoring collider changes immediately.
-PhysicsWorld& world_for(const std::vector<AABB>& colliders) {
-    struct CachedWorld {
-        std::vector<AABB> colliders;
-        std::unique_ptr<PhysicsWorld> world;
-    };
-    thread_local CachedWorld cache;
-    if (!cache.world || !same_colliders(cache.colliders, colliders)) {
-        cache.world = std::make_unique<PhysicsWorld>(colliders);
-        cache.colliders = colliders;
-    }
-    return *cache.world;
-}
-
-struct CharacterState {
-    math::Vec3 linear_velocity{0.0f, 0.0f, 0.0f};
-    bool grounded{false};
-};
-
-// Moves a Jolt CharacterVirtual capsule. position is the capsule center;
-// velocity is the desired linear velocity for this step in m/s.
-CharacterState move_character(PhysicsWorld& world, math::Vec3& position,
-                              const math::Vec3& velocity, float dt,
-                              float radius, float height,
-                              const math::Vec3& gravity) {
-    const float half_height = 0.5f * height;
-    const float safe_radius = std::max(radius, 1e-3f);
-    const float cylinder_half_height = std::max(1e-3f, half_height - safe_radius);
-
-    JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
-    settings->mShape = new JPH::CapsuleShape(cylinder_half_height, safe_radius);
-    // CharacterVirtual's position is the shape origin. Offset the capsule so
-    // that position is the capsule's center, matching PlayerBody semantics.
-    settings->mShapeOffset = JPH::Vec3(0.0f, half_height, 0.0f);
-    settings->mMaxSlopeAngle = JPH::DegreesToRadians(50.0f);
-    // The player has no collision skin of its own; the capsule should touch
-    // floors and walls exactly. Contacts behind the lower hemisphere support us.
-    settings->mCharacterPadding = 0.0f;
-    settings->mPredictiveContactDistance = 0.02f;
-    settings->mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -safe_radius);
-
-    JPH::PhysicsSystem& system = world.system();
-    JPH::CharacterVirtual character(
-        settings,
-        JPH::RVec3(position.x, position.y - half_height, position.z),
-        JPH::Quat::sIdentity(),
-        &system);
-    character.SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
-
-    const auto broad_phase_filter = system.GetDefaultBroadPhaseLayerFilter(kObjectLayerStatic);
-    const auto object_layer_filter = system.GetDefaultLayerFilter(kObjectLayerStatic);
-    const JPH::BodyFilter body_filter;
-    const JPH::ShapeFilter shape_filter;
-    character.Update(dt, JPH::Vec3(gravity.x, gravity.y, gravity.z),
-                     broad_phase_filter, object_layer_filter,
-                     body_filter, shape_filter, world.temp_allocator());
-
-    const JPH::RVec3 feet = character.GetPosition();
-    const JPH::Vec3 post_velocity = character.GetLinearVelocity();
-    position.x = static_cast<float>(feet.GetX());
-    position.y = static_cast<float>(feet.GetY()) + half_height;
-    position.z = static_cast<float>(feet.GetZ());
-
-    CharacterState state;
-    state.linear_velocity = math::Vec3(post_velocity.GetX(), post_velocity.GetY(),
-                                       post_velocity.GetZ());
-    state.grounded = character.GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround;
-    return state;
-}
-
-// A non-static BoxCollider entity as the dynamic simulation sees it.
+// A non-static BoxCollider entity as the physics world sees it.
 struct DynamicPart {
     entt::entity entity{entt::null};
     math::Vec3 entity_position{0.0f, 0.0f, 0.0f};
@@ -289,7 +154,25 @@ struct DynamicPart {
     float mass{1.0f};
 };
 
-bool dynamic_part_state(const entt::registry& registry, entt::entity entity, DynamicPart& out) {
+// Returns true when the entity is a static collider: a visible Mesh part with
+// no Avatar whose BoxCollider is static (or which has no BoxCollider and uses
+// the default 1 m static box). Space markers without geometry do not collide.
+bool static_box_for(const entt::registry& registry, entt::entity entity, AABB& out) {
+    if (registry.try_get<ecs::Avatar>(entity) != nullptr) return false;
+    const auto* tf = registry.try_get<ecs::Transform>(entity);
+    if (!tf) return false;
+    const auto* mesh = registry.try_get<ecs::Mesh>(entity);
+    if (!mesh || !mesh->is_visible) return false;
+
+    ecs::BoxCollider collider;
+    if (const auto* explicit_collider = registry.try_get<ecs::BoxCollider>(entity)) {
+        collider = *explicit_collider;
+    }
+    if (!collider.is_static) return false;
+    return build_collider_aabb(collider, *tf, out);
+}
+
+bool dynamic_part_for(const entt::registry& registry, entt::entity entity, DynamicPart& out) {
     if (registry.try_get<ecs::Avatar>(entity) != nullptr) return false;
     const auto* tf = registry.try_get<ecs::Transform>(entity);
     if (!tf) return false;
@@ -327,22 +210,23 @@ bool dynamic_part_state(const entt::registry& registry, entt::entity entity, Dyn
 
 } // namespace
 
-// Persistent per-room dynamic prop simulation. Owns its own Jolt PhysicsSystem
-// so static AABBs and unanchored parts collide with each other and with each
-// other's sweeps independently of the player capsule's cached static world.
-struct DynamicSimulation::Impl {
+struct PhysicsWorld::Impl {
     static constexpr JPH::uint kMaxBodies = 2048;
 
     JoltRuntimeGuard jolt_runtime;
-    StaticBroadPhaseLayerInterface broad_phase;
+    DefaultBroadPhaseLayerInterface broad_phase;
     JPH::ObjectVsBroadPhaseLayerFilter object_vs_broad_phase;
     JPH::ObjectLayerPairFilter object_pair;
     JPH::PhysicsSystem system;
-    // The dynamic world reserves contact constraints up front; give Jolt
-    // enough scratch memory for the full 2048-constraint buffer.
+    // The world reserves contact constraints up front; give Jolt enough
+    // scratch memory for the full constraint buffer.
     JPH::TempAllocatorImpl temp_allocator{16 * 1024 * 1024};
     JPH::JobSystemSingleThreaded job_system{4096};
 
+    struct StaticRec {
+        entt::entity entity{entt::null};
+        AABB box;
+    };
     struct BodyRec {
         entt::entity entity{entt::null};
         JPH::BodyID id;
@@ -353,10 +237,10 @@ struct DynamicSimulation::Impl {
         float mass{1.0f};
     };
 
+    std::vector<StaticRec> static_cache;
+    std::vector<JPH::BodyID> static_bodies;
     std::vector<BodyRec> bodies;
     std::unordered_map<uint32_t, size_t> body_index;
-    std::vector<JPH::BodyID> static_bodies;
-    std::vector<AABB> static_cache;
 
     Impl() {
         system.Init(kMaxBodies, 0, 8192, 2048,
@@ -364,7 +248,7 @@ struct DynamicSimulation::Impl {
     }
 
     ~Impl() {
-        clear_bodies();
+        clear_all();
     }
 
     static JPH::BodyID create_static_body(const AABB& box, JPH::BodyInterface& bi) {
@@ -377,14 +261,18 @@ struct DynamicSimulation::Impl {
         const math::Vec3 half(0.5f * (max_x - min_x),
                               0.5f * (max_y - min_y),
                               0.5f * (max_z - min_z));
-        if (half.x <= 1e-6f || half.y <= 1e-6f || half.z <= 1e-6f) return JPH::BodyID();
+        if (!finite_vec3(half) || half.x <= 1e-6f || half.y <= 1e-6f || half.z <= 1e-6f) {
+            return JPH::BodyID();
+        }
+        // Zero convex radius keeps the collision volume exactly the AABB
+        // authored by the ECS collider (Jolt's default rounds corners).
         auto* shape = new JPH::BoxShape(JPH::Vec3(half.x, half.y, half.z), 0.0f);
         const JPH::BodyCreationSettings settings(
             shape,
             JPH::RVec3(0.5f * (min_x + max_x), 0.5f * (min_y + max_y), 0.5f * (min_z + max_z)),
             JPH::Quat::sIdentity(),
             JPH::EMotionType::Static,
-            kObjectLayerStatic);
+            kObjectLayerDefault);
         return bi.CreateAndAddBody(settings, JPH::EActivation::DontActivate);
     }
 
@@ -396,7 +284,7 @@ struct DynamicSimulation::Impl {
             JPH::RVec3(part.world_center.x, part.world_center.y, part.world_center.z),
             JPH::Quat(part.rotation.x, part.rotation.y, part.rotation.z, part.rotation.w),
             JPH::EMotionType::Dynamic,
-            kObjectLayerStatic);
+            kObjectLayerDefault);
         settings.mFriction = 0.5f;
         settings.mRestitution = 0.05f;
         settings.mLinearDamping = 0.05f;
@@ -408,7 +296,7 @@ struct DynamicSimulation::Impl {
         return bi.CreateAndAddBody(settings, JPH::EActivation::Activate);
     }
 
-    void clear_bodies() {
+    void clear_all() {
         JPH::BodyInterface& bi = system.GetBodyInterface();
         for (BodyRec& rec : bodies) {
             if (!rec.id.IsInvalid()) {
@@ -428,9 +316,29 @@ struct DynamicSimulation::Impl {
         static_cache.clear();
     }
 
-    void reconcile_statics(entt::registry& registry, JPH::BodyInterface& bi) {
-        std::vector<AABB> statics = collect_static_colliders(registry);
-        if (same_colliders(statics, static_cache)) return;
+    void reconcile_statics(const entt::registry& registry, JPH::BodyInterface& bi) {
+        std::vector<StaticRec> desired;
+        auto view = registry.view<const ecs::Transform>();
+        desired.reserve(view.size());
+        for (auto entity : view) {
+            AABB box;
+            if (static_box_for(registry, entity, box)) {
+                desired.push_back(StaticRec{entity, box});
+            }
+        }
+
+        bool same = desired.size() == static_cache.size();
+        if (same) {
+            for (size_t i = 0; i < desired.size(); ++i) {
+                if (desired[i].entity != static_cache[i].entity ||
+                    !same_box(desired[i].box, static_cache[i].box)) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (same) return;
+
         for (const JPH::BodyID id : static_bodies) {
             if (!id.IsInvalid()) {
                 bi.RemoveBody(id);
@@ -438,21 +346,21 @@ struct DynamicSimulation::Impl {
             }
         }
         static_bodies.clear();
-        static_cache = statics;
-        for (const AABB& box : statics) {
+        static_cache = std::move(desired);
+        for (const StaticRec& rec : static_cache) {
             if (bodies.size() + static_bodies.size() >= kMaxBodies) break;
-            const JPH::BodyID id = create_static_body(box, bi);
+            const JPH::BodyID id = create_static_body(rec.box, bi);
             if (!id.IsInvalid()) static_bodies.push_back(id);
         }
     }
 
-    void reconcile(entt::registry& registry, JPH::BodyInterface& bi) {
+    void reconcile_dynamics(const entt::registry& registry, JPH::BodyInterface& bi) {
         std::vector<DynamicPart> desired;
         auto view = registry.view<const ecs::Transform>();
         desired.reserve(view.size());
         for (auto entity : view) {
             DynamicPart part;
-            if (dynamic_part_state(registry, entity, part)) desired.push_back(part);
+            if (dynamic_part_for(registry, entity, part)) desired.push_back(part);
         }
 
         std::unordered_map<uint32_t, size_t> desired_index;
@@ -502,8 +410,8 @@ struct DynamicSimulation::Impl {
                                              q.w * rec.last_rotation.w);
                 const bool external_move = dpos.dot(dpos) > 1e-8f || qdot < 0.999999f;
                 if (external_move) {
-                    // A script or editor update teleported the part: move the
-                    // body there and drop its old velocity.
+                    // A script, editor edit, or snapshot moved the part:
+                    // teleport its body there and drop old velocity.
                     const math::Vec3 new_center =
                         tf->position + math::quat_rotate(q, part.local_center);
                     bi.SetPositionAndRotation(
@@ -538,19 +446,23 @@ struct DynamicSimulation::Impl {
             body_index[static_cast<uint32_t>(part.entity)] = bodies.size();
             bodies.push_back(rec);
         }
+    }
 
+    void sync(const entt::registry& registry) {
+        JPH::BodyInterface& bi = system.GetBodyInterface();
+        reconcile_dynamics(registry, bi);
         reconcile_statics(registry, bi);
     }
 
-    void step(entt::registry& registry, float dt) {
-        JPH::BodyInterface& bi = system.GetBodyInterface();
-        reconcile(registry, bi);
+    void step_dynamics(entt::registry& registry, float dt) {
+        sync(registry);
         if (bodies.empty() || !(dt > 0.0f)) return;
 
         const math::Vec3 gravity = world_gravity(registry);
         system.SetGravity(JPH::Vec3(gravity.x, gravity.y, gravity.z));
         system.Update(dt, 1, &temp_allocator, &job_system);
 
+        JPH::BodyInterface& bi = system.GetBodyInterface();
         for (BodyRec& rec : bodies) {
             JPH::RVec3 pos;
             JPH::Quat rot;
@@ -570,6 +482,64 @@ struct DynamicSimulation::Impl {
             tf->rotation = q;
             rec.last_position = new_position;
             rec.last_rotation = q;
+        }
+    }
+
+    void step_capsule(PlayerBody& body, math::Vec3& position,
+                      const math::Vec3& gravity, float dt, bool jump_pressed,
+                      const math::Vec3& horizontal_delta,
+                      float radius, float height, float jump_speed) {
+        if (!(dt > 0.0f)) return;
+
+        float vertical_velocity = body.vertical_velocity;
+        if (jump_pressed && body.grounded) {
+            vertical_velocity = jump_speed;
+            body.grounded = false;
+        }
+        vertical_velocity += gravity.y * dt;
+        const math::Vec3 velocity(horizontal_delta.x / dt, vertical_velocity,
+                                  horizontal_delta.z / dt);
+
+        const float half_height = 0.5f * height;
+        const float safe_radius = std::max(radius, 1e-3f);
+        const float cylinder_half_height = std::max(1e-3f, half_height - safe_radius);
+
+        JPH::Ref<JPH::CharacterVirtualSettings> settings = new JPH::CharacterVirtualSettings();
+        settings->mShape = new JPH::CapsuleShape(cylinder_half_height, safe_radius);
+        // CharacterVirtual's position is the shape origin. Offset the capsule
+        // so the origin sits at the feet; position is the capsule center.
+        settings->mShapeOffset = JPH::Vec3(0.0f, half_height, 0.0f);
+        settings->mMaxSlopeAngle = JPH::DegreesToRadians(50.0f);
+        settings->mCharacterPadding = 0.0f;
+        settings->mPredictiveContactDistance = 0.02f;
+        settings->mSupportingVolume = JPH::Plane(JPH::Vec3::sAxisY(), -safe_radius);
+
+        JPH::CharacterVirtual character(
+            settings,
+            JPH::RVec3(position.x, position.y - half_height, position.z),
+            JPH::Quat::sIdentity(),
+            &system);
+        character.SetLinearVelocity(JPH::Vec3(velocity.x, velocity.y, velocity.z));
+
+        const auto broad_phase_filter = system.GetDefaultBroadPhaseLayerFilter(kObjectLayerDefault);
+        const auto object_layer_filter = system.GetDefaultLayerFilter(kObjectLayerDefault);
+        const JPH::BodyFilter body_filter;
+        const JPH::ShapeFilter shape_filter;
+        character.Update(dt, JPH::Vec3(gravity.x, gravity.y, gravity.z),
+                         broad_phase_filter, object_layer_filter,
+                         body_filter, shape_filter, temp_allocator);
+
+        const JPH::RVec3 feet = character.GetPosition();
+        const JPH::Vec3 post_velocity = character.GetLinearVelocity();
+        position.x = static_cast<float>(feet.GetX());
+        position.y = static_cast<float>(feet.GetY()) + half_height;
+        position.z = static_cast<float>(feet.GetZ());
+        const bool on_ground =
+            character.GetGroundState() == JPH::CharacterVirtual::EGroundState::OnGround;
+        body.vertical_velocity = post_velocity.GetY();
+        body.grounded = on_ground && gravity.y <= 0.0f;
+        if (gravity.y == 0.0f && body.vertical_velocity == 0.0f) {
+            body.grounded = on_ground;
         }
     }
 
@@ -618,25 +588,41 @@ struct DynamicSimulation::Impl {
     }
 };
 
-DynamicSimulation::DynamicSimulation() : impl_(std::make_unique<Impl>()) {}
-DynamicSimulation::~DynamicSimulation() = default;
+PhysicsWorld::PhysicsWorld() : impl_(std::make_unique<Impl>()) {}
+PhysicsWorld::~PhysicsWorld() = default;
 
-void DynamicSimulation::step(entt::registry& registry, float dt) {
-    impl_->step(registry, dt);
+void PhysicsWorld::sync(const entt::registry& registry) {
+    impl_->sync(registry);
 }
 
-void DynamicSimulation::push_from_capsule(const math::Vec3& player_position,
-                                          const math::Vec3& player_delta,
-                                          float dt, float radius, float height) {
+void PhysicsWorld::step_dynamics(entt::registry& registry, float dt) {
+    impl_->step_dynamics(registry, dt);
+}
+
+void PhysicsWorld::step_capsule(PlayerBody& body, math::Vec3& position,
+                                const math::Vec3& gravity, float dt, bool jump_pressed,
+                                const math::Vec3& horizontal_delta,
+                                float radius, float height, float jump_speed) {
+    impl_->step_capsule(body, position, gravity, dt, jump_pressed,
+                        horizontal_delta, radius, height, jump_speed);
+}
+
+void PhysicsWorld::push_from_capsule(const math::Vec3& player_position,
+                                     const math::Vec3& player_delta,
+                                     float dt, float radius, float height) {
     impl_->push_from_capsule(player_position, player_delta, dt, radius, height);
 }
 
-void DynamicSimulation::reset() {
-    impl_->clear_bodies();
+void PhysicsWorld::reset() {
+    impl_->clear_all();
 }
 
-std::size_t DynamicSimulation::body_count() const {
+std::size_t PhysicsWorld::body_count() const {
     return impl_->bodies.size();
+}
+
+std::size_t PhysicsWorld::static_body_count() const {
+    return impl_->static_bodies.size();
 }
 
 math::Vec3 world_gravity(const entt::registry& registry) {
@@ -657,103 +643,6 @@ math::Vec3 world_gravity(const entt::registry& registry) {
         }
     }
     return kDefaultGravity;
-}
-
-bool static_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out) {
-    const auto* tf = registry.try_get<ecs::Transform>(entity);
-    if (!tf) return false;
-    // Player avatars are dynamic capsules, never static boxes.
-    if (registry.try_get<ecs::Avatar>(entity) != nullptr) return false;
-    // Baseplates and placed/UGC props carry a Mesh component. Space markers
-    // without geometry do not collide.
-    const auto* mesh = registry.try_get<ecs::Mesh>(entity);
-    if (!mesh || !mesh->is_visible) return false;
-
-    ecs::BoxCollider collider;
-    if (const auto* explicit_collider = registry.try_get<ecs::BoxCollider>(entity)) {
-        collider = *explicit_collider;
-    }
-    if (!collider.is_static) return false;
-    return build_collider_aabb(collider, *tf, out);
-}
-
-bool dynamic_collider_aabb(const entt::registry& registry, entt::entity entity, AABB& out) {
-    if (registry.try_get<ecs::Avatar>(entity) != nullptr) return false;
-    const auto* tf = registry.try_get<ecs::Transform>(entity);
-    if (!tf) return false;
-    const auto* mesh = registry.try_get<ecs::Mesh>(entity);
-    if (!mesh || !mesh->is_visible) return false;
-    const auto* collider = registry.try_get<ecs::BoxCollider>(entity);
-    if (!collider || collider->is_static) return false;
-    return build_collider_aabb(*collider, *tf, out);
-}
-
-std::vector<AABB> collect_static_colliders(const entt::registry& registry) {
-    std::vector<AABB> colliders;
-    auto view = registry.view<const ecs::Transform>();
-    colliders.reserve(view.size());
-    for (auto entity : view) {
-        AABB box;
-        if (static_collider_aabb(registry, entity, box)) {
-            colliders.push_back(box);
-        }
-    }
-    return colliders;
-}
-
-std::vector<AABB> collect_solid_colliders(const entt::registry& registry) {
-    std::vector<AABB> colliders;
-    auto view = registry.view<const ecs::Transform>();
-    colliders.reserve(view.size());
-    for (auto entity : view) {
-        AABB box;
-        if (static_collider_aabb(registry, entity, box) ||
-            dynamic_collider_aabb(registry, entity, box)) {
-            colliders.push_back(box);
-        }
-    }
-    return colliders;
-}
-
-void move_player_horizontal(math::Vec3& position, const math::Vec3& horizontal_delta,
-                            const std::vector<AABB>& colliders,
-                            float radius, float height) {
-    const float dx = horizontal_delta.x;
-    const float dz = horizontal_delta.z;
-    if (std::fabs(dx) < 1e-8f && std::fabs(dz) < 1e-8f) return;
-
-    // Jolt's character solver resolves the capsule against the static boxes,
-    // including rounded capsule-vs-corner contacts and penetration recovery.
-    const float dt = 1.0f;
-    PhysicsWorld& world = world_for(colliders);
-    const math::Vec3 velocity(dx, 0.0f, dz);
-    move_character(world, position, velocity, dt, radius, height,
-                   math::Vec3(0.0f, 0.0f, 0.0f));
-}
-
-void step_player(PlayerBody& body, math::Vec3& position, const math::Vec3& gravity,
-                 float dt, bool jump_pressed, const std::vector<AABB>& colliders,
-                 const math::Vec3& horizontal_delta, float radius, float height,
-                 float jump_speed) {
-    if (!(dt > 0.0f)) return;
-
-    float vertical_velocity = body.vertical_velocity;
-    if (jump_pressed && body.grounded) {
-        vertical_velocity = jump_speed;
-        body.grounded = false;
-    }
-    vertical_velocity += gravity.y * dt;
-
-    PhysicsWorld& world = world_for(colliders);
-    const math::Vec3 velocity(horizontal_delta.x / dt, vertical_velocity,
-                              horizontal_delta.z / dt);
-    const CharacterState state = move_character(world, position, velocity, dt,
-                                                radius, height, gravity);
-    body.vertical_velocity = state.linear_velocity.y;
-    body.grounded = state.grounded && gravity.y <= 0.0f;
-    if (gravity.y == 0.0f && body.vertical_velocity == 0.0f) {
-        body.grounded = state.grounded;
-    }
 }
 
 } // namespace crumblt::physics

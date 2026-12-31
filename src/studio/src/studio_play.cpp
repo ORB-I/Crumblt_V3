@@ -634,8 +634,9 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         uint64_t pending_move_seq{0};
     };
     std::unordered_map<uint32_t, EmbeddedPlayerSim> player_sim;
-    // Persistent Jolt simulation for unanchored (BoxCollider Static off) parts.
-    crumblt::physics::DynamicSimulation dynamic_sim;
+    // Native Jolt world: static colliders, unanchored (BoxCollider Static off)
+    // dynamic parts, and player capsules all share one persistent world.
+    crumblt::physics::PhysicsWorld physics_world;
     uint32_t next_ugc_id = 500;
     std::vector<uint32_t> online_user_ids;
     // Map every room entity id (including script entities that carry no
@@ -1260,13 +1261,12 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         tick++;
         session.server_tick = static_cast<uint32_t>(tick);
 
-        // Authoritative simulation (20Hz fixed step). Player capsules are
-        // dynamic; parts with BoxCollider Static off are dynamic Jolt bodies
-        // (fall/collide/push), while Static parts and the baseplate stay fixed.
+        // Authoritative simulation (20Hz fixed step). One native Jolt world
+        // owns static colliders, dynamic unanchored parts (fall/collide/push),
+        // and the player capsules stepped against them.
         {
             const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(srv_reg);
-            dynamic_sim.step(srv_reg, 0.05f);
-            const auto colliders = crumblt::physics::collect_solid_colliders(srv_reg);
+            physics_world.step_dynamics(srv_reg, 0.05f);
             for (auto [entity, avatar, tf] :
                  srv_reg.view<crumblt::ecs::Avatar, crumblt::ecs::Transform>().each()) {
                 auto& sim = player_sim[static_cast<uint32_t>(entity)];
@@ -1298,10 +1298,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 }
                 const bool jump = sim.jump_pending;
                 sim.jump_pending = false;
-                crumblt::physics::step_player(sim.body, tf.position, gravity, 0.05f,
-                                              jump, colliders, delta);
+                physics_world.step_capsule(sim.body, tf.position, gravity, 0.05f,
+                                           jump, delta);
                 // Unanchored parts touched by a moving capsule get shoved.
-                dynamic_sim.push_from_capsule(tf.position, delta, 0.05f);
+                physics_world.push_from_capsule(tf.position, delta, 0.05f);
                 avatar.is_grounded = sim.body.grounded;
                 // Phase 2b ack (mirror standalone server): publish last
                 // applied input so Studio reconciles instead of snapping.
@@ -1439,6 +1439,7 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     session.script_errors = 0;
     session.script_spawns = 0;
     session.player_body = crumblt::physics::PlayerBody{};
+    session.play_world.reset();
     session.play_pending_inputs.clear();
     session.play_input_seq = 0;
     session.play_last_acked_seq = 0;
@@ -1695,11 +1696,11 @@ bool reconcile_play_camera(PlaySession& session, Camera& camera,
             replay_body.grounded = false;
         }
         const crumblt::math::Vec3 gravity = crumblt::physics::world_gravity(registry);
-        const auto colliders = crumblt::physics::collect_solid_colliders(registry);
+        session.play_world.sync(registry);
         for (const auto& pend : session.play_pending_inputs) {
             if (pend.seq <= acked) continue;
-            crumblt::physics::step_player(replay_body, replay_pos, gravity, pend.dt,
-                                          pend.jump, colliders, pend.delta);
+            session.play_world.step_capsule(replay_body, replay_pos, gravity, pend.dt,
+                                            pend.jump, pend.delta);
         }
         camera.pos = replay_pos;
         session.player_body = replay_body;
@@ -1800,6 +1801,7 @@ void stop_play_mode(PlaySession& session, crumblt::Registry* registry) {
     session.script_loaded_count = 0;
     session.script_reload_requested = false;
     session.player_body = crumblt::physics::PlayerBody{};
+    session.play_world.reset();
     session.play_pending_inputs.clear();
     session.play_input_seq = 0;
     session.play_last_acked_seq = 0;

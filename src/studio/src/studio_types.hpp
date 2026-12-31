@@ -260,6 +260,11 @@ struct PlaySession {
     std::atomic<uint32_t> script_errors{0};
     std::atomic<uint32_t> script_spawns{0};
     crumblt::physics::PlayerBody player_body;
+    // Native Jolt world for Studio-side prediction/reconciliation: static +
+    // dynamic prop bodies synced from the Play registry, with the local
+    // player capsule stepped against them. Owned separately from the embedded
+    // server's authoritative world.
+    crumblt::physics::PhysicsWorld play_world;
     // Studio Play prediction inputs (UI thread only): sequenced like the
     // standalone client so authoritative snapshots can ack + replay
     // instead of snapping the camera. actual_delta is the post-collision

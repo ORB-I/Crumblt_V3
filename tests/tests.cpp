@@ -1408,21 +1408,45 @@ int main() {
         CHECK(std::fabs(crumblt::physics::world_gravity(legacy).y + 7.0f) < 1e-4f);
     }
     {
-        // Shared Jolt-backed capsule physics used by server, client and Studio.
+        // Native Jolt capsule physics used by server, client and Studio:
+        // static box entities are synced into a PhysicsWorld and the player
+        // capsule is stepped against that same world.
         using namespace crumblt::physics;
+        using namespace crumblt::ecs;
         const auto gravity = kDefaultGravity;
         const float ground = kPlayerGroundY;
         const float radius = kCapsuleRadius;
         const float height = kCapsuleHeight;
-        const AABB floor{{-10.0f, -1.0f, -10.0f}, {10.0f, 0.0f, 10.0f}};
-        const AABB wall{{1.0f, 0.0f, -10.0f}, {2.0f, 3.0f, 10.0f}};
-        const AABB ceiling{{-10.0f, 3.0f, -10.0f}, {10.0f, 4.0f, 10.0f}};
-        const std::vector<AABB> floor_only{floor};
+        auto add_box = [](entt::registry& reg, crumblt::math::Vec3 min,
+                          crumblt::math::Vec3 max) {
+            const entt::entity e = reg.create();
+            const crumblt::math::Vec3 center((min.x + max.x) * 0.5f,
+                                             (min.y + max.y) * 0.5f,
+                                             (min.z + max.z) * 0.5f);
+            const crumblt::math::Vec3 half(std::fabs(max.x - min.x) * 0.5f,
+                                           std::fabs(max.y - min.y) * 0.5f,
+                                           std::fabs(max.z - min.z) * 0.5f);
+            reg.emplace<Transform>(e, center);
+            reg.emplace<Mesh>(e, "models/primitive_cube.obj", "materials/default.mat");
+            reg.emplace<BoxCollider>(e, crumblt::math::Vec3(0.0f, 0.0f, 0.0f), half, true);
+        };
+        const crumblt::math::Vec3 floor_min{-10.0f, -1.0f, -10.0f};
+        const crumblt::math::Vec3 floor_max{10.0f, 0.0f, 10.0f};
+        const crumblt::math::Vec3 wall_min{1.0f, 0.0f, -10.0f};
+        const crumblt::math::Vec3 wall_max{2.0f, 3.0f, 10.0f};
+        const crumblt::math::Vec3 ceiling_min{-10.0f, 3.0f, -10.0f};
+        const crumblt::math::Vec3 ceiling_max{10.0f, 4.0f, 10.0f};
+
+        entt::registry floor_reg;
+        add_box(floor_reg, floor_min, floor_max);
+        PhysicsWorld floor_world;
+        floor_world.sync(floor_reg);
+        CHECK(floor_world.static_body_count() == 1);
 
         PlayerBody body;
         crumblt::math::Vec3 pos(0.0f, 4.0f, 0.0f);
         for (int i = 0; i < 100; ++i) {
-            step_player(body, pos, gravity, 0.05f, false, floor_only);
+            floor_world.step_capsule(body, pos, gravity, 0.05f, false);
         }
         CHECK(body.grounded);
         CHECK(std::fabs(pos.y - ground) < 1e-3f);
@@ -1430,56 +1454,70 @@ int main() {
         PlayerBody jump_body;
         jump_body.grounded = true;
         crumblt::math::Vec3 jump_pos(0.0f, ground, 0.0f);
-        step_player(jump_body, jump_pos, gravity, 0.05f, true, floor_only);
+        floor_world.step_capsule(jump_body, jump_pos, gravity, 0.05f, true);
         CHECK(!jump_body.grounded);
         CHECK(jump_pos.y > ground + 1e-4f);
         for (int i = 0; i < 100; ++i) {
-            step_player(jump_body, jump_pos, gravity, 0.05f, false, floor_only);
+            floor_world.step_capsule(jump_body, jump_pos, gravity, 0.05f, false);
         }
         CHECK(jump_body.grounded);
         CHECK(std::fabs(jump_pos.y - ground) < 1e-3f);
 
-        const std::vector<AABB> wall_colliders{floor, wall};
+        entt::registry wall_reg;
+        add_box(wall_reg, floor_min, floor_max);
+        add_box(wall_reg, wall_min, wall_max);
+        PhysicsWorld wall_world;
+        wall_world.sync(wall_reg);
+        CHECK(wall_world.static_body_count() == 2);
         PlayerBody wall_body;
         wall_body.grounded = true;
         crumblt::math::Vec3 wall_pos(0.0f, ground, 0.0f);
         for (int i = 0; i < 20; ++i) {
-            step_player(wall_body, wall_pos, gravity, 0.05f, false, wall_colliders,
-                        crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
+            wall_world.step_capsule(wall_body, wall_pos, gravity, 0.05f, false,
+                                    crumblt::math::Vec3(0.4f, 0.0f, 0.0f));
         }
         CHECK(std::fabs(wall_pos.x - (1.0f - radius)) < 1e-3f);
         CHECK(std::fabs(wall_pos.y - ground) < 1e-3f);
 
-        crumblt::math::Vec3 horizontal_pos(0.0f, ground, 0.0f);
-        move_player_horizontal(horizontal_pos, crumblt::math::Vec3(2.0f, 0.0f, 0.0f),
-                               wall_colliders, radius, height);
-        CHECK(std::fabs(horizontal_pos.x - (1.0f - radius)) < 1e-3f);
-        CHECK(std::fabs(horizontal_pos.y - ground) < 1e-5f);
-
-        const std::vector<AABB> room_colliders{floor, ceiling};
+        entt::registry ceil_reg;
+        add_box(ceil_reg, floor_min, floor_max);
+        add_box(ceil_reg, ceiling_min, ceiling_max);
+        PhysicsWorld ceil_world;
+        ceil_world.sync(ceil_reg);
         PlayerBody ceil_body;
         ceil_body.grounded = true;
         crumblt::math::Vec3 ceil_pos(0.0f, ground, 0.0f);
         float max_top = 0.0f;
         bool ceiling_hit = false;
-        step_player(ceil_body, ceil_pos, gravity, 0.05f, true, room_colliders);
+        ceil_world.step_capsule(ceil_body, ceil_pos, gravity, 0.05f, true);
         for (int i = 0; i < 60; ++i) {
-            step_player(ceil_body, ceil_pos, gravity, 0.05f, false, room_colliders);
+            ceil_world.step_capsule(ceil_body, ceil_pos, gravity, 0.05f, false);
             max_top = std::max(max_top, ceil_pos.y + height * 0.5f);
             if (std::fabs(ceil_pos.y - (3.0f - height * 0.5f)) < 1e-3f) ceiling_hit = true;
         }
         CHECK(ceiling_hit);
         CHECK(max_top <= 3.0f + 1e-3f);
 
-        const AABB crate{{-2.0f, 0.0f, -2.0f}, {0.0f, 2.0f, 0.0f}};
-        const std::vector<AABB> crate_colliders{floor, crate};
+        const crumblt::math::Vec3 crate_min{-2.0f, 0.0f, -2.0f};
+        const crumblt::math::Vec3 crate_max{0.0f, 2.0f, 0.0f};
+        entt::registry crate_reg;
+        add_box(crate_reg, floor_min, floor_max);
+        add_box(crate_reg, crate_min, crate_max);
+        PhysicsWorld crate_world;
+        crate_world.sync(crate_reg);
         PlayerBody crate_body;
         crumblt::math::Vec3 crate_pos(-1.0f, 5.0f, -1.0f);
         for (int i = 0; i < 80; ++i) {
-            step_player(crate_body, crate_pos, gravity, 0.05f, false, crate_colliders);
+            crate_world.step_capsule(crate_body, crate_pos, gravity, 0.05f, false);
         }
         CHECK(crate_body.grounded);
         CHECK(std::fabs(crate_pos.y - (2.0f + ground)) < 1e-3f);
+
+        // reset() clears bodies; next sync() rebuilds static bodies.
+        floor_world.reset();
+        CHECK(floor_world.static_body_count() == 0);
+        floor_world.sync(floor_reg);
+        CHECK(floor_world.static_body_count() == 1);
     }
 
     // --- Light entity: class conversion, wire round-trip, validation, RT collection ---
@@ -2665,7 +2703,7 @@ end
     // fall under gravity, rest on static colliders, stay put when static, and
     // can be pushed by a moving player capsule.
     {
-        using crumblt::physics::DynamicSimulation;
+        using crumblt::physics::PhysicsWorld;
         crumblt::Registry reg;
         const entt::entity floor = reg.create();
         reg.emplace<crumblt::ecs::Transform>(
@@ -2690,18 +2728,19 @@ end
             dyn, crumblt::math::Vec3(0.0f, 0.0f, 0.0f), crumblt::math::Vec3(0.5f, 0.5f, 0.5f),
             false);
 
-        // Solid collider set includes the unanchored part at its current pose.
-        CHECK(crumblt::physics::collect_static_colliders(reg).size() == 2);
-        CHECK(crumblt::physics::collect_solid_colliders(reg).size() == 3);
-
-        DynamicSimulation sim;
-        sim.step(reg, 0.05f);
+        // One native Jolt world holds both static parts plus the unanchored
+        // dynamic part; sync() reconciles bodies without simulating.
+        PhysicsWorld sim;
+        sim.sync(reg);
+        CHECK(sim.static_body_count() == 2);
+        CHECK(sim.body_count() == 1);
+        sim.step_dynamics(reg, 0.05f);
         CHECK(sim.body_count() == 1);
 
         bool fell = false;
         for (int i = 0; i < 120; ++i) {
             const float prev_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
-            sim.step(reg, 0.05f);
+            sim.step_dynamics(reg, 0.05f);
             if (reg.get<crumblt::ecs::Transform>(dyn).position.y < prev_y - 1e-4f) fell = true;
         }
         CHECK(fell);
@@ -2712,25 +2751,25 @@ end
 
         // Re-anchoring (Static on) removes the dynamic body and freezes it.
         reg.get<crumblt::ecs::BoxCollider>(dyn).is_static = true;
-        sim.step(reg, 0.05f);
+        sim.step_dynamics(reg, 0.05f);
         CHECK(sim.body_count() == 0);
         const float frozen_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
-        for (int i = 0; i < 10; ++i) sim.step(reg, 0.05f);
+        for (int i = 0; i < 10; ++i) sim.step_dynamics(reg, 0.05f);
         CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.y - frozen_y) < 1e-5f);
 
         // Un-anchoring again picks it up; an external teleport moves the body.
         reg.get<crumblt::ecs::BoxCollider>(dyn).is_static = false;
         reg.get<crumblt::ecs::Transform>(dyn).position = crumblt::math::Vec3(0.0f, 0.5f, 0.0f);
-        sim.step(reg, 0.05f);
+        sim.step_dynamics(reg, 0.05f);
         CHECK(sim.body_count() == 1);
         CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.y - 0.5f) < 0.05f);
-        for (int i = 0; i < 20; ++i) sim.step(reg, 0.05f);
+        for (int i = 0; i < 20; ++i) sim.step_dynamics(reg, 0.05f);
 
         // A player capsule walking into the box shoves it along +X.
         const float x_before = reg.get<crumblt::ecs::Transform>(dyn).position.x;
         sim.push_from_capsule(crumblt::math::Vec3(-0.9f, 1.0f, 0.0f),
                               crumblt::math::Vec3(0.4f, 0.0f, 0.0f), 0.05f);
-        for (int i = 0; i < 10; ++i) sim.step(reg, 0.05f);
+        for (int i = 0; i < 10; ++i) sim.step_dynamics(reg, 0.05f);
         const float x_after = reg.get<crumblt::ecs::Transform>(dyn).position.x;
         CHECK(x_after > x_before + 0.05f);
         CHECK(std::fabs(reg.get<crumblt::ecs::Transform>(dyn).position.z) < 0.2f);
@@ -2740,8 +2779,8 @@ end
         CHECK(sim.body_count() == 0);
         reg.get<crumblt::ecs::BoxCollider>(dyn).center = crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
         reg.get<crumblt::ecs::Transform>(dyn).position = crumblt::math::Vec3(0.0f, 3.0f, 0.0f);
-        sim.step(reg, 0.05f);
-        for (int i = 0; i < 120; ++i) sim.step(reg, 0.05f);
+        sim.step_dynamics(reg, 0.05f);
+        for (int i = 0; i < 120; ++i) sim.step_dynamics(reg, 0.05f);
         // Collider center is +1 above the entity origin; the box rests on the
         // floor with its center at y=0.5, so the entity origin settles at -0.5.
         const float off_y = reg.get<crumblt::ecs::Transform>(dyn).position.y;
