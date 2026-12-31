@@ -801,6 +801,8 @@ int main(int argc, char* argv[]) {
             candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
             candidate->host_ctx.script_context = rt.context;
             candidate->host_ctx.current_tick = room.tick;
+            candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+            candidate->host_ctx.physics_world = &physics_world;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
@@ -871,6 +873,8 @@ int main(int argc, char* argv[]) {
         candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
         candidate->host_ctx.script_context = rt.context;
         candidate->host_ctx.current_tick = room.tick;
+        candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+        candidate->host_ctx.physics_world = &physics_world;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         // Scripting API v2 WASM parity (section 7): WASM stays server-only
@@ -1165,12 +1169,16 @@ int main(int argc, char* argv[]) {
             if (!rt.loaded) continue;
             if (rt.luau_sandbox) {
                 rt.luau_sandbox->host_ctx.current_tick = room.tick;
+                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
                 if (!rt.luau_sandbox->has_on_user_enter) continue;
                 if (!rt.luau_sandbox->execute_on_user_enter(entity_id)) handle_runtime_failure(rt, "on_user_enter");
                 continue;
             }
             if (!rt.sandbox || !rt.sandbox->has_on_user_enter) continue;
             rt.sandbox->host_ctx.current_tick = room.tick;
+            rt.sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+            rt.sandbox->host_ctx.physics_world = &physics_world;
             if (!rt.sandbox->execute_on_user_enter(entity_id,
                     std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                 handle_runtime_failure(rt, "on_user_enter");
@@ -1835,12 +1843,16 @@ int main(int argc, char* argv[]) {
                             if (!rt.loaded) continue;
                             if (rt.luau_sandbox) {
                                 rt.luau_sandbox->host_ctx.current_tick = room.tick;
+                                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
                                 if (!rt.luau_sandbox->has_on_user_leave) continue;
                                 if (!rt.luau_sandbox->execute_on_user_leave(leaving_id)) handle_runtime_failure(rt, "on_user_leave");
                                 continue;
                             }
                             if (!rt.sandbox || !rt.sandbox->has_on_user_leave) continue;
                             rt.sandbox->host_ctx.current_tick = room.tick;
+                            rt.sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                            rt.sandbox->host_ctx.physics_world = &physics_world;
                             if (!rt.sandbox->execute_on_user_leave(leaving_id,
                                     std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                                 handle_runtime_failure(rt, "on_user_leave");
@@ -1976,12 +1988,16 @@ int main(int argc, char* argv[]) {
             const double dt = 1.0 / 20.0; // server tick rate (20 Hz)
             if (rt.luau_sandbox) {
                 rt.luau_sandbox->host_ctx.current_tick = room.tick;
-                if (!rt.luau_sandbox->has_on_tick) continue;
+                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
+                // Also pumps task scheduler when the script has no on_tick.
                 if (!rt.luau_sandbox->execute_on_tick(dt)) handle_runtime_failure(rt, "on_tick");
                 continue;
             }
             if (!rt.sandbox || !rt.sandbox->has_on_tick) continue;
             rt.sandbox->host_ctx.current_tick = room.tick;
+            rt.sandbox->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
+            rt.sandbox->host_ctx.physics_world = &physics_world;
             if (!rt.sandbox->execute_on_tick(std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel))) {
                 handle_runtime_failure(rt, "on_tick");
             }

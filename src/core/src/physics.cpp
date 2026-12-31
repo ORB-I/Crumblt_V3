@@ -11,6 +11,11 @@
 #include <Jolt/Physics/Body/BodyActivationListener.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Character/CharacterVirtual.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
@@ -226,6 +231,7 @@ struct PhysicsWorld::Impl {
     struct StaticRec {
         entt::entity entity{entt::null};
         AABB box;
+        JPH::BodyID id;
     };
     struct BodyRec {
         entt::entity entity{entt::null};
@@ -323,7 +329,7 @@ struct PhysicsWorld::Impl {
         for (auto entity : view) {
             AABB box;
             if (static_box_for(registry, entity, box)) {
-                desired.push_back(StaticRec{entity, box});
+                desired.push_back(StaticRec{entity, box, JPH::BodyID()});
             }
         }
 
@@ -347,10 +353,13 @@ struct PhysicsWorld::Impl {
         }
         static_bodies.clear();
         static_cache = std::move(desired);
-        for (const StaticRec& rec : static_cache) {
+        for (StaticRec& rec : static_cache) {
             if (bodies.size() + static_bodies.size() >= kMaxBodies) break;
             const JPH::BodyID id = create_static_body(rec.box, bi);
-            if (!id.IsInvalid()) static_bodies.push_back(id);
+            if (!id.IsInvalid()) {
+                rec.id = id;
+                static_bodies.push_back(id);
+            }
         }
     }
 
@@ -586,6 +595,72 @@ struct PhysicsWorld::Impl {
             if (!bi.IsActive(rec.id)) bi.ActivateBody(rec.id);
         }
     }
+
+    std::optional<RaycastHit> raycast(const math::Vec3& origin,
+                                      const math::Vec3& direction,
+                                      float max_distance,
+                                      const std::vector<entt::entity>& ignore_entities) const {
+        if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
+        if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
+        if (!std::isfinite(max_distance)) return std::nullopt;
+        const float dir_len = std::sqrt(direction.x * direction.x + direction.y * direction.y + direction.z * direction.z);
+        if (!(dir_len > 1e-8f)) return std::nullopt;
+        const float capped = std::clamp(max_distance, 0.0f, 1000.0f);
+        if (!(capped > 0.0f)) return std::nullopt;
+
+        JPH::IgnoreMultipleBodiesFilter filter;
+        filter.Reserve(static_cast<JPH::uint>(static_cache.size() + bodies.size()));
+        auto ignored = [&](entt::entity e) {
+            return std::find(ignore_entities.begin(), ignore_entities.end(), e) != ignore_entities.end();
+        };
+        for (const StaticRec& rec : static_cache) {
+            if (!rec.id.IsInvalid() && ignored(rec.entity)) filter.IgnoreBody(rec.id);
+        }
+        for (const BodyRec& rec : bodies) {
+            if (!rec.id.IsInvalid() && ignored(rec.entity)) filter.IgnoreBody(rec.id);
+        }
+
+        const float scale = capped / dir_len;
+        const JPH::RRayCast ray(
+            JPH::RVec3(origin.x, origin.y, origin.z),
+            JPH::Vec3(direction.x * scale, direction.y * scale, direction.z * scale));
+        JPH::RayCastResult hit;
+        if (!system.GetNarrowPhaseQuery().CastRay(ray, hit, JPH::BroadPhaseLayerFilter{}, JPH::ObjectLayerFilter{}, filter)) {
+            return std::nullopt;
+        }
+        if (!(hit.mFraction >= 0.0f && hit.mFraction <= 1.0f)) return std::nullopt;
+
+        entt::entity hit_entity = entt::null;
+        for (const StaticRec& rec : static_cache) {
+            if (!rec.id.IsInvalid() && rec.id == hit.mBodyID) { hit_entity = rec.entity; break; }
+        }
+        if (hit_entity == entt::null) {
+            for (const BodyRec& rec : bodies) {
+                if (!rec.id.IsInvalid() && rec.id == hit.mBodyID) { hit_entity = rec.entity; break; }
+            }
+        }
+        if (hit_entity == entt::null) return std::nullopt;
+
+        const JPH::RVec3 point = ray.GetPointOnRay(hit.mFraction);
+        math::Vec3 normal(0.0f, 1.0f, 0.0f);
+        {
+            JPH::BodyLockRead lock(system.GetBodyLockInterface(), hit.mBodyID);
+            if (lock.Succeeded()) {
+                const JPH::Vec3 n = lock.GetBody().GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, point);
+                const float nl = std::sqrt(n.GetX() * n.GetX() + n.GetY() * n.GetY() + n.GetZ() * n.GetZ());
+                if (nl > 1e-8f) normal = math::Vec3(n.GetX() / nl, n.GetY() / nl, n.GetZ() / nl);
+            }
+        }
+
+        RaycastHit out;
+        out.entity = hit_entity;
+        out.position = math::Vec3(static_cast<float>(point.GetX()),
+                                  static_cast<float>(point.GetY()),
+                                  static_cast<float>(point.GetZ()));
+        out.normal = normal;
+        out.distance = hit.mFraction * capped;
+        return out;
+    }
 };
 
 PhysicsWorld::PhysicsWorld() : impl_(std::make_unique<Impl>()) {}
@@ -611,6 +686,13 @@ void PhysicsWorld::push_from_capsule(const math::Vec3& player_position,
                                      const math::Vec3& player_delta,
                                      float dt, float radius, float height) {
     impl_->push_from_capsule(player_position, player_delta, dt, radius, height);
+}
+
+std::optional<RaycastHit> PhysicsWorld::raycast(const math::Vec3& origin,
+                                                   const math::Vec3& direction,
+                                                   float max_distance,
+                                                   const std::vector<entt::entity>& ignore_entities) const {
+    return impl_->raycast(origin, direction, max_distance, ignore_entities);
 }
 
 void PhysicsWorld::reset() {

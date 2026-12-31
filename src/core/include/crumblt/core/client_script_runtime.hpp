@@ -72,6 +72,10 @@ public:
     // Local bridge for direct calls between scripts on this client.
     crumblt::luau::ScriptBridge& bridge() { return bridge_; }
 
+    // Shared Jolt prediction world for Workspace:Raycast / env.raycast.
+    void set_physics_world(crumblt::physics::PhysicsWorld* world) { physics_world_ = world; }
+    double clock_seconds() const { return clock_seconds_; }
+
     // Stop every sandbox and despawn all locally spawned client entities.
     void stop();
 
@@ -145,6 +149,8 @@ private:
     crumblt::luau::ScriptBridge bridge_;
     std::string snapshot_signature_;
     uint64_t generation_counter_{0};
+    crumblt::physics::PhysicsWorld* physics_world_{nullptr};
+    double clock_seconds_{0.0};
 };
 
 } // namespace crumblt::client_script

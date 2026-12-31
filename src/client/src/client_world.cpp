@@ -436,6 +436,7 @@ bool WorldRuntime::Impl::init() {
     rng.seed(1337 + static_cast<uint32_t>(std::hash<std::string>{}(client_name)));
 
     client_scripts = std::make_unique<client_script::ClientScriptRuntime>(client_registry, my_entity_id);
+    client_scripts->set_physics_world(&client_physics);
 
     // Start the local capsule from the authoritative avatar position carried in
     // the post-join snapshot so client prediction and server physics agree.

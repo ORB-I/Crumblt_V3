@@ -58,6 +58,8 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
         };
         session.client_scripts = std::make_unique<crumblt::client_script::ClientScriptRuntime>(
             registry, session.my_avatar_id, std::move(opts));
+        // Prediction world backs client-side Workspace:Raycast/env.raycast.
+        session.client_scripts->set_physics_world(&session.play_world);
     }
     // Wire snapshots only carry replicated services. Studio Play runs on the
     // edit machine, so merge any active client-runnable script
@@ -868,6 +870,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
             candidate->host_ctx.script_context = rt.context;
             candidate->host_ctx.current_tick = session.server_tick.load();
+            candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
+            candidate->host_ctx.physics_world = &physics_world;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
@@ -959,6 +963,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         candidate->host_ctx.script_name = rt.module_name.empty() ? rt.script_id : rt.module_name;
         candidate->host_ctx.script_context = rt.context;
         candidate->host_ctx.current_tick = session.server_tick.load();
+        candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
+        candidate->host_ctx.physics_world = &physics_world;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
         candidate->host_ctx.call_script_host = [&](uint32_t target_id, const std::string& fn_name,
@@ -1196,10 +1202,14 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                                         bool ok = false;
                                         if (rt.luau_sandbox) {
                                             rt.luau_sandbox->host_ctx.current_tick = session.server_tick.load();
+                                            rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
+                                            rt.luau_sandbox->host_ctx.physics_world = &physics_world;
                                             ok = !rt.luau_sandbox->has_on_user_enter || rt.luau_sandbox->execute_on_user_enter(avatar_id);
                                             relay_luau_output(rt, *rt.luau_sandbox);
                                         } else if (rt.sandbox) {
                                             rt.sandbox->host_ctx.current_tick = session.server_tick.load();
+                                            rt.sandbox->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
+                                            rt.sandbox->host_ctx.physics_world = &physics_world;
                                             ok = !rt.sandbox->has_on_user_enter || rt.sandbox->execute_on_user_enter(avatar_id,
                                                 std::min<uint64_t>(25000, rt.limits.wasm_tick_fuel));
                                         }
@@ -1353,8 +1363,10 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             if (rt.tick_interval > 1 && (tick % rt.tick_interval != 0)) continue;
             if (rt.luau_sandbox) {
                 rt.luau_sandbox->host_ctx.current_tick = tick;
-                if (!rt.luau_sandbox->has_on_tick) continue;
+                rt.luau_sandbox->host_ctx.clock_seconds = static_cast<double>(tick) / 20.0;
+                rt.luau_sandbox->host_ctx.physics_world = &physics_world;
                 session.script_ticks++;
+                // execute_on_tick also pumps the task scheduler when on_tick is absent.
                 if (!rt.luau_sandbox->execute_on_tick(0.05)) {
                     relay_luau_output(rt, *rt.luau_sandbox);
                     session.script_errors++;
@@ -1364,6 +1376,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 }
             } else if (rt.sandbox) {
                 rt.sandbox->host_ctx.current_tick = tick;
+                rt.sandbox->host_ctx.clock_seconds = static_cast<double>(tick) / 20.0;
+                rt.sandbox->host_ctx.physics_world = &physics_world;
                 if (!rt.sandbox->has_on_tick) continue;
                 session.script_ticks++;
                 if (!rt.sandbox->execute_on_tick(std::min<uint64_t>(rt.fuel_limit, rt.limits.wasm_tick_fuel))) {

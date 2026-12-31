@@ -443,6 +443,70 @@ bool WasmSandbox::init(crumblt::RoomState* room, uint64_t fuel_limit, size_t max
                 return false;
             }
         }
+        // M1 runtime parity imports: clock, JSON text canonicalisation, raycast.
+        {
+            auto bind_empty = [&](const char* name, wasm_valtype_t* result_type, wasmtime_func_callback_t cb) -> bool {
+                wasm_valtype_vec_t p_vec;
+                wasm_valtype_vec_new_empty(&p_vec);
+                wasm_valtype_t* r_types[1] = { result_type };
+                wasm_valtype_vec_t r_vec;
+                wasm_valtype_vec_new(&r_vec, 1, r_types);
+                wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+                error = wasmtime_linker_define_func(linker, "env", 3, name, std::strlen(name), ft, cb, &host_ctx, nullptr);
+                wasm_functype_delete(ft);
+                if (error) {
+                    last_error = format_error(error, (std::string("wasmtime_linker_define_func ") + name).c_str());
+                    std::cout << last_error << "\n";
+                    return false;
+                }
+                return true;
+            };
+            if (!bind_empty("clock_ms", wasm_valtype_new_i64(), host_abi::host_clock_ms)) return false;
+            if (!bind_empty("clock_seconds", wasm_valtype_new_f64(), host_abi::host_clock_seconds)) return false;
+        }
+        {
+            wasm_valtype_t* p_types[4] = {
+                wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+                wasm_valtype_new_i32(), wasm_valtype_new_i32()
+            };
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new(&p_vec, 4, p_types);
+            wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new(&r_vec, 1, r_types);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            const char* names[2] = { "json_encode", "json_decode" };
+            wasmtime_func_callback_t cbs[2] = { host_abi::host_json_encode, host_abi::host_json_decode };
+            for (int i = 0; i < 2; ++i) {
+                error = wasmtime_linker_define_func(linker, "env", 3, names[i], std::strlen(names[i]), ft, cbs[i], &host_ctx, nullptr);
+                if (error) {
+                    wasm_functype_delete(ft);
+                    last_error = format_error(error, (std::string("wasmtime_linker_define_func ") + names[i]).c_str());
+                    std::cout << last_error << "\n";
+                    return false;
+                }
+            }
+            wasm_functype_delete(ft);
+        }
+        {
+            wasm_valtype_t* p_types[5] = {
+                wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_f32(),
+                wasm_valtype_new_i32(), wasm_valtype_new_i32()
+            };
+            wasm_valtype_vec_t p_vec;
+            wasm_valtype_vec_new(&p_vec, 5, p_types);
+            wasm_valtype_t* r_types[1] = { wasm_valtype_new_i32() };
+            wasm_valtype_vec_t r_vec;
+            wasm_valtype_vec_new(&r_vec, 1, r_types);
+            wasm_functype_t* ft = wasm_functype_new(&p_vec, &r_vec);
+            error = wasmtime_linker_define_func(linker, "env", 3, "raycast", 7, ft, host_abi::host_raycast, &host_ctx, nullptr);
+            wasm_functype_delete(ft);
+            if (error) {
+                last_error = format_error(error, "wasmtime_linker_define_func raycast");
+                std::cout << last_error << "\n";
+                return false;
+            }
+        }
 
         return true;
     }

@@ -15,6 +15,8 @@
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/script_errors.hpp"
 
+namespace crumblt::physics { class PhysicsWorld; }
+
 namespace crumblt::wasm {
 inline constexpr uint64_t kDefaultFuelLimit = 10000;
 inline constexpr uint64_t kDefaultTickFuel = 50000;
@@ -57,6 +59,12 @@ struct HostContext {
     std::function<void(int level, const std::string& message)> log_sink;
     mutable crumblt::script_errors::LogRateLimiter log_limiter{};
     mutable std::unordered_set<std::string> logged_capability_denials;
+
+    // M1 runtime foundations: deterministic/injectable script clock (elapsed
+    // room seconds, advanced by the host) and the shared Jolt physics world
+    // for Workspace:Raycast / env.raycast. Both may be null/zero in unit tests.
+    double clock_seconds{0.0};
+    crumblt::physics::PhysicsWorld* physics_world{nullptr};
 
     // True the first time a capability denial is seen for this script
     // instance, so repeated denials of the same capability log only once.

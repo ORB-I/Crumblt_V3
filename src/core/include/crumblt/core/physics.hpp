@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 #include <cmath>
 #include <entt/entt.hpp>
@@ -27,6 +28,14 @@ math::Vec3 world_gravity(const entt::registry& registry);
 struct PlayerBody {
     float vertical_velocity{0.0f};
     bool grounded{false};
+};
+
+// Result of a ray cast against the shared Jolt physics world.
+struct RaycastHit {
+    entt::entity entity{entt::null};
+    math::Vec3 position{0.0f, 0.0f, 0.0f};
+    math::Vec3 normal{0.0f, 1.0f, 0.0f};
+    float distance{0.0f};
 };
 
 // Native Jolt physics world for a room, Studio Play Mode session, or client
@@ -77,6 +86,15 @@ public:
                            float dt,
                            float radius = kCapsuleRadius,
                            float height = kCapsuleHeight);
+
+    // Casts a ray from origin along direction up to max_distance (clamped to
+    // 1000). Returns the closest hit among static and dynamic bodies, skipping
+    // entities in ignore_entities. Call sync() first so the world matches the
+    // registry. Rays do not hit avatar capsules.
+    std::optional<RaycastHit> raycast(const math::Vec3& origin,
+                                      const math::Vec3& direction,
+                                      float max_distance = 1000.0f,
+                                      const std::vector<entt::entity>& ignore_entities = {}) const;
 
     // Removes all static and dynamic bodies (e.g., when leaving Play Mode or
     // switching rooms). The next sync() rebuilds static bodies from the

@@ -20,4 +20,11 @@ wasm_trap_t* host_require(void* env, wasmtime_caller_t* caller, const wasmtime_v
 // ABI v2: structured logging and host ABI version handshake.
 wasm_trap_t* host_log(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 wasm_trap_t* host_api_version(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+// M1 runtime parity: deterministic clock, bounded JSON text canonicalisation,
+// and shared-world raycast (struct-passing via guest memory).
+wasm_trap_t* host_clock_ms(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_clock_seconds(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_json_encode(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_json_decode(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
+wasm_trap_t* host_raycast(void* env, wasmtime_caller_t* caller, const wasmtime_val_t* args, size_t nargs, wasmtime_val_t* results, size_t nresults);
 } // namespace crumblt::wasm::host_abi

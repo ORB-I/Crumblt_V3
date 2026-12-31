@@ -1,6 +1,7 @@
 #include "crumblt/core/client_script_runtime.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -95,6 +96,8 @@ void ClientScriptRuntime::notify_enter(uint32_t avatar_id) {
         if (!entry.loaded) continue;
         if (entry.luau) {
             entry.luau->host_ctx.current_tick = room_.tick;
+            entry.luau->host_ctx.clock_seconds = clock_seconds_;
+            entry.luau->host_ctx.physics_world = physics_world_;
             if (entry.luau->has_on_user_enter && !entry.luau->execute_on_user_enter(avatar_id)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
@@ -104,6 +107,8 @@ void ClientScriptRuntime::notify_enter(uint32_t avatar_id) {
             drain_output(entry);
         } else if (entry.wasm) {
             entry.wasm->host_ctx.current_tick = room_.tick;
+            entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+            entry.wasm->host_ctx.physics_world = physics_world_;
             if (entry.wasm->has_on_user_enter &&
                 !entry.wasm->execute_on_user_enter(avatar_id, 25000)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
@@ -120,6 +125,8 @@ void ClientScriptRuntime::notify_leave(uint32_t avatar_id) {
         if (!entry.loaded) continue;
         if (entry.luau) {
             entry.luau->host_ctx.current_tick = room_.tick;
+            entry.luau->host_ctx.clock_seconds = clock_seconds_;
+            entry.luau->host_ctx.physics_world = physics_world_;
             if (entry.luau->has_on_user_leave && !entry.luau->execute_on_user_leave(avatar_id)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
@@ -128,6 +135,8 @@ void ClientScriptRuntime::notify_leave(uint32_t avatar_id) {
             }
             drain_output(entry);
         } else if (entry.wasm) {
+            entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+            entry.wasm->host_ctx.physics_world = physics_world_;
             if (entry.wasm->has_on_user_leave &&
                 !entry.wasm->execute_on_user_leave(avatar_id, 25000)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(avatar_id),
@@ -159,6 +168,8 @@ void ClientScriptRuntime::dispatch_event(const std::string& name, const std::str
     for (auto& entry : entries_) {
         if (!entry.loaded || !entry.luau) continue;
         entry.luau->host_ctx.current_tick = room_.tick;
+        entry.luau->host_ctx.clock_seconds = clock_seconds_;
+        entry.luau->host_ctx.physics_world = physics_world_;
         entry.luau->dispatch_event(name, payload);
     }
 }
@@ -332,6 +343,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.script_name = entry.name;
             sb->host_ctx.script_context = cand.context;
             sb->host_ctx.current_tick = room_.tick;
+            sb->host_ctx.clock_seconds = clock_seconds_;
+            sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
             for (const auto& m : modules_) {
@@ -375,6 +388,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.script_name = entry.name;
             sb->host_ctx.script_context = cand.context;
             sb->host_ctx.current_tick = room_.tick;
+            sb->host_ctx.clock_seconds = clock_seconds_;
+            sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             const std::string chunk_name = cand.name.empty() ? "ClientScript" : cand.name;
             const bool loaded = cand.binary_wasm
@@ -402,6 +417,7 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
 }
 
 void ClientScriptRuntime::tick(double dt_seconds) {
+    if (std::isfinite(dt_seconds) && dt_seconds > 0.0) clock_seconds_ += dt_seconds;
     for (auto& entry : entries_) {
         if (!entry.loaded) continue;
         entry.tick_counter++;
@@ -410,10 +426,9 @@ void ClientScriptRuntime::tick(double dt_seconds) {
         }
         if (entry.luau) {
             entry.luau->host_ctx.current_tick = room_.tick;
-            if (!entry.luau->has_on_tick) {
-                drain_output(entry);
-                continue;
-            }
+            entry.luau->host_ctx.clock_seconds = clock_seconds_;
+            entry.luau->host_ctx.physics_world = physics_world_;
+            // execute_on_tick also pumps the task scheduler when on_tick is absent.
             if (!entry.luau->execute_on_tick(dt_seconds)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(entry.entity_id),
                     static_cast<int32_t>(my_entity_id_), "ClientScript",
@@ -423,6 +438,8 @@ void ClientScriptRuntime::tick(double dt_seconds) {
             drain_output(entry);
         } else if (entry.wasm) {
             entry.wasm->host_ctx.current_tick = room_.tick;
+            entry.wasm->host_ctx.clock_seconds = clock_seconds_;
+            entry.wasm->host_ctx.physics_world = physics_world_;
             if (!entry.wasm->has_on_tick) continue;
             if (!entry.wasm->execute_on_tick(entry.fuel_limit)) {
                 crumblt::log::warn(room_.tick, static_cast<int32_t>(entry.entity_id),
