@@ -40,6 +40,13 @@ create policy punishments_select_own_or_admin on public.punishments
 
 -- No insert/update/delete policies: writes go through the RPCs below.
 
+-- The punishment predicate below also checks termination. Ensure the
+-- column exists even when this file runs before termination_patch.sql
+-- (README order lists punishments before termination); the statement is
+-- idempotent and termination_patch.sql re-declares it safely.
+alter table public.profiles
+  add column if not exists terminated_at timestamptz;
+
 -- Shared "is the caller currently punished or terminated?" predicate used
 -- by RLS policies and RPCs (security_hardening, publish_bridge,
 -- play_history) so enforcement is server-side, not only client JS.
