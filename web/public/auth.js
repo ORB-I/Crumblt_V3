@@ -344,7 +344,7 @@
       ready().then(function (c) { return c ? c.auth.signOut() : null; })
         .then(function () { location.href = "/login.html"; });
     });
-    // Panic: play the Windows XP error ding, then close the tab. Browsers
+    // Panic: play Crumblt's error tone, then close the tab. Browsers
     // only let scripts close tabs they opened, so on an entrenched tab we
     // navigate away to about:blank instead - history/back still show
     // Crumblt, but the page (and its URL) is gone from view.
@@ -359,7 +359,7 @@
         location.replace("about:blank");
       }
       try {
-        var snd = new Audio("/sfx/windows-xp-error.wav");
+        var snd = new Audio("/sfx/crumblt-error.wav");
         snd.volume = 1;
         var p = snd.play();
         if (p && p.then) {

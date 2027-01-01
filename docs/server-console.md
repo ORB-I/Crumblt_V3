@@ -23,4 +23,5 @@ loop runs. Type a command in the server's terminal window and press Enter.
 - The loaded file becomes the **active room file**: `save`, periodic auto-save,
   and shutdown persistence write back to that path.
 - Script selection follows the normal server rules (`--script` override, manifest
-  script override, active room `Script` components, otherwise `scripts/` autoload).
+  script override, active room `Script` components). Loose files in `scripts/` are
+  module storage only and are never autoloaded.

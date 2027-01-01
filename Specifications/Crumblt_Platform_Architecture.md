@@ -3,8 +3,7 @@
 Status: current as of 2026-12-30, based on what is actually in this tree.
 Supersedes the high-level picture in `Crumblt_Engine_Architecture_v3.1.pdf`
 (2026-10-28) for anything that has moved since. Scripting details stay in
-`Specifications/Scripting_API.md` and `Specifications/API draft or some shit.txt`
-(section 7 defers WASM path/object handles).
+`Specifications/Scripting_API.md` and `docs/API_REFERENCE.md`.
 
 ## 1. What Crumblt is
 
@@ -89,7 +88,7 @@ Rooms and state are JSON (`rooms/<id>/room.json`, `state.json`, `status.json`); 
 
 ## 5. ECS and room world
 
-`core/ecs/components.hpp` — 14 components:
+`core/ecs/components.hpp` — 16 components (`AttributeValue` is a helper value type, not a component):
 
 | # | Component | Purpose |
 |---|---|---|
@@ -97,17 +96,20 @@ Rooms and state are JSON (`rooms/<id>/room.json`, `state.json`, `status.json`); 
 | 1 | `Transform` | Position, quaternion rotation, scale. |
 | 2 | `Mesh` | Geometry asset + material properties. |
 | 3 | `Avatar` | Player identity, peer linkage, avatar visuals. |
-| 4 | `Script` | Attached WASM/Luau logic (path or inline source). |
-| 5 | `Space` | World/zone context, boundaries, environment rules. |
-| 6 | `BoxCollider` | Static box/AABB collider in local space. |
-| 7 | `UgcOwner` | Marks a script-spawned UGC prop (owner script, generation). |
-| 8 | `Placement` | Hierarchy parent + service container (world structure amendment 2026-12-25). |
-| 9 | `SunField` | Room key light as a placeable object. |
-| 10 | `PostEffect` | Full-screen post-processing driven by script/editor. |
-| 11 | `Light` | Placeable light source with no renderable geometry. |
-| 12 | `ScriptAttributes` | Per-node typed attribute values (API v2). |
-| 13 | `ClassTag` | Hierarchy class tag for nodes without a component archetype. |
+| 4 | `AvatarAppearance` | Equipped avatar item IDs and colors. |
+| 5 | `AvatarAnimator` | Client-side animation state (clip, playback, joint poses). |
+| 6 | `Script` | Attached WASM/Luau logic (path or inline source). |
+| 7 | `Space` | World/zone context, boundaries, environment rules. |
+| 8 | `BoxCollider` | Static box/AABB collider in local space. |
+| 9 | `UgcOwner` | Marks a script-spawned UGC prop (owner script, generation). |
+| 10 | `Placement` | Hierarchy parent + service container (world structure amendment 2026-12-25). |
+| 11 | `SunField` | Room key light as a placeable object. |
+| 12 | `PostEffect` | Full-screen post-processing driven by script/editor. |
+| 13 | `Light` | Placeable light source with no renderable geometry. |
+| 14 | `ScriptAttributes` | Per-node typed attribute values (API v2). |
+| 15 | `ClassTag` | Hierarchy class tag for nodes without a component archetype. |
 
+The reflection/serialization schema (`component_schema.hpp`) covers 12 component types: `Transform`, `Mesh`, `Avatar`, `Script`, `Space`, `Name`, `BoxCollider`, `UgcOwner`, `Placement`, `SunField`, `PostEffect`, `Light`. `AvatarAppearance`, `AvatarAnimator`, `ScriptAttributes` and `ClassTag` are runtime/derived components stored outside the generic schema.
 Supporting: `component_schema.hpp` (reflection/serialization), `entity_class.hpp` (class ids), `snapshot.hpp` (world capture, delta, filtering, interest management, deterministic ordering).
 
 ## 6. Room server (`src/server`)
@@ -121,7 +123,7 @@ Supporting: `component_schema.hpp` (reflection/serialization), `entity_class.hpp
 - **Physics**: `core/physics.hpp` — AABB colliders, `PlayerBody` grounded movement, gravity (see `docs/gravity.md`). Server steps movement; client sends relative deltas.
 - **Persistence**: atomic snapshot saves of room `state.json`, periodic and on shutdown; `status.json` for live status counters (packets/bytes/visible entities per peer).
 - **Scripts**:
-  - Selection order: explicit `--script` / `--manifest` > active room `Script` components > autoload every `.wat/.wast/.wasm` in `scripts/` sorted by path. Luau scripts load analogously (`.luau`).
+  - Selection order: explicit `--script` / `--manifest` > active room `Script` components. Files in `scripts/` are module storage only (used by `require`, blocked WASM loads in the registry, and Studio/console tooling); they are never autoloaded. Luau scripts load the same way.
   - Per-script limits from `server_helpers.hpp`: room JSON 16 MiB, script 1 MiB, inline script 512 KiB, manifest 64 KiB, max 16 script runtimes, join payload 16 KiB, chat 8 KiB (512 chars text, 32 bytes sender), input 8 KiB.
   - File-backed scripts are mtime-polled each tick; a change swaps in a fresh sandbox (simple module swap, not state migration — see `docs/wasm-reload-2a.md`). Optional state blobs allow `on_serialize`/`on_deserialize` persistence across reloads.
   - `script_manifest.json`: per-script capability set, persistence flags, trusted native modules.
@@ -135,7 +137,7 @@ Two runtimes coexist and share the same host context/capability model:
 - **Luau** (`luau_sandbox.hpp`): additive runtime reusing the same capability model; `require` rules depend on script context (Server/Client/Module) and isolation level.
 - **Capabilities**: `hierarchy_write`, events, etc., granted per script by the manifest; denied calls log and are no-ops. Internal self-tests use a null capability set.
 - **Client script runtime** (`client_script_runtime.hpp`): the client loads and runs replicated/client scripts with its own capability subset and fuel limits, including `env.spawn_prop` for client-owned UGC props with generation tracking.
-- **API v2** (`Scripting_API.md`, `API draft or some shit.txt`): authoritative surface; attributes (`ScriptAttributes`), events, hierarchy path API. Deferred by design: attribute persistence/network, client→server event relay, WASM path/object handles.
+- **API v2** (`Scripting_API.md`, `docs/API_REFERENCE.md`): authoritative surface; attributes (`ScriptAttributes`), events, hierarchy path API, and typed `RemoteEvent`/`RemoteFunction` remotes (client↔server calls are implemented). Deferred by design: attribute persistence/network and WASM path/object handles.
 
 ## 8. Renderer
 
@@ -156,7 +158,7 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
   - `POST /api/v1/auth/device`, `/auth/account`, `/auth/logout`, `GET /auth/me`
   - `GET/POST /api/v1/rooms`, `/api/v1/rooms/upload`, `/api/v1/rooms/<id>...`
   - `/api/v1/admin/rooms`, `/api/v1/admin/rooms/<id>`, `/api/v1/admin/token`
-- **Auth model**: bearer tokens with scopes (`room:upload`, `room:join`, admin); account tokens verified through Supabase, guest device tokens; tier checks (own/take-down rules) on admin and join.
+- **Auth model**: bearer tokens with scopes (`room:upload`, `room:join`, admin); account tokens verified through Supabase, guest device tokens; tier checks (own/take-down rules) on admin and join. Privileged/admin API access requires the admin API secret and is never authorized from peer-IP loopback alone; room publishes require a signed receipt shared between the supervisor, server and Supabase private settings.
 - **Tunnel**: `/room/<id>` WebSocket proxy to the spawned room server with idle timeouts and TCP_NODELAY.
 - **State**: `rooms/registry.json`, `rooms/tokens.json`, append-only audit log (`supervisor_start`, `auth_rejected`, `room_deleted`, `tunnel_rejected`, token issue events with hash prefix).
 - **Processes**: `process.cpp` spawns/tracks room servers; `main.cpp` wires server + config.
@@ -179,7 +181,8 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 
 - `launcher_core.*`: fetch `latest.json` from `crumblt.com` / GitHub Releases over HTTPS only (approved hosts, redirects re-validated per hop, downgrade refused), parse entries `{version, client:{url,sha256}, studio:{url,sha256}}` with a strict numeric version grammar and required 64-hex SHA-256 checksums, download zip to `%LOCALAPPDATA%\Crumblt` (length + read failure checked), verify SHA-256, extract into a direct child versioned folder, record `.crumblt-zipsha256`, launch exe, register in Add/Remove Programs. Manifests with an older version than installed never replace the working install.
 - `public-releases/latest.json` is tracked; zips are built by `package_release.ps1` and uploaded by `publish_release.ps1`.
-- `package_release.ps1`: bundles the Qt Studio (`build/qt/src/studio/crumblt-studio.exe`) and Qt Client (`build/qt/src/client/crumblt-client.exe`), both required (for each: Qt exe, `wasmtime.dll`, `SDL3.dll`, `windeployqt` Qt runtime + plugins, MinGW runtime from the Qt kit, LGPLv3/GPLv3 texts + `QT-NOTICE.txt`, README); also produces the stable `crumblt-launcher-setup.zip`. `-QtBin`, `-QtCompilerBin`, `-OutDir` override paths.
+- `package_release.ps1`: bundles the Qt Studio (`build/qt/src/studio/crumblt-studio.exe`) and Qt Client (`build/qt/src/client/crumblt-client.exe`), both required (for each: Qt exe, `wasmtime.dll`, `SDL3.dll`, `windeployqt` Qt runtime + plugins, MinGW runtime from the Qt kit, LGPLv3/GPLv3 texts + `QT-NOTICE.txt`, `THIRD_PARTY_NOTICES.txt`, README, avatar files + notices); both zips are validated against an exact allowlist and required-file list; also produces the stable `crumblt-launcher-setup.zip` and writes `SHA256SUMS.txt`. Version defaults to the value in `web/public/latest.json` and must match the CMake project version. `-QtBin`, `-QtCompilerBin`, `-ClientBuildDir`, `-StudioBuildDir`, `-LauncherBuildDir`, `-OutDir` override paths.
+- `publish_release.ps1`: validates the version, notes (`public-releases/v<version>-release-notes.md` or `docs/releases/v<version>.md`), existing zips and `SHA256SUMS.txt`, uploads assets then the manifest atomically to `public-releases/latest.json` + `web/public/latest.json`, mirrors the launcher zip into `web/public/downloads/`, and runs `node scripts/check_web_assets.mjs --require-launcher`. `-ValidateOnly` runs all local validation without uploading.
 
 ## 12. Web and Supabase
 
@@ -195,18 +198,22 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 - Root `CMakeLists.txt`: requires Qt 6 (Widgets, OpenGLWidgets, OpenGL; no fallback UI); options `CRUMBLT_WARNINGS_AS_ERRORS`, `CRUMBLT_SANITIZERS`, `CRUMBLT_ALLOW_PLAINTEXT_REMOTE` (dev only; plaintext non-loopback refused by default), `CRUMBLT_BUILD_TESTS`; CMake FetchContent pins ENet, EnTT, wasmtime binary, SDL3.
 - Windows windowed executables (`WIN32_EXECUTABLE`); CLI flags attach the parent console.
 - Qt reference build: `cmake -S . -B build/qt -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.12.1/mingw_64 -DCMAKE_CXX_COMPILER=C:/Qt/Tools/mingw1510_64/bin/g++.exe -DCMAKE_C_COMPILER=C:/Qt/Tools/mingw1510_64/bin/gcc.exe`, then `cmake --build build/qt -j 8`. Do not mix the standard `C:/mingw64` runtime DLLs with a Qt kit build (entry-point mismatch).
-- CI (GitHub Actions `build.yml`): installs Qt 6 (`install-qt-action`), then MSVC build (warnings-as-errors) and tests.
+- CI (GitHub Actions `build.yml`, Windows runners, actions pinned to commit SHAs):
+  - **lint**: web asset/manifest checks, `node --check` on all JS/MJS, PowerShell parse of all scripts, manifest version matches CMake project version.
+  - **build-msvc**: Qt 6.12.1 MSVC kit, configure with `CRUMBLT_WARNINGS_AS_ERRORS=ON`, build and ctest.
+  - **build-mingw-package**: MSYS2 MinGW64 + Ninja + Qt 6.12.1 `win64_mingw`, build, ctest, `package_release.ps1`, `package_selfhost.ps1`, and `publish_release.ps1 -ValidateOnly` (packaging end-to-end without uploading).
 - Tests: `crumblt-tests` must run with the server/client/SDL3 and Qt/MinGW bin directories on PATH and from the repo root (it loads `scripts/` relative to cwd); `ctest --test-dir build/qt` without those env/cwd settings fails at DLL load, which is a harness/runtime-path behavior rather than a code failure.
 
 ## 14. Licensing
 
 - Project code: **PolyForm Noncommercial 1.0.0** (`LICENSE`).
 - Qt: **LGPLv3**, unmodified and dynamically linked; Qt DLLs/plugins ship beside `crumblt-studio.exe` and `crumblt-client.exe`, with `LICENSE.Qt-LGPLv3.txt`, `LICENSE.Qt-GPLv3.txt`, and `QT-NOTICE.txt` (source at download.qt.io, replaceable Qt files).
-- Third-party: Luau (MIT), SDL3 (zlib), ENet (MIT), EnTT (MIT), Wasmtime (Apache-2.0 with LLVM exception) — see `third_party/` and `native/`.
+- Third-party: Luau (MIT), Lua (MIT), SDL3 (zlib), ENet (MIT), EnTT (MIT), Jolt Physics (MIT), Wasmtime (Apache-2.0 with LLVM exception), stb (MIT/public domain), MinGW-w64 runtime (GPLv3 with GCC Runtime Library Exception) — see `third_party/`, `native/`, and per-bundle `THIRD_PARTY_NOTICES.txt`.
+- Avatar models: `assets/models/avatar/blocky_avatar.glb` and `avatar_animated_v3.glb` are supplied project assets with unverified provenance/redistribution terms; each carries a `.NOTICE.txt` and that status is repeated in `THIRD_PARTY_NOTICES.txt`. Confirm or replace them before a public release.
 
 ## 15. Known constraints and deferred work
 
-- **WASM path/object handles**, attribute persistence/network, and client→server event relay are deferred per API draft section 7.
+- **WASM path/object handles** and attribute persistence/network are deferred.
 - **OpenGL on-screen presentation** could not be visually confirmed in the remote session used for the Qt Studio/client overhauls (Qt GL windows and SDL GL both presented black/white on that host); Qt Widgets-only rendering, `QWidget::grab()` captures (including the client `QOpenGLWidget` content), injected clicks/keys, and the GL capture checks (`--capture-quality`, `--capture-rt`) worked. Verify live on-screen rendering and input on a normal desktop GPU.
 - Binary wire snapshots are opt-in; JSON remains the default and the late-join snapshot is always JSON.
 - Web admin has no realtime/live updates by design.

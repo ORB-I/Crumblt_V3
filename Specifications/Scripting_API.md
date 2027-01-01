@@ -259,8 +259,12 @@ fixed order (deny-wins) and filtered by script context.
 |---|---|---|
 | `spawn_prop` | `spawn_prop`, `get_owned_count`, `get_owned_entity` | any |
 | `set_transform` | `set_transform` (ownership-scoped) | any |
+| `destroy_entity` | destroy entities owned by this script instance | any |
 | `identity` | `get_local_user`, `get_users` | any |
 | `read_transform` | `get_entity_x/y/z` | any |
+| `write_component` | write ECS components on owned entities | any |
+| `read_component` | read ECS components | any |
+| `scene_query` | query scene hierarchy and services | any |
 | `log` | `env.log` output | any |
 | `instance_events`, `attributes`, `hierarchy_read`, `hierarchy_write`, `call_scripts`, `clone_entity`, `module_require`, `raycast` | scene/object model, cross-script calls, cloning, modules, rays | any |
 | `remotes` | `RemoteEvent`/`RemoteFunction` entities: `CreateChild` of those classes, Luau `Fire*`/`Invoke*` methods, WASM `connect`/`disconnect`/`fire`/`invoke*` | any |
@@ -313,8 +317,8 @@ default options do include it).
 Resolution rules:
 
 - **Legacy manifests** (no `version` key, `version 0`) keep v1.5
-  leniency: unknown capabilities are dropped with a warning and malformed
-  entries ignored. **Version 1** manifests are strict: unknown top-level
+  leniency: unknown capabilities and malformed entries are silently dropped
+  (no warning is logged by the parser). **Version 1** manifests are strict: unknown top-level
   keys, unknown capabilities (in `capabilities`, `deny`, and per-script
   rules), bad types, unknown `limits` keys and versions other than 1 are
   rejected (the script gets no capabilities).
@@ -1656,6 +1660,11 @@ Grants are explicit (consent) with deny-wins; a denial raises
 - One Luau sandbox per plugin instance; defaults: 200,000 instructions per
   callback, 32 MiB memory, 64 coroutines, 64 log lines/s, 50 ms/200 ms callback
   warning/limit (clamped by manifest `limits`).
+- **Cooperative limits:** the wall-clock callback warning/limit is checked only
+  after a callback returns; the host cannot preempt a running callback. Blocking
+  work inside host calls (HTTP requests, file IO, dialogs, large GUI updates)
+  therefore blocks the Studio UI thread. Plugins must keep callbacks short and
+  must not rely on the limit to interrupt a stalled call.
 - 5 uncaught errors within 60 s quarantine the plugin until re-enabled.
 - Entry runs on enable; disabling cancels pending tasks/waits, unregisters UI
   and signals and releases the sandbox. Dev (directory-installed) plugins hot

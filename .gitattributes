@@ -1,4 +1,13 @@
-# Never CRLF-convert binaries
+# Text/EOL policy: store text normalized to LF, check out LF.
+# Binary hosting policy: do not commit generated binaries or release zips;
+# release artifacts live in GitHub Releases (or external storage) and are
+# verified by SHA256SUMS.txt. Never force-add a binary outside the allowlist.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never treat these as text / never CRLF-convert binaries
 *.pdf binary
 *.png binary
 *.bin binary
@@ -9,3 +18,8 @@
 *.dll binary
 *.exe binary
 *.zip binary
+*.glb binary
+*.wav binary
+*.wasm binary
+*.ttf binary
+*.otf binary

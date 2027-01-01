@@ -25,12 +25,12 @@ command emits one JSON object per line with `command`, `level`, and `message`.
   `attach`, `detach`, `select`, `deselect`, `focus`, `gizmo`, `gravity`
 - Scripting: `script list`, `script load`, `script unload`, `script reload`,
   `script attach`, `script detach`, `script validate`, `script info`, `tick`
-- Script-folder autoload: every `.wat` / `.wast` / `.wasm` module in `scripts/` is listed
-  by `script list` and loaded automatically when Play Mode starts. Entities do not need a
-  `Script` component to run scripts from that folder. Active entity `Script` components
-  are loaded as well (file-backed components already loaded from `scripts/` are not run
-  twice). `script reload` re-validates modules and requests a simple swap of every loaded
-  Play Mode script.
+- Scripts and module storage: files in `scripts/` (`.wat` / `.wast` / `.wasm` /
+  `.luau`) are module storage only. They are never autoloaded when Play Mode starts and
+  are not run unless an entity has a `Script` component referencing them (or a
+  `require` pulls them in as a module). `script list` lists validated/loaded modules and
+  the entity `Script` components in the room. `script reload` re-validates modules and
+  requests a simple swap of every loaded Play Mode script.
 - Rooms/play: `room <name>`, `save`, `load`, `new`, `autosave [on|off]`, `play`, `stop`,
   `restart`
 - Validation/utilities: `validate`, `nancheck`, `clear`, `alias`, `quit`

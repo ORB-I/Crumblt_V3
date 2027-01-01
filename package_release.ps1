@@ -89,8 +89,8 @@ function Write-PublicSupabaseConfig([string]$dest){
 }
 function Assert-ZipAllowlist([string]$zipPath,[string]$kind){
   $allowedExact=@{
-    client=@('crumblt-client.exe','wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','README.txt','qt.conf','supabase.json','opengl32sw.dll','d3dcompiler_47.dll')
-    studio=@('crumblt-studio.exe','wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','README.txt','qt.conf','supabase.json','opengl32sw.dll','d3dcompiler_47.dll')
+    client=@('crumblt-client.exe','wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','THIRD_PARTY_NOTICES.txt','LICENSE.Luau.txt','LICENSE.Lua.txt','README.txt','qt.conf','supabase.json','opengl32sw.dll','d3dcompiler_47.dll')
+    studio=@('crumblt-studio.exe','wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','THIRD_PARTY_NOTICES.txt','LICENSE.Luau.txt','LICENSE.Lua.txt','README.txt','qt.conf','supabase.json','opengl32sw.dll','d3dcompiler_47.dll')
     launcher=@('crumblt-launcher-client.exe','crumblt-launcher-studio.exe','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','README.txt')
   }
   $exact=$allowedExact[$kind]
@@ -114,7 +114,7 @@ function Assert-ZipAllowlist([string]$zipPath,[string]$kind){
   } finally { $zip.Dispose() }
 }
 function Assert-ZipRequired([string]$zipPath,[string]$kind){
-  $common=@('wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','README.txt','supabase.json','assets/models/avatar/avatar_animated_v3.glb','assets/models/avatar/avatar_animated_v3.NOTICE.txt','assets/models/avatar/blocky_avatar.glb','assets/models/avatar/blocky_avatar.NOTICE.txt')
+  $common=@('wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','THIRD_PARTY_NOTICES.txt','LICENSE.Luau.txt','LICENSE.Lua.txt','README.txt','supabase.json','assets/models/avatar/avatar_animated_v3.glb','assets/models/avatar/avatar_animated_v3.NOTICE.txt','assets/models/avatar/blocky_avatar.glb','assets/models/avatar/blocky_avatar.NOTICE.txt')
   $required=@{
     client=@('crumblt-client.exe') + $common
     studio=@('crumblt-studio.exe') + $common
@@ -171,6 +171,9 @@ $licDir = Join-Path $root 'third_party\licenses'
 Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-LGPLv3.txt') -Force
 Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $studioStage 'LICENSE.Qt-GPLv3.txt') -Force
 Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $studioStage 'QT-NOTICE.txt') -Force
+Copy-Item (Join-Path $root 'docs\bundle-third-party.txt') (Join-Path $studioStage 'THIRD_PARTY_NOTICES.txt') -Force
+Copy-Item (Join-Path $root 'third_party\luau\LICENSE.txt') (Join-Path $studioStage 'LICENSE.Luau.txt') -Force
+Copy-Item (Join-Path $root 'third_party\luau\lua_LICENSE.txt') (Join-Path $studioStage 'LICENSE.Lua.txt') -Force
 Set-Content (Join-Path $studioStage 'README.txt') ("Crumblt Studio`r`nRun crumblt-studio.exe.`r`n`r`nThe editor UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`nAutomation flags (--headless, --capture-quality, --capture-rt) are handled by the same exe.`r`n")
 
 # ---- Client (Qt 6 Widgets build, required) -------------------------------
@@ -196,6 +199,9 @@ $licDir = Join-Path $root 'third_party\licenses'
 Copy-Item (Join-Path $licDir 'lgpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-LGPLv3.txt') -Force
 Copy-Item (Join-Path $licDir 'gpl-3.0.txt') (Join-Path $clientStage 'LICENSE.Qt-GPLv3.txt') -Force
 Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $clientStage 'QT-NOTICE.txt') -Force
+Copy-Item (Join-Path $root 'docs\bundle-third-party.txt') (Join-Path $clientStage 'THIRD_PARTY_NOTICES.txt') -Force
+Copy-Item (Join-Path $root 'third_party\luau\LICENSE.txt') (Join-Path $clientStage 'LICENSE.Luau.txt') -Force
+Copy-Item (Join-Path $root 'third_party\luau\lua_LICENSE.txt') (Join-Path $clientStage 'LICENSE.Lua.txt') -Force
 Set-Content (Join-Path $clientStage 'README.txt') ("Crumblt Client`r`nRun crumblt-client.exe.`r`n`r`nThe game client UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`nAutomation flags (--headless, --capture-quality, --capture-rt, --self-test-gravity, --play-local,`r`n--latency-probe, --simulate-wasd, --duration, --max-packets, --drop-rate, --verbose-network)`r`nare handled by the same exe.`r`n")
 # ---- Avatar rig assets (M4) ---------------------------------------------
 # Client/Studio packages ship the animated avatar rig + notice under

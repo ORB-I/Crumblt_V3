@@ -1,0 +1,33 @@
+Crumblt client/studio bundle - third-party notices
+
+This bundle includes the following third-party components:
+
+- Qt 6 (https://www.qt.io/) - LGPLv3, unmodified and dynamically linked; the
+  bundled Qt DLLs and plugins are replaceable. See LICENSE.Qt-LGPLv3.txt,
+  LICENSE.Qt-GPLv3.txt and QT-NOTICE.txt.
+- Wasmtime (https://github.com/bytecodealliance/wasmtime), wasmtime.dll -
+  Apache License 2.0 with LLVM Exception.
+- SDL3 (https://github.com/libsdl-org/SDL) - zlib License.
+- Luau (https://github.com/luau-lang/luau) - MIT License. See LICENSE.Luau.txt.
+- Lua (https://www.lua.org/) - MIT License (portions derived from Lua).
+  See LICENSE.Lua.txt.
+- EnTT (https://github.com/skypjack/entt) - MIT License.
+- ENet (https://github.com/lsalzman/enet) - MIT License.
+- Jolt Physics (https://github.com/jrouwe/JoltPhysics) - MIT License.
+- stb (https://github.com/nothings/stb) - MIT License / public domain.
+- MinGW-w64 runtime DLLs (libgcc_s_seh-1.dll, libstdc++-6.dll,
+  libwinpthread-1.dll) - GPLv3 with the GCC Runtime Library Exception; see
+  LICENSE.Qt-GPLv3.txt (GPLv3 text).
+- Blocky player model (assets/models/avatar/blocky_avatar.glb, SHA-256
+  9ddb4406135374b90974b3fbe7389d6bc1e570482ffb7e8b80128563c948e77e) -
+  supplied project asset. The glTF file carried no copyright or license
+  metadata; confirm provenance and redistribution terms before public release
+  (see assets/models/avatar/blocky_avatar.NOTICE.txt).
+- Animated avatar rig (assets/models/avatar/avatar_animated_v3.glb, SHA-256
+  5ef075108be3e425aba0ebe6dcbad3239ca37912c5343605d701ddbdc3e68e9f) -
+  supplied project asset. The source file carried no license/provenance
+  metadata; confirm provenance and redistribution terms before public release
+  (see assets/models/avatar/avatar_animated_v3.NOTICE.txt).
+
+Crumblt itself is licensed under the PolyForm Noncommercial License 1.0.0;
+see the project repository LICENSE.

@@ -1,5 +1,12 @@
 # WASM Script Reload and Reconnect — Phase 2a
 
+> **Current behavior note (v2.0.0):** the folder autoload described below was
+> removed. Files in `scripts/` are module storage only; they never autoload.
+> Only active room `Script` components (or an explicit `--script` /
+> `--manifest` override) run. The rest of this document is retained as the
+> historical Phase 2a design record; reload/reconnect behavior still applies to
+> loaded scripts.
+
 Phase 2a implements a **simple module swap** and explicit reconnect/restart, not full
 state-migration hot-reload.
 
