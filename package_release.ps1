@@ -1,5 +1,5 @@
 ﻿# Package client+studio zips (and stable launcher setup zip) for a release.
-# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 2.0.0
+# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 2.0.1
 # IMPORTANT: version is just a label for the zip names + latest.json.
 # It does NOT rebuild anything - the zips bundle whatever exes already
 # exist in build/ (or build/qt/). Rebuild only when code actually changed, then run
@@ -80,11 +80,15 @@ function Write-PublicSupabaseConfig([string]$dest){
   $url=[string]$cfg.url
   $anon=[string]$cfg.anon_key
   if ($url -notmatch '^https://[A-Za-z0-9.-]+/?$') { throw 'supabase.json url must be an https origin' }
-  if ($anon -notmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$') { throw 'supabase.json anon_key must be a JWT' }
-  $p=$anon.Split('.')[1].Replace('-','+').Replace('_','/')
-  switch ($p.Length % 4) { 2 { $p+='==' } 3 { $p+='=' } 1 { throw 'supabase.json anon_key has invalid encoding' } }
-  try { $payload=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json } catch { throw 'supabase.json anon_key payload is invalid' }
-  if ($payload.role -ne 'anon') { throw 'supabase.json anon_key is not the public anon role' }
+  $isJwt = $anon -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+  $isPublishable = $anon -match '^sb_publishable_[A-Za-z0-9_-]{16,}$'
+  if (-not ($isJwt -or $isPublishable)) { throw 'supabase.json anon_key must be a Supabase anon JWT or sb_publishable key' }
+  if ($isJwt) {
+    $p=$anon.Split('.')[1].Replace('-','+').Replace('_','/')
+    switch ($p.Length % 4) { 2 { $p+='==' } 3 { $p+='=' } 1 { throw 'supabase.json anon_key has invalid encoding' } }
+    try { $payload=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json } catch { throw 'supabase.json anon_key payload is invalid' }
+    if ($payload.role -ne 'anon') { throw 'supabase.json anon_key is not the public anon role' }
+  }
   [ordered]@{ url=$url; anon_key=$anon } | ConvertTo-Json -Compress | Set-Content -Path $dest -Encoding ASCII
 }
 function Assert-ZipAllowlist([string]$zipPath,[string]$kind){

@@ -1,6 +1,6 @@
 {
   "name": "crumblt-web",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "Crumblt website - Node.js, V1 theme (dark / red), manifest-driven downloads.",
   "type": "commonjs",

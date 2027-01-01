@@ -1,6 +1,6 @@
 # WASM Script Reload and Reconnect — Phase 2a
 
-> **Current behavior note (v2.0.0):** the folder autoload described below was
+> **Current behavior note (v2.0.1):** the folder autoload described below was
 > removed. Files in `scripts/` are module storage only; they never autoload.
 > Only active room `Script` components (or an explicit `--script` /
 > `--manifest` override) run. The rest of this document is retained as the

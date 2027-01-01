@@ -2,6 +2,35 @@
 
 All notable changes to Crumblt are documented here.
 
+## [2.0.1] - 2027-01-01
+
+### Studio
+- Face-anchored scaling: dragging a Scale handle resizes only toward the
+  side being pulled; the opposite face stays fixed.
+- New transform gizmos: dual-ended Move arrows, shaded Scale spheres on
+  both faces of each axis, and solid Rotate rings, with hover/active
+  highlighting and an updated Help entry.
+
+### Security and stability
+- Hardened admin API, publish receipts, RPC-only room/profile/punishment
+  writes and Supabase RLS; updated SQL patches for moderator/tester roles and
+  punishments.
+- Restricted script capabilities, manifest script limits, plugin file/network
+  access and Luau handle opacity/budgets; pinned dependencies and expanded CI
+  (lint, MSVC, MinGW packaging, release gates).
+- Hardened launcher manifest/download paths and update integrity checks;
+  bounded supervisor token storage, fail-closed errors and atomic writes.
+- Windows supervisor service now passes secrets via environment variables and
+  copies MinGW runtime DLLs from the compiler bin during install.
+- Fixed Jolt static-body quadtree exhaustion and Studio Play/plugin/publish
+  edge cases.
+
+### Self-hosting
+- `crumblt-selfhost-v2.0.1-win64.zip` bundle with supervisor, room server,
+  wasmtime runtime, MinGW runtime DLLs, README and notices. Requires
+  `CRUMBLT_ADMIN_API_SECRET` and a publish receipt secret configured
+  host-locally; re-run the Supabase SQL patches in order.
+
 ## [2.0.0] - 2026-12-31
 
 ### Studio
