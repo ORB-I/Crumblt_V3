@@ -142,8 +142,16 @@ if ($releaseExists) {
   if ($LASTEXITCODE -ne 0) { throw "gh release upload failed (exit $LASTEXITCODE)" }
 } else {
   echo "Creating release v$Version"
-  gh release create "v$Version" @assets --repo $Repo --title "Crumblt v$Version" --notes $Notes
-  if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+  # Pass notes via a UTF-8 file: PowerShell 5.1 breaks native argument quoting
+  # for multi-line notes containing embedded double quotes or backticks.
+  $notesFile = Join-Path ([IO.Path]::GetTempPath()) "crumblt-release-notes-$Version.md"
+  [IO.File]::WriteAllText($notesFile, $Notes, (New-Object System.Text.UTF8Encoding($false)))
+  try {
+    gh release create "v$Version" @assets --repo $Repo --title "Crumblt v$Version" --notes-file $notesFile
+    if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
+  } finally {
+    Remove-Item -LiteralPath $notesFile -ErrorAction SilentlyContinue
+  }
 }
 
 # Build + write the manifest atomically only after all assets uploaded.
