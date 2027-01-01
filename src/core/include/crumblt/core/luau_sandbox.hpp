@@ -189,6 +189,30 @@ struct LuauSandbox {
     std::unordered_map<uint32_t, ResolvedRemoteInvoke> resolved_remote_invokes;
 
     bool has_object_capability(const char* cap) const;
+    void begin_host_entry() {
+        if (host_entry_depth++ == 0) {
+            instructions_used = 0;
+            budget_error_unwinding = false;
+        }
+    }
+    void end_host_entry() { if (host_entry_depth > 0) --host_entry_depth; }
+    struct HostEntryGuard {
+        LuauSandbox* sb;
+        explicit HostEntryGuard(LuauSandbox* s) : sb(s) { if (sb) sb->begin_host_entry(); }
+        ~HostEntryGuard() { if (sb) sb->end_host_entry(); }
+        HostEntryGuard(const HostEntryGuard&) = delete;
+        HostEntryGuard& operator=(const HostEntryGuard&) = delete;
+    };
+    size_t total_signal_entries() const {
+        size_t n = 0;
+        for (const auto& kv : signal_states) n += kv.second.listeners.size() + kv.second.waiters.size();
+        return n;
+    }
+    bool consume_tick_callback() {
+        if (max_tick_callbacks != 0 && tick_callbacks >= max_tick_callbacks) return false;
+        ++tick_callbacks;
+        return true;
+    }
     void set_remote_runtime(crumblt::remotes::RemoteRuntime* runtime) { remote_runtime = runtime; }
     bool dispatch_remote_event(const std::string& name, const std::string& payload_json,
                                uint32_t caller_id, bool include_caller);
@@ -226,6 +250,16 @@ struct LuauSandbox {
     size_t memory_used{0};
     bool memory_exceeded{false};
     uint64_t instructions_used{0};
+    // Host-entry depth: the instruction budget is reset only when the
+    // outermost host entry starts, so nested listener/callback/remote/task
+    // chains share one aggregate budget instead of each getting a fresh one.
+    int host_entry_depth{0};
+    bool budget_error_unwinding{false};
+    uint32_t max_tick_callbacks{256};
+    uint32_t tick_callbacks{0};
+    bool tick_callback_limit_warned{false};
+    size_t max_signal_listeners{256};
+    size_t max_module_depth{16};
     // Deterministic default RNG state seeded per (script_id, generation) by
     // luau::install_stdlib(); zeroed by init_inner()/cleanup().
     uint64_t stdlib_rng_state{0};

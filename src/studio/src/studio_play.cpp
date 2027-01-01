@@ -51,11 +51,11 @@ void sync_play_client_scripts(PlaySession& session, crumblt::Registry& registry,
     if (!session.client_scripts) {
         crumblt::client_script::Options opts;
         opts.allow_editor = true;
-        if (!session.script_capabilities.empty()) {
-            opts.capabilities = session.script_capabilities;
-            // Play Mode client scripts are real client-context scripts, so the
-            // GUI capability set is always available even when a manifest
-            // only lists gameplay capabilities.
+        opts.capabilities = session.script_capabilities;
+        // Play Mode client scripts are real client-context scripts, so the GUI
+        // capability set is available even when a manifest only lists gameplay
+        // capabilities. An explicit empty manifest capability set stays empty.
+        if (!opts.capabilities.empty()) {
             for (const char* c : {"gui_create", "gui_read", "gui_write",
                                   "gui_events", "gui_focus", "gui_tween"}) {
                 opts.capabilities.insert(c);
@@ -1537,6 +1537,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
     // embedded server's scripts. The single Play peer maps to avatar_id.
     ENetPeer* authorized_peer = nullptr;
     crumblt::remotes::RemoteRuntime srv_remotes(crumblt::remotes::RemoteSide::Server);
+    srv_remotes.set_max_payload_bytes(static_cast<size_t>(session.script_limits.max_payload_bytes));
     srv_remotes.set_remote_resolver([&](const std::string& name, crumblt::remotes::RemoteKind kind, uint32_t& out_id) {
         return crumblt::remotes::find_remote_entity_in_registry(srv_reg, &id_to_entity, name, kind, out_id);
     });
@@ -1694,6 +1695,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             candidate->host_ctx.datastore = &play_datastore;
             candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            candidate->max_module_depth = limits.max_module_depth;
+            candidate->max_tick_callbacks = limits.max_tick_callbacks;
             candidate->set_remote_runtime(&srv_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
@@ -1770,7 +1773,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
                 studio_effective_capabilities(session.manifest_info, rt.script_id, rt.context, false));
         }
         const auto& limits = rt.limits;
-        if (!candidate->init(nullptr, std::min<uint64_t>(rt.fuel_limit, limits.wasm_tick_fuel),
+        if (!candidate->init(nullptr, std::min<uint64_t>(rt.fuel_limit, limits.wasm_fuel_limit),
                              static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
                                  crumblt::wasm::kMaxMemoryLimitBytes)),
                              &srv_reg, &id_to_entity, &next_ugc_id,
@@ -2420,11 +2423,13 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     }
     session.script_capabilities = capabilities;
     if (session.script_capabilities.empty()) {
-        if (!have_manifest || manifest_info.capabilities.empty()) {
+        if (have_manifest) {
+            // An explicit manifest capability set (including an empty deny-all
+            // set) is authoritative; only a missing manifest uses legacy caps.
+            session.script_capabilities = manifest_info.capabilities;
+        } else {
             session.script_capabilities = {"spawn_prop", "set_transform", "identity", "read_transform",
                                            "hierarchy_read", "hierarchy_write", "call_scripts"};
-        } else {
-            session.script_capabilities = manifest_info.capabilities;
         }
     }
     // Persist the effective manifest view for this Play session: per-script
@@ -2432,6 +2437,12 @@ void start_play_mode(PlaySession& session, const crumblt::Registry& current_reg,
     manifest_info.capabilities = session.script_capabilities;
     session.manifest_info = manifest_info;
     session.script_limits = studio_manifest_limits(manifest_info);
+    if (session.script_specs.size() > session.script_limits.max_scripts_per_room) {
+        std::cerr << "[Studio] Play Mode: script limit ("
+                  << session.script_limits.max_scripts_per_room
+                  << ") reached; extra scripts ignored\n";
+        session.script_specs.resize(session.script_limits.max_scripts_per_room);
+    }
 
 
     auto initial_snap = session.edit_snapshot;

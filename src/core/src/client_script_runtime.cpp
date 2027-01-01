@@ -52,6 +52,8 @@ ClientScriptRuntime::ClientScriptRuntime(crumblt::Registry& registry, uint32_t m
                                          Options options)
     : registry_(registry), my_entity_id_(my_entity_id), options_(std::move(options)),
       remotes_(crumblt::remotes::RemoteSide::Client) {
+    remotes_.set_max_payload_bytes(static_cast<size_t>(
+        crumblt::capabilities::clamp_limits(options_.limits).max_payload_bytes));
     if (next_ugc_id_ < kLocalEntityIdBase) next_ugc_id_ = kLocalEntityIdBase;
     // Per-client PlayerGui root (never replicated). Room StarterGui templates
     // are cloned into it via apply_room_ui().
@@ -327,6 +329,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
         }
     }
 
+    const crumblt::capabilities::ScriptLimits limits =
+        crumblt::capabilities::clamp_limits(options_.limits);
     std::vector<ModuleData> modules;
     std::vector<ScriptCandidate> scripts;
     std::unordered_set<uint32_t> avatars;
@@ -394,6 +398,13 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
               [](const ModuleData& a, const ModuleData& b) { return a.entity_id < b.entity_id; });
     std::sort(scripts.begin(), scripts.end(),
               [](const ScriptCandidate& a, const ScriptCandidate& b) { return a.entity_id < b.entity_id; });
+    if (scripts.size() > limits.max_scripts_per_room) {
+        crumblt::log::warn(room_.tick, static_cast<int32_t>(my_entity_id_),
+            static_cast<int32_t>(my_entity_id_), "ClientScript",
+            "Client script limit (" + std::to_string(limits.max_scripts_per_room) +
+            ") reached; extra scripts ignored");
+        scripts.resize(limits.max_scripts_per_room);
+    }
 
     std::string sig;
     append_field(sig, std::string("editor:") + (options_.allow_editor ? "1" : "0"));
@@ -445,8 +456,6 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
     online_user_ids_.assign(avatars.begin(), avatars.end());
     std::sort(online_user_ids_.begin(), online_user_ids_.end());
 
-    const crumblt::capabilities::ScriptLimits limits =
-        crumblt::capabilities::clamp_limits(options_.limits);
     for (const auto& cand : scripts) {
         Entry entry;
         entry.entity_id = cand.entity_id;
@@ -487,6 +496,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             sb->host_ctx.clock_seconds = clock_seconds_;
             sb->host_ctx.physics_world = physics_world_;
             sb->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            sb->max_module_depth = limits.max_module_depth;
+            sb->max_tick_callbacks = limits.max_tick_callbacks;
             sb->set_remote_runtime(&remotes_);
             sb->bind_bridge(&bridge_, cand.entity_id, cand.service, false);
             sb->bind_gui(&gui_runtime_, entry.entity_id);
@@ -517,7 +528,8 @@ bool ClientScriptRuntime::sync(const crumblt::WorldSnapshot& snapshot) {
             entry.loaded = true;
         } else {
             auto sb = std::make_unique<crumblt::wasm::WasmSandbox>();
-            if (!sb->init(&room_, entry.fuel_limit,
+            const uint64_t init_fuel = std::min<uint64_t>(cand.fuel_limit, limits.wasm_fuel_limit);
+            if (!sb->init(&room_, init_fuel,
                           static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
                               crumblt::wasm::kMaxMemoryLimitBytes)),
                           &registry_, &id_to_entity_, &next_ugc_id_,

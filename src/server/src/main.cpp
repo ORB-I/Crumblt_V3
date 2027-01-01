@@ -632,10 +632,12 @@ int main(int argc, char* argv[]) {
     auto populate_runtimes = [&]() {
         ugc_runtimes.clear();
         seen_script_files.clear();
+        const size_t script_runtime_limit = std::max<size_t>(1,
+            crumblt::server_helpers::manifest_limits(script_manifest).max_scripts_per_room);
         auto runtime_limit_reached = [&]() {
-            if (ugc_runtimes.size() < crumblt::server_helpers::kMaxScriptRuntimes) return false;
+            if (ugc_runtimes.size() < script_runtime_limit) return false;
             crumblt::log::warn(room.tick, -1, -1, "ScriptSandbox",
-                "Script runtime limit (" + std::to_string(crumblt::server_helpers::kMaxScriptRuntimes) + ") reached; extra scripts ignored");
+                "Script runtime limit (" + std::to_string(script_runtime_limit) + ") reached; extra scripts ignored");
             return true;
         };
         if (!script_override.empty()) {
@@ -821,6 +823,8 @@ int main(int argc, char* argv[]) {
     // this room. peer ids are joined avatar entity ids. Reliable hint maps to
     // control channel 0; unreliable to channel 1 (same split as replication).
     crumblt::remotes::RemoteRuntime room_remotes(crumblt::remotes::RemoteSide::Server);
+    room_remotes.set_max_payload_bytes(static_cast<size_t>(
+        crumblt::server_helpers::manifest_limits(script_manifest).max_payload_bytes));
     room_remotes.set_remote_resolver([&](const std::string& name, crumblt::remotes::RemoteKind kind, uint32_t& out_id) {
         return crumblt::remotes::find_remote_entity_in_registry(world_registry, &id_to_entity, name, kind, out_id);
     });
@@ -993,6 +997,8 @@ int main(int argc, char* argv[]) {
             candidate->host_ctx.datastore = &room_datastore;
             candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
+            candidate->max_module_depth = limits.max_module_depth;
+            candidate->max_tick_callbacks = limits.max_tick_callbacks;
             candidate->set_remote_runtime(&room_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
             candidate->bind_bridge(&script_bridge, rt.entity_id, rt.service, true);
@@ -1050,7 +1056,7 @@ int main(int argc, char* argv[]) {
                 script_manifest, rt.script_id);
         }
         const auto& limits = rt.limits;
-        const uint64_t init_fuel = std::min<uint64_t>(rt.fuel_limit, limits.wasm_tick_fuel);
+        const uint64_t init_fuel = std::min<uint64_t>(rt.fuel_limit, limits.wasm_fuel_limit);
         if (!candidate->init(&room, init_fuel,
                              static_cast<size_t>(std::min<uint64_t>(limits.memory_limit_bytes,
                                  crumblt::wasm::kMaxMemoryLimitBytes)),

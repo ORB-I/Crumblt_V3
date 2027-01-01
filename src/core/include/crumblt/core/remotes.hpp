@@ -80,6 +80,12 @@ public:
 
     RemoteSide side() const { return side_; }
     const RemoteLimits& limits() const { return limits_; }
+    // Apply the manifest's clamped max_payload_bytes to serialized remote
+    // payloads. Raises the hard parser cap when the manifest allows more.
+    void set_max_payload_bytes(size_t bytes) {
+        limits_.max_payload_bytes = bytes;
+        if (limits_.hard_payload_bytes < bytes) limits_.hard_payload_bytes = bytes;
+    }
     const RemoteStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     uint64_t rejected_serialize() const { return stats_.rejected_payload; }

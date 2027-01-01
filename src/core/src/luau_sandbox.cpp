@@ -147,11 +147,22 @@ void instruction_interrupt(lua_State* L, int /*gc*/) {
     if (!sb) return;
     sb->instructions_used += 100;
     if (sb->instructions_used > sb->instruction_budget) {
-        // Error ONCE: raising again at every safepoint during unwind
-        // recurses into nested errors and blows the C++ stack.
-        sb->instructions_used = 0;
+        // Error once per unwind so nested protected calls during the unwind
+        // do not recurse into repeated errors and blow the C++ stack. The
+        // flag is cleared by debugprotectederror at the next protected
+        // boundary; the counter itself is NOT reset here, so a script that
+        // catches the error cannot regain budget until the next top-level
+        // host entry.
+        if (sb->budget_error_unwinding) return;
+        sb->budget_error_unwinding = true;
         luaL_error(L, "Luau instruction budget exceeded");
     }
+}
+
+void protected_error_callback(lua_State* L) {
+    auto* cb = lua_callbacks(L);
+    auto* sb = static_cast<LuauSandbox*>(cb ? cb->userdata : nullptr);
+    if (sb) sb->budget_error_unwinding = false;
 }
 
 crumblt::math::Quat quat_from_euler_degrees(float rx, float ry, float rz) {
@@ -953,7 +964,6 @@ bool invoke_export(LuauSandbox* target, const ScriptPeer& peer, const std::strin
         return false;
     }
     for (const auto& arg : args) push_value(TL, arg);
-    target->instructions_used = 0;
     if (!safe_pcall(TL, static_cast<int>(args.size()), 1, 0, error)) return false;
     if (out) value_from_lua(TL, -1, *out);
     lua_pop(TL, 1);
@@ -965,7 +975,6 @@ bool write_export(LuauSandbox* target, const std::string& key, const ScriptValue
     lua_State* TL = target->L;
     push_value(TL, value);
     lua_setglobal(TL, key.c_str());
-    target->instructions_used = 0;
     return true;
 }
 
@@ -1189,6 +1198,14 @@ void wake_signal_waiters(lua_State* L, LuauSandbox* sb, const std::string& key, 
     const std::vector<int> waiters = it->second.waiters;
     it->second.waiters.clear();
     for (int entry_id : waiters) {
+        if (!sb->consume_tick_callback()) {
+            if (!sb->tick_callback_limit_warned) {
+                sb->tick_callback_limit_warned = true;
+                emit_output(sb, 1, "callback rate limit exceeded (" +
+                    std::to_string(sb->max_tick_callbacks) + " per tick)");
+            }
+            break;
+        }
         (void)scheduler_wake_entry(L, entry_id, first_arg, nargs);
     }
 }
@@ -1227,7 +1244,15 @@ void signal_fire(lua_State* L, LuauSandbox* sb, const std::string& key, const st
             const int src = first_arg + i;
             if (src >= 1) lua_pushvalue(L, src); else lua_pushnil(L);
         }
-        sb->instructions_used = 0;
+        if (!sb->consume_tick_callback()) {
+            if (!sb->tick_callback_limit_warned) {
+                sb->tick_callback_limit_warned = true;
+                emit_output(sb, 1, "callback rate limit exceeded (" +
+                    std::to_string(sb->max_tick_callbacks) + " per tick)");
+            }
+            lua_settop(L, base_top);
+            break;
+        }
         std::string perr;
         if (!safe_pcall(L, nargs, 0, 0, perr)) {
             emit_output(sb, 1, label + " listener error: " + perr);
@@ -1377,6 +1402,11 @@ int fn_signal_connect(lua_State* L) {
         luaL_error(L, "Connect: expected a function");
         return 0;
     }
+    if (sb->total_signal_entries() >= sb->max_signal_listeners) {
+        luaL_error(L, "ERR_LIMIT_LISTENER signal listener limit reached (%d)",
+                   static_cast<int>(sb->max_signal_listeners));
+        return 0;
+    }
     lua_pushvalue(L, 2);
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
@@ -1428,6 +1458,11 @@ int fn_signal_wait(lua_State* L) {
     }
     if (!lua_isyieldable(L)) {
         luaL_error(L, "Wait cannot yield here (called across a C-call boundary)");
+        return 0;
+    }
+    if (sb->total_signal_entries() >= sb->max_signal_listeners) {
+        luaL_error(L, "ERR_LIMIT_LISTENER signal listener limit reached (%d)",
+                   static_cast<int>(sb->max_signal_listeners));
         return 0;
     }
     add_signal_waiter(sb, key, entry_id);
@@ -2048,6 +2083,11 @@ int fn_bindable_connect(lua_State* L) {
         luaL_error(L, "Connect: expected a function");
         return 0;
     }
+    if (sb->total_signal_entries() >= sb->max_signal_listeners) {
+        luaL_error(L, "ERR_LIMIT_LISTENER signal listener limit reached (%d)",
+                   static_cast<int>(sb->max_signal_listeners));
+        return 0;
+    }
     lua_pushvalue(L, 2);
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
@@ -2089,6 +2129,11 @@ int fn_bindable_wait(lua_State* L) {
     }
     if (!lua_isyieldable(L)) {
         luaL_error(L, "Wait cannot yield here (called across a C-call boundary)");
+        return 0;
+    }
+    if (sb->total_signal_entries() >= sb->max_signal_listeners) {
+        luaL_error(L, "ERR_LIMIT_LISTENER signal listener limit reached (%d)",
+                   static_cast<int>(sb->max_signal_listeners));
         return 0;
     }
     add_signal_waiter(sb, key, entry_id);
@@ -2198,7 +2243,6 @@ int fn_bindable_invoke(lua_State* L) {
     const int nargs = lua_gettop(L) - 2; // args 2..top; OnInvoke is on top
     // Stack: self, args..., fn. Reorder to call fn(args...).
     lua_insert(L, 2);
-    sb->instructions_used = 0;
     const int status = lua_pcall(L, nargs, LUA_MULTRET, 0);
     if (status != LUA_OK) {
         const char* msg = lua_tostring(L, -1);
@@ -3535,6 +3579,11 @@ int fn_node_method(lua_State* L) {
             luaL_error(L, "WaitForChild cannot yield here (called across a C-call boundary)");
             return 0;
         }
+        if (sb->total_signal_entries() >= sb->max_signal_listeners) {
+            luaL_error(L, "ERR_LIMIT_LISTENER signal listener limit reached (%d)",
+                       static_cast<int>(sb->max_signal_listeners));
+            return 0;
+        }
         add_signal_waiter(sb, "wfc:" + node_key(node) + ":" + name, entry_id);
         lua_newtable(L);
         lua_pushboolean(L, 1);
@@ -4447,6 +4496,9 @@ void refresh_exports(lua_State* L, LuauSandbox* sb) {
 }
 
 bool safe_pcall(lua_State* L, int nargs, int nresults, int errfunc, std::string& out_error) {
+    auto* cb = lua_callbacks(L);
+    auto* sb = static_cast<LuauSandbox*>(cb ? cb->userdata : nullptr);
+    LuauSandbox::HostEntryGuard entry_guard(sb);
     try {
         const int status = lua_pcall(L, nargs, nresults, errfunc);
         if (status != LUA_OK) {
@@ -4722,6 +4774,10 @@ int fn_require(lua_State* L) {
     }
     if (sb->module_loading.count(cache_key) != 0) {
         return require_fail(L, sb, "cyclic module dependency on '" + display + "'");
+    }
+    if (sb->max_module_depth != 0 && sb->module_loading.size() >= sb->max_module_depth) {
+        return require_fail(L, sb, "module nesting limit reached (" +
+                                   std::to_string(sb->max_module_depth) + ")");
     }
     struct LoadGuard {
         std::unordered_set<std::string>& loading;
@@ -5299,7 +5355,8 @@ int fn_gui_connect(lua_State* L) {
         return 0;
     }
     const size_t limit = host->runtime() ? host->runtime()->document().limits.max_listeners_per_script : size_t(256);
-    if (gui_listener_count(sb) >= limit) {
+    if (gui_listener_count(sb) >= limit ||
+        sb->total_signal_entries() >= sb->max_signal_listeners) {
         luaL_error(L, "ERR_LIMIT: maximum GUI listeners per script");
         return 0;
     }
@@ -6804,7 +6861,10 @@ bool LuauSandbox::dispatch_remote_event(const std::string& name, const std::stri
     lua_pushlstring(L, name.data(), name.size());
     push_value(L, script_value_from_json(payload_json));
     lua_pushnumber(L, static_cast<double>(caller_id));
-    instructions_used = 0;
+    if (!consume_tick_callback()) {
+        lua_settop(L, base);
+        return false;
+    }
     std::string perr;
     if (!safe_pcall(L, 3, 0, 0, perr)) {
         emit_output(this, 1, "on_remote_event error (cid=0): " + perr);
@@ -6841,7 +6901,11 @@ bool LuauSandbox::dispatch_remote_invoke(const std::string& name, const std::str
                 }
                 push_value(L, script_value_from_json(payload_json));
                 ++nargs;
-                instructions_used = 0;
+                if (!consume_tick_callback()) {
+                    lua_settop(L, base);
+                    error = "ERR_LIMIT callback rate limit exceeded";
+                    return false;
+                }
                 std::string perr;
                 if (!safe_pcall(L, nargs, 1, 0, perr)) {
                     lua_settop(L, base);
@@ -6869,7 +6933,11 @@ bool LuauSandbox::dispatch_remote_invoke(const std::string& name, const std::str
     lua_pushlstring(L, name.data(), name.size());
     push_value(L, script_value_from_json(payload_json));
     lua_pushnumber(L, static_cast<double>(caller_id));
-    instructions_used = 0;
+    if (!consume_tick_callback()) {
+        lua_settop(L, base);
+        error = "ERR_LIMIT callback rate limit exceeded";
+        return false;
+    }
     std::string perr;
     if (!safe_pcall(L, 3, 1, 0, perr)) {
         lua_settop(L, base);
@@ -7056,7 +7124,11 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     }
     // Per-tick instruction budget via Luau's interrupt callback (the
     // lua_sethook equivalent). Counter resets in pcall_global per call.
-    if (auto* cb = lua_callbacks(L)) { cb->userdata = this; cb->interrupt = instruction_interrupt; }
+    if (auto* cb = lua_callbacks(L)) {
+        cb->userdata = this;
+        cb->interrupt = instruction_interrupt;
+        cb->debugprotectederror = protected_error_callback;
+    }
     return true;
 }
 
@@ -7077,7 +7149,6 @@ bool LuauSandbox::load_source(const std::string& source, const std::string& name
         return false;
     }
     if (bytecode.empty()) { last_error = "empty bytecode"; return false; }
-    instructions_used = 0;
     int status = 0;
     try { status = luau_load(L, name.c_str(), bytecode.data(), bytecode.size(), LUA_GLOBALSINDEX); } catch (const std::exception& e) { last_error = std::string("load error: ") + e.what(); return false; } // chunks define init/on_tick directly in _G
     if (status != LUA_OK) {
@@ -7125,6 +7196,9 @@ bool LuauSandbox::call_global(const char* name, double arg1, bool has_arg, const
 }
 
 bool LuauSandbox::execute_on_tick(double dt_seconds) {
+    HostEntryGuard entry_guard(this);
+    tick_callbacks = 0;
+    tick_callback_limit_warned = false;
     bool ok = true;
     if (!has_on_tick) {
         if (L) ok = pump_task_scheduler(L, this);
@@ -7154,7 +7228,6 @@ bool LuauSandbox::capture_state_blob(std::vector<uint8_t>& out_blob) {
     if (!L || !has_on_serialize) return false;
     lua_getglobal(L, "on_serialize");
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return false; }
-    instructions_used = 0;
     {
         std::string perr;
         if (!safe_pcall(L, 0, 1, 0, perr)) { last_error = "on_serialize: " + perr; return false; }
@@ -7179,7 +7252,6 @@ bool LuauSandbox::restore_state_blob(const std::vector<uint8_t>& blob) {
     lua_getglobal(L, "on_deserialize");
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); last_error = "on_deserialize missing"; return false; }
     lua_pushlstring(L, reinterpret_cast<const char*>(blob.data()), blob.size());
-    instructions_used = 0;
     {
         std::string perr;
         if (!safe_pcall(L, 1, 0, 0, perr)) { last_error = "on_deserialize: " + perr; return false; }
@@ -7197,6 +7269,10 @@ void LuauSandbox::cleanup() {
     unbind_bridge();
     unbind_gui();
     if (!L) {
+        host_entry_depth = 0;
+        budget_error_unwinding = false;
+        tick_callbacks = 0;
+        tick_callback_limit_warned = false;
         stdlib_rng_state = 0;
         signal_states.clear();
         bindable_destroyed.clear();
@@ -7236,6 +7312,10 @@ void LuauSandbox::cleanup() {
     remote_callbacks.clear();
     pending_remote_invokes.clear();
     resolved_remote_invokes.clear();
+    host_entry_depth = 0;
+    budget_error_unwinding = false;
+    tick_callbacks = 0;
+    tick_callback_limit_warned = false;
     has_init = has_on_tick = has_on_user_enter = has_on_user_leave = has_on_serialize = has_on_deserialize = false;
 }
 

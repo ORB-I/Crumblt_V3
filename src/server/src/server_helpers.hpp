@@ -11,7 +11,6 @@ inline constexpr size_t kMaxRoomJsonBytes = 16u * 1024u * 1024u;
 inline constexpr size_t kMaxScriptBytes = 1024u * 1024u;
 inline constexpr size_t kMaxInlineScriptBytes = 512u * 1024u;
 inline constexpr size_t kMaxManifestBytes = 64u * 1024u;
-inline constexpr size_t kMaxScriptRuntimes = 16;
 inline constexpr size_t kMaxJoinPayloadBytes = 16u * 1024u;
 inline constexpr size_t kMaxChatPayloadBytes = 8u * 1024u;
 inline constexpr size_t kMaxInputPayloadBytes = 8u * 1024u;

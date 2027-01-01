@@ -342,7 +342,19 @@ Resolution rules:
   1,000..10,000,000; WASM fuel 100..10,000,000; memory 64 KiB..256 MiB;
   spawn limit `0..4096`; log rate `0..1000` lines/second; payload
   `256..1,048,576` bytes). The host applies them when creating each
-  sandbox.
+  sandbox and runtime:
+  - `wasm_fuel_limit` caps WASM initialisation and one-shot calls
+    (`min(script fuel limit, wasm_fuel_limit)`); per-tick WASM calls use
+    `wasm_tick_fuel`.
+  - `max_module_depth` caps the active `require()` chain; exceeding it
+    raises `module nesting limit reached (<n>)`.
+  - `max_tick_callbacks` caps signal-listener, waiter-wake and remote
+    callbacks executed by one sandbox per tick; excess callbacks are dropped
+    with a `callback rate limit exceeded (<n> per tick)` warning.
+  - `max_payload_bytes` sets the serialized remote payload limit for the
+    server, client and Studio Play runtimes.
+  - `max_scripts_per_room` caps runnable script sandboxes; extra scripts
+    are ignored with a warning.
 
 Per-script capability overrides live in the same manifest. Restrict them
 per room if you host untrusted scripts.
@@ -470,7 +482,10 @@ Limits and timing:
 - At most **64 resumes per tick**; at most **128 suspended or scheduled
   coroutines** per script. Exceeding the coroutine cap raises
   `ERR_LIMIT_SPAWN task scheduler limit reached (128 suspended or scheduled coroutines)`.
-- Each resume runs under the standard per-call Luau instruction budget.
+- `on_tick` and all scheduler resumes in the same tick share one aggregate
+  Luau instruction budget. Nested callbacks and a `pcall` that catches the
+  budget error do not reset it; the budget is restored at the next top-level
+  host entry.
 - Unloading/reloading a script cancels and discards all its pending coroutines.
 
 ### 8.5 Signals, bindables and `Instance.new`
@@ -495,6 +510,16 @@ Signal methods:
   up to 8 arguments (more raises `Fire: too many arguments (max 8)`).
 - `Connection`: `:Disconnect()`, read-only `Connected` (assigning raises
   `Connection.Connected is read-only`), `tostring(conn) == "Connection"`.
+- A sandbox holds at most **256** signal, bindable, node-event and waiter
+  entries in total. Exceeding it raises
+  `ERR_LIMIT_LISTENER signal listener limit reached (256)`; GUI listeners
+  enforce their own per-script limit and are also blocked once this cap is
+  reached.
+- At most **`max_tick_callbacks`** (default 256) signal-listener,
+  waiter-wake and remote callbacks run per sandbox per tick. Excess callbacks
+  are dropped and one warning `callback rate limit exceeded (<n> per tick)` is
+  emitted for that tick; the count resets at the start of the next tick.
+  Listener callbacks share the host entry's aggregate instruction budget.
 
 Bindables:
 

@@ -2614,7 +2614,6 @@ ResumeResult resume_entry(lua_State* L, LuauSandbox* sb, int list, int idx, int 
         }
     }
 
-    sb->instructions_used = 0;
     const int status = lua_resume(co, L, nargs);
 
     if (status == LUA_OK) {
@@ -2979,6 +2978,7 @@ double tween_ease(int style, int direction, double alpha) {
 
 bool pump_task_scheduler(lua_State* L, LuauSandbox* sb) {
     if (!L || !sb) return true;
+    LuauSandbox::HostEntryGuard entry_guard(sb);
     bool ok = true;
     const int base = lua_gettop(L);
     try {
@@ -3047,6 +3047,7 @@ bool pump_task_scheduler(lua_State* L, LuauSandbox* sb) {
 
 bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has_arg, const char* label) {
     if (!sb) return false;
+    LuauSandbox::HostEntryGuard entry_guard(sb);
     lua_State* L = sb->L;
     const char* lbl = label ? label : (name ? name : "callback");
     if (!L) { sb->last_error = "no Luau state"; return false; }
@@ -3149,6 +3150,7 @@ bool run_script_callback(LuauSandbox* sb, const char* name, double arg, bool has
 bool run_json_callback(LuauSandbox* sb, const char* name, int ref, const std::string& json_arg,
                        bool has_arg, const char* label) {
     if (!sb) return false;
+    LuauSandbox::HostEntryGuard entry_guard(sb);
     lua_State* L = sb->L;
     const char* lbl = label ? label : (name ? name : "callback");
     if (!L) { sb->last_error = std::string(lbl) + ": no Luau state"; return false; }

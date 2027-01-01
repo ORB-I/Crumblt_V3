@@ -11616,6 +11616,188 @@ end
                 fs::remove_all(base, ec);
             }
         }
+    // --- Audit regressions: aggregate budget, callback/listener caps, module
+    //     nesting, remote payload cap, client script limit wiring ---
+    {
+        using crumblt::luau::LuauSandbox;
+        using crumblt::luau::ModuleSource;
+        crumblt::Registry reg;
+        std::unordered_map<uint32_t, entt::entity> idmap;
+        uint32_t next_id = 1000;
+        std::vector<uint32_t> users{7};
+        std::unordered_set<std::string> caps{
+            "spawn_prop", "set_transform", "identity", "read_transform",
+            "hierarchy_read", "hierarchy_write", "call_scripts", "raycast", "instance_events"};
+        auto init_sb = [&](LuauSandbox& sb, const char* sid, uint64_t budget) {
+            return sb.init(nullptr, budget, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
+                           &caps, &users, sid, 1, false, 0, 32);
+        };
+        auto take_output = [](LuauSandbox& sb) {
+            std::vector<LuauSandbox::OutputLine> out;
+            sb.drain_output(out);
+            return out;
+        };
+        auto has_exact = [](const std::vector<LuauSandbox::OutputLine>& out, const std::string& text) {
+            for (const auto& l : out) if (l.text == text) return true;
+            return false;
+        };
+
+        // Budget is aggregate across nested callbacks: an inner pcall catching
+        // the budget error must not reset the counter for the rest of the tick.
+        {
+            LuauSandbox sb;
+            CHECK(init_sb(sb, "scripts/audit_budget.luau", 2000));
+            CHECK(sb.load_source(R"LUAU(
+function on_tick(dt)
+  local ok = pcall(function()
+    local s = 0
+    while true do s = s + 1 end
+  end)
+  local t = 0
+  for i = 1, 1000 do t = t + i end
+  print("caught:" .. tostring(ok) .. ":" .. tostring(t))
+end
+)LUAU", "audit_budget"));
+            CHECK(!sb.execute_on_tick(0.05));
+            CHECK(sb.last_error.find("instruction budget exceeded") != std::string::npos);
+            auto out = take_output(sb);
+            bool caught = false;
+            for (const auto& l : out) if (l.text.find("caught:") != std::string::npos) caught = true;
+            CHECK(!caught);
+            sb.cleanup();
+        }
+
+        // Listener cap covers normal signals and bindables.
+        {
+            LuauSandbox sb;
+            CHECK(init_sb(sb, "scripts/audit_listeners.luau", 400000));
+            sb.max_signal_listeners = 3;
+            CHECK(sb.load_source(R"LUAU(
+local sig = services.Shared.Events.SigAuditCap
+local ok, err = true, ""
+for i = 1, 5 do
+  local fine, e = pcall(function() sig:Connect(function() end) end)
+  if not fine then ok, err = false, tostring(e) end
+end
+print("listener:" .. tostring(ok) .. ":" .. err)
+)LUAU", "audit_listeners"));
+            auto out = take_output(sb);
+            bool saw_limit = false;
+            for (const auto& l : out) {
+                if (l.text.rfind("listener:false:", 0) == 0 &&
+                    l.text.find("ERR_LIMIT_LISTENER") != std::string::npos &&
+                    l.text.find("(3)") != std::string::npos) {
+                    saw_limit = true;
+                }
+            }
+            CHECK(saw_limit);
+            CHECK(sb.total_signal_entries() == 3);
+            sb.cleanup();
+        }
+
+        // Per-tick callback cap drops excess signal listeners and resets on the
+        // next tick.
+        {
+            LuauSandbox sb;
+            CHECK(init_sb(sb, "scripts/audit_tick_cap.luau", 400000));
+            sb.max_tick_callbacks = 2;
+            CHECK(sb.load_source(R"LUAU(
+local sig = services.Shared.Events.SigAuditTickCap
+local left = 2
+for i = 1, 5 do sig:Connect(function() print("L") end) end
+function on_tick(dt)
+  if left > 0 then
+    left = left - 1
+    sig:Fire("x")
+  end
+end
+)LUAU", "audit_tick_cap"));
+            CHECK(sb.execute_on_tick(0.05));
+            CHECK(sb.execute_on_tick(0.05));
+            auto out = take_output(sb);
+            int l_lines = 0, warning_lines = 0;
+            for (const auto& l : out) {
+                if (l.text == "L") ++l_lines;
+                if (l.text.find("callback rate limit exceeded (2 per tick)") != std::string::npos) ++warning_lines;
+            }
+            CHECK(l_lines == 4);
+            CHECK(warning_lines == 2);
+            sb.cleanup();
+        }
+
+        // Manifest module depth limit stops nested require chains.
+        {
+            LuauSandbox sb;
+            CHECK(init_sb(sb, "scripts/audit_depth.luau", 400000));
+            sb.max_module_depth = 2;
+            ModuleSource a; a.name = "AuditModA"; a.path = "scripts/audit_mod_a.luau";
+            a.entity_id = 201; a.service = "ServerScriptStorage";
+            a.source = "local B = require('AuditModB')\nreturn { b = B }\n";
+            ModuleSource b; b.name = "AuditModB"; b.path = "scripts/audit_mod_b.luau";
+            b.entity_id = 202; b.service = "ServerScriptStorage";
+            b.source = "local C = require('AuditModC')\nreturn { c = C }\n";
+            ModuleSource c; c.name = "AuditModC"; c.path = "scripts/audit_mod_c.luau";
+            c.entity_id = 203; c.service = "ServerScriptStorage";
+            c.source = "return { v = 1 }\n";
+            sb.register_module(a); sb.register_module(b); sb.register_module(c);
+            CHECK(!sb.load_source("local A = require('AuditModA')\nreturn A\n", "audit_depth", false));
+            CHECK(sb.last_error.find("module nesting limit reached (2)") != std::string::npos);
+            sb.cleanup();
+        }
+
+        // Remote payload limit follows the manifest and raises the hard parser
+        // cap when the configured limit exceeds the default.
+        {
+            using crumblt::remotes::RemoteRuntime;
+            using crumblt::remotes::RemoteSide;
+            using crumblt::remotes::validate_payload;
+            RemoteRuntime rr(RemoteSide::Server);
+            rr.set_max_payload_bytes(300);
+            CHECK(rr.limits().max_payload_bytes == 300);
+            CHECK(rr.limits().hard_payload_bytes >= 300);
+            std::string canon, err;
+            CHECK(validate_payload("\"" + std::string(298, 'a') + "\"", rr.limits(), canon, err));
+            CHECK(!validate_payload("\"" + std::string(299, 'a') + "\"", rr.limits(), canon, err));
+            CHECK(err.find("payload exceeds serialized byte limit") != std::string::npos);
+            rr.set_max_payload_bytes(100000);
+            CHECK(rr.limits().hard_payload_bytes >= 100000);
+        }
+
+        // ClientScriptRuntime truncates scripts to max_scripts_per_room and
+        // applies max_payload_bytes to its remote runtime.
+        {
+            using crumblt::client_script::ClientScriptRuntime;
+            using crumblt::client_script::Options;
+            crumblt::ecs::WorldSnapshot snap;
+            snap.room_name = "AuditClientLimits";
+            snap.tick = 1;
+            for (uint32_t id = 101; id <= 103; ++id) {
+                crumblt::ecs::EntitySnapshot e;
+                e.id = id;
+                e.has_name = true;
+                e.name = crumblt::ecs::Name("AuditClient" + std::to_string(id));
+                e.service = "Workspace";
+                e.has_script = true;
+                e.script.module_path = "scripts/audit_client_" + std::to_string(id) + ".luau";
+                e.script.runtime = "luau";
+                e.script.script_context = "Client";
+                e.script.is_module = false;
+                e.script.is_active = true;
+                e.script.script_source = "function on_tick(dt) end\n";
+                snap.entities.push_back(e);
+            }
+            Options opts;
+            opts.limits.max_scripts_per_room = 2;
+            opts.limits.max_payload_bytes = 512;
+            crumblt::Registry creg;
+            ClientScriptRuntime crt(creg, 1, opts);
+            CHECK(crt.sync(snap));
+            CHECK(crt.script_count() == 2);
+            CHECK(crt.remotes().limits().max_payload_bytes == 512);
+            crt.stop();
+            CHECK(crt.script_count() == 0);
+        }
+    }
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "all tests passed\n";
     return 0;
