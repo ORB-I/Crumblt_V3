@@ -25,6 +25,8 @@ public:
     explicit Supervisor(crumblt::sup_main::Config config);
     bool initialize(std::string& error);
     void run();
+    // Bound listener port after initialize() (useful when configured with 0).
+    uint16_t bound_port() const { return server_.bound_port(); }
     static void set_argv0(const char* argv0);
     static void request_stop();
     static bool stop_requested();

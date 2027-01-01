@@ -33,6 +33,8 @@
 #include "crumblt/core/api_reference.hpp"
 #ifdef _WIN32
 #include "launcher_core.hpp"
+#include "supervisor_app.hpp"
+#include "supervisor_main_helpers.hpp"
 #endif
 #include <chrono>
 #include <cstdlib>
@@ -3185,6 +3187,38 @@ end
             CHECK(irt.local_entity_ids().empty());
             irt.stop();
         }
+        // T5-2: an explicitly empty capability set (Studio Play deny-all)
+        // stays empty and never falls back to broad legacy defaults. The
+        // default Options would let ClientMove spawn its prop; with an empty
+        // set the spawn is denied and no local entity is created.
+        {
+            crumblt::ecs::WorldSnapshot deny_snap;
+            deny_snap.room_name = "DenyAllRoom"; deny_snap.tick = 1;
+            deny_snap.entities.push_back(me);
+            crumblt::ecs::EntitySnapshot mover;
+            mover.id = 30; mover.has_name = true; mover.name = crumblt::ecs::Name("DenyMove");
+            mover.service = "Workspace"; mover.has_script = true;
+            mover.script.module_path = "scripts/deny_move.luau";
+            mover.script.runtime = "luau"; mover.script.script_context = "Client";
+            mover.script.is_module = false; mover.script.is_active = true;
+            mover.script.script_source = R"LUAU(local ok, err = pcall(function()
+  env.spawn_prop(1, 0.0, 0.0, 0.0)
+end)
+print("deny-spawn:" .. tostring(ok) .. ":" .. tostring(err))
+)LUAU";
+            deny_snap.entities.push_back(mover);
+            crumblt::Registry dreg;
+            Options deny_opts;
+            deny_opts.capabilities.clear();
+            deny_opts.allow_editor = true;
+            ClientScriptRuntime drt(dreg, 1, deny_opts);
+            CHECK(drt.sync(deny_snap));
+            CHECK(drt.script_count() == 1);
+            drt.tick(0.016);
+            CHECK(drt.local_entity_ids().empty());
+            CHECK(dreg.view<const crumblt::ecs::UgcOwner>().empty());
+            drt.stop();
+        }
     }
 
     // Dynamic prop simulation: unanchored BoxCollider parts (Static off)
@@ -3536,6 +3570,19 @@ end
             CHECK(err.find("version") != std::string::npos);
             CHECK(!parse_manifest_json(R"({"version":0})", rej, err));
             CHECK(!parse_manifest_json(R"({"version":"1"})", rej, err));
+
+            // T5-2: an explicit empty capability set is authoritative (deny-all),
+            // never a fallback to legacy broad defaults.
+            CapabilityManifest empty_caps;
+            CHECK(parse_manifest_json(R"({"version":1,"capabilities":[]})", empty_caps, err));
+            CHECK(empty_caps.valid && empty_caps.capabilities.empty());
+            CHECK(!empty_caps.legacy_full_object_trust);
+            CHECK(resolve_effective(empty_caps, "scripts/x.luau", "Server", false).empty());
+            CHECK(resolve_effective(empty_caps, "scripts/x.luau", "Client", true).empty());
+            CapabilityManifest legacy_empty_caps;
+            CHECK(parse_manifest_json(R"({"capabilities":[]})", legacy_empty_caps, err));
+            CHECK(legacy_empty_caps.capabilities.empty());
+            CHECK(!legacy_empty_caps.legacy_full_object_trust);
         }
     }
 
@@ -12307,6 +12354,175 @@ print("c4-handles-ok")
             sb.cleanup();
         }
     }
+#ifdef _WIN32
+    // T5-5: supervisor loopback integration tests against the real HTTP
+    // server/auth/routes (no external network, ephemeral loopback port).
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() /
+            ("crumblt_sup_tests_" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::error_code ec;
+        fs::create_directories(base, ec);
+        crumblt::sup_main::Config cfg;
+        cfg.bind_host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.rooms_dir = base / "rooms";
+        cfg.auth_enabled = true;
+        cfg.admin_api_secret = "unit-test-admin-secret-not-a-real-credential";
+        cfg.publish_receipt_secret = std::string(64, 'a');
+        cfg.max_rooms = 8;
+        cfg.upload_rate_limit = 50;
+        cfg.supabase_url.clear();
+        cfg.supabase_anon_key.clear();
+
+        crumblt::supervisor_app::Supervisor sup(cfg);
+        std::string init_err;
+        const bool inited = sup.initialize(init_err);
+        CHECK(inited);
+        if (!inited) std::cerr << "[test] supervisor init failed: " << init_err << "\n";
+        if (inited) {
+            const uint16_t port = sup.bound_port();
+            CHECK(port != 0);
+            std::thread sup_thread([&]() { sup.run(); });
+            auto call = [&](const std::string& method, const std::string& path,
+                            const std::string& body = {},
+                            const std::map<std::string, std::string>& headers = {}) {
+                std::map<std::string, std::string> h = headers;
+                if (!body.empty() && !h.count("Content-Type")) h["Content-Type"] = "application/json";
+                crumblt::http::Options ho;
+                ho.timeout_ms = 5000;
+                ho.max_response_bytes = 1024 * 1024;
+                return crumblt::http::request(method,
+                    "http://127.0.0.1:" + std::to_string(port) + path, body, h, ho);
+            };
+            auto bearer = [](const std::string& tok) {
+                return std::map<std::string, std::string>{{"Authorization", "Bearer " + tok}};
+            };
+            auto jstr = [](const std::string& body, const char* key) -> std::string {
+                crumblt::json::Value v; std::string pe;
+                if (!crumblt::json::Value::parse(body, v, pe) || !v.is_object()) return {};
+                return v[key].as_string();
+            };
+
+            // Wait for the loopback listener and exercise the health route.
+            bool healthy = false;
+            for (int attempt = 0; attempt < 100 && !healthy; ++attempt) {
+                auto h = call("GET", "/api/v1/health");
+                if (h.status == 200 && h.body.find("\"status\":\"ok\"") != std::string::npos) healthy = true;
+                else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            CHECK(healthy);
+
+            // Admin token issuance is never authorized by loopback peer alone.
+            auto no_secret = call("POST", "/api/v1/admin/token",
+                R"({"user_id":"device-owner","tier":"owner","ttl_seconds":3600})");
+            CHECK(no_secret.status == 401);
+            auto wrong_secret = call("POST", "/api/v1/admin/token",
+                R"({"user_id":"device-owner","tier":"owner","ttl_seconds":3600})",
+                {{"X-Admin-Secret", "wrong-secret"}});
+            CHECK(wrong_secret.status == 401);
+            const std::map<std::string, std::string> admin_h = {{"X-Admin-Secret", cfg.admin_api_secret}};
+            auto owner_res = call("POST", "/api/v1/admin/token",
+                R"({"user_id":"device-owner","tier":"owner","ttl_seconds":3600})", admin_h);
+            CHECK(owner_res.status == 201);
+            const std::string owner_tok = jstr(owner_res.body, "access_token");
+            CHECK(!owner_tok.empty());
+            if (!owner_tok.empty()) {
+                auto me = call("GET", "/api/v1/auth/me", {}, bearer(owner_tok));
+                CHECK(me.status == 200);
+                CHECK(jstr(me.body, "tier") == "owner");
+            }
+
+            // Device identity is server-generated; caller-supplied ids ignored.
+            auto dev_res = call("POST", "/api/v1/auth/device",
+                R"({"install_id":"victim","user_id":"victim","username":"victim"})");
+            CHECK(dev_res.status == 201);
+            const std::string dev_uid = jstr(dev_res.body, "user_id");
+            const std::string dev_tok = jstr(dev_res.body, "device_token");
+            CHECK(dev_uid.rfind("device-", 0) == 0 && dev_uid != "victim");
+            CHECK(!dev_tok.empty());
+            if (!dev_tok.empty()) {
+                // Scope enforcement: device user token cannot inspect admin routes.
+                auto dev_admin = call("GET", "/api/v1/admin/rooms", {}, bearer(dev_tok));
+                CHECK(dev_admin.status == 403);
+            }
+            if (!owner_tok.empty()) {
+                auto owner_admin = call("GET", "/api/v1/admin/rooms", {}, bearer(owner_tok));
+                CHECK(owner_admin.status == 200);
+            }
+
+            // Uploader account identity (sb-...) uploads a room and receives a
+            // signed publish receipt; only exact uploader can fetch it.
+            auto acct_res = call("POST", "/api/v1/admin/token",
+                R"({"user_id":"sb-testowner0000000001","tier":"user","ttl_seconds":3600})", admin_h);
+            CHECK(acct_res.status == 201);
+            const std::string acct_tok = jstr(acct_res.body, "access_token");
+            CHECK(!acct_tok.empty());
+            std::string room_id;
+            std::string upload_receipt;
+            if (!acct_tok.empty()) {
+                const std::string room_json =
+                    R"({"schema_version":2,"room_name":"SupTestRoom","entities":[{"id":1,"service":"Workspace"}]})";
+                auto up = call("POST", "/api/v1/rooms/upload", room_json,
+                    {{"Authorization", "Bearer " + acct_tok},
+                     {"X-Room-Filename", "suptest.json"}});
+                CHECK(up.status == 201);
+                room_id = jstr(up.body, "room_id");
+                upload_receipt = jstr(up.body, "publish_receipt");
+                CHECK(!room_id.empty());
+                const std::string expected_receipt = crumblt::crypto::hmac_sha256_hex(
+                    cfg.publish_receipt_secret,
+                    "crumblt-publish-v1\n" + room_id + "\nsb-testowner0000000001");
+                CHECK(upload_receipt == expected_receipt);
+                if (!room_id.empty()) {
+                    auto receipt_owner = call("GET", "/api/v1/rooms/" + room_id + "/publish-receipt",
+                        {}, bearer(acct_tok));
+                    CHECK(receipt_owner.status == 200);
+                    CHECK(jstr(receipt_owner.body, "publish_receipt") == expected_receipt);
+                    if (!dev_tok.empty()) {
+                        auto receipt_other = call("GET", "/api/v1/rooms/" + room_id + "/publish-receipt",
+                            {}, bearer(dev_tok));
+                        CHECK(receipt_other.status == 403);
+                    }
+                    // Room list exposes the receipt only to the uploader.
+                    auto list_owner = call("GET", "/rooms", {}, bearer(acct_tok));
+                    CHECK(list_owner.status == 200);
+                    CHECK(list_owner.body.find(expected_receipt) != std::string::npos);
+                    // The admin /api/v1 list never carries a publish receipt.
+                    auto api_owner = call("GET", "/api/v1/rooms", {}, bearer(acct_tok));
+                    CHECK(api_owner.status == 200);
+                    CHECK(api_owner.body.find(expected_receipt) == std::string::npos);
+                    if (!dev_tok.empty()) {
+                        auto list_other = call("GET", "/rooms", {}, bearer(dev_tok));
+                        CHECK(list_other.status == 200);
+                        CHECK(list_other.body.find(expected_receipt) == std::string::npos);
+                    }
+                    // Unauthenticated upload is rejected (scope gate).
+                    auto anon_up = call("POST", "/api/v1/rooms/upload", room_json,
+                        {{"X-Room-Filename", "anon.json"}});
+                    CHECK(anon_up.status == 401);
+                    // Lifecycle: non-owner cannot delete; uploader can.
+                    if (!dev_tok.empty()) {
+                        auto del_other = call("POST", "/api/v1/rooms/" + room_id + "/delete",
+                            "{}", bearer(dev_tok));
+                        CHECK(del_other.status == 403);
+                    }
+                    auto del_owner = call("POST", "/api/v1/rooms/" + room_id + "/delete",
+                        "{}", bearer(acct_tok));
+                    CHECK(del_owner.status == 200);
+                    auto gone = call("GET", "/api/v1/rooms/" + room_id, {}, bearer(acct_tok));
+                    CHECK(gone.status == 404);
+                }
+            }
+
+            crumblt::supervisor_app::Supervisor::request_stop();
+            if (sup_thread.joinable()) sup_thread.join();
+        }
+        std::error_code rec;
+        fs::remove_all(base, rec);
+    }
+#endif
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
     std::cout << "all tests passed\n";
     return 0;
