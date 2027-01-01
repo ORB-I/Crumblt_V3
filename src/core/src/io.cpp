@@ -1,6 +1,7 @@
 #include "crumblt/core/io.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <fstream>
@@ -63,36 +64,111 @@ bool read_file(const std::filesystem::path& path, std::string& out, std::string*
 }
 
 
+namespace {
+
+std::string unique_temp_suffix() {
+    static std::atomic<uint64_t> counter{0};
+    const uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t t = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    std::ostringstream ss;
+    ss << ".tmp-" << std::hex << t << '-' << std::dec << n;
+    return ss.str();
+}
+
+#ifdef _WIN32
+bool write_through_temp_windows(const std::filesystem::path& tmp,
+                                const std::filesystem::path& path,
+                                const std::string& content,
+                                bool owner_only, std::string* error) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    if (owner_only) {
+        // Build the protected owner-only DACL before creating the file so
+        // there is no permissive window and inherited ACEs are never applied.
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) {
+            if (error) *error = "could not build owner-only DACL";
+            return false;
+        }
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+    HANDLE handle = CreateFileW(tmp.wstring().c_str(), GENERIC_WRITE, 0,
+                                owner_only ? &sa : nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sd) LocalFree(sd);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (error) *error = "could not open temporary file " + tmp.generic_string();
+        return false;
+    }
+    size_t written = 0;
+    bool ok = true;
+    while (written < content.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<size_t>(content.size() - written, 1024u * 1024u));
+        DWORD got = 0;
+        if (!WriteFile(handle, content.data() + written, chunk, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        written += got;
+    }
+    if (ok && !FlushFileBuffers(handle)) ok = false;
+    CloseHandle(handle);
+    if (!ok) {
+        if (error) *error = "failed while writing " + tmp.generic_string();
+        DeleteFileW(tmp.wstring().c_str());
+        return false;
+    }
+    // Replace atomically in one call; never delete the destination first.
+    if (!MoveFileExW(tmp.wstring().c_str(), path.wstring().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD e = GetLastError();
+        if (error) *error = "could not replace " + path.generic_string() +
+            " (Win32 " + std::to_string(static_cast<unsigned long>(e)) + ")";
+        DeleteFileW(tmp.wstring().c_str());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool write_file_owner_only(const std::filesystem::path& path, const std::string& content,
                            std::string* error) {
-#ifdef _WIN32
-    // Write via atomic_write_file, then set an explicit DACL for the
-    // current user only (no inheritance from a permissive parent dir).
-    if (!atomic_write_file(path, content, error)) return false;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    // D:P = protected DACL, (A;;FA;;;owner) = full access for owner SID string.
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            "D:P(A;;FA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) {
-        if (error) *error = "could not build owner-only DACL";
-        LocalFree(sd);
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (error) *error = "could not create parent directory: " + ec.message();
+            return false;
+        }
+    }
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::filesystem::path tmp = path.string() + unique_temp_suffix();
+        if (write_through_temp_windows(tmp, path, content, true, error)) return true;
+        // CreateFileW CREATE_NEW only fails here if the name collided.
+        if (error && error->find("could not open temporary file") != std::string::npos) continue;
         return false;
     }
-    if (!SetFileSecurityA(path.generic_string().c_str(), DACL_SECURITY_INFORMATION, sd)) {
-        if (error) *error = "could not restrict token file ACL: " + path.generic_string();
-        LocalFree(sd);
-        return false;
-    }
-    LocalFree(sd);
-    return true;
+    if (error) *error = "could not create a unique temporary file for " + path.generic_string();
+    return false;
+}
 #else
+} // namespace
+
+bool write_file_owner_only(const std::filesystem::path& path, const std::string& content,
+                           std::string* error) {
     // Create 0600 from the start so there is no permissive window.
     mode_t old_umask = ::umask(0077);
     bool ok = atomic_write_file(path, content, error);
     ::umask(old_umask);
     if (ok) ::chmod(path.c_str(), 0600);
     return ok;
-#endif
 }
+#endif
 
 bool ensure_directory(const std::filesystem::path& path, std::string* error) {
     std::error_code ec;
@@ -115,11 +191,17 @@ bool atomic_write_file(const std::filesystem::path& path, const std::string& con
             return false;
         }
     }
-
-    std::filesystem::path tmp = path;
-    tmp.replace_extension(".tmp");
-    if (tmp == path) tmp = path.string() + ".tmp";
-
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const std::filesystem::path tmp = path.string() + unique_temp_suffix();
+        if (write_through_temp_windows(tmp, path, content, false, error)) return true;
+        if (error && error->find("could not open temporary file") != std::string::npos) continue;
+        return false;
+    }
+    if (error) *error = "could not create a unique temporary file for " + path.generic_string();
+    return false;
+#else
+    const std::filesystem::path tmp = path.string() + unique_temp_suffix();
     {
         std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
         if (!file.is_open()) {
@@ -135,21 +217,14 @@ bool atomic_write_file(const std::filesystem::path& path, const std::string& con
             return false;
         }
     }
-
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
-        // Windows refuses to replace an existing file through rename in some
-        // configurations. Remove the destination and retry once.
-        std::filesystem::remove(path, ec);
-        ec.clear();
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) {
-            if (error) *error = "could not replace " + path.generic_string() + ": " + ec.message();
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
+        if (error) *error = "could not replace " + path.generic_string() + ": " + ec.message();
+        std::filesystem::remove(tmp, ec);
+        return false;
     }
     return true;
+#endif
 }
 
 std::string utc_now_iso8601() {

@@ -67,7 +67,7 @@ PluginInstance* active_inst(lua_State* L, LuauSandbox* sb) {
     if (!sb) return nullptr;
     PluginInstance* inst = sb->host_ctx.plugin_instance;
     if (!inst || !inst->manager) return nullptr;
-    if (inst->sandbox.get() != nullptr && inst->sandbox.get() != sb) return nullptr;
+    if (inst->sandbox.get() != sb) return nullptr;
     return inst;
 }
 
@@ -1533,6 +1533,35 @@ int fn_studio_get_clipboard(lua_State* L) {
 // Picked-path files and project files
 // ---------------------------------------------------------------------------
 
+bool normalize_picked_path(const std::string& in, std::string& out, std::string& error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path p(in);
+    if (in.empty() || !p.is_absolute()) {
+        error = "picked path must be absolute";
+        return false;
+    }
+    const fs::file_status st = fs::symlink_status(p, ec);
+    if (!ec && fs::is_symlink(st)) {
+        error = "picked path is a symlink";
+        return false;
+    }
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(p.wstring().c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        error = "picked path is a reparse point";
+        return false;
+    }
+#endif
+    const fs::path canonical = fs::weakly_canonical(p, ec);
+    if (ec || canonical.empty()) {
+        error = "cannot resolve picked path";
+        return false;
+    }
+    out = canonical.string();
+    return true;
+}
+
 int fn_studio_pick_file(lua_State* L) {
     LuauSandbox* sb = up_sb(L);
     PluginInstance* inst = need_inst(L, sb);
@@ -1572,9 +1601,14 @@ int fn_studio_pick_file(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    if (mode == "write") inst->picked_write.insert(picked);
-    else inst->picked_read.insert(picked);
-    lua_pushlstring(L, picked.data(), picked.size());
+    std::string normalized, nerr;
+    if (!normalize_picked_path(picked, normalized, nerr)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (mode == "write") inst->picked_write.insert(normalized);
+    else inst->picked_read.insert(normalized);
+    lua_pushlstring(L, normalized.data(), normalized.size());
     return 1;
 }
 
@@ -1589,12 +1623,13 @@ int fn_studio_read_file(lua_State* L) {
         luaL_error(L, "ERR_INVALID_ARG ReadFile expects a picked file path");
         return 0;
     }
-    if (!inst->picked_read.count(path)) {
+    std::string resolved, nerr;
+    if (!normalize_picked_path(path, resolved, nerr) || !inst->picked_read.count(resolved)) {
         luaL_error(L, "ERR_INVALID_ARG ReadFile path was not picked through studio:PickFile");
         return 0;
     }
     std::string data, err;
-    if (!io::read_file(path, data, &err, kMaxFileBytes)) {
+    if (!io::read_file(resolved, data, &err, kMaxFileBytes)) {
         luaL_error(L, "ERR_INVALID_ARG cannot read file: %s", err.c_str());
         return 0;
     }
@@ -1618,7 +1653,8 @@ int fn_studio_write_file(lua_State* L) {
         luaL_error(L, "ERR_INVALID_ARG WriteFile expects (picked_path, string_content)");
         return 0;
     }
-    if (!inst->picked_write.count(path)) {
+    std::string resolved, nerr;
+    if (!normalize_picked_path(path, resolved, nerr) || !inst->picked_write.count(resolved)) {
         luaL_error(L, "ERR_INVALID_ARG WriteFile path was not picked through studio:PickFile");
         return 0;
     }
@@ -1627,7 +1663,7 @@ int fn_studio_write_file(lua_State* L) {
         return 0;
     }
     std::string err;
-    if (!io::atomic_write_file(path, content, &err)) {
+    if (!io::atomic_write_file(resolved, content, &err)) {
         luaL_error(L, "ERR_INTERNAL cannot write file: %s", err.c_str());
         return 0;
     }
@@ -1921,10 +1957,11 @@ int fn_studio_begin_undo(lua_State* L) {
     LuauSandbox* sb = up_sb(L);
     PluginInstance* inst = need_inst(L, sb);
     if (!inst) return 0;
+    if (!require_cap(L, inst, "studio_scene_write", "BeginUndo")) return 0;
     const int base = arg_start(L);
     std::string label;
     if (lua_gettop(L) >= base && lua_type(L, base) == LUA_TSTRING) read_string(L, base, label);
-    inst->manager->begin_undo(label);
+    inst->manager->begin_undo(label, inst->state_key);
     return 0;
 }
 
@@ -1932,7 +1969,8 @@ int fn_studio_end_undo(lua_State* L) {
     LuauSandbox* sb = up_sb(L);
     PluginInstance* inst = need_inst(L, sb);
     if (!inst) return 0;
-    inst->manager->end_undo();
+    if (!require_cap(L, inst, "studio_scene_write", "EndUndo")) return 0;
+    inst->manager->end_undo(inst->state_key);
     return 0;
 }
 

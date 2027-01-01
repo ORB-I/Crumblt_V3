@@ -195,8 +195,8 @@ public:
     // Undo support: hooks/callbacks run inside a scene transaction; a
     // successful edit is pushed as one undo entry, an error rolls back.
     bool undo_last(std::string& error);
-    void begin_undo(const std::string& label);
-    void end_undo();
+    void begin_undo(const std::string& label, const std::string& owner = {});
+    void end_undo(const std::string& owner = {});
     size_t undo_depth() const { return undo_stack_.size(); }
 
     // Capability helpers used by the Luau plugin API layer.
@@ -288,6 +288,7 @@ private:
     bool in_undo_scope_{false};
     std::string undo_scope_before_;
     std::string manual_undo_label_;
+    std::string manual_undo_owner_;
     std::string last_installed_id_;
     uint64_t ui_revision_{1};
     std::unordered_map<uint32_t, entt::entity> internal_idmap_;

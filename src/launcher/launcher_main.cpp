@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 #include <iostream>
 #ifndef CRUMBLT_LAUNCHER_STUDIO
 #define CRUMBLT_LAUNCHER_STUDIO 0
@@ -101,7 +102,22 @@ static bool prepare_token_env(const std::filesystem::path& exe){
   std::string err;
   return crumblt::launcher::acquire_launcher_token(supa,sess,tok,crumblt::io::kDefaultSupervisorUrl,err);
 }
-static bool has_flag(const std::string& s,const char* f){ return s.find(f)!=std::string::npos; }
+static bool has_flag(const std::string& cmdline,const char* flag){
+  // Tokenize the command line (respecting double quotes) and compare whole
+  // tokens so paths/URLs containing a flag substring never change behavior.
+  std::vector<std::string> args; std::string cur; bool in_quotes=false;
+  for(char c: cmdline){
+    if(c=='"'){ in_quotes=!in_quotes; continue; }
+    if(!in_quotes && (c==' '||c=='\t'||c=='\r'||c=='\n')){
+      if(!cur.empty()){ args.push_back(cur); cur.clear(); }
+      continue;
+    }
+    cur.push_back(c);
+  }
+  if(!cur.empty()) args.push_back(cur);
+  for(const auto& a: args) if(a==flag) return true;
+  return false;
+}
 int WINAPI WinMain(HINSTANCE hi,HINSTANCE,LPSTR cmdline,int){
   std::string mode=cmdline?cmdline:"";
   if(has_flag(mode,"--uninstall")){ crumblt::launcher::unregister_installed_app(g_app); return 0; }

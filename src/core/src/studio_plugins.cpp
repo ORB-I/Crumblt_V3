@@ -418,7 +418,7 @@ bool PluginManager::restore_scene(const std::string& snapshot_json, std::string&
     return true;
 }
 
-void PluginManager::begin_undo(const std::string& label) {
+void PluginManager::begin_undo(const std::string& label, const std::string& owner) {
     std::string clean = io::sanitize_log_text(label, 96);
     if (clean.empty()) clean = "plugin edit";
     if (hook_depth_ > 0) {
@@ -429,10 +429,13 @@ void PluginManager::begin_undo(const std::string& label) {
     undo_scope_before_ = registry_ ? snapshot_scene() : std::string();
     in_undo_scope_ = true;
     manual_undo_label_ = clean;
+    manual_undo_owner_ = owner;
 }
 
-void PluginManager::end_undo() {
+void PluginManager::end_undo(const std::string& owner) {
     if (!in_undo_scope_ || hook_depth_ > 0) return;
+    // Only the plugin that opened the manual transaction may close it.
+    if (!owner.empty() && !manual_undo_owner_.empty() && owner != manual_undo_owner_) return;
     in_undo_scope_ = false;
     if (registry_ && !undo_scope_before_.empty()) {
         const std::string after = snapshot_scene();
@@ -444,6 +447,7 @@ void PluginManager::end_undo() {
     }
     undo_scope_before_.clear();
     manual_undo_label_.clear();
+    manual_undo_owner_.clear();
 }
 
 bool PluginManager::undo_last(std::string& error) {
@@ -648,11 +652,16 @@ bool PluginManager::create_runtime(PluginInstance& inst, bool call_enable, std::
         return false;
     }
     const std::string mod_name = "plugin:" + inst.manifest.id + "/" + inst.manifest.entry;
-    if (!sb->load_source(entry_src, mod_name, false)) {
-        error = sb->last_error.empty() ? "plugin entry failed to load" : sb->last_error;
+    // Assign before running the entry chunk so active_inst() can verify that
+    // API calls come from the current sandbox (and reject stale closures from
+    // a previous instance) while still allowing top-level plugin setup.
+    inst.sandbox = std::move(sb);
+    if (!inst.sandbox->load_source(entry_src, mod_name, false)) {
+        error = inst.sandbox->last_error.empty() ? "plugin entry failed to load"
+                                                 : inst.sandbox->last_error;
+        inst.sandbox.reset();
         return false;
     }
-    inst.sandbox = std::move(sb);
     drain_output_to_logs(*this, inst);
 
     if (call_enable && has_global_function(inst.sandbox.get(), "on_enable")) {

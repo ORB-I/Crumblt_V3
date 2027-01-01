@@ -108,6 +108,22 @@ namespace {
 
     // Shared helpers live in crumblt::physics (nlerp_rotation,
     // smooth_damp_position) so client and Studio interpolate identically.
+
+    constexpr size_t kMaxChatMessages = 200;
+    constexpr size_t kMaxChatTextBytes = 512;
+    void append_chat_message(std::vector<WorldChatMessage>& log, const std::string& sender,
+                             const std::string& text) {
+        if (text.empty()) return;
+        WorldChatMessage msg;
+        msg.sender = crumblt::io::sanitize_log_text(sender, 64);
+        msg.text = crumblt::io::sanitize_log_text(text, kMaxChatTextBytes);
+        if (msg.text.empty()) return;
+        log.push_back(std::move(msg));
+        if (log.size() > kMaxChatMessages) {
+            log.erase(log.begin(), log.begin() + static_cast<std::ptrdiff_t>(
+                log.size() - kMaxChatMessages));
+        }
+    }
 } // namespace
 
 static void send_chat_message(ENetPeer* peer, ENetHost* client, const std::string& sender, const std::string& text) {
@@ -520,11 +536,11 @@ bool WorldRuntime::Impl::init() {
 
     if (!params.initial_chat.empty()) {
         if (peer && client) send_chat_message(peer, client, client_name, params.initial_chat);
-        chat_log.push_back({client_name, params.initial_chat});
+        append_chat_message(chat_log, client_name, params.initial_chat);
         std::cout << "[" << client_name << "] Dispatched initial chat message: \""
-                  << params.initial_chat << "\"\n";
+                  << crumblt::io::sanitize_log_text(params.initial_chat, 512) << "\"\n";
         crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
-            "ClientChat", "Sent chat: " + params.initial_chat);
+            "ClientChat", "Sent chat: " + crumblt::io::sanitize_log_text(params.initial_chat, 256));
     }
 
     const bool gui = !params.headless && params.window && params.gl_context;
@@ -548,9 +564,9 @@ bool WorldRuntime::Impl::init() {
 void WorldRuntime::Impl::send_chat(const std::string& text) {
     if (text.empty()) return;
     if (peer && client) send_chat_message(peer, client, client_name, text);
-    chat_log.push_back({client_name, text});
+    append_chat_message(chat_log, client_name, text);
     crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
-        "ClientChat", "Sent chat: " + text);
+        "ClientChat", "Sent chat: " + crumblt::io::sanitize_log_text(text, 256));
 }
 
 bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input) {
@@ -741,12 +757,15 @@ bool WorldRuntime::Impl::step(const WorldInput& input, bool allow_gameplay_input
                 if (ptype == "chat_message") {
                     const std::string sender = root["sender"].as_string();
                     const std::string text = root["text"].as_string();
-                    if (!text.empty()) chat_log.push_back({sender, text});
+                    append_chat_message(chat_log, sender, text);
+                    const std::string safe_sender = crumblt::io::sanitize_log_text(sender, 64);
+                    const std::string safe_text = crumblt::io::sanitize_log_text(text, 512);
                     std::cout << "\n=======================================================\n";
-                    std::cout << " [CHAT] [" << sender << "]: " << text << "\n";
+                    std::cout << " [CHAT] [" << safe_sender << "]: " << safe_text << "\n";
                     std::cout << "=======================================================\n\n";
                     crumblt::log::info(current_snapshot.tick, static_cast<int32_t>(my_entity_id), -1,
-                        "ClientChat", "Received chat from " + sender + ": " + text);
+                        "ClientChat", "Received chat from " + safe_sender + ": " +
+                        crumblt::io::sanitize_log_text(text, 256));
                 } else if (ptype == "script_event") {
                     // Scripting API v2 events bridge: services.Shared.Events
                     // fired by server scripts and relayed over reliable channel 0.

@@ -339,12 +339,37 @@ static bool install_one(const fs::path& root, AppKind a, const AppEntry& e, cons
     fs::remove_all(staging,ec);
     return false;
   }
-  fs::remove_all(target,ec);
+  // Swap via a sibling backup so a failed rename never leaves the app
+  // without a usable version directory. Never delete the old install first.
+  const fs::path backup=app_base/(ver+".old-"+std::to_string(
+      static_cast<unsigned long>(GetCurrentProcessId()))+"-"+std::to_string(
+      static_cast<unsigned long long>(GetTickCount64())));
+  if(!is_direct_child_of(app_base,backup)){
+    error="refusing unsafe backup path"; fs::remove_all(staging,ec); return false;
+  }
+  bool had_target=fs::exists(target,ec);
+  if(had_target){
+    ec.clear();
+    fs::rename(target,backup,ec);
+    if(ec){ // running exe may lock target; if prior copy usable, keep it
+      if(exe_runnable(target/app_exe_name(a))){ fs::remove_all(staging,ec); return true; }
+      fs::remove_all(backup,ec);
+      error="could not stage previous version for replacement: "+ec.message();
+      fs::remove_all(staging,ec); return false;
+    }
+  }
+  ec.clear();
   fs::rename(staging,target,ec);
-  if(ec){ // running exe may lock target; if prior copy usable, keep it
-    if(exe_runnable(target/app_exe_name(a))){ fs::remove_all(staging,ec); return true; }
+  if(ec){
+    std::error_code rec;
+    if(had_target) fs::rename(backup,target,rec);
+    if(!fs::exists(target,rec) && exe_runnable(backup/app_exe_name(a))){
+      std::error_code rec2; fs::rename(backup,target,rec2);
+    }
+    fs::remove_all(staging,ec);
     error="could not install version dir: "+ec.message(); return false;
   }
+  if(had_target) fs::remove_all(backup,ec);
   return true;
 }
 Progress run_update(const Options& opts, const ProgressFn& emit){

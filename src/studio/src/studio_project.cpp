@@ -1,4 +1,5 @@
 #include "studio_all.hpp"
+#include "crumblt/core/io.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -194,6 +195,19 @@ std::string sanitize_file_stem(const std::string& raw) {
     }
     // Avoid trailing dots/spaces which are awkward on Windows.
     while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
+    // Strip leading dots so generated files are never hidden ("." / "..").
+    size_t first = out.find_first_not_of(". ");
+    out = first == std::string::npos ? std::string() : out.substr(first);
+    while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
+    if (out.empty()) return out;
+    // Prefix Windows reserved device names (CON, PRN, AUX, NUL, COM1-9,
+    // LPT1-9), including names before an extension.
+    std::string stem = out.substr(0, out.find('.'));
+    for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    const bool reserved = stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+        (stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) &&
+         stem[3] >= '1' && stem[3] <= '9');
+    if (reserved) out = "_" + out;
     return out;
 }
 
@@ -258,16 +272,15 @@ bool save_project_to_file(ProjectState& project, const crumblt::Registry& regist
         return false;
     }
     // M5: persist the authored StarterGui next to the project file as a
-    // sidecar (<path>.ui.json). Best-effort: the room snapshot itself stays
-    // loadable without it.
+    // sidecar (<path>.ui.json) through an atomic write. A sidecar failure is
+    // a save failure: keep the project dirty instead of silently losing edits.
     {
         const std::string ui_path = path + ".ui.json";
         const std::string ui_json = project.starter_gui.to_json();
-        std::ofstream ui_out(ui_path, std::ios::binary | std::ios::trunc);
-        if (ui_out) {
-            ui_out.write(ui_json.data(), static_cast<std::streamsize>(ui_json.size()));
-        } else {
-            std::cout << "[Studio] Warning: could not write GUI sidecar " << ui_path << "\n";
+        std::string ui_err;
+        if (!crumblt::io::atomic_write_file(ui_path, ui_json, &ui_err)) {
+            error = "Failed to save GUI sidecar " + ui_path + ": " + ui_err;
+            return false;
         }
     }
     project.current_path = path;
@@ -339,16 +352,20 @@ void create_new_project(ProjectState& project, crumblt::Registry& registry, entt
 
 std::string resolve_relative_file(const std::string& relative) {
     namespace fs = std::filesystem;
-    std::vector<std::string> candidates = {
-        relative,
-        "../" + relative,
-        "../../" + relative,
-        "../../../" + relative
-    };
-    for (const auto& candidate : candidates) {
-        std::error_code ec;
-        if (fs::exists(candidate, ec)) return candidate;
+    // Root-only resolution: never search parent directories, which could load
+    // an unrelated same-named file outside the current project/workspace.
+    std::error_code ec;
+    const fs::path rel(relative);
+    if (rel.is_absolute()) return relative;
+    const fs::path root = fs::current_path(ec);
+    if (ec) return relative;
+    const fs::path candidate = (root / rel).lexically_normal();
+    const fs::path inside = candidate.lexically_relative(root);
+    if (inside.empty() || inside == "." || inside.is_absolute()) return relative;
+    for (const fs::path& part : inside) {
+        if (part == "..") return relative;
     }
+    if (fs::exists(candidate, ec)) return candidate.string();
     return relative;
 }
 

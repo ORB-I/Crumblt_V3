@@ -268,10 +268,21 @@ QWidget* build_plugin_node(const Value& node, const PluginRenderCtx& ctx, QWidge
     }
     if (type == "Label") {
         auto* w = new QLabel(qs(prop_string(props, "text")), parent);
+        w->setTextFormat(Qt::PlainText);
         w->setWordWrap(prop_bool(props, "wrap", true));
         w->setTextInteractionFlags(Qt::TextSelectableByMouse);
         if (const Value* v = props.find("color"); v && v->is_string()) {
-            w->setStyleSheet(QStringLiteral("color: %1;").arg(qs(v->as_string())));
+            // Only a strict hex color is accepted; rich text/QSS injection via
+            // plugin labels is not possible.
+            const std::string color = v->as_string();
+            bool hex_ok = (color.size() == 4 || color.size() == 5 ||
+                           color.size() == 7 || color.size() == 9) && color[0] == '#';
+            for (size_t i = 1; hex_ok && i < color.size(); ++i) {
+                const char c = color[i];
+                hex_ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+            }
+            if (hex_ok) w->setStyleSheet(QStringLiteral("color: %1;").arg(qs(color)));
         }
         set_accessible(w, "Label");
         return w;
@@ -444,6 +455,7 @@ QWidget* build_plugin_node(const Value& node, const PluginRenderCtx& ctx, QWidge
     }
     // Unknown node type: show a small placeholder rather than failing the whole panel.
     auto* w = new QLabel(QStringLiteral("[%1]").arg(qs(type)), parent);
+    w->setTextFormat(Qt::PlainText);
     w->setStyleSheet(QStringLiteral("color: #8A8A94; font-style: italic;"));
     return w;
 }
@@ -772,7 +784,8 @@ void StudioWindow::reconfigurePluginsForProject(bool notify_room) {
     std::string err;
     if (plugins_->configure(plugin_ui_->config_dir, root, err)) {
         plugins_->set_scene(&registry, nullptr, nullptr, &selected_entity, nullptr);
-        if (!root.empty()) plugins_->set_asset_dir("assets");
+        // configure() already derives <project_root>/assets; do not override
+        // it with a CWD-relative path.
         plugins_->scan();
         plugins_->startup();
     } else {

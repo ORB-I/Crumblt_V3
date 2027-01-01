@@ -29,6 +29,7 @@
 #endif
 #include <windows.h>
 #include <timeapi.h>
+#include <aclapi.h>
 #endif
 
 #include <SDL3/SDL.h>
@@ -51,6 +52,113 @@
 #include "crumblt_qt_theme.hpp"
 
 namespace {
+
+// Reads a bearer token file only when it is a regular, non-reparse file owned
+// by the current user and within a tight size cap. Used for --bearer-file.
+bool read_bearer_file_secure(const std::string& path, std::string& out, std::string& error) {
+    out.clear();
+#ifdef _WIN32
+    const std::wstring wpath = std::filesystem::path(path).wstring();
+    HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = "could not open bearer file";
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info)) {
+        CloseHandle(handle);
+        error = "could not inspect bearer file";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        CloseHandle(handle);
+        error = "bearer file must not be a symlink or reparse point";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(handle);
+        error = "bearer file is a directory";
+        return false;
+    }
+    const unsigned long long size =
+        (static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (size > 4096) {
+        CloseHandle(handle);
+        error = "bearer file exceeds 4096 bytes";
+        return false;
+    }
+    HANDLE token = nullptr;
+    std::vector<unsigned char> tbuf;
+    PSID user_sid = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        CloseHandle(handle);
+        error = "could not inspect current user";
+        return false;
+    }
+    DWORD need = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &need);
+    tbuf.resize(need);
+    if (need == 0 || !GetTokenInformation(token, TokenUser, tbuf.data(), need, &need)) {
+        CloseHandle(token);
+        CloseHandle(handle);
+        error = "could not read current user";
+        return false;
+    }
+    user_sid = reinterpret_cast<TOKEN_USER*>(tbuf.data())->User.Sid;
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const DWORD sec_res = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                          &owner, nullptr, nullptr, nullptr, &sd);
+    const bool owned = sec_res == ERROR_SUCCESS && owner && EqualSid(owner, user_sid);
+    if (sd) LocalFree(sd);
+    CloseHandle(token);
+    if (!owned) {
+        CloseHandle(handle);
+        error = "bearer file is not owned by the current user";
+        return false;
+    }
+    out.resize(static_cast<size_t>(size));
+    size_t total = 0;
+    while (total < out.size()) {
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size() - total, 4096));
+        if (!ReadFile(handle, out.data() + total, want, &got, nullptr) || got == 0) break;
+        total += got;
+    }
+    CloseHandle(handle);
+    out.resize(total);
+    out = crumblt::io::trim_copy(out);
+    if (out.empty() || out.size() > 512) {
+        out.clear();
+        error = "bearer file is empty or too large";
+        return false;
+    }
+    return true;
+#else
+    std::string raw, ferr;
+    if (!crumblt::io::read_file(path, raw, &ferr, 4096)) {
+        error = "could not read bearer file";
+        return false;
+    }
+    out = crumblt::io::trim_copy(raw);
+    if (out.empty() || out.size() > 512) {
+        error = "bearer file is empty or too large";
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool valid_room_id_arg(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (unsigned char c : id) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
 
 struct EnetScope {
     bool initialized{false};
@@ -342,6 +450,11 @@ int main(int argc, char* argv[]) {
         opts.token_file.size() > 4096 || opts.bearer_file.size() > 4096 ||
         opts.server_ip.size() > 255 || opts.room_id.size() > 64) {
         std::cerr << "[Client] Argument is too long\n";
+        return 2;
+    }
+
+    if (!opts.room_id.empty() && !valid_room_id_arg(opts.room_id)) {
+        std::cerr << "[Client] Invalid room id (allowed: letters, digits, '_' and '-')\n";
         return 2;
     }
 
@@ -762,7 +875,7 @@ int main(int argc, char* argv[]) {
             }
             // Derive the join URL strictly from the supervisor scheme:
             // https:// -> wss://, http:// -> ws://. Never downgrade.
-            ws_path = "/room/" + room;
+            ws_path = "/room/" + crumblt::http::url_encode_component(room);
             std::string ws_error;
             crumblt::http::SecureUrlPolicy sup_policy;
 #ifdef CRUMBLT_ALLOW_PLAINTEXT_REMOTE
@@ -851,10 +964,11 @@ int main(int argc, char* argv[]) {
     qt_opts.bearer_token = !opts.admin_token.empty() ? opts.admin_token : opts.bearer_token;
     if (qt_opts.bearer_token.empty() && !opts.bearer_file.empty()) {
         std::string tok, ferr;
-        if (crumblt::io::read_file(opts.bearer_file, tok, &ferr, 4096)) {
-            tok = crumblt::io::trim_copy(tok);
-            if (!tok.empty() && tok.size() <= 512) qt_opts.bearer_token = tok;
+        if (!read_bearer_file_secure(opts.bearer_file, tok, ferr)) {
+            std::cerr << "[Client] Refusing bearer file: " << ferr << "\n";
+            return 1;
         }
+        qt_opts.bearer_token = tok;
     }
     qt_opts.upload_path = opts.upload_path;
     qt_opts.selected_room = opts.room_id;
