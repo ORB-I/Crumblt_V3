@@ -177,7 +177,7 @@ Shared GL helpers in `src/core/include/crumblt/core/`:
 
 ## 11. Launcher and releases
 
-- `launcher_core.*`: fetch `latest.json` (from `crumblt.com` / GitHub Releases), parse entries `{version, client:{url,sha256}, studio:{url,sha256}}`, download zip to `%LOCALAPPDATA%\Crumblt`, verify SHA-256, extract into versioned folder, record `.crumblt-zipsha256`, launch exe, register in Add/Remove Programs.
+- `launcher_core.*`: fetch `latest.json` from `crumblt.com` / GitHub Releases over HTTPS only (approved hosts, redirects re-validated per hop, downgrade refused), parse entries `{version, client:{url,sha256}, studio:{url,sha256}}` with a strict numeric version grammar and required 64-hex SHA-256 checksums, download zip to `%LOCALAPPDATA%\Crumblt` (length + read failure checked), verify SHA-256, extract into a direct child versioned folder, record `.crumblt-zipsha256`, launch exe, register in Add/Remove Programs. Manifests with an older version than installed never replace the working install.
 - `public-releases/latest.json` is tracked; zips are built by `package_release.ps1` and uploaded by `publish_release.ps1`.
 - `package_release.ps1`: bundles the Qt Studio (`build/qt/src/studio/crumblt-studio.exe`) and Qt Client (`build/qt/src/client/crumblt-client.exe`), both required (for each: Qt exe, `wasmtime.dll`, `SDL3.dll`, `windeployqt` Qt runtime + plugins, MinGW runtime from the Qt kit, LGPLv3/GPLv3 texts + `QT-NOTICE.txt`, README); also produces the stable `crumblt-launcher-setup.zip`. `-QtBin`, `-QtCompilerBin`, `-OutDir` override paths.
 

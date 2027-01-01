@@ -38,6 +38,7 @@ bool parse_pointer(const std::string& body, CurrentPointer& out);
 std::string dump_pointer(const CurrentPointer& p);
 std::string current_version(const std::filesystem::path& root, AppKind a);
 bool version_newer(const std::string& a, const std::string& b);
+bool verify_download_checksum(const std::filesystem::path& file, const std::string& expected_sha256);
 bool download_file(const std::string& url, const std::filesystem::path& dest, const std::function<void(double)>& on_frac, std::string& error);
 std::string sha256_file_hex(const std::filesystem::path& path);
 bool extract_zip(const std::filesystem::path& zip, const std::filesystem::path& dest_dir, std::string& error);

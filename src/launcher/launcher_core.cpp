@@ -11,6 +11,7 @@
 #include <shlobj.h>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -26,11 +27,51 @@ const char* app_display_name(AppKind a){ return a==AppKind::Studio ? "Crumblt St
 static std::string lower(std::string s){ std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return (char)std::tolower(c);}); return s; }
 static const Value* field(const Value& o, const char* k){ return o.find(k); }
 static std::string jstr(const Value& o, const char* k){ const Value* v=o.find(k); return (v&&v->is_string())?v->as_string():""; }
-static bool parse_entry(const Value& o, const char* k, AppEntry& out){
-  const Value* v=o.find(k); if(!v||!v->is_object()) return false;
+static bool valid_version(const std::string& v){
+  if(v.empty()||v.size()>64) return false;
+  int parts=0; size_t start=0;
+  while(start<=v.size()){
+    const size_t dot=v.find('.',start);
+    const std::string part=v.substr(start,dot==std::string::npos?std::string::npos:dot-start);
+    if(part.empty()||part.size()>9) return false;
+    if(part.size()>1&&part[0]=='0') return false;
+    for(char c: part) if(c<'0'||c>'9') return false;
+    if(++parts>4) return false;
+    if(dot==std::string::npos) break;
+    start=dot+1;
+  }
+  return parts>=1;
+}
+static bool valid_sha256_hex(const std::string& s){
+  if(s.size()!=64) return false;
+  for(char c: s) if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false;
+  return true;
+}
+static bool approved_update_url(const std::string& url, std::string& error){
+  if(url.empty()||url.size()>2048||url.find_first_of(" \t\r\n")!=std::string::npos){ error="invalid update URL"; return false; }
+  if(lower(url).rfind("https://",0)!=0){ error="update URL must use https://"; return false; }
+  std::string host; uint16_t port=0; bool tls=false; std::string perr;
+  if(!crumblt::http::parse_base_url(url,host,port,perr,&tls)||!tls){ error="update URL must use https://"; return false; }
+  const std::string h=lower(host);
+  static const char* const kHosts[]={"crumblt.com","www.crumblt.com","github.com",
+    "objects.githubusercontent.com","github-releases.githubusercontent.com"};
+  bool ok=false;
+  for(const char* allowed: kHosts) if(h==allowed){ ok=true; break; }
+  static const std::string kSuffix=".githubusercontent.com";
+  if(!ok&&h.size()>kSuffix.size()&&h.compare(h.size()-kSuffix.size(),kSuffix.size(),kSuffix)==0) ok=true;
+  if(!ok){ error="update URL host is not approved: "+host; return false; }
+  return true;
+}
+static bool parse_entry(const Value& o, const char* k, AppEntry& out, std::string& error){
+  out=AppEntry{};
+  const Value* v=o.find(k); if(!v||!v->is_object()){ error=std::string(k)+" entry is missing"; return false; }
   out.url=crumblt::io::trim_copy(jstr(*v,"url"));
   out.sha256=lower(crumblt::io::trim_copy(jstr(*v,"sha256")));
-  return !out.url.empty();
+  if(out.url.empty()){ error=std::string(k)+" has no download url"; return false; }
+  std::string uerr;
+  if(!approved_update_url(out.url,uerr)){ error=uerr; out=AppEntry{}; return false; }
+  if(!valid_sha256_hex(out.sha256)){ error="sha256 must be 64 hex characters"; out=AppEntry{}; return false; }
+  return true;
 }
 bool parse_manifest(const std::string& body, Manifest& out, std::string& error){
   Value root; std::string pe;
@@ -38,10 +79,12 @@ bool parse_manifest(const std::string& body, Manifest& out, std::string& error){
   std::string_view view=body;
   if(view.size()>=3 && static_cast<unsigned char>(view[0])==0xEF && static_cast<unsigned char>(view[1])==0xBB && static_cast<unsigned char>(view[2])==0xBF) view.remove_prefix(3);
   if(!Value::parse(std::string(view),root,pe)||!root.is_object()){ error="latest.json is not valid JSON: "+pe; return false; }
+  out=Manifest{};
   out.version=crumblt::io::trim_copy(jstr(root,"version"));
-  if(out.version.empty()){ error="latest.json has no version"; return false; }
-  parse_entry(root,"client",out.client);
-  parse_entry(root,"studio",out.studio);
+  if(!valid_version(out.version)){ error="latest.json has an invalid version"; return false; }
+  std::string eerr;
+  if(root.find("client")&&!parse_entry(root,"client",out.client,eerr)){ error="latest.json client: "+eerr; return false; }
+  if(root.find("studio")&&!parse_entry(root,"studio",out.studio,eerr)){ error="latest.json studio: "+eerr; return false; }
   out.notes=jstr(root,"notes");
   if(out.client.url.empty()&&out.studio.url.empty()){ error="latest.json has no download urls"; return false; }
   return true;
@@ -51,6 +94,8 @@ bool parse_pointer(const std::string& body, CurrentPointer& out){
   if(!Value::parse(body,root,pe)||!root.is_object()) return false;
   out.client_version=crumblt::io::trim_copy(jstr(root,"client"));
   out.studio_version=crumblt::io::trim_copy(jstr(root,"studio"));
+  if(!out.client_version.empty()&&!valid_version(out.client_version)) return false;
+  if(!out.studio_version.empty()&&!valid_version(out.studio_version)) return false;
   if(const Value* v=root.find("installed_at")) out.installed_at=v->as_int64(0);
   return true;
 }
@@ -69,8 +114,8 @@ std::filesystem::path install_root(const Options& o){
   if(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,buf)==S_OK&&buf[0]) return fs::path(buf)/"Crumblt";
   return fs::current_path()/"CrumbltData";
 }
-std::filesystem::path version_dir(const fs::path& root, AppKind a, const std::string& v){ return root/app_dir_name(a)/v; }
-std::filesystem::path app_exe(const fs::path& root, AppKind a, const std::string& v){ return version_dir(root,a,v)/app_exe_name(a); }
+std::filesystem::path version_dir(const fs::path& root, AppKind a, const std::string& v){ if(!valid_version(v)) return {}; return root/app_dir_name(a)/v; }
+std::filesystem::path app_exe(const fs::path& root, AppKind a, const std::string& v){ const fs::path d=version_dir(root,a,v); if(d.empty()) return {}; return d/app_exe_name(a); }
 std::filesystem::path pointer_path(const fs::path& root){ return root/"current.json"; }
 static bool exe_runnable(const fs::path& p){ std::error_code ec; return fs::is_regular_file(p,ec); }
 std::string current_version(const fs::path& root, AppKind a){
@@ -87,6 +132,7 @@ std::string current_version(const fs::path& root, AppKind a){
     for(auto& e: fs::directory_iterator(base,ec)){
       if(!e.is_directory()) continue;
       std::string v=e.path().filename().string();
+      if(!valid_version(v)) continue;
       if(exe_runnable(e.path()/app_exe_name(a))){
         if(best.empty()||version_newer(v,best)) best=v;
       }
@@ -95,9 +141,15 @@ std::string current_version(const fs::path& root, AppKind a){
   return best;
 }
 static std::vector<long long> vparts(const std::string& s){
-  std::vector<long long> out; std::string cur;
-  for(char c: s){ if(c=='.'){ out.push_back(cur.empty()?0:std::stoll(cur)); cur.clear(); } else if(std::isdigit((unsigned char)c)) cur+=c; }
-  out.push_back(cur.empty()?0:std::stoll(cur));
+  std::vector<long long> out; long long cur=0; bool have=false;
+  auto flush=[&](){ out.push_back(have?cur:0); cur=0; have=false; };
+  for(char c: s){
+    if(c=='.'){ flush(); continue; }
+    if(c<'0'||c>'9') continue;
+    if(cur>99999999999LL){ have=true; continue; }
+    cur=cur*10+(c-'0'); have=true;
+  }
+  flush();
   return out;
 }
 bool version_newer(const std::string& a, const std::string& b){
@@ -109,24 +161,60 @@ bool version_newer(const std::string& a, const std::string& b){
 bool download_file(const std::string& url, const fs::path& dest, const std::function<void(double)>& on_frac, std::string& error){
   std::error_code ec; fs::create_directories(dest.parent_path(),ec);
   fs::remove(dest,ec);
+  std::string uerr;
+  if(!approved_update_url(url,uerr)){ error="download refused: "+uerr; return false; }
   HINTERNET inet=InternetOpenA("CrumbltLauncher/1.0",INTERNET_OPEN_TYPE_PRECONFIG,nullptr,nullptr,0);
   if(!inet){ error="could not initialise downloader"; return false; }
-  HINTERNET req=InternetOpenUrlA(inet,url.c_str(),nullptr,0,INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_SECURE,0);
-  if(!req){ error="download failed for "+url; InternetCloseHandle(inet); return false; }
+  std::string current=url;
+  HINTERNET req=nullptr;
+  for(int hop=0;hop<=6;hop++){
+    if(!approved_update_url(current,uerr)){ error="download refused: "+uerr; InternetCloseHandle(inet); return false; }
+    req=InternetOpenUrlA(inet,current.c_str(),nullptr,0,
+      INTERNET_FLAG_RELOAD|INTERNET_FLAG_NO_CACHE_WRITE|INTERNET_FLAG_SECURE|INTERNET_FLAG_NO_AUTO_REDIRECT,0);
+    if(!req){ error="download failed for "+current; InternetCloseHandle(inet); return false; }
+    DWORD status=0, status_size=sizeof(status);
+    if(!HttpQueryInfoA(req,HTTP_QUERY_STATUS_CODE|HTTP_QUERY_FLAG_NUMBER,&status,&status_size,nullptr)){
+      error="download failed: no HTTP status"; InternetCloseHandle(req); InternetCloseHandle(inet); return false;
+    }
+    if(status>=300&&status<400){
+      char loc[2048]{}; DWORD loc_size=sizeof(loc)-1;
+      if(!HttpQueryInfoA(req,HTTP_QUERY_LOCATION,loc,&loc_size,nullptr)||loc_size==0){
+        error="download redirect without Location"; InternetCloseHandle(req); InternetCloseHandle(inet); return false;
+      }
+      loc[sizeof(loc)-1]=0;
+      std::string next(loc, strnlen(loc, sizeof(loc)));
+      while(!next.empty()&&(next.back()=='\r'||next.back()=='\n'||next.back()==' '||next.back()=='\t')) next.pop_back();
+      InternetCloseHandle(req); req=nullptr;
+      std::string rerr;
+      if(!approved_update_url(next,rerr)){ error="download redirect refused: "+rerr; InternetCloseHandle(inet); return false; }
+      current=next; continue;
+    }
+    if(status!=200){
+      error="download failed: HTTP "+std::to_string((unsigned long)status);
+      InternetCloseHandle(req); InternetCloseHandle(inet); return false;
+    }
+    break;
+  }
+  if(!req){ error="too many download redirects"; InternetCloseHandle(inet); return false; }
   DWORD clen=0; DWORD clen_size=sizeof(clen);
   BOOL have_len=HttpQueryInfoA(req,HTTP_QUERY_CONTENT_LENGTH|HTTP_QUERY_FLAG_NUMBER,&clen,&clen_size,nullptr);
   std::ofstream out(dest,std::ios::binary|std::ios::trunc);
   if(!out){ error="could not write "+dest.string(); InternetCloseHandle(req); InternetCloseHandle(inet); return false; }
-  char buf[65536]; DWORD got=0; unsigned long long total=0; bool ok=true;
-  while(InternetReadFile(req,buf,sizeof(buf),&got)){
+  char buf[65536]; unsigned long long total=0; bool read_ok=true;
+  for(;;){
+    DWORD got=0;
+    if(!InternetReadFile(req,buf,sizeof(buf),&got)){ read_ok=false; break; }
     if(got==0) break;
-    out.write(buf,got); total+=got;
+    out.write(buf,got);
+    if(!out){ read_ok=false; break; }
+    total+=got;
     if(on_frac) on_frac(have_len&&clen>0? std::min(1.0,(double)total/(double)clen) : -1.0);
   }
-  if(GetLastError()!=ERROR_SUCCESS&&total==0) ok=false;
   out.close();
   InternetCloseHandle(req); InternetCloseHandle(inet);
-  if(!ok||!out.good()){ error="download interrupted"; fs::remove(dest,ec); return false; }
+  if(!read_ok||!out.good()||(have_len&&clen>0&&total!=(unsigned long long)clen)){
+    error="download interrupted"; fs::remove(dest,ec); return false;
+  }
   return true;
 }
 std::string sha256_file_hex(const fs::path& path){
@@ -137,8 +225,11 @@ std::string sha256_file_hex(const fs::path& path){
 static fs::path zip_marker_path(const fs::path& version_directory){
   return version_directory / ".crumblt-zipsha256";
 }
+bool verify_download_checksum(const fs::path& file, const std::string& expected_sha256){
+  return valid_sha256_hex(expected_sha256)&&sha256_file_hex(file)==expected_sha256;
+}
 static bool installed_content_matches(const fs::path& version_directory, const std::string& zip_sha256){
-  if(zip_sha256.empty()) return exe_runnable(version_directory / app_exe_name(AppKind::Client)) || exe_runnable(version_directory / app_exe_name(AppKind::Studio));
+  if(!valid_sha256_hex(zip_sha256)) return false;
   std::string body; std::string err;
   if(!crumblt::io::read_file(zip_marker_path(version_directory),body,&err)) return false;
   while(!body.empty() && (body.back()=='\n' || body.back()=='\r' || body.back()==' ' || body.back()=='\t')) body.pop_back();
@@ -176,12 +267,15 @@ static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
   for(auto& u0: urls){
     crumblt::http::Options ho; ho.timeout_ms=15000; ho.max_response_bytes=2*1024*1024;
     std::string u=u0;
+    std::string uerr;
+    if(!approved_update_url(u,uerr)){ last=uerr; continue; }
     for(int hop=0;hop<6;hop++){
       auto resp=crumblt::http::request("GET",u,{},{},ho);
       if(resp.status>=300&&resp.status<400){
         std::string loc=resp.header("location");
         if(loc.empty()){ last="redirect without Location"; break; }
-        if(loc.rfind("http",0)!=0) break; // only absolute redirects here
+        std::string rerr;
+        if(!approved_update_url(loc,rerr)){ last="manifest redirect refused: "+rerr; break; }
         u=loc; continue;
       }
       if(resp.ok()&&parse_manifest(resp.body,m,last)) return true;
@@ -191,7 +285,27 @@ static bool fetch_manifest(const Options& o, Manifest& m, std::string& err){
   }
   err=last; return false;
 }
+static bool is_direct_child_of(const fs::path& base, const fs::path& child){
+  std::error_code ec;
+  const fs::path b=fs::absolute(base,ec).lexically_normal();
+  if(ec) return false;
+  ec.clear();
+  const fs::path c=fs::absolute(child,ec).lexically_normal();
+  if(ec) return false;
+  if(c.parent_path()!=b) return false;
+  const std::string name=c.filename().string();
+  return !name.empty()&&name!="."&&name!="..";
+}
 static bool install_one(const fs::path& root, AppKind a, const AppEntry& e, const std::string& ver, const ProgressFn& emit, double base, double span, std::string& error){
+  if(!valid_version(ver)){ error="invalid version in update manifest"; return false; }
+  if(!approved_update_url(e.url,error)){ error="download refused: "+error; return false; }
+  if(!valid_sha256_hex(e.sha256)){ error="update manifest has a missing or invalid checksum"; return false; }
+  const fs::path app_base=root/app_dir_name(a);
+  const fs::path target=version_dir(root,a,ver);
+  const fs::path staging=app_base/(ver+".tmp-staging");
+  if(!is_direct_child_of(app_base,target)||!is_direct_child_of(app_base,staging)){
+    error="refusing unsafe install path"; return false;
+  }
   Progress p; p.status="Updating "+std::string(app_display_name(a))+" to v"+ver+"...";
   if(emit){ p.fraction=base; emit(p); }
   fs::path tmpdir=root/".tmp";
@@ -199,21 +313,32 @@ static bool install_one(const fs::path& root, AppKind a, const AppEntry& e, cons
   fs::path zip=tmpdir/(std::string(app_dir_name(a))+"-"+ver+".zip");
   auto onf=[&](double f){ if(emit){ Progress q; q.status=p.status; q.fraction=(f<0? base+span*0.5 : base+span*0.7*f); emit(q);} };
   if(!download_file(e.url,zip,onf,error)){ error="download failed: "+error; return false; }
-  if(!e.sha256.empty()){
-    if(emit){ Progress q; q.status="Verifying download..."; q.fraction=base+span*0.75; emit(q); }
+  if(emit){ Progress q; q.status="Verifying download..."; q.fraction=base+span*0.75; emit(q); }
+  if(!verify_download_checksum(zip,e.sha256)){
     std::string got=sha256_file_hex(zip);
-    if(got!=e.sha256){ error="checksum mismatch for "+std::string(app_display_name(a))+" (expected "+e.sha256+", got "+got+")"; fs::remove(zip,ec); return false; }
+    error="checksum mismatch for "+std::string(app_display_name(a))+" (expected "+e.sha256+", got "+got+")";
+    fs::remove(zip,ec); return false;
   }
-  fs::path target=version_dir(root,a,ver);
   // Already the exact zip content we verified? Then nothing to swap.
   if(installed_content_matches(target,e.sha256)){ fs::remove(zip,ec); return true; }
-  fs::path staging=root/app_dir_name(a)/(ver+".tmp-staging");
   fs::remove_all(staging,ec); fs::create_directories(staging,ec);
   if(!extract_zip(zip,staging,error)){ fs::remove_all(staging,ec); fs::remove(zip,ec); return false; }
   fs::remove(zip,ec);
   if(!exe_runnable(staging/app_exe_name(a))){ error=std::string(app_display_name(a))+" zip did not contain "+app_exe_name(a); fs::remove_all(staging,ec); return false; }
   // Stamp the verified zip hash BEFORE the swap commits.
-  { std::string werr; crumblt::io::atomic_write_file(zip_marker_path(staging), e.sha256+"\n", &werr); }
+  {
+    std::string werr;
+    if(!crumblt::io::atomic_write_file(zip_marker_path(staging), e.sha256+"\n", &werr)){
+      error="could not stamp install directory: "+werr;
+      fs::remove_all(staging,ec);
+      return false;
+    }
+  }
+  if(!is_direct_child_of(app_base,target)||!is_direct_child_of(app_base,staging)){
+    error="refusing unsafe install path";
+    fs::remove_all(staging,ec);
+    return false;
+  }
   fs::remove_all(target,ec);
   fs::rename(staging,target,ec);
   if(ec){ // running exe may lock target; if prior copy usable, keep it
@@ -241,6 +366,9 @@ Progress run_update(const Options& opts, const ProgressFn& emit){
   Manifest m; std::string merr;
   if(!fetch_manifest(opts,m,merr)) return fallback("could not reach the update server ("+merr+").");
   std::string cur=current_version(root,opts.app);
+  if(!cur.empty()&&version_newer(cur,m.version)){
+    return fallback("update manifest version v"+m.version+" is older than installed v"+cur+".");
+  }
   const AppEntry& mine=(opts.app==AppKind::Studio?m.studio:m.client);
   bool mine_ok=false, other_ok=false;
   std::string other_note;
