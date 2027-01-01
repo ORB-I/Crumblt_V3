@@ -32,7 +32,8 @@ param(
   [string]$Root = '',
   [string]$InstallDir = (Join-Path $env:ProgramFiles 'Crumblt\Supervisor'),
   [int]$Port = 8080,
-  [int]$RestartDelaySeconds = 5
+  [int]$RestartDelaySeconds = 5,
+  [string]$CompilerBin = 'C:\mingw64\bin'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -232,12 +233,21 @@ function Invoke-Install {
   Copy-Item -LiteralPath $supervisorExe -Destination (Join-Path $dstSupervisorDir 'crumblt-supervisor.exe') -Force
   Copy-Item -LiteralPath $serverExe -Destination (Join-Path $dstServerDir 'crumblt-server.exe') -Force
   foreach ($dll in @('wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
-    foreach ($srcDir in @((Join-Path $Root 'build\src\server'), (Join-Path $Root 'build\src\supervisor'))) {
+    foreach ($srcDir in @((Join-Path $Root 'build\src\server'), (Join-Path $Root 'build\src\supervisor'), $CompilerBin)) {
       $srcDll = Join-Path $srcDir $dll
       if (Test-Path -LiteralPath $srcDll) {
         Copy-Item -LiteralPath $srcDll -Destination (Join-Path $dstServerDir $dll) -Force
         Copy-Item -LiteralPath $srcDll -Destination (Join-Path $dstSupervisorDir $dll) -Force
         break
+      }
+    }
+  }
+  # The supervisor and room server are MinGW builds: without these runtime
+  # DLLs the SYSTEM service exits immediately with 0xC0000135 (DLL not found).
+  foreach ($dll in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+    foreach ($dst in @($dstSupervisorDir, $dstServerDir)) {
+      if (-not (Test-Path -LiteralPath (Join-Path $dst $dll))) {
+        throw ("missing {0} for the installed binaries; put the MinGW runtime DLLs in {1} or pass -CompilerBin" -f $dll, $CompilerBin)
       }
     }
   }
