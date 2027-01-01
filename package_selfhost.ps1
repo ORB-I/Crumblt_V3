@@ -1,5 +1,5 @@
 # Package the self-hosted server bundle (supervisor + room server + runtime).
-# Usage: powershell -ExecutionPolicy Bypass -File package_selfhost.ps1 -Version 1.5.0
+# Usage: powershell -ExecutionPolicy Bypass -File package_selfhost.ps1 -Version 2.0.0
 # Produces public-releases\crumblt-selfhost-v<Version>-win64.zip with:
 #   crumblt-supervisor.exe, crumblt-server.exe, wasmtime.dll,
 #   MinGW runtime DLLs, README.txt, LICENSE, THIRD_PARTY_NOTICES.txt,
@@ -11,7 +11,7 @@
 # side (and inside room packages written by Studio "room package"); the
 # self-host zip stays supervisor + room server + runtime only.
 param(
-  [string]$Version = '1.5.0',
+  [string]$Version = '2.0.0',
   [string]$ServerExe = 'build\src\server\crumblt-server.exe',
   [string]$SupervisorExe = 'build\src\supervisor\crumblt-supervisor.exe',
   [string]$WasmtimeDll = 'build\src\server\wasmtime.dll',
@@ -42,7 +42,7 @@ try {
   }
   $readme = Join-Path $root 'docs\self-hosting.md'
   if (-not (Test-Path $readme)) { throw "missing $readme" }
-  (Get-Content $readme -Raw).Replace('v1.5.0', "v$Version") | Set-Content (Join-Path $stage 'README.txt') -Encoding ASCII
+  [regex]::Replace((Get-Content $readme -Raw), 'v\d+\.\d+\.\d+', "v$Version") | Set-Content (Join-Path $stage 'README.txt') -Encoding ASCII
   Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE') -Force
   Copy-Item (Join-Path $root 'docs\self-hosting-third-party.txt') (Join-Path $stage 'THIRD_PARTY_NOTICES.txt') -Force
   Copy-Item (Join-Path $root 'third_party\luau\LICENSE.txt') (Join-Path $stage 'LICENSE.Luau.txt') -Force

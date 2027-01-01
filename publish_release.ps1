@@ -1,15 +1,15 @@
 ﻿# Publish a Crumblt release to GitHub Releases and generate latest.json.
 # Usage (from repo root, after gh auth login):
-#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 1.5.0
+#   powershell -ExecutionPolicy Bypass -File publish_release.ps1 -Version 2.0.0
 # Creates/updates release v<Version> on ORB-I/Crumblt_V3 with:
 #   crumblt-client-v<Version>-win64.zip, crumblt-studio-v<Version>-win64.zip,
 #   crumblt-launcher-setup.zip (stable name), latest.json
 # The launcher prefers https://crumblt.com/latest.json and falls back to
 # https://github.com/ORB-I/Crumblt_V3/releases/latest/download/latest.json
 param(
-  [string]$Version = '1.5.0',
+  [string]$Version = '2.0.0',
   [string]$Repo = 'ORB-I/Crumblt_V3',
-  [string]$Notes = 'Studio physics rebuilt on Jolt: Play Mode, room server and client now share one persistent Jolt world, with unanchored BoxCollider parts simulated as dynamic bodies you can shove around. Also includes the unconfirmed-email login message with resend option, plus tightened profile privacy.',
+  [string]$Notes = 'Major release: full Luau scripting API with typed RemoteEvent/RemoteFunction calls, DataStore and world-space GUI; a visual GUI editor, Help window, Scripting IDE and Studio plugins; animated avatars with a new blocky default player model and third-person Studio Play camera; and Studio and Client are now Qt 6 only.',
   [string]$LauncherCompilerBin = 'C:\mingw64\bin'
 )
 $ErrorActionPreference = 'Stop'
