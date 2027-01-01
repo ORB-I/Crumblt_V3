@@ -5,8 +5,11 @@
 -- Admins/owners keep full ban+suspend. Writes go ONLY through
 -- SECURITY DEFINER RPCs; rank rules live in the database.
 
+-- Include 'tester' (added by tester_patch.sql, which runs next) so re-running
+-- this file on a database that already has tester rows does not fail the
+-- constraint check. tester_patch.sql still installs the final rank mapping.
 alter table public.profiles drop constraint if exists profiles_role_check;
-alter table public.profiles add constraint profiles_role_check check (role in ('user','moderator','admin','owner'));
+alter table public.profiles add constraint profiles_role_check check (role in ('user','tester','moderator','admin','owner'));
 
 create or replace function public.profile_role_rank(p_role text) returns integer language sql immutable as $$ select case p_role when 'owner' then 100 when 'admin' then 80 when 'moderator' then 50 else 0 end; $$;
 revoke all on function public.profile_role_rank(text) from public;
