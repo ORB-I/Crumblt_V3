@@ -54,3 +54,22 @@ quarantine/
 backups/
 # Host-local supervisor secrets (owner allowlist, admin API secret)
 supervisor.local.json
+
+# Release staging (keep the tracked latest.json manifest only)
+public-releases/*
+!public-releases/latest.json
+# Generated launcher download (publish_release.ps1 copies it from public-releases)
+web/public/downloads/
+
+# Local scratch, audit notes and generated artifacts (not product files)
+artifacts/
+uploads/
+docs/audits/
+_*.ps1
+_lit_*.txt
+third_party/assets/
+task.md
+Specifications/API draft or some shit.txt
+scripts/play*.luau
+scripts/my_*
+scripts/guiconsolehud.luau

@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-// Validates the web release manifest, mirror copies and tracked downloads
+// Validates the web release manifest, mirror copies and launcher download
 // (W4-20 / T5-20 / T5-30). Run in CI and before deploying the website:
 //   node scripts/check_web_assets.mjs
+//   node scripts/check_web_assets.mjs --require-launcher  (release pipeline)
+// The launcher zip is a generated, untracked asset: a clean checkout may omit
+// it, but the release pipeline copies it from public-releases and requires it.
 // Exit code 0 = all checks passed, 1 = mismatch.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -65,17 +68,22 @@ if (exists(mirrorManifestPath)) {
   const mirrorRaw = fs.readFileSync(mirrorManifestPath);
   if (Buffer.compare(webRaw, mirrorRaw) === 0) ok('public-releases/latest.json is byte-identical to web manifest');
   else fail('public-releases/latest.json differs from web/public/latest.json');
+} else {
+  fail('public-releases/latest.json is missing');
 }
 
+const requireLauncher = process.argv.includes('--require-launcher');
 if (exists(webLauncher) && exists(mirrorLauncher)) {
   const wh = sha256(webLauncher);
   const mh = sha256(mirrorLauncher);
   if (wh === mh) ok('web launcher zip matches public-releases launcher zip');
   else fail('web launcher zip hash ' + wh + ' differs from public-releases ' + mh);
 } else if (exists(webLauncher)) {
-  ok('web launcher zip present (no mirror to compare)');
-} else {
+  fail('public-releases/crumblt-launcher-setup.zip is missing (needed to verify web launcher)');
+} else if (requireLauncher) {
   fail('web/public/downloads/crumblt-launcher-setup.zip is missing');
+} else {
+  ok('launcher zip not present in clean checkout (publish_release.ps1 supplies it; --require-launcher enforces it)');
 }
 
 // Every public HTML page must load /version.js and must not hardcode a

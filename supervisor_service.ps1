@@ -4,12 +4,14 @@
   Manage the local Crumblt supervisor as a Task Scheduler background service.
 
 .DESCRIPTION
-  Registers a hidden, at-logon scheduled task for the current (normal, non-admin)
-  user that runs crumblt-supervisor.exe in the foreground of the task and asks
-  Task Scheduler to restart it if it exits. The public Supabase URL/key are read
-  from supabase.json; the owner allowlist and admin API secret are read from
-  the ignored host-local supervisor.local.json and passed to the supervisor via
-  environment variables (never argv, logs, or repo defaults).
+  Registers a hidden, at-startup scheduled task (SYSTEM) that runs the
+  supervisor from an admin-protected install directory (default
+  %ProgramFiles%\Crumblt\Supervisor, copied by -Action install) and asks
+  Task Scheduler to restart it if it exits. The public Supabase URL/key are
+  read from supabase.json; the owner allowlist and admin API secret are read
+  from the ignored host-local supervisor.local.json and passed to the
+  supervisor via environment variables (never argv, logs, or repo defaults).
+  install/uninstall/start/stop/restart require an elevated PowerShell.
 
   The supervisor listens on 127.0.0.1:8080 by default and stores its rooms and
   supervisor.log under build\src\supervisor\rooms.
@@ -28,6 +30,7 @@ param(
   [string]$TaskName = 'CrumbltSupervisor',
   [string]$TaskPath = '\Crumblt\',
   [string]$Root = '',
+  [string]$InstallDir = (Join-Path $env:ProgramFiles 'Crumblt\Supervisor'),
   [int]$Port = 8080,
   [int]$RestartDelaySeconds = 5
 )
@@ -48,11 +51,12 @@ $stopFlag = Join-Path $roomsDir 'supervisor-service.stop'
 function Get-SupervisorConfig {
   if (-not (Test-Path -LiteralPath $supabaseJson)) { throw "missing $supabaseJson" }
   $cfg = Get-Content -LiteralPath $supabaseJson -Raw | ConvertFrom-Json
-  $urlField = if ($cfg.url) { $cfg.url } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.anon_key }
-  $keyField = if ($cfg.anon_key) { $cfg.anon_key } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.key }
+  $urlField = [string]$cfg.url
+  $keyField = if ($cfg.anon_key) { [string]$cfg.anon_key } elseif ($cfg.anonKey) { [string]$cfg.anonKey } else { '' }
   if ([string]::IsNullOrWhiteSpace($urlField) -or [string]::IsNullOrWhiteSpace($keyField)) {
     throw 'supabase.json missing url/anon_key'
   }
+  if ($urlField -notmatch '^https?://[^/\s]+') { throw 'supabase.json url must be an http(s) URL' }
   # Bare project origin only (the supervisor appends /auth/v1, /rest/v1).
   foreach ($suffix in @('/rest/v1', '/auth/v1')) {
     if ($urlField.EndsWith($suffix)) {
@@ -76,6 +80,21 @@ function Get-LocalSupervisorConfig {
   if ([string]::IsNullOrWhiteSpace($secret)) { throw "supervisor.local.json has no admin_secret" }
   if ($receipt -and $receipt -notmatch '^[0-9a-f]{64}$') { throw "supervisor.local.json publish_receipt_secret must be 64 lowercase hex characters" }
   return @{ OwnerAllowlist = ($items -join ','); AdminSecret = $secret; ReceiptSecret = $receipt }
+}
+
+function Assert-Administrator {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+  if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'this action requires an elevated (Administrator) PowerShell'
+  }
+}
+
+function Protect-SecretFile {
+  param([string]$Path)
+  if (-not (Test-Path -LiteralPath $Path)) { throw "missing $Path" }
+  & icacls.exe $Path /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "failed to restrict permissions on $Path" }
 }
 
 function Write-ServiceLog {
@@ -116,20 +135,30 @@ function Get-ManagedTask {
 }
 
 function Get-ManagedSupervisorProcesses {
+  $roomsPattern = [regex]::Escape($roomsDir)
+  $portPattern = '--port\s+' + $Port + '(\s|$)'
   return @(Get-CimInstance Win32_Process -Filter "Name='crumblt-supervisor.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
+      $cmd = [string]$_.CommandLine
       $_.ExecutablePath -and
-      [string]::Equals([string]$_.ExecutablePath, $supervisorExe, [StringComparison]::OrdinalIgnoreCase)
+      [string]::Equals([string]$_.ExecutablePath, $supervisorExe, [StringComparison]::OrdinalIgnoreCase) -and
+      $cmd -and
+      ($cmd -match ('--rooms-dir\s+"?' + $roomsPattern + '"?\s+(--|$)')) -and
+      ($cmd -match $portPattern)
     })
 }
 
 function Get-ManagedWrapperProcesses {
-  $scriptName = [System.IO.Path]::GetFileName($scriptPath)
+  $scriptPattern = [regex]::Escape($scriptPath)
+  $rootPattern = [regex]::Escape($Root)
   return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
     Where-Object {
-      $_.CommandLine -and
-      $_.CommandLine -like ('*' + $scriptName + '*') -and
-      $_.CommandLine -match '-Action +run'
+      $cmd = [string]$_.CommandLine
+      if (-not $cmd) { return $false }
+      ($cmd -match ('-File\s+"?' + $scriptPattern + '"?\s')) -and
+      ($cmd -match '-Action\s+run\b') -and
+      ($cmd -match ('-Root\s+"?' + $rootPattern + '"?\s')) -and
+      ($cmd -match ('-Port\s+' + $Port + '(\s|$)'))
     })
 }
 
@@ -188,23 +217,48 @@ function Invoke-Run {
 }
 
 function Invoke-Install {
+  Assert-Administrator
   if (-not (Test-Path -LiteralPath $supervisorExe)) { throw "missing supervisor executable: $supervisorExe" }
   if (-not (Test-Path -LiteralPath $serverExe)) { throw "missing room server executable: $serverExe" }
   $null = Get-SupervisorConfig
   $null = Get-LocalSupervisorConfig
-  $uid = "$env:USERDOMAIN\$env:USERNAME"
+  $install = [IO.Path]::GetFullPath($InstallDir)
+  New-Item -ItemType Directory -Path $install -Force | Out-Null
+  $dstSupervisorDir = Join-Path $install 'build\src\supervisor'
+  $dstServerDir = Join-Path $install 'build\src\server'
+  New-Item -ItemType Directory -Path $dstSupervisorDir -Force | Out-Null
+  New-Item -ItemType Directory -Path $dstServerDir -Force | Out-Null
+  Copy-Item -LiteralPath $scriptPath -Destination (Join-Path $install 'supervisor_service.ps1') -Force
+  Copy-Item -LiteralPath $supervisorExe -Destination (Join-Path $dstSupervisorDir 'crumblt-supervisor.exe') -Force
+  Copy-Item -LiteralPath $serverExe -Destination (Join-Path $dstServerDir 'crumblt-server.exe') -Force
+  foreach ($dll in @('wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
+    foreach ($srcDir in @((Join-Path $Root 'build\src\server'), (Join-Path $Root 'build\src\supervisor'))) {
+      $srcDll = Join-Path $srcDir $dll
+      if (Test-Path -LiteralPath $srcDll) {
+        Copy-Item -LiteralPath $srcDll -Destination (Join-Path $dstServerDir $dll) -Force
+        Copy-Item -LiteralPath $srcDll -Destination (Join-Path $dstSupervisorDir $dll) -Force
+        break
+      }
+    }
+  }
+  Copy-Item -LiteralPath $supabaseJson -Destination (Join-Path $install 'supabase.json') -Force
+  Copy-Item -LiteralPath (Join-Path $Root 'supervisor.local.json') -Destination (Join-Path $install 'supervisor.local.json') -Force
+  Protect-SecretFile (Join-Path $install 'supabase.json')
+  Protect-SecretFile (Join-Path $install 'supervisor.local.json')
+  $installedScript = Join-Path $install 'supervisor_service.ps1'
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action run -Root "{1}" -Port {2}' -f $scriptPath, $Root, $Port
-  $action = New-ScheduledTaskAction -Execute $psExe -Argument $arguments -WorkingDirectory $Root
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $uid
+  $arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "{0}" -Action run -Root "{1}" -Port {2}' -f $installedScript, $install, $Port
+  $action = New-ScheduledTaskAction -Execute $psExe -Argument $arguments -WorkingDirectory $install
+  $trigger = New-ScheduledTaskTrigger -AtStartup
   $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-  $principal = New-ScheduledTaskPrincipal -UserId $uid -LogonType Interactive -RunLevel Limited
+  $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
   $desc = 'Runs the local Crumblt supervisor in the background on 127.0.0.1:' + $Port + ' and restarts it if it exits.'
   Register-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $desc -Force | Out-Null
-  Write-Output ("Installed managed task {0}{1} (user={2}, at logon, restart on failure, hidden window)." -f $TaskPath, $TaskName, $uid)
+  Write-Output ("Installed managed task {0}{1} (admin-protected install: {2}, at startup as SYSTEM, restart on failure, hidden window)." -f $TaskPath, $TaskName, $install)
 }
 
 function Invoke-Stop {
+  Assert-Administrator
   if (-not (Test-Path -LiteralPath $roomsDir)) {
     New-Item -ItemType Directory -Path $roomsDir -Force | Out-Null
   }
@@ -255,6 +309,7 @@ function Invoke-Stop {
 }
 
 function Invoke-Start {
+  Assert-Administrator
   $task = Get-ManagedTask
   if ($null -eq $task) {
     throw ("scheduled task '{0}{1}' is not installed; run this script with -Action install first" -f $TaskPath, $TaskName)
@@ -281,6 +336,7 @@ function Invoke-Restart {
 }
 
 function Invoke-Uninstall {
+  Assert-Administrator
   Invoke-Stop
   $task = Get-ManagedTask
   if ($null -ne $task) {

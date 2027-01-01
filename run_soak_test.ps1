@@ -9,15 +9,30 @@ param (
     [int]$ClientCount = 8,               # bumped to 8 per spec
     [string]$LogPath = "soak_test.log",
     [string]$ServerBinary = ".\build\src\server\crumblt-server.exe",
-    [string]$ClientBinary = ".\build\src\client\crumblt-client.exe",
+    [string]$ClientBinary = "",           # auto-detects build\src\client then build\qt\src\client
     [string]$RoomPath = "",               # optional scripted room (active scripts/GUI avatar soak)
-    [string]$ManifestPath = ""            # optional capability manifest for that room
+    [string]$ManifestPath = "",           # optional capability manifest for that room
+    [double]$MaxCpuPercent = 95.0,        # fail if sampled server CPU exceeds this (% of one core)
+    [int]$MaxHandleGrowth = 500,          # fail if server handle count grows more than this from the first sample
+    [double]$MaxMemoryDeltaPercent = 10.0,# fail if RSS delta exceeds this percentage
+    [int]$ClientStartupGraceSeconds = 2   # time clients must stay alive after launch
 )
 
 $ErrorActionPreference = "Continue"   # don't die on transient errors
 
-if (-not (Test-Path $ServerBinary)) { Write-Error "Server binary not found at $ServerBinary"; exit 1 }
-if (-not (Test-Path $ClientBinary)) { Write-Error "Client binary not found at $ClientBinary"; exit 1 }
+if ($MaxCpuPercent -le 0 -or $MaxHandleGrowth -lt 0 -or $MaxMemoryDeltaPercent -le 0) {
+    Write-Error "invalid threshold parameters (MaxCpuPercent/MaxHandleGrowth/MaxMemoryDeltaPercent)"; exit 1
+}
+if ([string]::IsNullOrWhiteSpace($ClientBinary)) {
+    foreach ($cand in @(".\build\src\client\crumblt-client.exe", ".\build\qt\src\client\crumblt-client.exe")) {
+        if (Test-Path -LiteralPath $cand) { $ClientBinary = $cand; break }
+    }
+}
+if (-not (Test-Path -LiteralPath $ServerBinary)) { Write-Error "Server binary not found at $ServerBinary"; exit 1 }
+if ([string]::IsNullOrWhiteSpace($ClientBinary) -or -not (Test-Path -LiteralPath $ClientBinary)) {
+    Write-Error "Client binary not found (looked in build\src\client and build\qt\src\client; pass -ClientBinary)"
+    exit 1
+}
 
 $startTime = Get-Date
 $header = "========================================================================`n" +
@@ -53,6 +68,11 @@ $peakRss    = 0
 $samples    = @()
 $rssBytes   = 0
 $lastCpu    = $serverProc.TotalProcessorTime
+$initialHandles = 0
+$maxHandles = 0
+$peakCpuPct = 0.0
+$cpuViolations = 0
+$handleViolations = 0
 $failedIters = 0
 $fatalError = $null
 $exitCode = 1
@@ -87,8 +107,21 @@ try {
                 $clients += $proc
             }
 
-            Write-Host "[SoakTest] $ClientCount clients connected. Running $ClientActiveSeconds s..."
-            Start-Sleep -Seconds $ClientActiveSeconds
+            Write-Host "[SoakTest] $ClientCount clients starting; checking startup for $ClientStartupGraceSeconds s..."
+            Start-Sleep -Seconds $ClientStartupGraceSeconds
+            foreach ($cl in $clients) {
+                try {
+                    $cl.Refresh()
+                    if ($cl.HasExited) {
+                        $iterFailed = $true
+                        $msg = "[WARN] Iter $iter client PID $($cl.Id) exited during startup with code $($cl.ExitCode)."
+                        Write-Host $msg
+                        Add-Content -Path $LogPath -Value $msg
+                    }
+                } catch {}
+            }
+            $remainingActive = $ClientActiveSeconds - $ClientStartupGraceSeconds
+            if ($remainingActive -gt 0) { Start-Sleep -Seconds $remainingActive }
         } catch {
             $iterFailed = $true
             $msg = "[WARN] Iter $iter client spawn failed: $_"
@@ -100,7 +133,7 @@ try {
         foreach ($cl in $clients) {
             try {
                 $cl.Refresh()
-                if ($cl.HasExited -and $cl.ExitCode -ne 0) {
+                if ($cl.HasExited) {
                     $iterFailed = $true
                     $msg = "[WARN] Iter $iter client PID $($cl.Id) exited early with code $($cl.ExitCode)."
                     Write-Host $msg
@@ -145,6 +178,23 @@ try {
         $cpuPct = if ($wallDelta -gt 0) { [math]::Round(($cpuDelta / $wallDelta) * 100.0, 2) } else { 0 }
         $lastCpu = $nowCpu
 
+        if ($initialHandles -eq 0) { $initialHandles = $handles }
+        if ($handles -gt $maxHandles) { $maxHandles = $handles }
+        if ($cpuPct -gt $peakCpuPct) { $peakCpuPct = $cpuPct }
+        if ($cpuPct -gt $MaxCpuPercent) {
+            $cpuViolations++
+            $msg = "[WARN] Iter $iter server CPU $cpuPct% exceeded threshold $MaxCpuPercent%."
+            Write-Host $msg
+            Add-Content -Path $LogPath -Value $msg
+        }
+        $handleGrowth = $handles - $initialHandles
+        if ($handleGrowth -gt $MaxHandleGrowth) {
+            $handleViolations++
+            $msg = "[WARN] Iter $iter server handle growth $handleGrowth exceeded threshold $MaxHandleGrowth (initial $initialHandles, now $handles)."
+            Write-Host $msg
+            Add-Content -Path $LogPath -Value $msg
+        }
+
         if ($initialRss -eq 0) { $initialRss = $rssBytes }
         if ($rssBytes -gt $peakRss) { $peakRss = $rssBytes }
         $samples += $rssBytes
@@ -171,13 +221,18 @@ try {
     $finalMB   = [math]::Round($rssBytes / 1MB, 2)
     $peakMB    = [math]::Round($peakRss / 1MB, 2)
     $totalDeltaPct = if ($initialRss -gt 0) { [math]::Round((($rssBytes - $initialRss) / $initialRss) * 100.0, 2) } else { 0 }
-    $memoryPass = ($samples.Count -gt 0) -and ($initialRss -gt 0) -and ([math]::Abs($totalDeltaPct) -le 10)
+    $memoryPass = ($samples.Count -gt 0) -and ($initialRss -gt 0) -and ([math]::Abs($totalDeltaPct) -le $MaxMemoryDeltaPercent)
     $iterationsPass = ($samples.Count -eq $TotalIterations) -and ($failedIters -eq 0) -and (-not $fatalError)
-    $allPass = $memoryPass -and $iterationsPass
+    $cpuPass = ($samples.Count -gt 0) -and ($cpuViolations -eq 0)
+    $handlePass = ($samples.Count -gt 0) -and ($handleViolations -eq 0)
+    $allPass = $memoryPass -and $iterationsPass -and $cpuPass -and $handlePass
     $passStr = if ($memoryPass) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
+    $cpuStr = if ($cpuPass) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
+    $handleStr = if ($handlePass) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
     $resultStr = if ($allPass) { "PASSED" } else { "FAILED" }
     $exitCode = if ($allPass) { 0 } else { 1 }
     $fatalStr = if ($fatalError) { $fatalError } else { '(none)' }
+    $maxHandleGrowthSeen = [math]::Max(0, $maxHandles - $initialHandles)
 
     $summary = "`n========================================================================`n" +
                " SOAK TEST RESULT: $resultStr`n" +
@@ -189,8 +244,12 @@ try {
                " Initial RSS: $initialMB MB`n" +
                " Final RSS:   $finalMB MB`n" +
                " Peak RSS:    $peakMB MB`n" +
-               " Total Delta: $totalDeltaPct% (Target: <= 10%)`n" +
+               " Total Delta: $totalDeltaPct% (Target: <= $MaxMemoryDeltaPercent%)`n" +
                " Memory Status: $passStr`n" +
+               " Peak CPU: $peakCpuPct% (Target: <= $MaxCpuPercent%)`n" +
+               " CPU Violations: $cpuViolations | CPU Status: $cpuStr`n" +
+               " Handles: initial $initialHandles, peak $maxHandles, max growth $maxHandleGrowthSeen (Target: <= $MaxHandleGrowth)`n" +
+               " Handle Violations: $handleViolations | Handle Status: $handleStr`n" +
                " Overall Result: $resultStr`n" +
                "========================================================================"
 

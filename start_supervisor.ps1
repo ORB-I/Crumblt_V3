@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
 $cfg = Get-Content (Join-Path $root 'supabase.json') -Raw | ConvertFrom-Json
-$urlField = if ($cfg.url) { $cfg.url } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.anon_key }
-$keyField = if ($cfg.anon_key) { $cfg.anon_key } elseif ($cfg.anonKey) { $cfg.anonKey } else { $cfg.key }
+$urlField = [string]$cfg.url
+$keyField = if ($cfg.anon_key) { [string]$cfg.anon_key } elseif ($cfg.anonKey) { [string]$cfg.anonKey } else { '' }
 if ([string]::IsNullOrWhiteSpace($urlField) -or [string]::IsNullOrWhiteSpace($keyField)) { throw 'supabase.json missing url/anon_key' }
+if ($urlField -notmatch '^https?://[^/\s]+') { throw 'supabase.json url must be an http(s) URL' }
 # Bare project origin only (client appends /auth/v1, /rest/v1)
 foreach ($suffix in @('/rest/v1','/auth/v1')) {
   if ($urlField.EndsWith($suffix)) { $urlField = $urlField.Substring(0, $urlField.Length - $suffix.Length) }

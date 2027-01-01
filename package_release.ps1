@@ -27,15 +27,32 @@
 # -LauncherCompilerBin (default C:\mingw64\bin, the compiler for build\).
 # Without those DLLs the launcher fails to start on machines without MinGW.
 param(
-  [string]$Version = '2.0.0',
+  [string]$Version = '',
   [string]$QtBin = 'C:\Qt\6.12.1\mingw_64\bin',
   [string]$QtCompilerBin = 'C:\Qt\Tools\mingw1510_64\bin',
   [string]$LauncherCompilerBin = 'C:\mingw64\bin',
+  [string]$ClientBuildDir = 'build\qt\src\client',
+  [string]$StudioBuildDir = 'build\qt\src\studio',
+  [string]$LauncherBuildDir = 'build\src\launcher',
   [string]$OutDir = 'public-releases'
 )
 $ErrorActionPreference='Stop'
 $root=(Get-Location).Path
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  $manifestSrc = Join-Path $root 'web\public\latest.json'
+  if (-not (Test-Path -LiteralPath $manifestSrc)) { throw 'pass -Version x.y.z or ensure web\public\latest.json exists' }
+  try { $manifestCfg = ([IO.File]::ReadAllText($manifestSrc).TrimStart([char]0xFEFF)) | ConvertFrom-Json } catch { throw 'web\public\latest.json is not valid JSON' }
+  $Version = [string]$manifestCfg.version
+}
+if ($Version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') { throw "invalid release version '$Version' (expected semver x.y.z)" }
+$cmakeSrc = [IO.File]::ReadAllText((Join-Path $root 'CMakeLists.txt'))
+if ($cmakeSrc -notmatch '(?ms)project\s*\(\s*Crumblt\b.*?\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') { throw 'cannot read project VERSION from CMakeLists.txt' }
+if ($Matches[1] -ne $Version) { throw "CMakeLists.txt project VERSION $($Matches[1]) does not match release version $Version" }
 $outRoot = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
+function Resolve-BuildDir([string]$p) { if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $root $p } }
+$clientBuildPath = Resolve-BuildDir $ClientBuildDir
+$studioBuildPath = Resolve-BuildDir $StudioBuildDir
+$launcherBuildPath = Resolve-BuildDir $LauncherBuildDir
 if (-not (Test-Path $outRoot)) { New-Item -ItemType Directory -Path $outRoot | Out-Null }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 function Zip-Stage($srcDir,$zipPath,$exeSrc){
@@ -96,6 +113,33 @@ function Assert-ZipAllowlist([string]$zipPath,[string]$kind){
     }
   } finally { $zip.Dispose() }
 }
+function Assert-ZipRequired([string]$zipPath,[string]$kind){
+  $common=@('wasmtime.dll','SDL3.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','LICENSE.Qt-LGPLv3.txt','LICENSE.Qt-GPLv3.txt','QT-NOTICE.txt','README.txt','supabase.json','assets/models/avatar/avatar_animated_v3.glb','assets/models/avatar/avatar_animated_v3.NOTICE.txt','assets/models/avatar/blocky_avatar.glb','assets/models/avatar/blocky_avatar.NOTICE.txt')
+  $required=@{
+    client=@('crumblt-client.exe') + $common
+    studio=@('crumblt-studio.exe') + $common
+    launcher=@('crumblt-launcher-client.exe','crumblt-launcher-studio.exe','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','README.txt')
+  }
+  if (-not $required.ContainsKey($kind)) { throw "unknown package kind $kind" }
+  $zip=[IO.Compression.ZipFile]::OpenRead($zipPath)
+  try {
+    $found=@{}
+    foreach ($e in $zip.Entries) {
+      if ($e.FullName.EndsWith('/') -or $e.FullName.EndsWith('\')) { continue }
+      $rel=$e.FullName.Replace('\','/')
+      $found[$rel]=$e.Length
+    }
+    foreach ($need in $required[$kind]) {
+      if (-not $found.ContainsKey($need)) { throw "package $zipPath is missing required file '$need'" }
+      if ($found[$need] -le 0) { throw "package $zipPath has an empty required file '$need'" }
+    }
+    if ($kind -ne 'launcher') {
+      foreach ($qt in @('Qt6Core.dll','Qt6Gui.dll','Qt6Widgets.dll','platforms/qwindows.dll')) {
+        if (-not $found.ContainsKey($qt)) { throw "package $zipPath is missing required Qt file '$qt'" }
+      }
+    }
+  } finally { $zip.Dispose() }
+}
 $stageRoot=Join-Path $env:TEMP ('crumblt-release-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stageRoot | Out-Null
 $clientStage=Join-Path $stageRoot 'crumblt-client'
@@ -104,7 +148,7 @@ New-Item -ItemType Directory -Path $clientStage | Out-Null
 New-Item -ItemType Directory -Path $studioStage | Out-Null
 
 # ---- Studio (Qt 6 Widgets build, required) -------------------------------
-$qtStudioDir = Join-Path $root 'build\qt\src\studio'
+$qtStudioDir = $studioBuildPath
 $qtStudioExe = Join-Path $qtStudioDir 'crumblt-studio.exe'
 if (-not (Test-Path $qtStudioExe)) { throw "missing $qtStudioExe - build the Qt Studio first (cmake --build build/qt --target crumblt-studio)" }
 if (-not (Test-Path $studioStage)) { New-Item -ItemType Directory -Path $studioStage | Out-Null }
@@ -130,7 +174,7 @@ Copy-Item (Join-Path $licDir 'Qt-NOTICE.txt') (Join-Path $studioStage 'QT-NOTICE
 Set-Content (Join-Path $studioStage 'README.txt') ("Crumblt Studio`r`nRun crumblt-studio.exe.`r`n`r`nThe editor UI is built with Qt 6 (LGPLv3, dynamically linked; see QT-NOTICE.txt).`r`nAutomation flags (--headless, --capture-quality, --capture-rt) are handled by the same exe.`r`n")
 
 # ---- Client (Qt 6 Widgets build, required) -------------------------------
-$qtClientDir = Join-Path $root 'build\qt\src\client'
+$qtClientDir = $clientBuildPath
 $qtClientExe = Join-Path $qtClientDir 'crumblt-client.exe'
 if (-not (Test-Path $qtClientExe)) { throw "missing $qtClientExe - build the Qt Client first (cmake --build build/qt --target crumblt-client)" }
 if (-not (Test-Path $clientStage)) { New-Item -ItemType Directory -Path $clientStage | Out-Null }
@@ -183,13 +227,15 @@ Zip-Stage $clientStage $clientZip $null
 Zip-Stage $studioStage $studioZip $null
 Assert-ZipAllowlist $clientZip 'client'
 Assert-ZipAllowlist $studioZip 'studio'
+Assert-ZipRequired $clientZip 'client'
+Assert-ZipRequired $studioZip 'studio'
 
 # Stable launcher setup zip (never versioned - website links here forever)
 $setupZip=Join-Path $outRoot 'crumblt-launcher-setup.zip'
 $stage=Join-Path $env:TEMP ('crumblt-setup-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
-$lc=Join-Path $root 'build\src\launcher\crumblt-launcher-client.exe'
-$ls=Join-Path $root 'build\src\launcher\crumblt-launcher-studio.exe'
+$lc=Join-Path $launcherBuildPath 'crumblt-launcher-client.exe'
+$ls=Join-Path $launcherBuildPath 'crumblt-launcher-studio.exe'
 if(-not (Test-Path $lc) -or -not (Test-Path $ls)){ throw 'launcher exes not built' }
 Copy-Item $lc (Join-Path $stage 'crumblt-launcher-client.exe')
 Copy-Item $ls (Join-Path $stage 'crumblt-launcher-studio.exe')
@@ -203,8 +249,17 @@ if(Test-Path $setupZip){ Remove-Item $setupZip }
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$setupZip)
 Remove-Item $stage -Recurse
 Assert-ZipAllowlist $setupZip 'launcher'
+Assert-ZipRequired $setupZip 'launcher'
 Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+$sumLines = @()
 foreach($z in @("crumblt-client-v$Version-win64.zip","crumblt-studio-v$Version-win64.zip","crumblt-launcher-setup.zip")){
-  $i=Get-Item (Join-Path $outRoot $z); echo "$z $($i.Length) bytes"
+  $i=Get-Item (Join-Path $outRoot $z)
+  if ($i.Length -le 0) { throw "packaged archive is empty: $z" }
+  echo "$z $($i.Length) bytes"
+  $h=(Get-FileHash -LiteralPath $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sumLines += "$h  $z"
 }
+$shaPath = Join-Path $outRoot 'SHA256SUMS.txt'
+[IO.File]::WriteAllText($shaPath, ([string]::Join([Environment]::NewLine, $sumLines) + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+echo "$shaPath written"
 echo 'Now run publish_release.ps1 to upload to GitHub Releases + write latest.json'
