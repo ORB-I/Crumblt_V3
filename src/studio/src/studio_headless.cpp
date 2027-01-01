@@ -2611,7 +2611,7 @@ plugin.SetSetting("prompt", studio.Prompt({title = "T", message = "M", default =
 plugin.SetSetting("confirm", studio.Confirm({title = "T", message = "M"}))
 local theme = studio.GetTheme()
 plugin.SetSetting("theme_bg", theme.background or "")
-local http_ok, http_body = pcall(function() return studio.HttpGet("http://example.invalid/hello") end)
+local http_ok, http_body = pcall(function() return studio.HttpGet("https://example.invalid/hello") end)
 plugin.SetSetting("http_ok", http_ok)
 plugin.SetSetting("http_body", tostring(http_body))
 

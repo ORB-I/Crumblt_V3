@@ -1626,7 +1626,7 @@ Grants are explicit (consent) with deny-wins; a denial raises
 | `studio_project_write` | `Assets:Import`, `ReadProjectFile`/`WriteProjectFile` |
 | `studio_files_read` | `PickFile` read mode and `ReadFile` on picked paths |
 | `studio_files_write` | `PickFile` write/save mode and `WriteFile` on picked paths |
-| `studio_network` | Host-mediated `HttpGet` (http/https GET, 1 MiB response, 10 s timeout, no auth headers/redirects) |
+| `studio_network` | Host-mediated `HttpGet` (HTTPS-only GET to public internet addresses, pinned validated address, 1 MiB response, 10 s timeout, no auth headers/redirects) |
 | `studio_clipboard` | `CopyToClipboard`, `GetClipboard` |
 
 ### 15.2 Luau surface

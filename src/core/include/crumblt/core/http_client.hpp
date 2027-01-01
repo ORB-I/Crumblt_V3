@@ -27,6 +27,9 @@ struct Response {
 struct Options {
     int timeout_ms{10000};
     size_t max_response_bytes{16u * 1024u * 1024u};
+    // Optional validated numeric IP address to connect to instead of resolving
+    // the host again. TLS still validates the certificate against the URL host.
+    std::string pinned_address;
 };
 
 // Performs a blocking HTTP/1.1 request against an http:// or https:// URL
@@ -70,6 +73,22 @@ struct SupervisorEndpoint {
 
 // True for 127.0.0.0/8, ::1 and localhost (case-insensitive).
 bool host_is_loopback(const std::string& host);
+
+// True when the host is (or looks like) a non-public address: loopback,
+// private, link-local, CGNAT, multicast/reserved, documentation/benchmark
+// ranges, IPv6 unique-local/link-local/IPv4-mapped, numeric shorthand or
+// localhost names. Used to prevent plugin HTTP SSRF.
+bool host_is_non_public(const std::string& host);
+
+// Validates an HTTPS-only, public-internet URL for plugin network access:
+// https:// scheme, no userinfo/control characters, syntactically valid host
+// and port, and a host that is not a non-public literal or localhost name.
+bool validate_public_https_url(const std::string& url, std::string& error);
+
+// Resolves host and fails closed unless every returned address is public.
+// Returns one validated numeric address suitable for Options::pinned_address.
+bool resolve_public_address(const std::string& host, uint16_t port,
+                            std::string& address, std::string& error);
 
 // Plaintext http/ws is refused for non-loopback hosts unless
 // allow_plaintext_remote is true (CRUMBLT_ALLOW_PLAINTEXT_REMOTE).

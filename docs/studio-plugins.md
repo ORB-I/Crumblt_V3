@@ -137,7 +137,7 @@ or the scene.
 | `studio_project_write` | `Assets:Import` and `ReadProjectFile`/`WriteProjectFile` (relative to the open project) | `ERR_CAPABILITY` |
 | `studio_files_read` | `PickFile` in read mode, then `ReadFile` on paths picked that way | `ERR_CAPABILITY` |
 | `studio_files_write` | `PickFile` in write/save mode, then `WriteFile` to those picked paths | `ERR_CAPABILITY` |
-| `studio_network` | `HttpGet` (host-mediated http/https GET) | `ERR_CAPABILITY` |
+| `studio_network` | `HttpGet` (host-mediated HTTPS-only GET to public internet addresses) | `ERR_CAPABILITY` |
 | `studio_clipboard` | `CopyToClipboard`, `GetClipboard` | `ERR_CAPABILITY` |
 
 - **Consent:** the first enable requires an explicit grant of every declared
@@ -263,8 +263,8 @@ scope keys include the project path hash.
 | `studio.Assets:Import(nil_or_"dialog"_or_picked_path, {name=...})` | `studio_project_write` (plus `studio_files_read` for picked paths) | Copy a dialog-picked file into the project asset store. Returns the imported asset name. If `name` is omitted the sanitized source filename (including its extension) is used; collisions become `<stem>_<sha8><ext>`. Max 64 MiB. |
 | `studio.PickFile(spec_or_mode)` | `studio_files_read` / `studio_files_write` | Host file dialog. `spec` = `{title, mode="read"|"write"|"save", filter}`; returns a picked path string or `nil`. Only paths returned by `PickFile` can be passed to `ReadFile` / `WriteFile`. |
 | `studio.ReadFile(picked)` / `studio.WriteFile(picked, content)` | `studio_files_read` / `studio_files_write` | Read/write a previously picked path (1 MiB cap). Any other path raises `ERR_INVALID_ARG`. |
-| `studio.ReadProjectFile(rel)` / `studio.WriteProjectFile(rel, content)` | `studio_project_write` | Read/write a file relative to the open project (no traversal, no absolute paths, 1 MiB cap). |
-| `studio.HttpGet(url)` | `studio_network` | Host GET for `http://` / `https://` URLs (max 2048 bytes). Returns the response body string; response max 1 MiB; timeout 10 s per WinHTTP phase; only default headers are sent (no `Authorization` / `Cookie`), no proxy, redirects are not followed (3xx is an error), no raw sockets. |
+| `studio.ReadProjectFile(rel)` / `studio.WriteProjectFile(rel, content)` | `studio_project_write` | Read/write a file relative to the open project (no traversal, no absolute paths, 1 MiB cap). The path must remain canonical and strictly inside the project root: symlinks, junctions/reparse points, drive/stream paths, control or reserved characters and Windows device names are rejected; reads open the file without following links. |
+| `studio.HttpGet(url)` | `studio_network` | Host GET for `https://` URLs only (max 2048 bytes). The host and every DNS result must be a public internet address (loopback, private, link-local, CGNAT, multicast/reserved, documentation and localhost/numeric-shorthand hosts are rejected); the validated address is pinned for the connection while TLS still verifies the certificate against the URL host. Returns the response body string; response max 1 MiB; timeout 10 s; only default headers are sent (no `Authorization` / `Cookie`), no proxy, redirects are not followed (3xx is an error), no raw sockets. |
 | `studio.CopyToClipboard(text)` / `studio.GetClipboard()` | `studio_clipboard` | Clipboard round-trip (256 KiB cap). |
 | `studio.BeginUndo(label)` / `studio.EndUndo()` | `studio_scene_write` for edits | Explicit undo grouping: all edits made between the two calls become one undo entry. |
 | `studio.RoomOpened`, `studio.RoomClosed`, `studio.SelectionChanged`, `studio.PlayModeStarted`, `studio.PlayModeStopped` | none | Signals with `:Connect` / `:Once` / `:Wait` (max 32 listeners per signal); also grouped under `studio.Signals.<Signal>`. |
@@ -448,11 +448,13 @@ Each example has its own `plugin.json`, `main.luau` and README; see
   plugin-rendered custom viewport or 3D overlays, inter-plugin dependencies or
   shared modules, per-project plugin data inside room packages. `studio_api`
   is versioned so these can be added later.
-- `HttpGet` is GET-only, does not follow redirects, and sends no custom
-  headers (no auth/cookie forwarding).
+- `HttpGet` is GET-only over HTTPS to public internet addresses, does not
+  follow redirects, and sends no custom headers (no auth/cookie forwarding).
+  `http://`, localhost, loopback, LAN, link-local/metadata and other
+  non-public destinations are rejected.
 - Scene undo snapshots do not include ScriptAttributes.
 - Checksums detect corruption, not authorship; share packages manually and
   review the declared capabilities before consenting.
-- The WinHTTP transport and Qt panel interactions are not exercised by the
+- The Qt HTTP transport and Qt panel interactions are not exercised by the
   headless automated suite (unit tests use host hooks); verify them manually
   in a windowed Qt Studio session.

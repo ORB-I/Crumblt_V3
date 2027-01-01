@@ -271,14 +271,16 @@ struct Client::Impl {
 
     static bool raw_connect_socket(const std::string& host_name, uint16_t port,
                                    int timeout_ms, tls_socket_t& out,
-                                   std::string& error) {
+                                   std::string& error,
+                                   const std::string& connect_host = {}) {
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         hints.ai_protocol = IPPROTO_TCP;
         addrinfo* result = nullptr;
         const std::string port_text = std::to_string(port);
-        if (getaddrinfo(host_name.c_str(), port_text.c_str(), &hints, &result) != 0 || !result) {
+        const std::string& resolve_name = connect_host.empty() ? host_name : connect_host;
+        if (getaddrinfo(resolve_name.c_str(), port_text.c_str(), &hints, &result) != 0 || !result) {
             error = "could not resolve host " + host_name;
             return false;
         }
@@ -544,11 +546,20 @@ struct Client::Impl {
 Client::Client() : impl_(std::make_unique<Impl>()) {}
 Client::~Client() = default;
 
-bool Client::connect(const std::string& host, uint16_t port, int timeout_ms, std::string& error) {
+bool Client::connect(const std::string& host, uint16_t port, int timeout_ms, std::string& error,
+                     const std::string& pinned_ip) {
 #ifdef _WIN32
     if (!valid_tls_host(host) || port == 0) {
         error = "invalid TLS host or port";
         return false;
+    }
+    if (!pinned_ip.empty()) {
+        for (unsigned char c : pinned_ip) {
+            if (!(std::isxdigit(c) || c == ':' || c == '.')) {
+                error = "invalid pinned address";
+                return false;
+            }
+        }
     }
     timeout_ms = std::max(1, std::min(timeout_ms, kMaxTlsTimeoutMs));
     close();
@@ -559,7 +570,7 @@ bool Client::connect(const std::string& host, uint16_t port, int timeout_ms, std
     impl_->have_context = false;
     impl_->have_credentials = false;
     impl_->host = host;
-    if (!Impl::raw_connect_socket(host, port, timeout_ms, impl_->socket, error)) {
+    if (!Impl::raw_connect_socket(host, port, timeout_ms, impl_->socket, error, pinned_ip)) {
         return false;
     }
     apply_timeout(impl_->socket, timeout_ms);
@@ -572,6 +583,7 @@ bool Client::connect(const std::string& host, uint16_t port, int timeout_ms, std
     (void)host;
     (void)port;
     (void)timeout_ms;
+    (void)pinned_ip;
     error = "TLS/wss requires SChannel support on Windows";
     return false;
 #endif

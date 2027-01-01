@@ -9,6 +9,13 @@
 #include <regex>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace crumblt::studio_plugins {
 
 namespace fs = std::filesystem;
@@ -155,8 +162,21 @@ bool is_valid_relative_path(const std::string& path, std::string* error) {
     if (path.size() > kMaxPathLength) return fail("path exceeds 240 bytes");
     if (path.find('\\') != std::string::npos) return fail("path must use forward slashes");
     if (path.front() == '/') return fail("absolute paths are not allowed");
-    if (path.size() >= 2 && path[1] == ':') return fail("drive paths are not allowed");
-    if (path.find('\0') != std::string::npos) return fail("path contains NUL");
+    if (path.find(':') != std::string::npos) return fail("drive and stream paths are not allowed");
+    auto reserved_device = [](const std::string& part) {
+        const size_t dot = part.find('.');
+        std::string stem = part.substr(0, dot);
+        for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+        return stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) &&
+               stem[3] >= '1' && stem[3] <= '9';
+    };
+    for (unsigned char c : path) {
+        if (c < 0x20 || c == 0x7f) return fail("path contains control characters");
+        if (c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') {
+            return fail("path contains characters that are not allowed");
+        }
+    }
     size_t start = 0;
     while (start <= path.size()) {
         size_t slash = path.find('/', start);
@@ -164,6 +184,10 @@ bool is_valid_relative_path(const std::string& path, std::string* error) {
         if (part.empty()) return fail("path contains an empty component");
         if (part == "." || part == "..") return fail("path traversal ('..') is not allowed");
         if (part.front() == '.') return fail("hidden files are not allowed");
+        if (part.back() == '.' || part.back() == ' ') {
+            return fail("path components may not end with a dot or space");
+        }
+        if (reserved_device(part)) return fail("Windows reserved device names are not allowed");
         if (slash == std::string::npos) break;
         start = slash + 1;
     }
@@ -302,6 +326,16 @@ bool validate_plugin_directory(const fs::path& dir, PluginManifest& out, std::st
         if (ec) { error = "cannot enumerate plugin package: " + ec.message(); return false; }
         const fs::directory_entry& entry = *it;
         if (entry.is_symlink(ec)) { error = "symlinks are not allowed in plugin packages"; return false; }
+#ifdef _WIN32
+        {
+            const DWORD attrs = GetFileAttributesW(entry.path().wstring().c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) { error = "cannot inspect plugin package path"; return false; }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+                error = "symlinks and junctions are not allowed in plugin packages";
+                return false;
+            }
+        }
+#endif
         if (entry.is_directory(ec)) continue;
         if (!entry.is_regular_file(ec)) { error = "non-regular file in plugin package"; return false; }
         const std::string rel = fs::relative(entry.path(), dir, ec).generic_string();

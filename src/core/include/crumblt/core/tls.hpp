@@ -19,10 +19,12 @@ public:
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
 
-    // Resolves host, opens a TCP connection, and performs a blocking TLS
-    // handshake validating the certificate chain and hostname. Leaves the
-    // socket in blocking mode with timeout_ms send/recv timeouts.
-    bool connect(const std::string& host, uint16_t port, int timeout_ms, std::string& error);
+    // Resolves host (or connects to pinned_ip when non-empty, still validating
+    // the certificate chain and hostname against host), opens a TCP connection,
+    // and performs a blocking TLS handshake. Leaves the socket in blocking mode
+    // with timeout_ms send/recv timeouts.
+    bool connect(const std::string& host, uint16_t port, int timeout_ms, std::string& error,
+                 const std::string& pinned_ip = {});
 
     // Sends all bytes. Works with both blocking and nonblocking sockets; when
     // nonblocking it waits for writability using select() up to timeout_ms.

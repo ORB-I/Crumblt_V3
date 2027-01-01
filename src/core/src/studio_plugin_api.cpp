@@ -1,5 +1,6 @@
 #include "crumblt/core/studio_plugins.hpp"
 
+#include "crumblt/core/http_client.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
 #include "crumblt/core/luau_sandbox.hpp"
@@ -10,14 +11,28 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // M8 Studio plugin Luau API: the read-only "studio" and "plugin" globals.
 // Every function is a C closure with upvalue 1 = LuauSandbox*; optional
@@ -1429,12 +1444,10 @@ int fn_studio_http_get(lua_State* L) {
         luaL_error(L, "ERR_INVALID_ARG HttpGet expects a URL string of at most 2048 bytes");
         return 0;
     }
-    std::string lower = url;
-    for (char& c : lower) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) {
-        luaL_error(L, "ERR_INVALID_ARG HttpGet only supports http:// and https:// URLs");
+    std::string detail;
+    if (!crumblt::http::validate_public_https_url(url, detail)) {
+        luaL_error(L, "ERR_INVALID_ARG HttpGet: %s",
+                   detail.empty() ? "invalid URL" : detail.c_str());
         return 0;
     }
     if (!inst->manager->network_hook) {
@@ -1621,6 +1634,204 @@ int fn_studio_write_file(lua_State* L) {
     return 0;
 }
 
+bool inspect_project_path_component(const std::filesystem::path& path, bool& exists,
+                                       bool& is_dir, bool& is_reparse, std::string& error) {
+    exists = false;
+    is_dir = false;
+    is_reparse = false;
+#ifdef _WIN32
+    const DWORD attrs = GetFileAttributesW(path.wstring().c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        const DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return true;
+        error = "cannot inspect project path component";
+        return false;
+    }
+    exists = true;
+    is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return true;
+#else
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(path, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory ||
+            ec == std::errc::not_a_directory) {
+            return true;
+        }
+        error = "cannot inspect project path component";
+        return false;
+    }
+    if (st.type() == std::filesystem::file_type::not_found) return true;
+    exists = true;
+    is_reparse = st.type() == std::filesystem::file_type::symlink;
+    is_dir = st.type() == std::filesystem::file_type::directory;
+    return true;
+#endif
+}
+
+bool resolve_project_file_path(const std::string& root, const std::string& rel,
+                               std::string& out_path, std::string& error) {
+    namespace fs = std::filesystem;
+    error.clear();
+    std::error_code ec;
+    const fs::path canon_root = fs::canonical(fs::path(root), ec);
+    if (ec || canon_root.empty() || !fs::is_directory(canon_root, ec) || ec) {
+        error = "cannot resolve the project root";
+        return false;
+    }
+    const fs::path rel_path(rel);
+    const size_t part_count = static_cast<size_t>(std::distance(rel_path.begin(), rel_path.end()));
+    if (part_count == 0) {
+        error = "project file path is empty";
+        return false;
+    }
+    fs::path current = canon_root;
+    size_t index = 0;
+    for (const fs::path& part : rel_path) {
+        ++index;
+        current /= part;
+        bool exists = false, is_dir = false, is_reparse = false;
+        if (!inspect_project_path_component(current, exists, is_dir, is_reparse, error)) {
+            return false;
+        }
+        if (!exists) break;
+        if (is_reparse) {
+            error = "project file path traverses a symlink or junction";
+            return false;
+        }
+        if (index < part_count && !is_dir) {
+            error = "project file path component is not a directory";
+            return false;
+        }
+        if (index == part_count && is_dir) {
+            error = "project file path is a directory";
+            return false;
+        }
+    }
+    const fs::path target = fs::weakly_canonical(canon_root / rel_path, ec);
+    if (ec || target.empty()) {
+        error = "cannot resolve project file path";
+        return false;
+    }
+    const fs::path inside = target.lexically_relative(canon_root);
+    if (inside.empty() || inside == "." || inside.is_absolute()) {
+        error = "project file path escapes the project root";
+        return false;
+    }
+    for (const fs::path& part : inside) {
+        if (part == "..") {
+            error = "project file path escapes the project root";
+            return false;
+        }
+    }
+    out_path = target.string();
+    return true;
+}
+
+bool read_project_file_secure(const std::string& path, std::string& out, std::string& error,
+                              size_t max_bytes) {
+    out.clear();
+    error.clear();
+#ifdef _WIN32
+    const std::wstring wpath = std::filesystem::path(path).wstring();
+    HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        error = "could not open project file";
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info)) {
+        CloseHandle(handle);
+        error = "could not inspect project file";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        CloseHandle(handle);
+        error = "project file is a symlink or junction";
+        return false;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        CloseHandle(handle);
+        error = "project file is a directory";
+        return false;
+    }
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0) {
+        CloseHandle(handle);
+        error = "could not measure project file";
+        return false;
+    }
+    if (static_cast<unsigned long long>(size.QuadPart) > max_bytes) {
+        CloseHandle(handle);
+        error = "project file exceeds 1 MiB";
+        return false;
+    }
+    out.resize(static_cast<size_t>(size.QuadPart));
+    size_t total = 0;
+    while (total < out.size()) {
+        const DWORD want = static_cast<DWORD>(
+            std::min<size_t>(out.size() - total, 1024u * 1024u));
+        DWORD got = 0;
+        if (!ReadFile(handle, out.data() + total, want, &got, nullptr)) {
+            CloseHandle(handle);
+            out.clear();
+            error = "failed while reading project file";
+            return false;
+        }
+        if (got == 0) break;
+        total += static_cast<size_t>(got);
+    }
+    CloseHandle(handle);
+    out.resize(total);
+    return true;
+#else
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd < 0) {
+        error = (errno == ELOOP) ? "project file is a symlink" : "could not open project file";
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        error = "project file is not a regular file";
+        return false;
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) > max_bytes) {
+        ::close(fd);
+        error = "project file exceeds 1 MiB";
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t total = 0;
+    while (total < out.size()) {
+        const ssize_t n = ::read(fd, out.data() + total, out.size() - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            out.clear();
+            error = "failed while reading project file";
+            return false;
+        }
+        if (n == 0) break;
+        total += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    out.resize(total);
+    return true;
+#endif
+}
+
 bool read_project_file_args(lua_State* L, PluginInstance* inst, std::string& rel,
                             std::string& path, bool& ok) {
     ok = false;
@@ -1639,7 +1850,11 @@ bool read_project_file_args(lua_State* L, PluginInstance* inst, std::string& rel
         luaL_error(L, "ERR_INVALID_STATE no project is open");
         return false;
     }
-    path = (std::filesystem::path(root) / std::filesystem::path(rel)).string();
+    std::string rerr;
+    if (!resolve_project_file_path(root, rel, path, rerr)) {
+        luaL_error(L, "ERR_INVALID_ARG invalid project file path: %s", rerr.c_str());
+        return false;
+    }
     ok = true;
     return true;
 }
@@ -1653,13 +1868,13 @@ int fn_studio_read_project_file(lua_State* L) {
     bool ok = false;
     if (!read_project_file_args(L, inst, rel, path, ok) || !ok) return 0;
     std::string data, err;
-    if (!io::read_file(path, data, &err, kMaxFileBytes)) {
+    if (!read_project_file_secure(path, data, err, kMaxFileBytes)) {
+        if (err.find("exceeds 1 MiB") != std::string::npos) {
+            luaL_error(L, "ERR_LIMIT project file exceeds 1 MiB");
+            return 0;
+        }
         lua_pushnil(L);
         return 1;
-    }
-    if (data.size() > kMaxFileBytes) {
-        luaL_error(L, "ERR_LIMIT project file exceeds 1 MiB");
-        return 0;
     }
     lua_pushlstring(L, data.data(), data.size());
     return 1;
@@ -1685,6 +1900,11 @@ int fn_studio_write_project_file(lua_State* L) {
     }
     const std::string parent = std::filesystem::path(path).parent_path().string();
     if (!parent.empty()) io::ensure_directory(parent);
+    std::string after_err;
+    if (!resolve_project_file_path(inst->manager->project_root(), rel, path, after_err)) {
+        luaL_error(L, "ERR_INVALID_ARG invalid project file path: %s", after_err.c_str());
+        return 0;
+    }
     std::string err;
     if (!io::atomic_write_file(path, content, &err)) {
         luaL_error(L, "ERR_INTERNAL cannot write project file: %s", err.c_str());

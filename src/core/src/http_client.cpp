@@ -113,13 +113,14 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    bool connect(const ParsedUrl& url, int timeout_ms, std::string& error) {
+    bool connect(const ParsedUrl& url, int timeout_ms, std::string& error,
+                 const std::string& pinned_address = {}) {
         close();
         timeout_ms = std::max(1, std::min(timeout_ms, kMaxHttpTimeoutMs));
         timeout_ms_ = timeout_ms;
         if (url.tls) {
             tls_ = std::make_unique<crumblt::tls::Client>();
-            if (!tls_->connect(url.host, url.port, timeout_ms, error)) {
+            if (!tls_->connect(url.host, url.port, timeout_ms, error, pinned_address)) {
                 tls_.reset();
                 return false;
             }
@@ -131,7 +132,8 @@ public:
         hints.ai_protocol = IPPROTO_TCP;
         addrinfo* result = nullptr;
         const std::string port_text = std::to_string(url.port);
-        const int gai = getaddrinfo(url.host.c_str(), port_text.c_str(), &hints, &result);
+        const std::string resolve_host = pinned_address.empty() ? url.host : pinned_address;
+        const int gai = getaddrinfo(resolve_host.c_str(), port_text.c_str(), &hints, &result);
         if (gai != 0 || !result) {
             error = "could not resolve host " + url.host;
             return false;
@@ -600,7 +602,7 @@ Response perform(const std::string& method, const std::string& url,
         return response;
     }
     Connection conn;
-    if (!conn.connect(parsed, options.timeout_ms, error)) {
+    if (!conn.connect(parsed, options.timeout_ms, error, options.pinned_address)) {
         response.error = error;
         return response;
     }
@@ -651,6 +653,57 @@ std::string Response::error_message() const {
     return ss.str();
 }
 
+bool resolve_public_address(const std::string& host, uint16_t port,
+                            std::string& address, std::string& error) {
+    address.clear();
+    error.clear();
+    if (host.empty() || port == 0) {
+        error = "invalid host or port";
+        return false;
+    }
+    if (host_is_non_public(host)) {
+        error = "host is not a public internet address";
+        return false;
+    }
+    if (!ensure_sockets(error)) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* result = nullptr;
+    const std::string port_text = std::to_string(port);
+    if (getaddrinfo(host.c_str(), port_text.c_str(), &hints, &result) != 0 || !result) {
+        error = "could not resolve host " + host;
+        return false;
+    }
+    bool found = false;
+    for (addrinfo* ai = result; ai != nullptr; ai = ai->ai_next) {
+        char numeric[NI_MAXHOST]{};
+        if (getnameinfo(ai->ai_addr, static_cast<socklen_t>(ai->ai_addrlen),
+                        numeric, sizeof(numeric), nullptr, 0, NI_NUMERICHOST) != 0) {
+            continue;
+        }
+        const std::string ip(numeric);
+        if (host_is_non_public(ip)) {
+            freeaddrinfo(result);
+            address.clear();
+            error = "host resolves to a non-public address";
+            return false;
+        }
+        if (!found) {
+            address = ip;
+            found = true;
+        }
+    }
+    freeaddrinfo(result);
+    if (!found) {
+        address.clear();
+        error = "could not resolve host " + host;
+        return false;
+    }
+    return true;
+}
+
 Response request(const std::string& method,
                  const std::string& url,
                  const std::string& body,
@@ -695,7 +748,7 @@ Response upload_file(const std::string& url,
         return response;
     }
     Connection conn;
-    if (!conn.connect(parsed, options.timeout_ms, error)) {
+    if (!conn.connect(parsed, options.timeout_ms, error, options.pinned_address)) {
         response.error = error;
         return response;
     }

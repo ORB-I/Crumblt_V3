@@ -245,6 +245,157 @@ bool parse_base_url(const std::string& base, std::string& host, uint16_t& port,
 }
 
 
+namespace {
+
+bool parse_ipv4_octets(const std::string& host, unsigned octets[4]) {
+    size_t start = 0;
+    int count = 0;
+    while (start <= host.size() && count < 4) {
+        const size_t dot = host.find('.', start);
+        const std::string part = host.substr(
+            start, dot == std::string::npos ? std::string::npos : dot - start);
+        if (part.empty() || part.size() > 3) return false;
+        unsigned value = 0;
+        for (char c : part) {
+            if (c < '0' || c > '9') return false;
+            value = value * 10 + static_cast<unsigned>(c - '0');
+        }
+        if (value > 255) return false;
+        octets[count++] = value;
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    return count == 4;
+}
+
+bool ipv4_is_non_public(const unsigned o[4]) {
+    if (o[0] == 0 || o[0] == 10 || o[0] == 127) return true;
+    if (o[0] >= 224) return true; // multicast, reserved, broadcast
+    if (o[0] == 100 && o[1] >= 64 && o[1] <= 127) return true; // CGNAT
+    if (o[0] == 169 && o[1] == 254) return true; // link-local
+    if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true;
+    if (o[0] == 192 && o[1] == 168) return true;
+    if (o[0] == 192 && o[1] == 0 && o[2] == 0) return true;
+    if (o[0] == 192 && o[1] == 0 && o[2] == 2) return true;
+    if (o[0] == 198 && (o[1] == 18 || o[1] == 19)) return true;
+    if (o[0] == 198 && o[1] == 51 && o[2] == 100) return true;
+    if (o[0] == 203 && o[1] == 0 && o[2] == 113) return true;
+    return false;
+}
+
+bool ipv6_is_non_public(const std::string& input) {
+    const std::string h = lower_ascii(input);
+    if (h.empty() || h.find('%') != std::string::npos) return true;
+    const std::string& expanded = h;
+    if (expanded == "::" || expanded == "::1" || expanded == "0:0:0:0:0:0:0:0" ||
+        expanded == "0:0:0:0:0:0:0:1") {
+        return true;
+    }
+    // IPv4-mapped/embedded addresses: validate the mapped IPv4 or reject.
+    const size_t mapped = expanded.rfind("::ffff:");
+    if (mapped != std::string::npos) {
+        const std::string tail = expanded.substr(mapped + 7);
+        unsigned o[4];
+        if (parse_ipv4_octets(tail, o)) return ipv4_is_non_public(o);
+        return true;
+    }
+    if (expanded.rfind("64:ff9b:", 0) == 0) return true; // NAT64
+    if (expanded.rfind("2002:", 0) == 0) return true;    // 6to4
+    if (expanded.rfind("2001:db8:", 0) == 0) return true; // documentation
+    // First hextet determines unique-local (fc00::/7), link-local (fe80::/10)
+    // and multicast (ff00::/8), including expanded leading-zero forms.
+    unsigned first = 0;
+    for (char c : expanded) {
+        if (c == ':') break;
+        if (!std::isxdigit(static_cast<unsigned char>(c))) break;
+        first = first * 16u + static_cast<unsigned>((c >= '0' && c <= '9') ? c - '0'
+                                                   : std::tolower(static_cast<unsigned char>(c)) - 'a' + 10);
+    }
+    if ((first & 0xfe00u) == 0xfc00u) return true;
+    if ((first & 0xffc0u) == 0xfe80u) return true;
+    if ((first & 0xff00u) == 0xff00u) return true;
+    return false;
+}
+
+} // namespace
+
+bool host_is_non_public(const std::string& raw_host) {
+    std::string host = lower_ascii(trim_ascii(raw_host));
+    while (!host.empty() && (host.front() == '[' || host.front() == '"')) host.erase(host.begin());
+    while (!host.empty() && (host.back() == ']' || host.back() == '"')) host.pop_back();
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) return true;
+    if (host == "localhost") return true;
+    if (host.size() > 10 &&
+        host.compare(host.size() - 10, 10, ".localhost") == 0) return true;
+    unsigned o[4];
+    if (parse_ipv4_octets(host, o)) return ipv4_is_non_public(o);
+    if (host.find(':') != std::string::npos) return ipv6_is_non_public(host);
+    // Numeric shorthand (127.1, 2130706433, 0x7f000001) is parsed as IPv4 by
+    // some resolvers; treat anything numeric-looking or hex-prefixed as unsafe.
+    const size_t last_dot = host.rfind('.');
+    const std::string last_label = last_dot == std::string::npos ? host : host.substr(last_dot + 1);
+    if (!last_label.empty() &&
+        std::all_of(last_label.begin(), last_label.end(),
+                    [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        return true;
+    }
+    if (host.rfind("0x", 0) == 0) return true;
+    return false;
+}
+
+bool validate_public_https_url(const std::string& url, std::string& error) {
+    ParsedUrl parsed;
+    if (!parse_url(url, parsed, error)) return false;
+    const std::string lower = lower_ascii(trim_ascii(url));
+    if (lower.rfind("https://", 0) != 0 || !parsed.tls) {
+        error = "only https:// URLs are allowed";
+        return false;
+    }
+    if (host_is_non_public(parsed.host)) {
+        error = "host is not a public internet address";
+        return false;
+    }
+    if (parsed.host.find(':') == std::string::npos) {
+        unsigned o[4];
+        if (!parse_ipv4_octets(parsed.host, o)) {
+            if (parsed.host.size() > 253) {
+                error = "host name is too long";
+                return false;
+            }
+            size_t labels = 0;
+            size_t start = 0;
+            while (start <= parsed.host.size()) {
+                const size_t dot = parsed.host.find('.', start);
+                const std::string label = parsed.host.substr(
+                    start, dot == std::string::npos ? std::string::npos : dot - start);
+                if (label.empty() || label.size() > 63) {
+                    error = "invalid host name";
+                    return false;
+                }
+                if (label.front() == '-' || label.back() == '-') {
+                    error = "invalid host name";
+                    return false;
+                }
+                for (unsigned char c : label) {
+                    if (!(std::isalnum(c) || c == '-')) {
+                        error = "invalid host name";
+                        return false;
+                    }
+                }
+                ++labels;
+                if (dot == std::string::npos) break;
+                start = dot + 1;
+            }
+            if (labels < 2) {
+                error = "host must be a public domain name";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool host_is_loopback(const std::string& raw_host) {
     std::string host = lower_ascii(trim_ascii(raw_host));
     while (!host.empty() && (host.front() == '[' || host.front() == '"')) host.erase(host.begin());

@@ -46,18 +46,8 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include "crumblt/core/http_client.hpp"
 #include "crumblt/core/studio_plugins.hpp"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <winhttp.h>
-#endif
 
 #include <algorithm>
 #include <cctype>
@@ -69,6 +59,7 @@
 #include <sstream>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -141,162 +132,55 @@ const Value& node_props(const Value& node, Value& storage) {
 }
 
 // ---------------------------------------------------------------------------
-// Host HTTP transport (WinHTTP loaded dynamically so no extra link library is
-// required for the Qt Studio target).
+// Host HTTP transport: HTTPS-only and public-address restricted, with the
+// validated address pinned for the connection (no second DNS lookup), through
+// the shared core client (no redirects, no proxy, no auth/cookie headers,
+// 1 MiB response cap, 10 s timeout).
 // ---------------------------------------------------------------------------
-#ifdef _WIN32
-struct WinHttpFns {
-    HMODULE mod{nullptr};
-    decltype(&WinHttpOpen) open{nullptr};
-    decltype(&WinHttpConnect) connect{nullptr};
-    decltype(&WinHttpOpenRequest) open_request{nullptr};
-    decltype(&WinHttpSendRequest) send_request{nullptr};
-    decltype(&WinHttpReceiveResponse) receive_response{nullptr};
-    decltype(&WinHttpQueryHeaders) query_headers{nullptr};
-    decltype(&WinHttpQueryDataAvailable) query_data{nullptr};
-    decltype(&WinHttpReadData) read_data{nullptr};
-    decltype(&WinHttpCloseHandle) close{nullptr};
-    decltype(&WinHttpSetTimeouts) set_timeouts{nullptr};
-    bool load() {
-        if (mod) return true;
-        mod = LoadLibraryW(L"winhttp.dll");
-        if (!mod) return false;
-        open = reinterpret_cast<decltype(open)>(GetProcAddress(mod, "WinHttpOpen"));
-        connect = reinterpret_cast<decltype(connect)>(GetProcAddress(mod, "WinHttpConnect"));
-        open_request = reinterpret_cast<decltype(open_request)>(GetProcAddress(mod, "WinHttpOpenRequest"));
-        send_request = reinterpret_cast<decltype(send_request)>(GetProcAddress(mod, "WinHttpSendRequest"));
-        receive_response = reinterpret_cast<decltype(receive_response)>(GetProcAddress(mod, "WinHttpReceiveResponse"));
-        query_headers = reinterpret_cast<decltype(query_headers)>(GetProcAddress(mod, "WinHttpQueryHeaders"));
-        query_data = reinterpret_cast<decltype(query_data)>(GetProcAddress(mod, "WinHttpQueryDataAvailable"));
-        read_data = reinterpret_cast<decltype(read_data)>(GetProcAddress(mod, "WinHttpReadData"));
-        close = reinterpret_cast<decltype(close)>(GetProcAddress(mod, "WinHttpCloseHandle"));
-        set_timeouts = reinterpret_cast<decltype(set_timeouts)>(GetProcAddress(mod, "WinHttpSetTimeouts"));
-        if (!open || !connect || !open_request || !send_request || !receive_response ||
-            !query_headers || !query_data || !read_data || !close) {
-            FreeLibrary(mod);
-            mod = nullptr;
-            return false;
-        }
-        return true;
-    }
-};
-
-WinHttpFns& winhttp_fns() {
-    static WinHttpFns fns;
-    return fns;
-}
-
 bool host_http_get(const std::string& url, std::string& body, std::string& error) {
     body.clear();
     error.clear();
-    const size_t scheme_end = url.find("://");
-    if (scheme_end == std::string::npos) { error = "ERR_INVALID_ARG invalid URL"; return false; }
-    std::string scheme = url.substr(0, scheme_end);
-    for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    bool secure = false;
-    if (scheme == "https") secure = true;
-    else if (scheme != "http") { error = "ERR_INVALID_ARG unsupported URL scheme"; return false; }
-    std::string rest = url.substr(scheme_end + 3);
-    if (rest.empty()) { error = "ERR_INVALID_ARG URL has no host"; return false; }
-    std::string hostport = rest;
-    std::string path = "/";
-    const size_t slash = rest.find('/');
-    if (slash != std::string::npos) {
-        hostport = rest.substr(0, slash);
-        path = rest.substr(slash);
-    }
-    std::string host = hostport;
-    unsigned port = secure ? 443u : 80u;
-    const size_t colon = hostport.rfind(':');
-    if (colon != std::string::npos && hostport.find(']') == std::string::npos) {
-        host = hostport.substr(0, colon);
-        const std::string p = hostport.substr(colon + 1);
-        if (p.empty() || p.size() > 5) { error = "ERR_INVALID_ARG invalid URL port"; return false; }
-        for (char c : p) if (!std::isdigit(static_cast<unsigned char>(c))) { error = "ERR_INVALID_ARG invalid URL port"; return false; }
-        const unsigned long parsed = std::strtoul(p.c_str(), nullptr, 10);
-        if (parsed == 0 || parsed > 65535) { error = "ERR_INVALID_ARG invalid URL port"; return false; }
-        port = static_cast<unsigned>(parsed);
-    }
-    if (host.empty()) { error = "ERR_INVALID_ARG URL has no host"; return false; }
-    for (char c : host) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7f) { error = "ERR_INVALID_ARG URL host must be ASCII"; return false; }
-    }
-    for (char c : path) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc <= 0x20 || uc >= 0x7f) { error = "ERR_INVALID_ARG URL path must be ASCII"; return false; }
-    }
-    WinHttpFns& fns = winhttp_fns();
-    if (!fns.load()) { error = "network transport is not available"; return false; }
-    const std::wstring whost(host.begin(), host.end());
-    const std::wstring wpath(path.begin(), path.end());
-    HINTERNET session = fns.open(L"CrumbltStudio/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) { error = "network request failed to start"; return false; }
-    if (fns.set_timeouts) fns.set_timeouts(session, 10000, 10000, 10000, 10000);
-    HINTERNET conn = fns.connect(session, whost.c_str(), static_cast<INTERNET_PORT>(port), 0);
-    if (!conn) {
-        fns.close(session);
-        error = "network connection failed";
+    std::string detail;
+    if (!crumblt::http::validate_public_https_url(url, detail)) {
+        error = "ERR_INVALID_ARG " + (detail.empty() ? std::string("invalid URL") : detail);
         return false;
     }
-    HINTERNET req = fns.open_request(conn, L"GET", wpath.c_str(), nullptr, WINHTTP_NO_REFERER,
-                                     WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                     secure ? WINHTTP_FLAG_SECURE : 0);
-    if (!req) {
-        fns.close(conn);
-        fns.close(session);
-        error = "network request failed";
+    std::string host;
+    uint16_t port = 443;
+    if (!crumblt::http::parse_base_url(url, host, port, detail, nullptr)) {
+        error = "ERR_INVALID_ARG " + (detail.empty() ? std::string("invalid URL") : detail);
         return false;
     }
-    bool ok = false;
-    // No Authorization/Cookie headers are ever attached: only GET with defaults.
-    if (fns.send_request(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-        fns.receive_response(req, nullptr)) {
-        DWORD status = 0;
-        DWORD status_size = sizeof(status);
-        if (fns.query_headers(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                              WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                              WINHTTP_NO_HEADER_INDEX)) {
-            if (status >= 200 && status < 300) {
-                ok = true;
-                constexpr size_t kMaxBody = 1024u * 1024u;
-                for (;;) {
-                    DWORD avail = 0;
-                    if (!fns.query_data(req, &avail) || avail == 0) break;
-                    std::string chunk;
-                    chunk.resize(avail);
-                    DWORD read = 0;
-                    if (!fns.read_data(req, chunk.data(), avail, &read) || read == 0) break;
-                    chunk.resize(read);
-                    if (body.size() + chunk.size() > kMaxBody) {
-                        error = "ERR_LIMIT response exceeds 1 MiB";
-                        ok = false;
-                        break;
-                    }
-                    body += chunk;
-                }
-            } else {
-                error = "ERR_NETWORK HTTP status " + std::to_string(status);
-            }
-        } else {
-            error = "network request failed";
-        }
-    } else {
-        error = "network request failed";
+    std::string pinned;
+    if (!crumblt::http::resolve_public_address(host, port, pinned, detail)) {
+        error = "ERR_NETWORK " + (detail.empty() ? std::string("could not resolve host") : detail);
+        return false;
     }
-    fns.close(req);
-    fns.close(conn);
-    fns.close(session);
-    if (ok) body.shrink_to_fit();
-    return ok;
+    crumblt::http::Options options;
+    options.timeout_ms = 10000;
+    options.max_response_bytes = 1024u * 1024u;
+    options.pinned_address = pinned;
+    crumblt::http::Response response = crumblt::http::request("GET", url, {}, {}, options);
+    if (!response.error.empty()) {
+        error = "ERR_NETWORK " + response.error;
+        return false;
+    }
+    if (response.status >= 300 && response.status < 400) {
+        error = "ERR_NETWORK redirects are not followed (HTTP " +
+                std::to_string(response.status) + ")";
+        return false;
+    }
+    if (!response.ok()) {
+        error = "ERR_NETWORK HTTP status " + std::to_string(response.status);
+        return false;
+    }
+    if (response.body.size() > 1024u * 1024u) {
+        error = "ERR_LIMIT response exceeds 1 MiB";
+        return false;
+    }
+    body = std::move(response.body);
+    return true;
 }
-#else
-bool host_http_get(const std::string&, std::string&, std::string& error) {
-    error = "network transport is not available";
-    return false;
-}
-#endif
 
 } // namespace
 
