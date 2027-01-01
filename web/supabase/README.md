@@ -28,12 +28,17 @@ the public **anon** key only - Row Level Security does the protecting.
    13. `avatar_patch.sql` - avatars storage bucket and policies.
    14. `room_publish_patch.sql` - unpublished/unlinked games without a
        supervisor room stay private drafts (run before hardening).
-   15. `security_hardening_patch.sql` - **must be last**. Column-level
-       profile grants, guarded privileged columns, `get_my_profile()`,
+   15. `security_hardening_patch.sql` - column-level profile grants,
+       guarded privileged columns, `get_my_profile()`,
        `admin_list_profiles()`, `resolve_login_email()`, verified-email
        profile creation and the synthetic-address confirm trigger.
        (It replaces `handle_new_user()`, so it must run after
        `username_email_patch.sql` and `age_gate_patch.sql`.)
+   16. `publish_bridge_patch.sql` - **must be last**. Supervisor-signed
+       publish receipts, server-authoritative game/instance/friendship
+       RPCs, direct writes revoked, verified-only public listings, and the
+       server-derived account bridge. Requires the publish receipt secret
+       configured on the supervisor (see below).
 3. Dashboard -> **Authentication -> Providers** -> enable **Email**.
 4. Dashboard -> **Authentication -> Providers -> Email** (or
    **Authentication -> Sign In / Providers** depending on dashboard
@@ -56,6 +61,49 @@ the public **anon** key only - Row Level Security does the protecting.
 7. Put them in `web/public/config.js` (copy from `config.example.js`)
    and mirror the same values into `web/.env` for local tooling.
    **Never** put the `service_role` key in the website or this repo.
+
+## Publish bridge and receipts (after `publish_bridge_patch.sql`)
+
+Before publishing from Studio/Client, configure the **same** 64-lowercase-hex
+HMAC secret in two places (never commit the real value or paste it into chat):
+
+1. Host-local `supervisor.local.json`: `"publish_receipt_secret": "<64 hex>"`
+   (or env `CRUMBLT_PUBLISH_RECEIPT_SECRET` / `--publish-receipt-secret-file`).
+   Generate one with PowerShell:
+   `$b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString("x2") })`
+2. Supabase SQL Editor (replace `<64 hex>` with the same value):
+
+        insert into crumblt_private.publish_receipt_secret (id, secret)
+        values (true, '<64 hex>')
+        on conflict (id) do update set secret = excluded.secret;
+
+The supervisor signs `(room_id, uploader)` with HMAC-SHA256 and returns the
+receipt on upload and to that exact uploader's room list. The database verifies
+it inside `claim_supervisor_room` before linking a room. Without a configured
+secret, claims fail closed with `invalid_publish_receipt`.
+
+- **RPC-only writes:** direct INSERT/UPDATE/DELETE on `games`,
+  `room_instances`, `room_memberships` and `friendships` is revoked from
+  `anon`/`authenticated`. Website and clients use
+  `create_game_draft`, `set_game_state`, `remove_game_listing`,
+  `claim_supervisor_room`, `mark_room_instance_deleted`,
+  `ensure_room_membership`, `send_friend_request`,
+  `respond_friend_request`, `block_user` and `unblock_user`.
+- **Verified listings only:** `games.room_verified_at` is set only by a
+  successful receipt-verified claim. Public/unlisted RLS requires it, and
+  `set_game_state` refuses to publish or expose an unverified room. Existing
+  legacy listings with a `supervisor_room_id` are hidden until the owner signs
+  in/re-publishes from Studio/Client so they are re-claimed with a valid
+  receipt. Unverified rows remain visible to their owner only.
+- **Account bridge:** `ensure_room_membership` derives the supervisor id
+  server-side from `auth.uid()` (`sb-<first16 sha256>`); clients fail closed if
+  the returned id or the supervisor token identity does not match.
+- **Friendships:** one row per unordered pair (`requester_id`/`addressee_id`
+  canonicalized by the RPCs), per-side block flags, and RPC-only state
+  transitions. Blocking prevents requests in either direction until unblocked.
+- **Removing a listing:** `remove_game_listing` sets the game back to
+  draft/private and deletes the caller's own `room_instances` row; the
+  supervisor room itself is untouched.
 
 ## Security hardening notes
 
@@ -117,7 +165,10 @@ Supervisor rooms are owned by string compare:
 
 So: when a signed-in user publishes/uploads from Studio or Client,
 upload with `uploaded_by = <their room_memberships.supervisor_user_id>`.
-The website account then owns the room across both layers.
+The website account then owns the room across both layers. With
+`publish_bridge_patch.sql` applied, the supervisor also returns a signed
+publish receipt and the website links the listing through
+`claim_supervisor_room`, which verifies both ownership and that receipt.
 
 The supervisor also verifies Supabase JWTs directly: the client presents
 its Supabase access token to `POST /api/v1/auth/account`, the supervisor

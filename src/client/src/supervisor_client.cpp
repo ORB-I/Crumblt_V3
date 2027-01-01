@@ -3,6 +3,7 @@
 #include "crumblt/core/identity.hpp"
 #include "crumblt/core/io.hpp"
 #include "crumblt/core/json.hpp"
+#include "crumblt/core/sha256.hpp"
 #include "crumblt/core/supabase_client.hpp"
 #include "crumblt/core/logger.hpp"
 #include <SDL3/SDL_process.h>
@@ -474,8 +475,13 @@ bool mint_for_session(const std::string& supervisor_url,
         return false;
     }
     std::string muid; std::string merr;
-    if (!crumblt::supabase::ensure_membership(cfg, session, sup_uid, device.token, muid, merr)) {
+    if (!crumblt::supabase::ensure_membership(cfg, session, device.token, muid, merr)) {
         out.error = merr.empty() ? "could not link this account to a supervisor identity" : merr;
+        return false;
+    }
+    if (!crumblt::crypto::constant_time_equal(muid, sup_uid) ||
+        !crumblt::crypto::constant_time_equal(device.user_id, sup_uid)) {
+        out.error = "supervisor token identity does not match this account";
         return false;
     }
     if (!session_path.empty()) {
@@ -483,7 +489,7 @@ bool mint_for_session(const std::string& supervisor_url,
         crumblt::supabase::save_session(session, session_path, serr);
     }
     out = device;
-    out.user_id = muid.empty() ? sup_uid : muid;
+    out.user_id = sup_uid;
     {
         crumblt::supabase::Profile profile; std::string perr;
         if (crumblt::supabase::fetch_profile(cfg, session, profile, perr)) {
@@ -585,8 +591,13 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     }
     std::string muid;
     std::string merr;
-    if (!crumblt::supabase::ensure_membership(cfg, login.session, sup_uid, device.token, muid, merr)) {
+    if (!crumblt::supabase::ensure_membership(cfg, login.session, device.token, muid, merr)) {
         out.error = merr.empty() ? "could not link this account to a supervisor identity" : merr;
+        return false;
+    }
+    if (!crumblt::crypto::constant_time_equal(muid, sup_uid) ||
+        !crumblt::crypto::constant_time_equal(device.user_id, sup_uid)) {
+        out.error = "supervisor token identity does not match this account";
         return false;
     }
     if (!session_path.empty()) {
@@ -594,7 +605,7 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
         crumblt::supabase::save_session(login.session, session_path, serr);
     }
     out = device;
-    out.user_id = muid.empty() ? sup_uid : muid;
+    out.user_id = sup_uid;
     out.display_name = login.profile.display_name;
     out.username = login.profile.username;
     if (out.display_name.empty() && out.username.empty()) {

@@ -175,6 +175,14 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         return obj;
     }
 
+    std::string Supervisor::publish_receipt_for(const crumblt::sup_main::RoomRecord& room) const {
+        if (cfg_.publish_receipt_secret.empty()) return {};
+        if (room.uploaded_by.rfind("sb-", 0) != 0) return {};
+        return crumblt::crypto::hmac_sha256_hex(
+            cfg_.publish_receipt_secret,
+            "crumblt-publish-v1\n" + room.id + "\n" + room.uploaded_by);
+    }
+
     void Supervisor::mark_dirty() { registry_dirty_ = true; }
 
     bool Supervisor::persist_registry() {
@@ -502,6 +510,25 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         if (action == "delete" && req.method == "POST") {
             HttpResponse deny; if (!can_take_down(req, id, deny)) return deny;
             return handle_delete_room(id);
+        }
+        if (action == "publish-receipt" && req.method == "GET") {
+            crumblt::auth::TokenRecord rec; HttpResponse deny;
+            if (!require_valid_token(req, deny, rec)) return deny;
+            if (it->second.uploaded_by.rfind("sb-", 0) != 0 ||
+                rec.user_id != it->second.uploaded_by) {
+                audit("auth_rejected", id, it->second.uploaded_by, req.remote_ip,
+                      "reason=publish_receipt_not_owner");
+                return HttpResponse::json(403, sup_json_error("only the website account that uploaded this room may fetch its publish receipt"));
+            }
+            const std::string receipt = publish_receipt_for(it->second);
+            if (receipt.empty()) {
+                return HttpResponse::json(503, sup_json_error("publish receipt signing is not configured on this supervisor"));
+            }
+            Value root = Value::make_object();
+            root["room_id"] = Value::make_string(it->second.id);
+            root["uploader"] = Value::make_string(it->second.uploaded_by);
+            root["publish_receipt"] = Value::make_string(receipt);
+            return HttpResponse::json(200, root.dump());
         }
         if (action.empty() && req.method == "GET") {
             crumblt::auth::TokenRecord rec; HttpResponse deny;
@@ -962,6 +989,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                 if (!crumblt::sup_main::is_valid_room_id(id)) return HttpResponse::json(400, sup_json_error("invalid room id"));
                 if (admin_route) return room_action(req, id, action);
                 if (action.empty() && req.method == "GET") return room_action(req, id, action);
+                if (action == "publish-receipt" && req.method == "GET") return room_action(req, id, action);
                 if ((action == "spawn" || action == "stop" || action == "delete") && req.method == "POST") return room_action(req, id, action);
                 return HttpResponse::json(405, sup_json_error("method or action not allowed"));
             }
@@ -985,7 +1013,17 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             HttpResponse deny2; crumblt::auth::TokenRecord rec2; bool authed = true; { crumblt::auth::TokenRecord vrec; HttpResponse vdeny; authed = require_valid_token(req, vdeny, vrec); if (authed) rec2 = vrec; }
             (void)deny2;
             Value arr = Value::make_array();
-            for (const auto& [id, room] : rooms_) arr.push_back((authed && crumblt::auth::can_inspect_room(rec2, room.uploaded_by)) ? room_to_json(room) : room_public_json(room));
+            for (const auto& [id, room] : rooms_) {
+                Value item = (authed && crumblt::auth::can_inspect_room(rec2, room.uploaded_by))
+                    ? room_to_json(room) : room_public_json(room);
+                // Receipts are bound to the room's uploader; return one only to
+                // that exact supervisor identity so sync can refresh a listing.
+                if (authed && rec2.user_id == room.uploaded_by) {
+                    const std::string receipt = publish_receipt_for(room);
+                    if (!receipt.empty()) item["publish_receipt"] = Value::make_string(receipt);
+                }
+                arr.push_back(std::move(item));
+            }
             return HttpResponse::json(200, arr.dump());
         }
 
@@ -1160,6 +1198,8 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         Value response = room_to_json(rooms_[id]);
         response["room_id"] = Value::make_string(id);
         response["uploaded"] = Value::make_bool(true);
+        const std::string receipt = publish_receipt_for(rooms_[id]);
+        if (!receipt.empty()) response["publish_receipt"] = Value::make_string(receipt);
         return HttpResponse::json(201, response.dump(2));
     }
 

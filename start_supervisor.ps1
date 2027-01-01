@@ -16,14 +16,18 @@ if (-not (Test-Path -LiteralPath $localPath)) {
 $local = Get-Content -LiteralPath $localPath -Raw | ConvertFrom-Json
 $allowItems = @($local.owner_allowlist) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }
 $adminSecret = ([string]$local.admin_secret).Trim()
+$receiptSecret = ([string]$local.publish_receipt_secret).Trim()
 if ($allowItems.Count -eq 0) { throw 'supervisor.local.json has no owner_allowlist entries' }
 if ([string]::IsNullOrWhiteSpace($adminSecret)) { throw 'supervisor.local.json has no admin_secret' }
+if ($receiptSecret -and $receiptSecret -notmatch '^[0-9a-f]{64}$') { throw 'supervisor.local.json publish_receipt_secret must be 64 lowercase hex characters' }
 # Secrets travel in the child environment only, never in argv or echoed output.
 $env:CRUMBLT_OWNER_ALLOWLIST = ($allowItems -join ',')
 $env:CRUMBLT_ADMIN_API_SECRET = $adminSecret
+if ($receiptSecret) { $env:CRUMBLT_PUBLISH_RECEIPT_SECRET = $receiptSecret } else { Remove-Item Env:CRUMBLT_PUBLISH_RECEIPT_SECRET -ErrorAction SilentlyContinue }
 $exe = Join-Path $root 'build\src\supervisor\crumblt-supervisor.exe'
 $args = @('--port','8080','--bind','127.0.0.1','--rooms-dir',(Join-Path $root 'build\src\supervisor\rooms'),'--supabase-url',$urlField,'--supabase-anon-key',$keyField)
-echo "Starting supervisor on 127.0.0.1:8080 (owner allowlist configured: yes; admin secret configured: yes; supabase configured: yes)"
+$receiptNote = if ($receiptSecret) { 'yes' } else { 'no' }
+echo "Starting supervisor on 127.0.0.1:8080 (owner allowlist configured: yes; admin secret configured: yes; supabase configured: yes; publish receipts configured: $receiptNote)"
 $p = Start-Process -FilePath $exe -ArgumentList $args -WorkingDirectory $root -PassThru -WindowStyle Hidden
 echo "PID:$($p.Id)"
 Start-Sleep -Seconds 3

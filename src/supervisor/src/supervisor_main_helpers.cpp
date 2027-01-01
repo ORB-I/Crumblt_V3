@@ -203,6 +203,7 @@ void print_usage() {
         << "  --supabase-anon-key <key>    Supabase anon/publishable key (public, RLS-protected)" << std::endl
         << "  --owner-allowlist-file <path> Owner ids (comma/newline separated; or CRUMBLT_OWNER_ALLOWLIST)" << std::endl
         << "  --admin-secret-file <path>   Secret for X-Admin-Secret admin calls (or CRUMBLT_ADMIN_API_SECRET)" << std::endl
+        << "  --publish-receipt-secret-file <path> 64-hex HMAC key for website publish receipts (or CRUMBLT_PUBLISH_RECEIPT_SECRET)" << std::endl
         << "  --cors-origin <origin,...>   Extra browser origins allowed cross-origin (defaults: crumblt.com, localhost:3000; 'none' clears)" << std::endl
         << "  --help                       Show this help\n";
 }

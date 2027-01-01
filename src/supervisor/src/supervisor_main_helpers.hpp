@@ -46,6 +46,11 @@ struct Config {
     // Loaded from CRUMBLT_ADMIN_API_SECRET or --admin-secret-file; never
     // logged, echoed, or passed on the command line by helper scripts.
     std::string admin_api_secret;
+    // Optional HMAC key (64 lowercase hex chars) used to sign short-lived
+    // publish receipts that Supabase verifies before linking a supervisor
+    // room to a website listing. Loaded from CRUMBLT_PUBLISH_RECEIPT_SECRET
+    // or --publish-receipt-secret-file; never logged or echoed.
+    std::string publish_receipt_secret;
     // Browser origins allowed to call the API cross-origin (CORS). The
     // website admin Servers pane mints a verified account token with the
     // user's Supabase access token and inspects/stops rooms. Same-origin

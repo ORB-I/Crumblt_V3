@@ -127,26 +127,30 @@ bool punishment_for_supervisor_user(const Config& cfg, const std::string& superv
                                     std::string& kind_out, std::string& expires_at_out,
                                     std::string& error);
 
-// Ensures the room_memberships bridge row for this account.
-//  - supervisor_user_id is derived deterministically (see above) and
-//    sent on upsert conflict on profile_id.
+// Ensures the room_memberships bridge row for this account through the
+// ensure_room_membership RPC. The supervisor_user_id is derived
+// server-side from auth.uid() and must equal the deterministic id for
+// this session (see supervisor_user_id_for); a mismatch fails closed.
 //  - When device_token is non-empty its SHA-256 hex is stored in
 //    device_token_hash; the raw token is never sent to Supabase.
 // Returns the effective supervisor_user_id in `supervisor_user_id_out`.
 bool ensure_membership(const Config& cfg, const Session& session,
-                       const std::string& supervisor_user_id,
                        const std::string& device_token,
                        std::string& supervisor_user_id_out, std::string& error);
 
 // Phase 3 #1: publish listing sync. After the supervisor accepts a
-// room upload under the caller's account, Studio ensures the website
-// rows so the game shows in My Games / Recommended: find-or-create the
-// games row keyed by supervisor_room_id (draft/private unless the row
-// already carries a status the user set on the web), then upsert the
-// matching room_instances row. Returns the games row id.
+// room upload under the caller's account, Studio calls
+// claim_supervisor_room with the supervisor-issued publish receipt to
+// find-or-create the games row keyed by supervisor_room_id (published
+// and private unless the row already carries a status the user set on
+// the web), then link/refresh the matching room_instances row.
+// instance_status is "uploaded", "faulted" or "deleted". Returns the
+// games row id.
 bool ensure_published_room(const Config& cfg, const Session& session,
                            const std::string& room_name,
                            const std::string& supervisor_room_id,
+                           const std::string& publish_receipt,
+                           const std::string& instance_status,
                            std::string& game_id_out, std::string& error);
 
 // Supervisor <-> website room sync: reconciles the caller's rooms

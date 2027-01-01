@@ -87,6 +87,14 @@ bool read_text_file_bounded(const fs::path& path, std::string& out) {
     return true;
 }
 
+bool is_publish_receipt_secret(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 
 
 
@@ -108,6 +116,16 @@ int main(int argc, char* argv[]) {
     }
     if (const char* env_allow = std::getenv("CRUMBLT_OWNER_ALLOWLIST")) {
         append_owner_ids(env_allow, cfg.owner_allowlist);
+    }
+    if (const char* env_receipt = std::getenv("CRUMBLT_PUBLISH_RECEIPT_SECRET")) {
+        const std::string secret = crumblt::io::trim_copy(env_receipt);
+        if (!secret.empty()) {
+            if (!is_publish_receipt_secret(secret)) {
+                std::cerr << "[Supervisor] CRUMBLT_PUBLISH_RECEIPT_SECRET must be 64 lowercase hex characters\n";
+                return 2;
+            }
+            cfg.publish_receipt_secret = secret;
+        }
     }
     bool upload_bytes_explicit = false;
     auto need_value = [&](const char* flag) -> std::string {
@@ -213,6 +231,19 @@ int main(int argc, char* argv[]) {
                 return 2;
             }
             cfg.admin_api_secret = secret;
+        } else if (arg == "--publish-receipt-secret-file") {
+            const std::string path = need_value("--publish-receipt-secret-file");
+            std::string text;
+            if (!read_text_file_bounded(path, text)) {
+                std::cerr << "[Supervisor] Could not read publish receipt secret file: " << path << "\n";
+                return 2;
+            }
+            const std::string secret = crumblt::io::trim_copy(text);
+            if (!is_publish_receipt_secret(secret)) {
+                std::cerr << "[Supervisor] Publish receipt secret file must contain 64 lowercase hex characters: " << path << "\n";
+                return 2;
+            }
+            cfg.publish_receipt_secret = secret;
         } else if (arg == "--cors-origin") {
             // Repeatable or comma-separated extra browser origins allowed
             // to call the API cross-origin (defaults include crumblt.com

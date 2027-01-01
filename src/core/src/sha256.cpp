@@ -38,12 +38,44 @@ struct Sha256 {
     }
 };
 } // namespace
+namespace {
+std::string hex_of(const unsigned char* bytes, size_t size) {
+    static const char* hex="0123456789abcdef"; std::string r; r.reserve(size * 2);
+    for(size_t i=0;i<size;i++){ r.push_back(hex[bytes[i]>>4]); r.push_back(hex[bytes[i]&15]); }
+    return r;
+}
+}
 std::string sha256_hex(const std::string& input){
     Sha256 s; s.update(reinterpret_cast<const unsigned char*>(input.data()), input.size());
     unsigned char out[32]; s.finish(out);
-    static const char* hex="0123456789abcdef"; std::string r; r.reserve(64);
-    for(int i=0;i<32;i++){ r.push_back(hex[out[i]>>4]); r.push_back(hex[out[i]&15]); }
-    return r;
+    return hex_of(out, 32);
+}
+std::string hmac_sha256_hex(const std::string& key, const std::string& message){
+    unsigned char k[64]{};
+    if (key.size() > 64) {
+        Sha256 ks; ks.update(reinterpret_cast<const unsigned char*>(key.data()), key.size());
+        ks.finish(k);
+    } else if (!key.empty()) {
+        std::memcpy(k, key.data(), key.size());
+    }
+    unsigned char ipad[64], opad[64];
+    for (size_t i = 0; i < 64; ++i) {
+        ipad[i] = static_cast<unsigned char>(k[i] ^ 0x36);
+        opad[i] = static_cast<unsigned char>(k[i] ^ 0x5c);
+    }
+    unsigned char inner[32];
+    {
+        Sha256 s; s.update(ipad, 64);
+        s.update(reinterpret_cast<const unsigned char*>(message.data()), message.size());
+        s.finish(inner);
+    }
+    unsigned char outer[32];
+    {
+        Sha256 s; s.update(opad, 64);
+        s.update(inner, 32);
+        s.finish(outer);
+    }
+    return hex_of(outer, 32);
 }
 bool constant_time_equal(const std::string& a, const std::string& b){
     if(a.size()!=b.size()) return false;

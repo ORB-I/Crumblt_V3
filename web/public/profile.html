@@ -188,14 +188,18 @@
     btn.style.display = "";
     btn.textContent = "Add Friend";
     btn.onclick = function () {
-      client.from("friendships").insert({ requester_id: viewer.id, addressee_id: profile.id, status: "pending" })
+      btn.disabled = true;
+      client.rpc("send_friend_request", { p_target_id: profile.id })
         .then(function (r) {
           if (r.error) {
-            btn.textContent = /duplicate|unique/i.test(r.error.message) ? "Request pending" : "Couldn't send";
+            var msg = r.error.message || "";
+            if (/already_friends|duplicate|unique/i.test(msg)) btn.textContent = "Request pending";
+            else if (/friend_request_blocked/i.test(msg)) btn.textContent = "Can't send request";
+            else if (/profile_not_found/i.test(msg)) btn.textContent = "User not found";
+            else btn.textContent = "Couldn't send";
           } else {
             btn.textContent = "Request sent";
           }
-          btn.disabled = true;
         });
     };
     loadStats(client, viewer.id, profile);

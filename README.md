@@ -184,7 +184,11 @@ itself (never trusting a body-claimed user/tier), derives the stable
 `sb-…` supervisor id, and elevates to owner tier only for ids configured
 host-locally via `CRUMBLT_OWNER_ALLOWLIST` (comma-separated) or
 `--owner-allowlist-file` (`--supabase-url` / `--supabase-anon-key` configure
-verification). Account mode fails closed: client and Studio never silently
+verification). With `publish_bridge_patch.sql` applied, configure the same
+64-lowercase-hex HMAC secret on the supervisor
+(`CRUMBLT_PUBLISH_RECEIPT_SECRET` or `--publish-receipt-secret-file`) and in
+Supabase (`crumblt_private.publish_receipt_secret`); room claims verify the
+supervisor-issued publish receipt and fail closed without it. Account mode fails closed: client and Studio never silently
 downgrade to a guest/device token when the verified account bridge fails. The
 legacy `/auth/register|login|refresh` supervisor routes were removed; account
 login lives in Supabase, not the supervisor.

@@ -533,104 +533,83 @@ bool punishment_for_supervisor_user(const Config& cfg, const std::string& superv
 }
 
 bool ensure_membership(const Config& cfg, const Session& session,
-                       const std::string& supervisor_user_id,
                        const std::string& device_token,
                        std::string& supervisor_user_id_out, std::string& error) {
-    supervisor_user_id_out = supervisor_user_id;
-    Value row = Value::make_object();
-    row["profile_id"] = Value::make_string(session.user_id);
-    row["supervisor_user_id"] = Value::make_string(supervisor_user_id);
+    supervisor_user_id_out.clear();
+    error.clear();
+    if (session.user_id.empty() || session.access_token.empty()) {
+        error = "missing account session"; return false;
+    }
+    const std::string expected = supervisor_user_id_for(session.user_id);
+    Value body = Value::make_object();
     if (!device_token.empty())
-        row["device_token_hash"] = Value::make_string(crumblt::crypto::sha256_hex(device_token));
-
-    Value rows = Value::make_array();
-    rows.push_back(row);
+        body["p_device_token_hash"] = Value::make_string(crumblt::crypto::sha256_hex(device_token));
 
     http::Options opts;
     opts.timeout_ms = 10000;
-    auto hdrs = auth_headers(cfg, session.access_token);
-    hdrs["Prefer"] = "resolution=merge-duplicates,return=representation";
-    const std::string url = http::join_url(base_url(cfg),
-        "/rest/v1/room_memberships?on_conflict=profile_id");
-    auto resp = http::request("POST", url, rows.dump(), hdrs, opts);
+    auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/ensure_room_membership"),
+                              body.dump(), auth_headers(cfg, session.access_token), opts);
     if (!resp.ok()) { error = error_from(resp); return false; }
 
     Value root;
     std::string pe;
-    if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty()) {
-        const Value& first = root.as_array().front();
-        const std::string stored = first["supervisor_user_id"].as_string();
-        if (!stored.empty()) supervisor_user_id_out = stored;
+    if (!Value::parse(resp.body, root, pe)) { error = "invalid membership response"; return false; }
+    const Value* obj = &root;
+    if (root.is_array()) {
+        if (root.as_array().empty()) { error = "membership RPC returned no identity"; return false; }
+        obj = &root.as_array().front();
     }
+    if (!obj->is_object()) { error = "membership RPC returned no identity"; return false; }
+    const std::string stored = (*obj)["supervisor_user_id"].as_string();
+    if (stored.empty() || !crumblt::crypto::constant_time_equal(stored, expected)) {
+        error = "membership RPC returned an unexpected supervisor identity";
+        return false;
+    }
+    supervisor_user_id_out = expected;
     return true;
 }
 
 bool ensure_published_room(const Config& cfg, const Session& session,
                            const std::string& room_name,
                            const std::string& supervisor_room_id,
+                           const std::string& publish_receipt,
+                           const std::string& instance_status,
                            std::string& game_id_out, std::string& error) {
     game_id_out.clear();
-    if (session.user_id.empty() || supervisor_room_id.empty()) {
+    error.clear();
+    if (session.user_id.empty() || session.access_token.empty() || supervisor_room_id.empty()) {
         error = "missing account session or room id"; return false;
     }
-    const std::string title = room_name.empty() ? std::string("Untitled room") : room_name;
+    if (publish_receipt.empty()) {
+        error = "missing supervisor publish receipt (supervisor signing may not be configured)";
+        return false;
+    }
+    const std::string status = instance_status.empty() ? std::string("uploaded") : instance_status;
+    if (status != "uploaded" && status != "faulted" && status != "deleted") {
+        error = "invalid room instance status"; return false;
+    }
+
+    Value body = Value::make_object();
+    body["p_supervisor_room_id"] = Value::make_string(supervisor_room_id);
+    body["p_room_name"] = Value::make_string(room_name.empty() ? std::string("Untitled room") : room_name);
+    body["p_publish_receipt"] = Value::make_string(publish_receipt);
+    body["p_instance_status"] = Value::make_string(status);
+
     http::Options opts; opts.timeout_ms = 10000;
-    auto hdrs = auth_headers(cfg, session.access_token);
+    auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/claim_supervisor_room"),
+                              body.dump(), auth_headers(cfg, session.access_token), opts);
+    if (!resp.ok()) { error = error_from(resp); return false; }
 
-    // Existing listing for this room (unique partial index on
-    // supervisor_room_id, so at most one row)? Reuse its id and only
-    // refresh the title - never clobber status/visibility the user
-    // set on the website.
-    {
-        const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/games?select=id&supervisor_room_id=eq.%22" +
-                http::url_encode_component(supervisor_room_id) + "%22&limit=1");
-        auto resp = http::request("GET", url, {}, hdrs, opts);
-        if (!resp.ok()) { error = error_from(resp); return false; }
-        Value root; std::string pe;
-        if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty()) {
-            game_id_out = root.as_array().front()["id"].as_string();
-            if (!game_id_out.empty()) {
-                Value patch = Value::make_object();
-                patch["title"] = Value::make_string(title);
-                const std::string purl = http::join_url(base_url(cfg),
-                    "/rest/v1/games?id=eq.%22" + http::url_encode_component(game_id_out) + "%22");
-                (void)http::request("PATCH", purl, patch.dump(), hdrs, opts);
-            }
-        }
+    Value root; std::string pe;
+    if (!Value::parse(resp.body, root, pe)) { error = "invalid room claim response"; return false; }
+    const Value* obj = &root;
+    if (root.is_array()) {
+        if (root.as_array().empty()) { error = "room claim RPC returned no game id"; return false; }
+        obj = &root.as_array().front();
     }
-    if (game_id_out.empty()) {
-        Value row = Value::make_object();
-        row["owner_id"] = Value::make_string(session.user_id);
-        row["title"] = Value::make_string(title);
-        row["supervisor_room_id"] = Value::make_string(supervisor_room_id);
-        row["status"] = Value::make_string("published");
-        row["visibility"] = Value::make_string("private");
-        Value rows = Value::make_array(); rows.push_back(row);
-        auto ihdrs = hdrs; ihdrs["Prefer"] = "return=representation";
-        const std::string url = http::join_url(base_url(cfg), "/rest/v1/games");
-        auto resp = http::request("POST", url, rows.dump(), ihdrs, opts);
-        if (!resp.ok()) { error = error_from(resp); return false; }
-        Value root; std::string pe;
-        if (Value::parse(resp.body, root, pe) && root.is_array() && !root.as_array().empty())
-            game_id_out = root.as_array().front()["id"].as_string();
-        if (game_id_out.empty()) { error = "games insert returned no id"; return false; }
-    }
-
-    // Room instance row (unique on supervisor_room_id): link + refresh.
-    {
-        Value row = Value::make_object();
-        row["game_id"] = Value::make_string(game_id_out);
-        row["owner_id"] = Value::make_string(session.user_id);
-        row["supervisor_room_id"] = Value::make_string(supervisor_room_id);
-        row["status"] = Value::make_string("uploaded");
-        Value rows = Value::make_array(); rows.push_back(row);
-        auto uhdrs = hdrs; uhdrs["Prefer"] = "resolution=merge-duplicates,return=minimal";
-        const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/room_instances?on_conflict=supervisor_room_id");
-        auto resp = http::request("POST", url, rows.dump(), uhdrs, opts);
-        if (!resp.ok()) { error = error_from(resp); return false; }
-    }
+    if (!obj->is_object()) { error = "room claim RPC returned no game id"; return false; }
+    game_id_out = (*obj)["game_id"].as_string();
+    if (game_id_out.empty()) { error = "room claim RPC returned no game id"; return false; }
     return true;
 }
 
@@ -651,8 +630,12 @@ bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
     // caller's supervisor tier, so the full room_to_json (including
     // uploaded_by) comes back for rooms they may inspect; public rooms
     // they cannot inspect come back redacted without uploaded_by and
-    // are skipped - sync only ever touches the caller's own rooms.
-    struct SupRoom { std::string id; std::string name; std::string status; bool faulted{false}; };
+    // are skipped. Only rooms uploaded_by this caller are synced, and
+    // only that same exact identity receives their publish receipt.
+    struct SupRoom {
+        std::string id; std::string name; std::string status;
+        bool faulted{false}; std::string receipt;
+    };
     std::vector<SupRoom> sup_rooms;
     {
         std::map<std::string, std::string> sh;
@@ -673,18 +656,23 @@ bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
             sr.name = el["name"].as_string();
             sr.status = el["status"].as_string();
             sr.faulted = el["faulted"].as_bool();
+            sr.receipt = el["publish_receipt"].as_string();
             if (!sr.id.empty()) sup_rooms.push_back(std::move(sr));
         }
     }
 
     // 2) Website rows for this caller (games carrying a supervisor id,
     // plus their instances for status).
-    struct WebGame { std::string id; std::string supervisor_room_id; std::string title; };
+    struct WebGame {
+        std::string id; std::string supervisor_room_id; std::string title;
+        bool verified{false};
+    };
     std::vector<WebGame> web_games;
     std::map<std::string, std::string> web_instance_status; // supervisor_room_id -> status
     {
         const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/games?select=id,title,supervisor_room_id&owner_id=eq." + http::url_encode_component(session.user_id));
+            "/rest/v1/games?select=id,title,supervisor_room_id,room_verified_at&owner_id=eq." +
+                http::url_encode_component(session.user_id));
         auto resp = http::request("GET", url, {}, hdrs, opts);
         if (!resp.ok()) { error = "website games: " + error_from(resp); return false; }
         Value root; std::string pe;
@@ -695,12 +683,14 @@ bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
             g.id = el["id"].as_string();
             g.supervisor_room_id = el["supervisor_room_id"].as_string();
             g.title = el["title"].as_string();
+            g.verified = !el["room_verified_at"].as_string().empty();
             if (!g.id.empty() && !g.supervisor_room_id.empty()) web_games.push_back(std::move(g));
         }
     }
     {
         const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/room_instances?select=supervisor_room_id,status&owner_id=eq." + http::url_encode_component(session.user_id));
+            "/rest/v1/room_instances?select=supervisor_room_id,status&owner_id=eq." +
+                http::url_encode_component(session.user_id));
         auto resp = http::request("GET", url, {}, hdrs, opts);
         if (!resp.ok()) { error = "website instances: " + error_from(resp); return false; }
         Value root; std::string pe;
@@ -715,60 +705,66 @@ bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
     std::map<std::string, const WebGame*> by_room_id;
     for (const auto& g : web_games) by_room_id[g.supervisor_room_id] = &g;
 
-    auto upsert_instance = [&](const std::string& game_id, const std::string& room_id,
-                               const std::string& status) {
-        Value row = Value::make_object();
-        row["game_id"] = Value::make_string(game_id);
-        row["owner_id"] = Value::make_string(session.user_id);
-        row["supervisor_room_id"] = Value::make_string(room_id);
-        row["status"] = Value::make_string(status);
-        Value rows = Value::make_array(); rows.push_back(row);
-        auto uhdrs = hdrs; uhdrs["Prefer"] = "resolution=merge-duplicates,return=minimal";
-        const std::string url = http::join_url(base_url(cfg),
-            "/rest/v1/room_instances?on_conflict=supervisor_room_id");
-        return http::request("POST", url, rows.dump(), uhdrs, opts).ok();
+    std::string first_error;
+    auto note_error = [&](const std::string& msg) {
+        if (first_error.empty()) first_error = msg;
+    };
+    auto normalized_title = [](const std::string& name) {
+        std::string title = name.empty() ? std::string("Untitled room") : name;
+        if (title.size() > 80) title.resize(80);
+        return title;
     };
 
-    // 3) Supervisor -> website.
+    // 3) Supervisor -> website. Every create/re-claim/rename/status
+    // refresh goes through claim_supervisor_room with the receipt the
+    // supervisor handed to this exact uploader; direct table writes are
+    // revoked.
     for (const auto& sr : sup_rooms) {
         const std::string want = sr.faulted ? std::string("faulted") : std::string("uploaded");
+        const std::string title = normalized_title(sr.name);
         auto it = by_room_id.find(sr.id);
         if (it == by_room_id.end()) {
             std::string gid, gerr;
-            if (ensure_published_room(cfg, session, sr.name, sr.id, gid, gerr)) {
+            if (ensure_published_room(cfg, session, title, sr.id, sr.receipt, want, gid, gerr)) {
                 ++created_out;
-                if (sr.faulted) (void)upsert_instance(gid, sr.id, want);
+            } else {
+                note_error("room " + sr.id + ": " + gerr);
             }
         } else {
             const WebGame* g = it->second;
-            bool changed = false;
-            const std::string title = sr.name.empty() ? std::string("Untitled room") : sr.name;
-            if (g->title != title) {
-                Value patch = Value::make_object();
-                patch["title"] = Value::make_string(title);
-                const std::string purl = http::join_url(base_url(cfg),
-                    "/rest/v1/games?id=eq." + http::url_encode_component(g->id));
-                if (http::request("PATCH", purl, patch.dump(), hdrs, opts).ok()) changed = true;
-            }
             const std::string cur = web_instance_status.count(sr.id) ? web_instance_status[sr.id] : std::string();
-            if (cur != want && cur != "deleted") {
-                if (upsert_instance(g->id, sr.id, want)) changed = true;
+            const bool title_changed = g->title != title;
+            const bool instance_changed = cur.empty() || (cur != want && cur != "deleted");
+            if (!g->verified || title_changed || instance_changed) {
+                std::string gid, gerr;
+                if (ensure_published_room(cfg, session, title, sr.id, sr.receipt, want, gid, gerr)) {
+                    ++updated_out;
+                } else {
+                    note_error("room " + sr.id + ": " + gerr);
+                }
             }
-            if (changed) ++updated_out;
         }
     }
 
     // 4) Website -> supervisor: instances whose room vanished from the
-    // supervisor get marked deleted (the games row itself stays).
+    // supervisor get marked deleted through the RPC (the games row itself
+    // stays). Legacy unverified rows are still the caller's own rows.
     std::map<std::string, bool> live;
     for (const auto& sr : sup_rooms) live[sr.id] = true;
     for (const auto& g : web_games) {
         if (live.count(g.supervisor_room_id)) continue;
         const std::string cur = web_instance_status.count(g.supervisor_room_id) ? web_instance_status[g.supervisor_room_id] : std::string();
         if (!cur.empty() && cur != "deleted") {
-            if (upsert_instance(g.id, g.supervisor_room_id, "deleted")) ++deleted_out;
+            Value body = Value::make_object();
+            body["p_supervisor_room_id"] = Value::make_string(g.supervisor_room_id);
+            auto resp = http::request("POST",
+                http::join_url(base_url(cfg), "/rest/v1/rpc/mark_room_instance_deleted"),
+                body.dump(), hdrs, opts);
+            if (resp.ok()) ++deleted_out;
+            else note_error("room " + g.supervisor_room_id + ": " + error_from(resp));
         }
     }
+    if (!first_error.empty()) { error = first_error; return false; }
     return true;
 }
 

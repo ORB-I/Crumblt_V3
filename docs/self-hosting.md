@@ -91,10 +91,20 @@ To enable Crumblt account login through your own Supabase project, pass:
 Configure the owner allowlist and admin API secret host-locally instead of in
 argv (values can leak through process lists and shell history):
 
-    set CRUMBLT_OWNER_ALLOWLIST=sb-id-1,sb-id-2
     set CRUMBLT_ADMIN_API_SECRET=<long-random-secret>
 
 or pass `--owner-allowlist-file <path>` / `--admin-secret-file <path>`.
+The owner allowlist must be configured host-locally (env or file); it is no
+longer accepted in argv.
+
+If you run the website publish bridge (publish_bridge_patch.sql), also set a
+shared 64-lowercase-hex HMAC secret host-locally:
+
+    set CRUMBLT_PUBLISH_RECEIPT_SECRET=<64-lowercase-hex>
+
+or pass `--publish-receipt-secret-file <path>`. The same value must be stored
+in `crumblt_private.publish_receipt_secret` in your Supabase project. Without
+it, publishing/claiming rooms fails closed; never commit the real value.
 
 Only the public anon/publishable key is used; never give the supervisor a
 service_role key. The matching database schema lives in web/supabase/ in the

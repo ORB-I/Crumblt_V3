@@ -71,9 +71,11 @@ function Get-LocalSupervisorConfig {
   $lc = Get-Content -LiteralPath $localPath -Raw | ConvertFrom-Json
   $items = @($lc.owner_allowlist) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }
   $secret = ([string]$lc.admin_secret).Trim()
+  $receipt = ([string]$lc.publish_receipt_secret).Trim()
   if ($items.Count -eq 0) { throw "supervisor.local.json has no owner_allowlist entries" }
   if ([string]::IsNullOrWhiteSpace($secret)) { throw "supervisor.local.json has no admin_secret" }
-  return @{ OwnerAllowlist = ($items -join ','); AdminSecret = $secret }
+  if ($receipt -and $receipt -notmatch '^[0-9a-f]{64}$') { throw "supervisor.local.json publish_receipt_secret must be 64 lowercase hex characters" }
+  return @{ OwnerAllowlist = ($items -join ','); AdminSecret = $secret; ReceiptSecret = $receipt }
 }
 
 function Write-ServiceLog {
@@ -142,6 +144,7 @@ function Invoke-Run {
   # Secrets travel in the child environment only, never in argv or logs.
   $env:CRUMBLT_OWNER_ALLOWLIST = $local.OwnerAllowlist
   $env:CRUMBLT_ADMIN_API_SECRET = $local.AdminSecret
+  if ($local.ReceiptSecret) { $env:CRUMBLT_PUBLISH_RECEIPT_SECRET = $local.ReceiptSecret } else { Remove-Item Env:CRUMBLT_PUBLISH_RECEIPT_SECRET -ErrorAction SilentlyContinue }
   $supArgs = @(
     '--port', "$Port",
     '--bind', '127.0.0.1',

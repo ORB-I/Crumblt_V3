@@ -527,6 +527,7 @@ bool upload_room_json(const std::string& supervisor_url,
     room_id_out = root["room_id"].as_string();
     if (room_id_out.empty()) room_id_out = root["id"].as_string();
     uploader_out = root["uploaded_by"].as_string();
+    const std::string publish_receipt = root["publish_receipt"].as_string();
     if (room_id_out.empty()) { error = "upload response is missing a room id"; return false; }
 
     // Phase 3 #1: with an account token the room is also a website
@@ -535,7 +536,8 @@ bool upload_room_json(const std::string& supervisor_url,
     if (listing_note_out) {
         if (have_account) {
             std::string gid, lerr;
-            if (crumblt::supabase::ensure_published_room(account_cfg, account_session, room_name, room_id_out, gid, lerr)) {
+            if (crumblt::supabase::ensure_published_room(account_cfg, account_session, room_name, room_id_out,
+                                                         publish_receipt, "uploaded", gid, lerr)) {
                 // Full reconcile too: picks up renames/deletions of
                 // other rooms since the last sync.
                 int created = 0, updated = 0, deleted = 0; std::string serr;

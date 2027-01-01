@@ -31,6 +31,9 @@
 #include "crumblt/core/datastore.hpp"
 #include "crumblt/core/studio_plugins.hpp"
 #include "crumblt/core/api_reference.hpp"
+#ifdef _WIN32
+#include "launcher_core.hpp"
+#endif
 #include <chrono>
 #include <cstdlib>
 #include "crumblt/core/raytrace_gl.hpp"
@@ -242,6 +245,115 @@ int main() {
         CHECK(!http::resolve_supervisor_endpoint("example.com:9000", ep, e));
         CHECK(http::resolve_supervisor_endpoint("localhost:9000", ep, e));
     }
+    // A3-1: plugin HttpGet URL policy (HTTPS-only, public addresses only)
+    CHECK(http::host_is_non_public("127.0.0.1"));
+    CHECK(http::host_is_non_public("10.0.0.5"));
+    CHECK(http::host_is_non_public("172.16.0.1"));
+    CHECK(http::host_is_non_public("192.168.1.1"));
+    CHECK(http::host_is_non_public("169.254.169.254"));
+    CHECK(http::host_is_non_public("100.64.0.1"));
+    CHECK(http::host_is_non_public("0.0.0.0"));
+    CHECK(http::host_is_non_public("224.0.0.1"));
+    CHECK(http::host_is_non_public("240.0.0.1"));
+    CHECK(http::host_is_non_public("192.0.2.10"));
+    CHECK(http::host_is_non_public("198.18.0.1"));
+    CHECK(http::host_is_non_public("localhost"));
+    CHECK(http::host_is_non_public("foo.localhost"));
+    CHECK(http::host_is_non_public("foo.localhost."));
+    CHECK(http::host_is_non_public("127.1"));
+    CHECK(http::host_is_non_public("2130706433"));
+    CHECK(http::host_is_non_public("0x7f000001"));
+    CHECK(http::host_is_non_public("::1"));
+    CHECK(http::host_is_non_public("::"));
+    CHECK(http::host_is_non_public("fe80::1"));
+    CHECK(http::host_is_non_public("fc00::1"));
+    CHECK(http::host_is_non_public("fd12:3456::1"));
+    CHECK(http::host_is_non_public("ff02::1"));
+    CHECK(http::host_is_non_public("::ffff:127.0.0.1"));
+    CHECK(http::host_is_non_public("::ffff:10.0.0.1"));
+    CHECK(http::host_is_non_public("::ffff:7f00:1"));
+    CHECK(!http::host_is_non_public("8.8.8.8"));
+    CHECK(!http::host_is_non_public("93.184.216.34"));
+    CHECK(!http::host_is_non_public("example.com"));
+    CHECK(!http::host_is_non_public("::ffff:8.8.8.8"));
+    CHECK(!http::host_is_non_public("2606:4700:4700::1111"));
+    {
+        std::string ve;
+        CHECK(http::validate_public_https_url("https://example.com/path", ve));
+        CHECK(!http::validate_public_https_url("http://example.com/path", ve));
+        CHECK(!http::validate_public_https_url("https://localhost/x", ve));
+        CHECK(!http::validate_public_https_url("https://127.0.0.1/x", ve));
+        CHECK(!http::validate_public_https_url("https://[::1]/x", ve));
+        CHECK(!http::validate_public_https_url("https://169.254.169.254/latest", ve));
+        CHECK(!http::validate_public_https_url("https://user:pass@example.com/", ve));
+        CHECK(!http::validate_public_https_url("https://example.com:99999/", ve));
+        CHECK(!http::validate_public_https_url("https://-bad.example.com/", ve));
+        CHECK(!http::validate_public_https_url("https://singlelabel/", ve));
+        CHECK(!http::validate_public_https_url("https://example.com/a b", ve));
+        CHECK(http::validate_public_https_url("https://8.8.8.8/x", ve));
+        std::string pinned;
+        CHECK(http::resolve_public_address("8.8.8.8", 443, pinned, ve) && pinned == "8.8.8.8");
+        CHECK(!http::resolve_public_address("127.0.0.1", 443, pinned, ve));
+        CHECK(!http::resolve_public_address("localhost", 443, pinned, ve));
+        CHECK(!http::resolve_public_address("10.1.2.3", 443, pinned, ve));
+    }
+#ifdef _WIN32
+    // A3-4/A3-5/T5-9: launcher version grammar, manifest policy, checksum verification
+    {
+        namespace launcher = crumblt::launcher;
+        const std::string h(64, 'a');
+        const std::string h2(64, 'b');
+        launcher::Manifest m;
+        std::string me;
+        const std::string ok_manifest =
+            "{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://github.com/ORB-I/Crumblt_V3/releases/download/v2.1.0/crumblt-client.zip\",\"sha256\":\"" + h + "\"}}";
+        CHECK(launcher::parse_manifest(ok_manifest, m, me));
+        CHECK(m.version == "2.1.0" && m.client.sha256 == h && m.client.url.rfind("https://github.com/", 0) == 0 && m.studio.url.empty());
+        CHECK(launcher::parse_manifest("{\"version\":\"1.2.3.4\",\"studio\":{\"url\":\"https://crumblt.com/crumblt-studio.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://release-assets.githubusercontent.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        // Path traversal / malformed version strings are rejected outright.
+        CHECK(!launcher::parse_manifest("{\"version\":\"../evil\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"01.2.0\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"1.2.3.4.5\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"1..2\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"1234567890.1\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"1.0.0-rc1\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        // Checksums are mandatory, well-formed, and URLs are HTTPS + approved hosts only.
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://github.com/x.zip\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"abc\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://github.com/x.zip\",\"sha256\":\"" + std::string(63, 'a') + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"http://github.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://example.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://crumblt.com.evil.example/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        CHECK(!launcher::parse_manifest("{\"version\":\"2.1.0\",\"client\":{\"url\":\"https://evilgithubusercontent.com/x.zip\",\"sha256\":\"" + h + "\"}}", m, me));
+        // Pointer versions and filesystem path derivation fail closed on bad input.
+        launcher::CurrentPointer p;
+        CHECK(launcher::parse_pointer("{\"client\":\"2.1.0\",\"studio\":\"2.0.1\"}", p) && p.client_version == "2.1.0" && p.studio_version == "2.0.1");
+        CHECK(!launcher::parse_pointer("{\"client\":\"../2.1.0\"}", p));
+        CHECK(!launcher::parse_pointer("{\"studio\":\"01.0\"}", p));
+        const std::filesystem::path root("C:/crumblt-root");
+        CHECK(launcher::version_dir(root, launcher::AppKind::Client, "../evil").empty());
+        CHECK(launcher::version_dir(root, launcher::AppKind::Studio, "1.0.0").empty() == false);
+        CHECK(launcher::app_exe(root, launcher::AppKind::Client, "1.2.3") == root / "client" / "1.2.3" / "crumblt-client.exe");
+        CHECK(launcher::app_exe(root, launcher::AppKind::Studio, "../x").empty());
+        CHECK(launcher::version_newer("2.0.0", "1.9.9"));
+        CHECK(launcher::version_newer("1.10", "1.9"));
+        CHECK(!launcher::version_newer("1.0", "1.0.0"));
+        CHECK(launcher::version_newer("999999999999999999999999999999999.1", "1.0"));
+        CHECK(!launcher::version_newer("1.0", "999999999999999999999999999999999.1"));
+        const std::filesystem::path ck = std::filesystem::path(m3test::temp_root()) / "launcher_ck.bin";
+        { std::ofstream out(ck, std::ios::binary | std::ios::trunc); out << "launcher checksum fixture"; }
+        const std::string actual = launcher::sha256_file_hex(ck);
+        CHECK(actual.size() == 64);
+        CHECK(launcher::verify_download_checksum(ck, actual));
+        CHECK(!launcher::verify_download_checksum(ck, h2 == actual ? h : h2));
+        CHECK(!launcher::verify_download_checksum(ck, "abc"));
+        CHECK(!launcher::verify_download_checksum(ck, ""));
+        CHECK(!launcher::verify_download_checksum(std::filesystem::path(m3test::temp_root()) / "missing.bin", actual));
+        std::error_code rmec; std::filesystem::remove(ck, rmec);
+    }
+#endif
     // Supabase Phase 3 client: pure helpers (no network)
     {
         CHECK(supabase::supervisor_user_id_for("4c247be3-1234-4000-8000-000000000000").size() == 19);
@@ -287,6 +399,12 @@ int main() {
         CHECK(crypto::sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         CHECK(crypto::sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         CHECK(crypto::sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        // RFC 4231 HMAC-SHA-256 test cases 2 and 6 (short and >block-size keys)
+        CHECK(crypto::hmac_sha256_hex("Jefe", "what do ya want for nothing?") ==
+              "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        CHECK(crypto::hmac_sha256_hex(std::string(131, '\xaa'),
+              "Test Using Larger Than Block-Size Key - Hash Key First") ==
+              "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
         CHECK(crypto::constant_time_equal("a","a") && !crypto::constant_time_equal("a","b"));
         auth::TokenStore store;
         const int64_t now = 1700000000;
@@ -11273,6 +11391,19 @@ assert(not ok and string.find(tostring(msg), "ERR_INVALID_STATE", 1, true) ~= ni
             CHECK(!sp::is_valid_relative_path("a/../../b", nullptr));
             CHECK(!sp::is_valid_relative_path("/abs/x", nullptr));
             CHECK(!sp::is_valid_relative_path(".hidden/x", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b:stream", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b.", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b ", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/CON", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/COM1.txt", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b?c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b\\c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b<c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b>c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b|c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b\"c", nullptr));
+            CHECK(!sp::is_valid_relative_path("a/b*", nullptr));
+            CHECK(!sp::is_valid_relative_path(std::string("a/b\x01", 5), nullptr));
             CHECK(sp::is_valid_relative_path("sub/main.luau", nullptr));
 
             // --- forbidden file in package ---
@@ -11310,6 +11441,12 @@ plugin.SetSetting("confirm", studio.Confirm({title = "Probe", message = "Sure?"}
 local http_ok, http_body = pcall(function() return studio.HttpGet("https://example.invalid/unit") end)
 plugin.SetSetting("http_ok", http_ok)
 plugin.SetSetting("http_body", tostring(http_body))
+local http_plain_ok = pcall(function() return studio.HttpGet("http://example.invalid/unit") end)
+plugin.SetSetting("http_plain_ok", http_plain_ok)
+local http_loop_ok = pcall(function() return studio.HttpGet("https://127.0.0.1/unit") end)
+plugin.SetSetting("http_loop_ok", http_loop_ok)
+local http_meta_ok = pcall(function() return studio.HttpGet("https://169.254.169.254/latest/meta-data") end)
+plugin.SetSetting("http_meta_ok", http_meta_ok)
 
 local sel = studio.Selection:Get()
 if sel ~= nil then
@@ -11329,6 +11466,10 @@ studio.WriteProjectFile("plugin/note.txt", "project-note")
 plugin.SetSetting("project_read", studio.ReadProjectFile("plugin/note.txt") or "nil")
 local bad_ok = pcall(function() studio.ReadProjectFile("../escape.txt") end)
 plugin.SetSetting("project_bad_ok", bad_ok)
+local link_read_ok = pcall(function() return studio.ReadProjectFile("escape_link/secret.txt") end)
+plugin.SetSetting("link_read_ok", link_read_ok)
+local link_write_ok = pcall(function() studio.WriteProjectFile("escape_link/planted.txt", "pwned") end)
+plugin.SetSetting("link_write_ok", link_write_ok)
 local rp = studio.PickFile("read")
 plugin.SetSetting("picked_read", studio.ReadFile(rp) or "nil")
 local wp = studio.PickFile("write")
@@ -11420,6 +11561,28 @@ end)
             const fs::path picked_write_path = base / "picked_write.txt";
             write_text(picked_read_path, "picked-content");
             write_text(asset_dir / "existing_asset.txt", "existing");
+            // A3-2: outside directory linked into the project via a symlink or
+            // Windows junction; project-file APIs must refuse to traverse it.
+            const fs::path outside_dir = base / "outside_project";
+            fs::create_directories(outside_dir, ec);
+            write_text(outside_dir / "secret.txt", "outside-secret");
+            bool link_created = false;
+            {
+                std::error_code lec;
+                fs::create_directory_symlink(outside_dir, proj_root / "escape_link", lec);
+                if (!lec) link_created = true;
+                if (!link_created) {
+                    const std::string cmd = "cmd /c mklink /J \"" +
+                        (proj_root / "escape_link").string() + "\" \"" +
+                        outside_dir.string() + "\" >NUL 2>&1";
+                    if (std::system(cmd.c_str()) == 0) {
+                        lec.clear();
+                        if (fs::exists(proj_root / "escape_link", lec) && !lec) {
+                            link_created = true;
+                        }
+                    }
+                }
+            }
             std::string picker_filename;
 
             crumblt::Registry reg;
@@ -11491,6 +11654,9 @@ end)
                   setting_str(probe, "prompt") == "unit-prompt" && prompts == 1 &&
                   setting_bool(probe, "confirm") && confirms == 1 &&
                   setting_bool(probe, "http_ok") && setting_str(probe, "http_body") == "unit-net");
+            CHECK(!setting_bool(probe, "http_plain_ok"));
+            CHECK(!setting_bool(probe, "http_loop_ok"));
+            CHECK(!setting_bool(probe, "http_meta_ok"));
             CHECK(setting_str(probe, "sel_name") == "Baseplate" &&
                   setting_str(probe, "comp_name") == "Baseplate");
             CHECK(reg.try_get<crumblt::ecs::Name>(selected)->value == "ProbeRenamed");
@@ -11505,6 +11671,12 @@ end)
             CHECK(setting_str(probe, "project_read") == "project-note" &&
                   read_text(proj_root / "plugin/note.txt") == "project-note");
             CHECK(!setting_bool(probe, "project_bad_ok"));
+            if (link_created) {
+                CHECK(!setting_bool(probe, "link_read_ok"));
+                CHECK(!setting_bool(probe, "link_write_ok"));
+                CHECK(read_text(outside_dir / "secret.txt") == "outside-secret");
+                CHECK(!fs::exists(outside_dir / "planted.txt"));
+            }
             CHECK(setting_str(probe, "picked_read") == "picked-content");
             CHECK(read_text(picked_write_path) == "picked-write");
             CHECK(!setting_bool(probe, "unpicked_ok"));
@@ -11751,6 +11923,18 @@ end
             CHECK(!pm.remove_plugin("missing-plugin", ierr));
 
             pm.shutdown();
+            // Remove the escape junction/symlink before recursive cleanup:
+            // MinGW's remove_all follows directory junctions and can spin
+            // when deleting entries reached through them.
+            if (link_created) {
+                std::error_code rlec;
+                fs::remove(proj_root / "escape_link", rlec);
+                if (rlec) {
+                    const std::string rcmd = "cmd /c rmdir \"" +
+                        (proj_root / "escape_link").string() + "\" >NUL 2>&1";
+                    (void)std::system(rcmd.c_str());
+                }
+            }
             fs::remove_all(base, ec);
         }
         // 17b. M8 example plugins: every plugins/examples/<id> validates and
