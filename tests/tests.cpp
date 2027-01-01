@@ -184,11 +184,19 @@ std::string replace_first(std::string text, const std::string& from, const std::
 }
 
 std::string temp_root() {
+    static unsigned counter = 0;
     std::error_code ec;
-    const std::filesystem::path dir = "C:/Users/User/AppData/Local/Temp/opencode/m3_tests";
+    std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    if (ec || base.empty()) base = std::filesystem::path(".");
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path dir = base /
+        ("crumblt_m3_tests_" + std::to_string(stamp) + "_" + std::to_string(++counter));
     std::filesystem::remove_all(dir, ec);
     ec.clear();
     std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        std::cerr << "[test] could not create temp dir " << dir << ": " << ec.message() << "\n";
+    }
     return dir.generic_string();
 }
 
@@ -3583,6 +3591,40 @@ print("deny-spawn:" .. tostring(ok) .. ":" .. tostring(err))
             CHECK(parse_manifest_json(R"({"capabilities":[]})", legacy_empty_caps, err));
             CHECK(legacy_empty_caps.capabilities.empty());
             CHECK(!legacy_empty_caps.legacy_full_object_trust);
+
+            // T5-13: allow-list policy edge cases.
+            {
+                CapabilityManifest am;
+                std::string aerr;
+                CHECK(parse_manifest_json(R"({"version":1,"capabilities":["spawn_prop","gui_create"],"deny":["spawn_prop"],"scripts":{"scripts/Main.luau":{"capabilities":["spawn_prop","identity","set_transform"]}}})", am, aerr));
+                // Manifest deny still wins over a per-script allow list.
+                auto as = resolve_effective(am, "scripts/main.luau", "Server", false);
+                CHECK(as.count("spawn_prop") == 0);
+                CHECK(as.count("identity") == 1);
+                CHECK(as.count("set_transform") == 1);
+                // Allow list replaces manifest defaults rather than extending them.
+                auto ac = resolve_effective(am, "scripts/main.luau", "Client", true);
+                CHECK(ac.count("gui_create") == 0);
+                CHECK(ac.count("identity") == 1);
+                // Scripts without a rule use manifest defaults minus manifest deny.
+                auto ad = resolve_effective(am, "scripts/other.luau", "Client", true);
+                CHECK(ad.count("spawn_prop") == 0);
+                CHECK(ad.count("gui_create") == 1);
+                // Script key matching is case-insensitive.
+                const CapabilityRule* ar = find_script_rule(am, "scripts/MAIN.LUAU");
+                CHECK(ar && ar->has_allow_list && ar->allow.count("identity") == 1);
+                // Legacy manifests drop unknown capabilities silently.
+                CapabilityManifest lm;
+                std::string lerr;
+                CHECK(parse_manifest_json(R"({"capabilities":["spawn_prop","not_real"],"deny":["also_fake"]})", lm, lerr));
+                CHECK(lm.capabilities.size() == 1 && lm.capabilities.count("spawn_prop") == 1);
+                CHECK(lm.deny.empty());
+                // v1 rejects unknown capabilities in both allow and deny lists.
+                CapabilityManifest vm;
+                std::string verr;
+                CHECK(!parse_manifest_json(R"({"version":1,"capabilities":["not_real"]})", vm, verr));
+                CHECK(!parse_manifest_json(R"({"version":1,"deny":["also_fake"]})", vm, verr));
+            }
         }
     }
 
@@ -3768,6 +3810,40 @@ print("deny-spawn:" .. tostring(ok) .. ":" .. tostring(err))
             CHECK(!ws.load_wat(wat, "BadImport"));
             CHECK(ws.last_error.find("ERR_LOAD") == 0);
             ws.cleanup();
+        }
+        {
+            // T5-25: wasm_fuel_limit is enforced during init and the granted
+            // tick fuel (wasm_tick_fuel in the server/client runtimes) is
+            // enforced during on_tick.
+            const char* wat = R"WAT((module
+  (memory (export "memory") 1)
+  (func (export "abi_version") (result i32) (i32.const 2))
+  (func $burn (param $n i32) (local $i i32)
+    (loop $l
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (local.get $n)))))
+  (func (export "init") (call $burn (i32.const 4000)))
+  (func (export "on_tick") (call $burn (i32.const 100000)))
+)
+)WAT";
+            {
+                crumblt::wasm::WasmSandbox ws;
+                CHECK(ws.init(nullptr, 100, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                              nullptr, nullptr, "scripts/wasm_fuel_init.wat", 1, false, 0, 8));
+                CHECK(!ws.load_wat(wat, "FuelInit"));
+                ws.cleanup();
+            }
+            {
+                crumblt::wasm::WasmSandbox ws;
+                CHECK(ws.init(nullptr, 200000, 8u * 1024u * 1024u, &wreg, &widmap, &wnext,
+                              nullptr, nullptr, "scripts/wasm_fuel_init.wat", 1, false, 0, 10));
+                const bool loaded = ws.load_wat(wat, "FuelInit");
+                if (!loaded) std::cerr << "[test] wasm fuel init load failed: " << ws.last_error << "\n";
+                CHECK(loaded);
+                CHECK(!ws.execute_on_tick(100));
+                CHECK(ws.execute_on_tick(10000000));
+                ws.cleanup();
+            }
         }
     }
 
@@ -11596,6 +11672,127 @@ end)
             sp::PluginManifest emf; std::string ehash;
             CHECK(sp::validate_plugin_directory(extracted, emf, ehash, perr));
             CHECK(ehash == phash && emf.id == "unit-probe");
+
+            // --- adversarial archives (T5-12) ---
+            {
+                auto put16l = [](std::string& s, uint16_t v) {
+                    s.push_back(static_cast<char>(v & 0xFF));
+                    s.push_back(static_cast<char>((v >> 8) & 0xFF));
+                };
+                auto put32l = [](std::string& s, uint32_t v) {
+                    s.push_back(static_cast<char>(v & 0xFF));
+                    s.push_back(static_cast<char>((v >> 8) & 0xFF));
+                    s.push_back(static_cast<char>((v >> 16) & 0xFF));
+                    s.push_back(static_cast<char>((v >> 24) & 0xFF));
+                };
+                auto crc32l = [](const std::string& data) {
+                    uint32_t crc = 0xFFFFFFFFu;
+                    for (unsigned char ch : data) {
+                        crc ^= ch;
+                        for (int k = 0; k < 8; ++k) {
+                            crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+                        }
+                    }
+                    return crc ^ 0xFFFFFFFFu;
+                };
+                struct ZEntry {
+                    std::string name;
+                    std::string data;
+                    uint16_t flags = 0;
+                    uint16_t method = 0;
+                    uint32_t ext_attrs = 0;
+                    bool bad_crc = false;
+                };
+                auto make_zip = [&](const std::vector<ZEntry>& entries) {
+                    std::string z;
+                    struct C { std::string name; uint32_t crc, size, offset, ext; uint16_t flags, method; };
+                    std::vector<C> cd;
+                    for (const auto& e : entries) {
+                        C c;
+                        c.name = e.name;
+                        c.crc = crc32l(e.data) ^ (e.bad_crc ? 0x1u : 0u);
+                        c.size = static_cast<uint32_t>(e.data.size());
+                        c.offset = static_cast<uint32_t>(z.size());
+                        c.ext = e.ext_attrs;
+                        c.flags = e.flags;
+                        c.method = e.method;
+                        put32l(z, 0x04034b50u);
+                        put16l(z, 20); put16l(z, e.flags); put16l(z, e.method);
+                        put16l(z, 0); put16l(z, 0x0021);
+                        put32l(z, c.crc); put32l(z, c.size); put32l(z, c.size);
+                        put16l(z, static_cast<uint16_t>(e.name.size())); put16l(z, 0);
+                        z += e.name;
+                        z += e.data;
+                        cd.push_back(std::move(c));
+                    }
+                    const uint32_t cd_off = static_cast<uint32_t>(z.size());
+                    for (const auto& c : cd) {
+                        put32l(z, 0x02014b50u);
+                        put16l(z, 0x031e); put16l(z, 20);
+                        put16l(z, c.flags); put16l(z, c.method);
+                        put16l(z, 0); put16l(z, 0x0021);
+                        put32l(z, c.crc); put32l(z, c.size); put32l(z, c.size);
+                        put16l(z, static_cast<uint16_t>(c.name.size()));
+                        put16l(z, 0); put16l(z, 0); put16l(z, 0); put16l(z, 0);
+                        put32l(z, c.ext);
+                        put32l(z, c.offset);
+                        z += c.name;
+                    }
+                    const uint32_t cd_size = static_cast<uint32_t>(z.size()) - cd_off;
+                    put32l(z, 0x06054b50u);
+                    put16l(z, 0); put16l(z, 0);
+                    put16l(z, static_cast<uint16_t>(cd.size()));
+                    put16l(z, static_cast<uint16_t>(cd.size()));
+                    put32l(z, cd_size); put32l(z, cd_off); put16l(z, 0);
+                    return z;
+                };
+                auto try_extract = [&](const std::vector<ZEntry>& entries, const char* label) {
+                    const fs::path zp = base / (std::string("adv_") + label + ".crumblt-plugin");
+                    write_text(zp, make_zip(entries));
+                    const fs::path dd = base / (std::string("adv_out_") + label);
+                    std::string ex;
+                    const bool ok = sp::extract_plugin_package(zp, dd, ex);
+                    if (ok) std::cerr << "[test] adversarial archive accepted: " << label << "\n";
+                    CHECK(!ok);
+                };
+                const std::string manifest = R"JSON({"id":"adv","name":"Adv","version":"1.0.0","studio_api":"1","entry":"main.luau","capabilities":[]})JSON";
+                const std::string script = "return 1\n";
+                {
+                    const fs::path okzip = base / "adv_good.crumblt-plugin";
+                    write_text(okzip, make_zip({{"plugin.json", manifest}, {"main.luau", script}}));
+                    std::string ex;
+                    CHECK(sp::extract_plugin_package(okzip, base / "adv_good_out", ex));
+                }
+                try_extract({{"plugin.json", manifest}, {"../evil.txt", "x"}}, "traversal");
+                try_extract({{"plugin.json", manifest}, {"/abs.txt", "x"}}, "absolute");
+                try_extract({{"plugin.json", manifest}, {"sub\\evil.txt", "x"}}, "backslash");
+                try_extract({{"plugin.json", manifest}, {".hidden/x", "x"}}, "hidden");
+                try_extract({{"plugin.json", manifest}, {"tool.exe", "MZ"}}, "exe");
+                try_extract({{"plugin.json", manifest}, {"main.luau", script}, {"main.luau", script}}, "duplicate");
+                {
+                    ZEntry bad{"main.luau", script}; bad.bad_crc = true;
+                    try_extract({{"plugin.json", manifest}, bad}, "crc");
+                }
+                {
+                    ZEntry enc{"main.luau", script}; enc.flags = 1;
+                    try_extract({{"plugin.json", manifest}, enc}, "encrypted");
+                }
+                {
+                    ZEntry comp{"main.luau", script}; comp.method = 8;
+                    try_extract({{"plugin.json", manifest}, comp}, "deflate");
+                }
+                {
+                    ZEntry link{"link.luau", script}; link.ext_attrs = 0xA1FF0000u;
+                    try_extract({{"plugin.json", manifest}, link}, "symlink");
+                }
+                {
+                    std::vector<ZEntry> big = {{"plugin.json", manifest}};
+                    big.push_back({"a.bin", std::string(700 * 1024, 'a')});
+                    big.push_back({"b.bin", std::string(700 * 1024, 'b')});
+                    big.push_back({"c.bin", std::string(700 * 1024, 'c')});
+                    try_extract(big, "oversize");
+                }
+            }
 
             // --- manager setup + project/asset sources ---
             const fs::path cfg_dir = base / "cfg";

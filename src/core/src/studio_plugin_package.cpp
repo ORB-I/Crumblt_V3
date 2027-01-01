@@ -486,6 +486,7 @@ bool extract_plugin_package(const fs::path& zip_path, const fs::path& dest_dir, 
         const uint16_t name_len = get16(zip, pos + 28);
         const uint16_t extra_len = get16(zip, pos + 30);
         const uint16_t comment_len = get16(zip, pos + 32);
+        const uint32_t ext_attrs = get32(zip, pos + 38);
         const uint32_t local_offset = get32(zip, pos + 42);
         if (pos + 46 + name_len + extra_len + comment_len > zip.size()) {
             error = "corrupt plugin archive entry header";
@@ -493,6 +494,10 @@ bool extract_plugin_package(const fs::path& zip_path, const fs::path& dest_dir, 
         }
         const std::string name = zip.substr(pos + 46, name_len);
         pos += 46 + name_len + extra_len + comment_len;
+        if (((ext_attrs >> 16) & 0xF000u) == 0xA000u) {
+            error = "symlinks are not allowed in plugin archives: " + name;
+            return false;
+        }
         if (flags & 1u) { error = "encrypted plugin archives are not supported"; return false; }
         if (method != 0) { error = "unsupported compression in plugin archive (packages must be stored/uncompressed)"; return false; }
         if (comp_size != uncomp_size) { error = "corrupt stored entry sizes"; return false; }

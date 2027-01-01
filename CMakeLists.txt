@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(Crumblt
-    VERSION 1.1.0
+    VERSION 2.0.0
     DESCRIPTION "Crumblt Spatial OS Engine"
     LANGUAGES C CXX
 )
@@ -35,7 +35,7 @@ target_include_directories(enet PUBLIC ${enet_SOURCE_DIR}/include)
 FetchContent_Declare(
     entt
     GIT_REPOSITORY https://github.com/skypjack/entt.git
-    GIT_TAG v3.13.2
+    GIT_TAG 78213075654a688e9da6bc49f7f873d25c26d12c # v3.13.2
 )
 FetchContent_MakeAvailable(entt)
 
@@ -76,7 +76,7 @@ set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     jolt
     GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
-    GIT_TAG v5.7.0
+    GIT_TAG cf16769bb0ede9c45d57d06068ff0689e9702f5c # v5.7.0
     GIT_SHALLOW TRUE
     GIT_PROGRESS TRUE
     SOURCE_SUBDIR Build
