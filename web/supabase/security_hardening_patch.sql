@@ -90,6 +90,58 @@ create trigger profiles_guard_privileged
   on public.profiles
   for each row execute function public.guard_profile_privileged();
 
+-- Profile presentation fields have server-side limits (W4-14): canonical
+-- lowercase username [a-z0-9_]{3,24}, bounded display_name (40) / bio (160)
+-- with no control characters, and avatar_url restricted to a storage path in
+-- the caller's own <uid>/ folder (never an arbitrary external URL). Only
+-- changed fields are validated so legacy rows keep working until edited.
+create or replace function public.guard_profile_fields()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+begin
+  if tg_op = 'INSERT' or new.username is distinct from old.username then
+    if new.username is null or new.username !~ '^[a-z0-9_]{3,24}$' then
+      raise exception 'invalid_username';
+    end if;
+  end if;
+  if tg_op = 'INSERT' or new.display_name is distinct from old.display_name then
+    if new.display_name is not null
+       and (char_length(new.display_name) > 40 or new.display_name ~ '[[:cntrl:]]') then
+      raise exception 'invalid_display_name';
+    end if;
+  end if;
+  if tg_op = 'INSERT' or new.bio is distinct from old.bio then
+    if new.bio is not null
+       and (char_length(new.bio) > 160 or new.bio ~ '[[:cntrl:]]') then
+      raise exception 'invalid_bio';
+    end if;
+  end if;
+  if tg_op = 'INSERT' or new.avatar_url is distinct from old.avatar_url then
+    if new.avatar_url is not null
+       and (char_length(new.avatar_url) > 255
+            or new.avatar_url !~ ('^' || new.id::text || '/[A-Za-z0-9._-]{1,120}$')) then
+      raise exception 'invalid_avatar_url';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.guard_profile_fields() from public, anon, authenticated;
+
+drop trigger if exists profiles_guard_fields on public.profiles;
+create trigger profiles_guard_fields
+  before insert or update of username, display_name, bio, avatar_url
+  on public.profiles
+  for each row execute function public.guard_profile_fields();
+
+-- A currently punished or terminated account cannot edit its profile.
+drop policy if exists profiles_update_own on public.profiles;
+create policy profiles_update_own on public.profiles
+  for update using (auth.uid() = id and not public.caller_is_punished())
+  with check (auth.uid() = id and not public.caller_is_punished());
+
 -- ---------------------------------------------------------------------------
 -- 3. RPCs for the data that is no longer directly selectable.
 -- ---------------------------------------------------------------------------
@@ -221,6 +273,24 @@ create trigger on_auth_user_confirm_synthetic
   before insert on auth.users
   for each row execute function public.confirm_synthetic_auth_email();
 
+-- Repair legacy rows created by older handle_new_user() versions that set
+-- email_verified = true before the address was confirmed. Synthetic
+-- addresses and unconfirmed real addresses are never verified.
+update public.profiles p
+   set email_verified = false
+  from auth.users u
+ where u.id = p.id
+   and p.email_verified
+   and (u.email is null
+        or right(lower(u.email), 18) = '@users.crumblt.com'
+        or (u.email_confirmed_at is null and u.confirmed_at is null));
+-- Post-deploy assertion (run manually; must return 0 rows):
+--   select p.id, p.username, u.email, p.email_verified
+--     from public.profiles p join auth.users u on u.id = p.id
+--    where p.email_verified
+--      and (u.email is null or right(lower(u.email), 18) = '@users.crumblt.com'
+--           or (u.email_confirmed_at is null and u.confirmed_at is null));
+
 -- ---------------------------------------------------------------------------
 -- 5. Username login without exposing contact_email.
 -- ---------------------------------------------------------------------------
@@ -241,6 +311,25 @@ create table if not exists crumblt_private.login_lookup_attempts (
 alter table crumblt_private.login_lookup_attempts enable row level security;
 revoke all on table crumblt_private.login_lookup_attempts from public, anon, authenticated;
 
+-- Per-source-IP and global attempt windows stop distributed guessing without
+-- letting an attacker lock a victim's username with 10 requests. All counters
+-- are incremented atomically in a single upsert under the row lock.
+create table if not exists crumblt_private.login_lookup_ip_attempts (
+  ip_key text primary key,
+  failures integer not null default 0,
+  window_started timestamptz not null default now()
+);
+alter table crumblt_private.login_lookup_ip_attempts enable row level security;
+revoke all on table crumblt_private.login_lookup_ip_attempts from public, anon, authenticated;
+
+create table if not exists crumblt_private.login_lookup_global (
+  id boolean primary key default true constraint login_lookup_global_single check (id),
+  failures integer not null default 0,
+  window_started timestamptz not null default now()
+);
+alter table crumblt_private.login_lookup_global enable row level security;
+revoke all on table crumblt_private.login_lookup_global from public, anon, authenticated;
+
 create or replace function public.resolve_login_email(p_username text, p_password text)
 returns text
 language plpgsql
@@ -249,11 +338,14 @@ set search_path = public, extensions, pg_temp
 as $$
 declare
   v_username text := lower(btrim(coalesce(p_username, '')));
+  v_headers jsonb := '{}'::jsonb;
+  v_ip text;
   v_email text;
   v_hash text;
-  v_failures integer;
+  v_ip_failures integer;
+  v_global_failures integer;
+  v_user_failures integer;
   v_window timestamptz;
-  v_locked timestamptz;
   v_ok boolean := false;
 begin
   if v_username !~ '^[a-z0-9_][a-z0-9_.-]{2,23}$' then
@@ -263,11 +355,67 @@ begin
     return null;
   end if;
 
-  select a.failures, a.window_started, a.locked_until
-    into v_failures, v_window, v_locked
-    from crumblt_private.login_lookup_attempts a
-   where a.username = v_username;
-  if v_locked is not null and v_locked > now() then
+  begin
+    v_headers := coalesce(current_setting('request.headers', true)::jsonb, '{}'::jsonb);
+  exception when others then
+    v_headers := '{}'::jsonb;
+  end;
+  v_ip := coalesce(
+    nullif(btrim(coalesce(v_headers ->> 'cf-connecting-ip', '')), ''),
+    nullif(btrim(split_part(coalesce(v_headers ->> 'x-forwarded-for', ''), ',', 1)), ''),
+    'unknown');
+  v_ip := 'ip:' || substr(encode(digest(v_ip, 'sha256'), 'hex'), 1, 32);
+
+  -- Opportunistically prune stale throttle rows so rare usernames/IPs do not
+  -- accumulate forever.
+  delete from crumblt_private.login_lookup_attempts
+   where window_started < now() - interval '1 day';
+  delete from crumblt_private.login_lookup_ip_attempts
+   where window_started < now() - interval '1 day';
+
+  -- Per-IP window: at most 30 lookup attempts per 15 minutes.
+  insert into crumblt_private.login_lookup_ip_attempts (ip_key, failures, window_started)
+  values (v_ip, 1, now())
+  on conflict (ip_key) do update
+    set failures = case
+          when login_lookup_ip_attempts.window_started < now() - interval '15 minutes' then 1
+          else login_lookup_ip_attempts.failures + 1 end,
+        window_started = case
+          when login_lookup_ip_attempts.window_started < now() - interval '15 minutes' then now()
+          else login_lookup_ip_attempts.window_started end
+  returning failures into v_ip_failures;
+  if v_ip_failures > 30 then
+    return null;
+  end if;
+
+  -- Global window: at most 1000 lookup attempts per 15 minutes.
+  insert into crumblt_private.login_lookup_global (id, failures, window_started)
+  values (true, 1, now())
+  on conflict (id) do update
+    set failures = case
+          when login_lookup_global.window_started < now() - interval '15 minutes' then 1
+          else login_lookup_global.failures + 1 end,
+        window_started = case
+          when login_lookup_global.window_started < now() - interval '15 minutes' then now()
+          else login_lookup_global.window_started end
+  returning failures into v_global_failures;
+  if v_global_failures > 1000 then
+    return null;
+  end if;
+
+  -- Per-username soft cap (high threshold so it cannot be used to lock a
+  -- victim out cheaply; expires with the 15-minute window).
+  insert into crumblt_private.login_lookup_attempts (username, failures, window_started)
+  values (v_username, 1, now())
+  on conflict (username) do update
+    set failures = case
+          when login_lookup_attempts.window_started < now() - interval '15 minutes' then 1
+          else login_lookup_attempts.failures + 1 end,
+        window_started = case
+          when login_lookup_attempts.window_started < now() - interval '15 minutes' then now()
+          else login_lookup_attempts.window_started end
+  returning failures into v_user_failures;
+  if v_user_failures > 100 then
     return null;
   end if;
 
@@ -290,25 +438,6 @@ begin
     delete from crumblt_private.login_lookup_attempts where username = v_username;
     return v_email;
   end if;
-
-  if v_window is null or v_window < now() - interval '15 minutes' then
-    v_failures := 1;
-    v_window := now();
-  else
-    v_failures := coalesce(v_failures, 0) + 1;
-  end if;
-
-  insert into crumblt_private.login_lookup_attempts (username, failures, window_started, locked_until)
-  values (
-    v_username,
-    v_failures,
-    v_window,
-    case when v_failures >= 10 then now() + interval '15 minutes' else null end
-  )
-  on conflict (username) do update
-    set failures = excluded.failures,
-        window_started = excluded.window_started,
-        locked_until = excluded.locked_until;
   return null;
 end;
 $$;

@@ -1,6 +1,7 @@
 -- Crumblt Phase 3 hardening - server-authoritative room publishing, friendship
 -- transitions and account bridge (W4-1/W4-2/W4-3, also closes W4-4 room_instances
--- spoofing and W4-13 remove-listing semantics).
+-- spoofing, W4-5 punished-user writes, W4-8 terminated-owner listings,
+-- W4-9 unlisted enumeration, W4-13 remove-listing and W4-17 play records).
 --
 -- Run AFTER security_hardening_patch.sql. Idempotent; run the whole file as a
 -- new query in Supabase Dashboard -> SQL Editor.
@@ -108,10 +109,15 @@ update public.friendships
 -- Only receipt-verified room listings may be visible to anyone other than
 -- their owner. Legacy rows created before this patch stay hidden until the
 -- owner re-claims them through claim_supervisor_room() with a valid receipt.
+-- Public listings also require a non-terminated owner (W4-8). "Unlisted"
+-- games are NOT enumerable by every signed-in account (W4-9): only the
+-- owner and staff can read them.
 drop policy if exists games_select_public on public.games;
 create policy games_select_public on public.games for select using (
-  (room_verified_at is not null and status = 'published' and visibility = 'public')
-  or (room_verified_at is not null and status = 'published' and visibility = 'unlisted' and auth.uid() is not null)
+  (room_verified_at is not null and status = 'published' and visibility = 'public'
+   and public.profile_is_public(owner_id))
+  or (room_verified_at is not null and status = 'published' and visibility = 'unlisted'
+      and public.is_moderator_or_admin())
   or auth.uid() = owner_id
 );
 
@@ -124,6 +130,7 @@ create policy room_instances_select_own_or_public on public.room_instances for s
        and g.room_verified_at is not null
        and g.status = 'published'
        and g.visibility = 'public'
+       and public.profile_is_public(g.owner_id)
   )
 );
 
@@ -209,7 +216,7 @@ begin
   if not exists (
     select 1 from public.profiles p
      where p.id = v_uid and p.terminated_at is null
-  ) then
+  ) or public.caller_is_punished() then
     raise exception 'account_unavailable' using errcode = '42501';
   end if;
 
@@ -267,6 +274,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   if p_supervisor_room_id is null or p_supervisor_room_id !~ '^[A-Za-z0-9_-]{1,64}$' then
     raise exception 'invalid_room_id' using errcode = '22023';
@@ -338,6 +348,9 @@ begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
   end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
+  end if;
   if not exists (
     select 1 from public.games g
      where g.owner_id = v_uid
@@ -370,6 +383,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   if char_length(v_title) < 1 or char_length(v_title) > 80 then
     raise exception 'invalid_title' using errcode = '22023';
@@ -407,6 +423,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   select g.owner_id, g.supervisor_room_id, g.room_verified_at, g.status, g.visibility
     into v_owner, v_room_id, v_verified, v_status, v_visibility
@@ -462,6 +481,9 @@ begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
   end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
+  end if;
   select g.owner_id, g.supervisor_room_id into v_owner, v_room_id
     from public.games g where g.id = p_game_id for update;
   if not found or v_owner <> v_uid then
@@ -496,6 +518,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   if p_target_id is null or p_target_id = v_uid then
     raise exception 'invalid_friend_target' using errcode = '22023';
@@ -547,6 +572,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   select f.* into v_row from public.friendships f where f.id = p_friendship_id for update;
   if not found then
@@ -606,6 +634,9 @@ declare
 begin
   if v_uid is null then
     raise exception 'not_authenticated' using errcode = '28000';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account_punished' using errcode = '42501';
   end if;
   if p_target_id is null or p_target_id = v_uid then
     raise exception 'invalid_block_target' using errcode = '22023';
@@ -681,6 +712,45 @@ end;
 $$;
 revoke all on function public.unblock_user(uuid) from public, anon, authenticated;
 grant execute on function public.unblock_user(uuid) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 4. Play history: only verified, published rooms can be recorded (W4-17).
+-- ---------------------------------------------------------------------------
+create or replace function public.record_play(p_supervisor_room_id text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+begin
+  if v_uid is null then
+    raise exception 'not signed in';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account is suspended or banned';
+  end if;
+  if p_supervisor_room_id is null or char_length(p_supervisor_room_id) = 0
+     or char_length(p_supervisor_room_id) > 64 then
+    raise exception 'invalid supervisor room id';
+  end if;
+  if not exists (
+    select 1 from public.games g
+     where g.supervisor_room_id = p_supervisor_room_id
+       and g.status = 'published'
+       and g.room_verified_at is not null
+  ) then
+    raise exception 'room not found or not published';
+  end if;
+  insert into public.play_history (profile_id, supervisor_room_id, played_at)
+  values (v_uid, p_supervisor_room_id, now())
+  on conflict (profile_id, supervisor_room_id)
+  do update set played_at = now();
+end;
+$$;
+revoke all on function public.record_play(text) from public, anon, authenticated;
+grant execute on function public.record_play(text) to anon, authenticated;
 
 -- Make PostgREST pick up the new RPCs and column grants immediately.
 notify pgrst, 'reload schema';

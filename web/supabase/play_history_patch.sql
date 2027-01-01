@@ -28,18 +28,16 @@ drop policy if exists play_history_select_own on public.play_history;
 create policy play_history_select_own on public.play_history
   for select using (auth.uid() = profile_id);
 
+-- Writes are RPC-only: no direct insert/update/delete policies or table
+-- privileges. Clients can only record a play for themselves through
+-- record_play(), which validates that the room is a published game, so
+-- play counts cannot be inflated with arbitrary room ids.
 drop policy if exists play_history_insert_own on public.play_history;
-create policy play_history_insert_own on public.play_history
-  for insert with check (auth.uid() = profile_id);
-
 drop policy if exists play_history_update_own on public.play_history;
-create policy play_history_update_own on public.play_history
-  for update using (auth.uid() = profile_id)
-  with check (auth.uid() = profile_id);
-
 drop policy if exists play_history_delete_own on public.play_history;
-create policy play_history_delete_own on public.play_history
-  for delete using (auth.uid() = profile_id);
+
+revoke all on table public.play_history from public, anon, authenticated;
+grant select on table public.play_history to authenticated;
 
 -- Record (or refresh) a play. SECURITY DEFINER so the native client
 -- can upsert without juggling RLS edge cases; it only ever writes for
@@ -62,6 +60,16 @@ begin
   if p_supervisor_room_id is null or char_length(p_supervisor_room_id) = 0
      or char_length(p_supervisor_room_id) > 64 then
     raise exception 'invalid supervisor room id';
+  end if;
+  if public.caller_is_punished() then
+    raise exception 'account is suspended or banned';
+  end if;
+  if not exists (
+    select 1 from public.games g
+     where g.supervisor_room_id = p_supervisor_room_id
+       and g.status = 'published'
+  ) then
+    raise exception 'room not found or not published';
   end if;
   insert into public.play_history (profile_id, supervisor_room_id, played_at)
   values (v_uid, p_supervisor_room_id, now())

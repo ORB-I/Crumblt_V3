@@ -4,24 +4,31 @@
  *
  * Routes:
  *   /                     -> public/index.html
- *   /download/studio      -> crumblt-studio-v1.4.1-win64.zip (attachment)
- *   /download/client      -> crumblt-client-v1.4.1-win64.zip (attachment)
+ *   /download/studio      -> 302 to the Studio URL in public/latest.json,
+ *                            else the matching local release zip
+ *   /download/client      -> 302 to the Client URL in public/latest.json,
+ *                            else the matching local release zip
  *   /styles/global.css    -> the V1 global stylesheet
  *   /images/*             -> public/images/*
  *   anything else         -> static file under public/ (with traversal guard)
  *
- * Downloads resolve from ../public-releases/ first, then ./downloads/.
- * Bump CURRENT_VERSION here (and the page copy) when shipping a new release.
+ * Version, download URLs and SHA-256 values come from public/latest.json
+ * (the same manifest the launcher reads) - there is no version constant in
+ * this file. Rebuild/update the manifest to ship a release.
+ *
+ * Security headers (CSP, HSTS, nosniff, Referrer-Policy, frame-ancestors)
+ * are attached to every response. Error bodies are generic on purpose:
+ * never disclose filesystem paths or release directories.
  */
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const CURRENT_VERSION = '1.4.1';
 const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const MANIFEST_PATH = path.join(PUBLIC_DIR, 'latest.json');
 const RELEASE_DIRS = [
   path.join(__dirname, '..', 'public-releases'),
   path.join(__dirname, 'downloads'),
@@ -31,55 +38,130 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
-  '.json': 'application/json',
+  '.txt': 'text/plain; charset=utf-8',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
 };
 
-const ZIP_BY_ROUTE = {
-  '/download/studio': 'crumblt-studio-v' + CURRENT_VERSION + '-win64.zip',
-  '/download/client': 'crumblt-client-v' + CURRENT_VERSION + '-win64.zip',
+// Content-Security-Policy for the static site. Inline scripts/styles are
+// used by the pages, so 'unsafe-inline' is required for script/style;
+// scripts may come from this origin and the pinned Supabase JS CDN bundle.
+// connect-src allows Supabase and any HTTPS supervisor origin configured in
+// config.js (assets live on Supabase Storage and the Supervisor is a
+// separate origin).
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https://*.supabase.co",
+  "media-src 'self' https://*.supabase.co",
+  "font-src 'self' data:",
+  "connect-src 'self' https://*.supabase.co https://*.supabase.in https://cdn.jsdelivr.net https:",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "object-src 'none'",
+].join('; ');
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': CSP,
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
 };
 
-function sendStatus(res, code, text) {
-  res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
+function withSecurityHeaders(extra) {
+  return Object.assign({}, SECURITY_HEADERS, extra || {});
+}
+
+function sendStatus(res, code, text, extraHeaders) {
+  res.writeHead(code, withSecurityHeaders(Object.assign({
+    'Content-Type': 'text/plain; charset=utf-8',
+  }, extraHeaders || {})));
   res.end(text);
+}
+
+function readManifest() {
+  try {
+    // Manifest files may carry a UTF-8 BOM (PowerShell output); strip it.
+    const raw = fs.readFileSync(MANIFEST_PATH, 'utf8').replace(/^\uFEFF/, '');
+    const m = JSON.parse(raw);
+    if (m && typeof m.version === 'string' && /^[0-9A-Za-z._-]+$/.test(m.version)) return m;
+  } catch (_) { /* fall through */ }
+  return null;
+}
+
+function isHttpUrl(u) {
+  return typeof u === 'string' && /^https?:\/\/[^\s]+$/i.test(u);
 }
 
 function serveFile(req, res, filePath) {
   fs.stat(filePath, (err, stat) => {
     if (err || !stat.isFile()) return sendStatus(res, 404, 'Not found');
     const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Content-Length': stat.size,
-      'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'strict-origin-when-cross-origin',
-    });
-    fs.createReadStream(filePath).pipe(res);
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    };
+    res.writeHead(200, withSecurityHeaders(headers));
+    if (req.method === 'HEAD') return res.end();
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => { try { res.destroy(); } catch (_) {} });
+    stream.pipe(res);
   });
 }
 
-function serveDownload(res, zipName) {
+function localZipFor(kind, version) {
+  const name = 'crumblt-' + kind + '-v' + version + '-win64.zip';
   for (const dir of RELEASE_DIRS) {
-    const candidate = path.join(dir, zipName);
-    if (fs.existsSync(candidate)) {
-      const stat = fs.statSync(candidate);
-      res.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Content-Length': stat.size,
-        'Content-Disposition': 'attachment; filename="' + zipName + '"',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      fs.createReadStream(candidate).pipe(res);
-      return;
-    }
+    const candidate = path.join(dir, name);
+    try {
+      if (fs.statSync(candidate).isFile()) return { name, path: candidate };
+    } catch (_) { /* not here */ }
   }
-  sendStatus(res, 404, 'Release zip not found: ' + zipName + ' (looked in ' + RELEASE_DIRS.join(', ') + ')');
+  return null;
 }
+
+function serveDownload(req, res, kind) {
+  const manifest = readManifest();
+  const entry = manifest && manifest[kind];
+  if (entry && isHttpUrl(entry.url)) {
+    // Prefer the release host recorded in the manifest (keeps the site
+    // small and lets the launcher/site share one download URL).
+    return sendStatus(res, 302, 'Found', { Location: entry.url });
+  }
+  const version = manifest && manifest.version;
+  const zip = version ? localZipFor(kind, version) : null;
+  if (!zip) return sendStatus(res, 404, 'Not found');
+  let stat;
+  try { stat = fs.statSync(zip.path); } catch (_) { return sendStatus(res, 404, 'Not found'); }
+  res.writeHead(200, withSecurityHeaders({
+    'Content-Type': 'application/zip',
+    'Content-Length': stat.size,
+    'Content-Disposition': 'attachment; filename="' + zip.name + '"',
+  }));
+  if (req.method === 'HEAD') return res.end();
+  const stream = fs.createReadStream(zip.path);
+  stream.on('error', () => { try { res.destroy(); } catch (_) {} });
+  stream.pipe(res);
+}
+
+const DOWNLOAD_ROUTES = {
+  '/download/studio': 'studio',
+  '/download/client': 'client',
+};
 
 const server = http.createServer((req, res) => {
   let urlPath;
@@ -93,19 +175,8 @@ const server = http.createServer((req, res) => {
     return sendStatus(res, 405, 'Method not allowed');
   }
 
-  if (ZIP_BY_ROUTE[urlPath]) {
-    if (req.method === 'HEAD') {
-      const name = ZIP_BY_ROUTE[urlPath];
-      for (const dir of RELEASE_DIRS) {
-        const c = path.join(dir, name);
-        if (fs.existsSync(c)) {
-          res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': fs.statSync(c).size });
-          return res.end();
-        }
-      }
-      return sendStatus(res, 404, 'Not found');
-    }
-    return serveDownload(res, ZIP_BY_ROUTE[urlPath]);
+  if (DOWNLOAD_ROUTES[urlPath]) {
+    return serveDownload(req, res, DOWNLOAD_ROUTES[urlPath]);
   }
 
   const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\//, '');
@@ -116,6 +187,12 @@ const server = http.createServer((req, res) => {
   serveFile(req, res, filePath);
 });
 
+server.on('clientError', (err, socket) => {
+  try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (_) {}
+});
+
 server.listen(PORT, HOST, () => {
-  console.log('Crumblt web (v' + CURRENT_VERSION + ') listening on http://' + HOST + ':' + PORT + '/');
+  const manifest = readManifest();
+  console.log('Crumblt web' + (manifest ? ' (v' + manifest.version + ')' : '') +
+    ' listening on http://' + HOST + ':' + PORT + '/');
 });

@@ -6,10 +6,14 @@
 -- Applying a new punishment lifts any previous active one for that
 -- profile (supersede), so at most one active punishment per user.
 -- Writes happen ONLY through apply_punishment/lift_punishment
--- (SECURITY DEFINER + is_admin_or_owner() guard). RLS has no
--- insert/update/delete policies for anon/authenticated, exactly
--- like badges. Reads: your own rows, or admins/owners.
--- Owner accounts can never be punished.
+-- (SECURITY DEFINER + rank guards). Moderators (rank 50) may suspend
+-- for up to 7 days and lift punishments on lower ranks only; admins
+-- and owners (rank 80+) may ban/suspend anyone below their rank.
+-- Owners can never be punished. RLS has no insert/update/delete
+-- policies for anon/authenticated, exactly like badges. Reads: your
+-- own rows, or moderator/admin/owner (active_punishments()).
+-- Applying/lifting a punishment also updates auth.users.banned_until so
+-- Supabase Auth refuses session refresh while the punishment is active.
 
 create table if not exists public.punishments (
   id uuid primary key default gen_random_uuid(),
@@ -36,6 +40,31 @@ create policy punishments_select_own_or_admin on public.punishments
 
 -- No insert/update/delete policies: writes go through the RPCs below.
 
+-- Shared "is the caller currently punished or terminated?" predicate used
+-- by RLS policies and RPCs (security_hardening, publish_bridge,
+-- play_history) so enforcement is server-side, not only client JS.
+create or replace function public.caller_is_punished()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $$
+  select exists (
+    select 1 from public.profiles p
+     where p.id = auth.uid()
+       and (p.terminated_at is not null
+            or exists (
+              select 1 from public.punishments pu
+               where pu.profile_id = p.id
+                 and pu.lifted_at is null
+                 and (pu.expires_at is null or pu.expires_at > now())
+            ))
+  );
+$$;
+revoke all on function public.caller_is_punished() from public, anon, authenticated;
+grant execute on function public.caller_is_punished() to anon, authenticated;
+
 create or replace function public.apply_punishment(p_profile_id uuid, p_kind text, p_reason text, p_hours integer)
 returns uuid
 language plpgsql
@@ -44,11 +73,13 @@ set search_path = public
 as $$
 declare
   v_id uuid;
-  v_role text;
+  v_actor integer;
+  v_target integer;
   v_expires timestamptz;
 begin
-  if not public.is_admin_or_owner() then
-    raise exception 'admin/owner only';
+  v_actor := public.my_role_rank();
+  if v_actor < 50 then
+    raise exception 'moderator/admin/owner only';
   end if;
   if p_kind is null or p_kind not in ('ban', 'suspend') then
     raise exception 'kind must be ban or suspend';
@@ -56,18 +87,27 @@ begin
   if auth.uid() = p_profile_id then
     raise exception 'you cannot punish yourself';
   end if;
-  select role into v_role from public.profiles where id = p_profile_id;
-  if v_role is null then
+  select public.profile_role_rank(role) into v_target from public.profiles where id = p_profile_id;
+  if v_target is null then
     raise exception 'user not found';
   end if;
-  if v_role = 'owner' then
+  if v_target >= 100 then
     raise exception 'cannot punish an owner account';
+  end if;
+  if v_actor <= v_target then
+    raise exception 'you cannot punish someone at or above your rank';
+  end if;
+  if v_actor < 80 and p_kind = 'ban' then
+    raise exception 'moderators cannot ban; suspend only';
   end if;
   if p_hours is not null and p_hours < 0 then
     raise exception 'duration cannot be negative';
   end if;
   if p_kind = 'suspend' and (p_hours is null or p_hours <= 0) then
     raise exception 'suspend needs a duration in hours';
+  end if;
+  if v_actor < 80 and coalesce(p_hours, 0) > 168 then
+    raise exception 'moderator suspensions are capped at 7 days';
   end if;
   if coalesce(p_hours, 0) > 0 then
     v_expires := now() + make_interval(hours => p_hours);
@@ -83,6 +123,12 @@ begin
   insert into public.punishments (profile_id, kind, reason, created_by, expires_at)
   values (p_profile_id, p_kind, left(btrim(coalesce(p_reason, '')), 300), auth.uid(), v_expires)
   returning id into v_id;
+  -- Revoke Auth sessions / block new sign-ins and refresh tokens for the
+  -- duration of the punishment (capped far-future date for permanent bans;
+  -- Postgres 'infinity' cannot be scanned by GoTrue).
+  update auth.users
+     set banned_until = coalesce(v_expires, now() + interval '100 years')
+   where id = p_profile_id;
   return v_id;
 end;
 $$;
@@ -96,13 +142,34 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_target uuid;
+  v_rank integer;
 begin
-  if not public.is_admin_or_owner() then
-    raise exception 'admin/owner only';
+  if public.my_role_rank() < 50 then
+    raise exception 'moderator/admin/owner only';
+  end if;
+  select profile_id into v_target from public.punishments where id = p_punishment_id;
+  if v_target is null then
+    raise exception 'punishment not found';
+  end if;
+  select public.profile_role_rank(role) into v_rank from public.profiles where id = v_target;
+  if public.my_role_rank() <= coalesce(v_rank, 0) then
+    raise exception 'you cannot lift a punishment on someone at or above your rank';
   end if;
   update public.punishments
      set lifted_at = now(), lifted_by = auth.uid()
    where id = p_punishment_id and lifted_at is null;
+  -- Only clear the Auth ban once no other active punishment remains.
+  update auth.users u
+     set banned_until = null
+   where u.id = v_target
+     and not exists (
+       select 1 from public.punishments p2
+        where p2.profile_id = v_target
+          and p2.lifted_at is null
+          and (p2.expires_at is null or p2.expires_at > now())
+     );
 end;
 $$;
 
@@ -148,7 +215,7 @@ stable
 set search_path = public
 as $$
 begin
-  if not public.is_admin_or_owner() then
+  if not public.is_moderator_or_admin() then
     return;
   end if;
   return query
@@ -170,15 +237,39 @@ grant execute on function public.active_punishments() to anon, authenticated;
 -- (which holds bearers, not Supabase JWTs) can re-check connected
 -- users. Returns kind/expires only - no reason, no identity beyond
 -- what the caller already presented.
-create or replace function public.punishment_for_supervisor_user(p_supervisor_user_id text)
+--
+-- Because the sb- id is derivable from a public profile UUID, the lookup
+-- requires p_proof = HMAC-SHA256(publish_receipt_secret, "crumblt-punish-v1\n<sb-id>")
+-- (hex). Only the supervisor holds the secret, so anonymous callers can no
+-- longer probe ban status. Wrong/missing proof returns no rows.
+drop function if exists public.punishment_for_supervisor_user(text);
+create or replace function public.punishment_for_supervisor_user(p_supervisor_user_id text, p_proof text default null)
 returns table (kind text, expires_at timestamptz)
 language plpgsql
 security definer
 stable
-set search_path = public
+set search_path = public, extensions, pg_temp
 as $$
+declare
+  v_secret text;
+  v_expected text;
 begin
-  if p_supervisor_user_id is null or char_length(p_supervisor_user_id) < 4 then
+  if p_supervisor_user_id is null or p_supervisor_user_id !~ '^sb-[0-9a-f]{16}$' then
+    return;
+  end if;
+  select s.secret into v_secret
+    from crumblt_private.publish_receipt_secret s
+   where s.id = true;
+  if v_secret is null or p_proof is null or p_proof !~ '^[0-9a-f]{64}$' then
+    return;
+  end if;
+  v_expected := encode(
+    hmac(
+      convert_to('crumblt-punish-v1' || E'\n' || p_supervisor_user_id, 'UTF8'),
+      convert_to(v_secret, 'UTF8'),
+      'sha256'),
+    'hex');
+  if p_proof <> v_expected then
     return;
   end if;
   return query
@@ -193,5 +284,5 @@ begin
 end;
 $$;
 
-revoke all on function public.punishment_for_supervisor_user(text) from public;
-grant execute on function public.punishment_for_supervisor_user(text) to anon, authenticated;
+revoke all on function public.punishment_for_supervisor_user(text, text) from public;
+grant execute on function public.punishment_for_supervisor_user(text, text) to anon, authenticated;

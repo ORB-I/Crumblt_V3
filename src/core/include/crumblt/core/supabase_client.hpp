@@ -121,9 +121,13 @@ bool check_active_punishment(const Config& cfg, const std::string& access_token,
 // Server-side variant for the SUPERVISOR's mid-session sweep: asks
 // whether a derived sb- supervisor id is currently punished, using
 // only the anon key (the supervisor holds bearers, not Supabase
-// JWTs). Returns true when punished; error non-empty on transport
-// failure (caller fails open).
+// JWTs). The lookup requires server_proof =
+// HMAC-SHA256(publish_receipt_secret, "crumblt-punish-v1\n<sb-id>"),
+// because the sb- id is derivable from a public profile UUID. Returns
+// true when punished; error non-empty on transport failure or an
+// empty proof (caller fails closed via its last-known cache).
 bool punishment_for_supervisor_user(const Config& cfg, const std::string& supervisor_user_id,
+                                    const std::string& server_proof,
                                     std::string& kind_out, std::string& expires_at_out,
                                     std::string& error);
 

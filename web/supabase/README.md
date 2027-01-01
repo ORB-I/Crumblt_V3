@@ -21,24 +21,67 @@ the public **anon** key only - Row Level Security does the protecting.
    6. `age_gate_patch.sql` - `age_range` + 13+ validation.
    7. `dashboard_patch.sql` - dashboard RPCs.
    8. `coins_patch.sql` - daily Crumbl Coins RPCs.
-   9. `punishments_patch.sql` - punishment RPCs.
-   10. `termination_patch.sql` - permanent termination RPCs.
-   11. `play_history_patch.sql` - play history + count RPCs.
+   9. `punishments_patch.sql` - rank-aware punishment RPCs
+      (moderators suspend <=7 days on lower ranks; admins/owners ban or
+      suspend anyone below them), `auth.users.banned_until` sync,
+      `caller_is_punished()` and the HMAC-gated supervisor lookup.
+   10. `termination_patch.sql` - permanent termination RPCs; also
+       delists the terminated account's games and room instances.
+   11. `play_history_patch.sql` - play history + count RPCs
+       (RPC-only writes; `record_play` requires a published room).
    12. `badges_patch.sql` - badges tables and RPCs.
    13. `avatar_patch.sql` - avatars storage bucket and policies.
    14. `room_publish_patch.sql` - unpublished/unlinked games without a
        supervisor room stay private drafts (run before hardening).
    15. `security_hardening_patch.sql` - column-level profile grants,
-       guarded privileged columns, `get_my_profile()`,
-       `admin_list_profiles()`, `resolve_login_email()`, verified-email
-       profile creation and the synthetic-address confirm trigger.
+       guarded privileged columns and presentation fields
+       (`guard_profile_fields`: canonical username, bounded
+       display_name/bio, avatar path in the caller's own folder),
+       `get_my_profile()`, `admin_list_profiles()`,
+       `resolve_login_email()` (password-verified lookup with atomic
+       per-IP/global/username throttling), verified-email profile
+       creation, the synthetic-address confirm trigger, the
+       punished-user write block, and the repair that resets
+       unverified/synthetic `email_verified` rows.
        (It replaces `handle_new_user()`, so it must run after
        `username_email_patch.sql` and `age_gate_patch.sql`.)
    16. `publish_bridge_patch.sql` - **must be last**. Supervisor-signed
        publish receipts, server-authoritative game/instance/friendship
-       RPCs, direct writes revoked, verified-only public listings, and the
-       server-derived account bridge. Requires the publish receipt secret
-       configured on the supervisor (see below).
+       RPCs, direct writes revoked, verified-only public listings, the
+       server-derived account bridge, and the punished/terminated-owner
+       RLS + RPC checks. Requires the publish receipt secret configured
+       on the supervisor (see below).
+
+   **Re-running older patch files can undo hardening.** The files are
+   idempotent in order, but some redefine the same functions/policies
+   (for example older copies of `username_email_patch.sql` /
+   `age_gate_patch.sql` set `email_verified = true` in
+   `handle_new_user`, and older copies of `punishments_patch.sql`
+   recreate the unverified supervisor lookup). After pulling an update,
+   re-run the full list above in order, ending with
+   `security_hardening_patch.sql` and `publish_bridge_patch.sql`,
+   then run the post-deploy assertions below. Never paste an old copy of
+   a patch after a newer one.
+
+   Post-deploy checks (should return 0 rows each):
+
+       -- Unverified/synthetic addresses must never be marked verified
+       select p.id, p.username, u.email, p.email_verified
+         from public.profiles p join auth.users u on u.id = p.id
+        where p.email_verified
+          and (u.email is null
+               or right(lower(u.email), 18) = '@users.crumblt.com'
+               or (u.email_confirmed_at is null and u.confirmed_at is null));
+
+       -- No direct write grants remain on RPC-only tables
+       select table_name, privilege_type
+         from information_schema.role_table_grants
+        where grantee in ('anon', 'authenticated')
+          and table_schema = 'public'
+          and table_name in ('games', 'room_instances', 'room_memberships',
+                             'friendships', 'play_history')
+          and privilege_type <> 'SELECT';
+
 3. Dashboard -> **Authentication -> Providers** -> enable **Email**.
 4. Dashboard -> **Authentication -> Providers -> Email** (or
    **Authentication -> Sign In / Providers** depending on dashboard
@@ -124,6 +167,23 @@ secret, claims fail closed with `invalid_publish_receipt`.
   verification/contact, wallet, streak and termination columns can only
   be changed by SECURITY DEFINER RPCs or SQL Editor / service_role; a
   trigger (`guard_profile_privileged`) also rejects direct changes.
+  Presentation fields are validated by `guard_profile_fields`:
+  canonical username `^[a-z0-9_]{3,24}$`, display_name <= 40 chars,
+  bio <= 160 chars (no control characters), and avatar_url must be a
+  path inside the caller's own `<uid>/` folder. Punished or terminated
+  accounts cannot edit their profile.
+- **Punishments**: `apply_punishment`/`lift_punishment` are rank-aware
+  (moderators rank 50: suspend only for <= 168 hours on lower ranks;
+  admins/owners rank 80+: ban or suspend anyone below their rank; nobody
+  can punish an owner). Applying sets `auth.users.banned_until` so Auth
+  refuses refresh tokens/sign-ins while active; lifting clears it once no
+  active punishment remains. `caller_is_punished()` is checked in RLS
+  and RPCs so suspended/banned accounts cannot write games, listings,
+  friendships, plays or profiles. The supervisor's mid-session lookup
+  `punishment_for_supervisor_user(sb_id, proof)` requires
+  `proof = HMAC-SHA256(publish_receipt_secret, "crumblt-punish-v1\n<sb-id>")`;
+  the supervisor computes it from the same secret configured below, so
+  anonymous callers cannot probe ban status.
 - **Email verification at signup**: new profiles always start with
   `email_verified = false`; only `sync_profile_email_verified()`
   flips it after Supabase Auth confirms the address. Username-only
@@ -134,18 +194,25 @@ secret, claims fail closed with `invalid_publish_receipt`.
   locked).
 - **Username login**: the website and native client call
   `resolve_login_email(username, password)`, which returns the login
-  email only after the password matches the Auth bcrypt hash. Failed
-  attempts are throttled in `crumblt_private.login_lookup_attempts`.
-  Anon no longer needs to read `profiles.contact_email`. Older
-  frontends/clients keep a legacy `contact_email` fallback until the
-  RPC exists.
-- **Existing accounts**: accounts created while auto-confirm was on and
-  given a real email already have `profiles.email_verified = true`
-  even though their address was never clicked/confirmed. Reset those
-  rows to `email_verified = false` (or re-verify them) if you want the
-  stricter behaviour for accounts created before this patch. Remove or
-  review any test/probe accounts (for example the finding's
-  `ptprobe_a47bdc`) manually in the dashboard/SQL Editor.
+  email only after the password matches the Auth bcrypt hash. Attempts
+  are throttled atomically: 30 per 15 minutes per source IP
+  (`cf-connecting-ip` / first `x-forwarded-for` hop, hashed),
+  1000 per 15 minutes globally, and a high per-username soft cap
+  (100 per 15 minutes) that cannot cheaply lock a victim out; stale
+  rows are pruned after a day. Anon no longer needs to read
+  `profiles.contact_email`. Older frontends/clients keep a legacy
+  `contact_email` fallback until the RPC exists.
+- **Existing accounts**: `security_hardening_patch.sql` now resets
+  `profiles.email_verified = false` for legacy rows whose address is
+  synthetic, missing, or not confirmed by Auth, and includes a
+  post-deploy assertion query in its comments. Review/remove test or
+  probe accounts manually in the dashboard/SQL Editor.
+- **Play history**: direct writes on `play_history` are revoked;
+  `record_play(room_id)` is the only write path and requires a
+  published, receipt-verified room and an unpunished caller.
+- **Listings**: unlisted and draft games are visible only to the owner
+  and staff (moderators/admins/owner). Public listings require a
+  receipt-verified room and a non-terminated owner.
 
 ## Tables
 
@@ -204,6 +271,10 @@ so the supervisor allows the origins in `CRUMBLT_SUPERVISOR_URL`
 (default CORS allowlist: `https://crumblt.com`, `https://www.crumblt.com`,
 `http://localhost:3000`, `http://127.0.0.1:3000`; add more with
 `--cors-origin <origin,...>`, or clear with `--cors-origin none`).
+In `web/public/config.js`, leave `window.CRUMBLT_SUPERVISOR_URL` empty
+for local/dev builds and set it to YOUR production HTTPS supervisor
+origin when deploying - never point a production site at a shared
+development host. The Admin pane refuses to call an empty URL.
 
 ## Local dev
 

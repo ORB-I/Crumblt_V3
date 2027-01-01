@@ -38,6 +38,7 @@ begin
   if coalesce(p_hours,0) > 0 then v_expires := now() + make_interval(hours => p_hours); else v_expires := null; end if;
   update public.punishments set lifted_at = now(), lifted_by = auth.uid() where profile_id = p_profile_id and lifted_at is null and (expires_at is null or expires_at > now());
   insert into public.punishments (profile_id, kind, reason, created_by, expires_at) values (p_profile_id, p_kind, left(btrim(coalesce(p_reason,'')),300), auth.uid(), v_expires) returning id into v_id;
+  update auth.users set banned_until = coalesce(v_expires, now() + interval '100 years') where id = p_profile_id;
   return v_id;
 end; $$;
 revoke all on function public.apply_punishment(uuid,text,text,integer) from public;
@@ -52,6 +53,7 @@ begin
   select public.profile_role_rank(role) into v_rank from public.profiles where id = v_target;
   if public.my_role_rank() <= coalesce(v_rank,0) then raise exception 'you cannot lift a punishment on someone at or above your rank'; end if;
   update public.punishments set lifted_at = now(), lifted_by = auth.uid() where id = p_punishment_id and lifted_at is null;
+  update auth.users u set banned_until = null where u.id = v_target and not exists (select 1 from public.punishments p2 where p2.profile_id = v_target and p2.lifted_at is null and (p2.expires_at is null or p2.expires_at > now()));
 end; $$;
 revoke all on function public.lift_punishment(uuid) from public;
 grant execute on function public.lift_punishment(uuid) to anon, authenticated;

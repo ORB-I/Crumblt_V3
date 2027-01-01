@@ -51,6 +51,13 @@ begin
   perform public.apply_punishment(p_profile_id, 'ban', left(btrim(coalesce(p_reason, 'Account terminated by owner')), 300), null);
   update public.profiles set terminated_at = now(), terminated_by = auth.uid()
    where id = p_profile_id;
+  -- Delist every public surface owned by the terminated account: games
+  -- become private drafts and room instances are marked deleted. RLS also
+  -- hides terminated owners' rows via profile_is_public(owner_id).
+  update public.games set status = 'draft', visibility = 'private'
+   where owner_id = p_profile_id;
+  update public.room_instances set status = 'deleted'
+   where owner_id = p_profile_id and status <> 'deleted';
   update public.termination_requests set status = 'terminated'
    where target_id = p_profile_id and status = 'pending';
 end; $$;

@@ -504,15 +504,23 @@ bool check_active_punishment(const Config& cfg, const std::string& access_token,
 }
 
 bool punishment_for_supervisor_user(const Config& cfg, const std::string& supervisor_user_id,
+                                    const std::string& server_proof,
                                     std::string& kind_out, std::string& expires_at_out,
                                     std::string& error) {
     kind_out.clear(); expires_at_out.clear(); error.clear();
     if (supervisor_user_id.empty() || cfg.url.empty() || cfg.anon_key.empty()) {
         error = "missing supervisor id or Supabase config"; return false;
     }
+    if (server_proof.empty()) {
+        // The RPC requires an HMAC proof; without it the lookup would
+        // silently return no rows and look "not punished". Report an
+        // error so the caller falls back to its last-known cache.
+        error = "missing punishment proof"; return false;
+    }
     http::Options opts; opts.timeout_ms = 8000;
     Value body = Value::make_object();
     body["p_supervisor_user_id"] = Value::make_string(supervisor_user_id);
+    body["p_proof"] = Value::make_string(server_proof);
     auto resp = http::request("POST", http::join_url(base_url(cfg), "/rest/v1/rpc/punishment_for_supervisor_user"),
                               body.dump(), auth_headers(cfg), opts);
     if (!resp.ok()) { error = error_from(resp); return false; }

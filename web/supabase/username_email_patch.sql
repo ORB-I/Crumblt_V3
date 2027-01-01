@@ -67,12 +67,16 @@ begin
   if contact is null and new.email is not null and right(new.email, 18) <> '@users.crumblt.com' then
     contact := lower(new.email);
   end if;
+  -- New accounts always start unverified; security_hardening_patch.sql's
+  -- sync_profile_email_verified() trigger flips email_verified only after
+  -- Supabase Auth confirms the real address. (Older versions of this file
+  -- set true here; never re-run an old copy after security_hardening.)
   insert into public.profiles (id, username, contact_email, email_verified)
   values (
     new.id,
     candidate,
     contact,
-    (contact is not null and right(new.email, 18) <> '@users.crumblt.com')
+    false
   )
   on conflict (id) do nothing;
   return new;

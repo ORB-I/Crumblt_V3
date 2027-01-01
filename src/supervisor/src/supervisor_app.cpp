@@ -1604,7 +1604,12 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         if (scfg.url.empty() || scfg.anon_key.empty()) return;
         for (const auto& [user, tunnels] : snapshot) {
             std::string p_kind, p_expires, p_err;
-            bool punished = crumblt::supabase::punishment_for_supervisor_user(scfg, user, p_kind, p_expires, p_err);
+            std::string proof;
+            if (!cfg_.publish_receipt_secret.empty()) {
+                proof = crumblt::crypto::hmac_sha256_hex(
+                    cfg_.publish_receipt_secret, "crumblt-punish-v1\n" + user);
+            }
+            bool punished = crumblt::supabase::punishment_for_supervisor_user(scfg, user, proof, p_kind, p_expires, p_err);
             if (!p_err.empty()) {
                 audit("punishment_sweep_failed", "", user, "", "error=" + p_err);
                 // Fall back to the last known state; never fail open for a

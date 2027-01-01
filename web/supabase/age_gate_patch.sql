@@ -47,8 +47,11 @@ begin
   if contact is null and new.email is not null and right(new.email, 18) <> '@users.crumblt.com' then contact := lower(new.email); end if;
   age := nullif(new.raw_user_meta_data ->> 'age_range', '');
   if age is not null and age not in ('13-17','18-24','25-34','35-44','45+') then age := null; end if;
+  -- email_verified stays false until Auth confirms the address (see
+  -- security_hardening_patch.sql). Older copies of this file set it true;
+  -- re-run security_hardening_patch.sql if this file replaced handle_new_user.
   insert into public.profiles (id, username, contact_email, email_verified, age_range)
-  values (new.id, candidate, contact, (contact is not null and right(new.email, 18) <> '@users.crumblt.com'), age)
+  values (new.id, candidate, contact, false, age)
   on conflict (id) do nothing;
   return new;
 end; $$;

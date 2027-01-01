@@ -175,7 +175,7 @@
 
 <footer class="footer">
   <div class="container footer-inner">
-    <span>Crumblt<span style="color:var(--red)">.</span> v1.4.6</span>
+    <span>Crumblt<span style="color:var(--red)">.</span> <span id="ver-footer">latest</span></span>
     <span>
       <a href="/">Home</a> &middot;
       <a href="/download.html">Download</a> &middot;
@@ -668,7 +668,13 @@
         display_name: document.getElementById("pf-display").value.trim() || null,
         bio: document.getElementById("pf-bio").value.trim() || null
       }).eq("id", uid).then(function (r) {
-        if (r.error) return say(r.error.message, false);
+        if (r.error) {
+          var m = r.error.message || "";
+          if (/invalid_display_name/.test(m)) return say("Display name must be 40 characters or fewer.", false);
+          if (/invalid_bio/.test(m)) return say("Bio must be 160 characters or fewer.", false);
+          if (/suspended|banned|punished/i.test(m)) return say("Profile changes are disabled while your account is suspended or banned.", false);
+          return say(m, false);
+        }
         say("Profile saved.", true);
         setTimeout(function () { location.reload(); }, 600);
       });
@@ -771,6 +777,7 @@
 })();
 </script>
 
+<script src="/version.js"></script>
 </body>
 </html>
 
