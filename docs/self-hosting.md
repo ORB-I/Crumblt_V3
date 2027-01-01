@@ -1,4 +1,4 @@
-Crumblt Self-Hosted Server (v2.0.1, Windows 10/11 64-bit)
+Crumblt Self-Hosted Server (v2.0.2, Windows 10/11 64-bit)
 =========================================================
 
 This bundle contains everything needed to run your own Crumblt supervisor
@@ -30,7 +30,7 @@ QUICK START (local)
    folder, and writes a one-time "Stage-1 admin token" to
    rooms\admin_token.txt (owner-only; shown on a terminal only once, and
    only a hash is stored). Keep that token safe.
-3. Start the Crumblt client from the v2.0.1 release and point it at your
+3. Start the Crumblt client from the v2.0.2 release and point it at your
    supervisor:
        crumblt-client.exe --supervisor http://127.0.0.1:8080 --admin-token <token>
    The Qt client also lets you type the supervisor host into the login/rooms
@@ -131,4 +131,4 @@ TROUBLESHOOTING
 - Rooms not saving: make sure --rooms-dir points at a writable folder.
 
 Source: https://github.com/ORB-I/Crumblt_V3
-Release: https://github.com/ORB-I/Crumblt_V3/releases/tag/v2.0.1
+Release: https://github.com/ORB-I/Crumblt_V3/releases/tag/v2.0.2

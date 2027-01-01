@@ -2,6 +2,14 @@
 
 All notable changes to Crumblt are documented here.
 
+## [2.0.2] - 2027-01-01
+
+### Client
+- Fixed "Could not launch Studio" in launcher-installed setups: the Client now
+  finds `crumblt-studio.exe` in the launcher's versioned layout
+  (`%LOCALAPPDATA%\Crumblt\studio\<version>\`), preferring the same version
+  as the running client and falling back to the newest installed Studio.
+
 ## [2.0.1] - 2027-01-01
 
 ### Studio

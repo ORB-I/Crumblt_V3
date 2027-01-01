@@ -1,5 +1,5 @@
 ﻿# Package client+studio zips (and stable launcher setup zip) for a release.
-# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 2.0.1
+# Usage: powershell -ExecutionPolicy Bypass -File package_release.ps1 -Version 2.0.2
 # IMPORTANT: version is just a label for the zip names + latest.json.
 # It does NOT rebuild anything - the zips bundle whatever exes already
 # exist in build/ (or build/qt/). Rebuild only when code actually changed, then run

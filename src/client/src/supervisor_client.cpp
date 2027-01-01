@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <map>
 #include <system_error>
+#include <vector>
 #include <thread>
 #include <chrono>
 #include <ctime>
@@ -683,6 +684,67 @@ bool launch_studio_process(const std::string& client_exe_dir, std::string& error
     candidates.push_back(base / studio_name);
     candidates.push_back(base / ".." / "studio" / studio_name);
 
+    // Launcher layout: <root>/client/<version>/crumblt-client.exe with
+    // <root>/studio/<version>/crumblt-studio.exe. Prefer the Studio build
+    // matching the client's version, then fall back to the newest Studio
+    // installed under the same Crumblt root.
+    auto is_version_dir = [](const std::string& name) {
+        if (name.empty() || name.front() == '.' || name.back() == '.') return false;
+        bool prev_dot = false;
+        for (char c : name) {
+            if (c == '.') {
+                if (prev_dot) return false;
+                prev_dot = true;
+                continue;
+            }
+            if (c < '0' || c > '9') return false;
+            prev_dot = false;
+        }
+        return true;
+    };
+    auto version_parts = [](const std::string& s) {
+        std::vector<long long> out;
+        long long cur = 0;
+        bool have = false;
+        for (char c : s) {
+            if (c == '.') { out.push_back(have ? cur : 0); cur = 0; have = false; continue; }
+            if (cur > 9999999999LL) { have = true; continue; }
+            cur = cur * 10 + (c - '0'); have = true;
+        }
+        out.push_back(have ? cur : 0);
+        return out;
+    };
+    const std::string client_version = base.filename().string();
+    if (is_version_dir(client_version)) {
+        const fs::path root = base.parent_path().parent_path();
+        const fs::path studio_root = root / "studio";
+        candidates.push_back(studio_root / client_version / studio_name);
+        std::error_code dir_ec;
+        if (fs::is_directory(studio_root, dir_ec) && !dir_ec) {
+            std::string best_version;
+            for (const auto& entry : fs::directory_iterator(studio_root, dir_ec)) {
+                if (dir_ec) break;
+                if (!entry.is_directory(dir_ec) || dir_ec) continue;
+                const std::string name = entry.path().filename().string();
+                if (!is_version_dir(name)) continue;
+                std::error_code exe_ec;
+                if (!fs::is_regular_file(entry.path() / studio_name, exe_ec) || exe_ec) continue;
+                if (best_version.empty()) { best_version = name; continue; }
+                const auto a = version_parts(name), b = version_parts(best_version);
+                const size_t n = std::max(a.size(), b.size());
+                for (size_t i = 0; i < n; ++i) {
+                    const long long av = i < a.size() ? a[i] : 0;
+                    const long long bv = i < b.size() ? b[i] : 0;
+                    if (av != bv) {
+                        if (av > bv) best_version = name;
+                        break;
+                    }
+                }
+            }
+            if (!best_version.empty()) candidates.push_back(studio_root / best_version / studio_name);
+        }
+    }
+
     std::error_code ec;
     fs::path studio_path;
     for (const auto& candidate : candidates) {
@@ -699,7 +761,7 @@ bool launch_studio_process(const std::string& client_exe_dir, std::string& error
         }
     }
     if (studio_path.empty()) {
-        error = "crumblt-studio executable was not found next to the client";
+        error = "crumblt-studio executable was not found next to the client or in the Studio install folder";
         return false;
     }
     std::string studio_str = studio_path.generic_string();
