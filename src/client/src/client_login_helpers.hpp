@@ -13,7 +13,12 @@ struct SupabasePublicConfig {
 };
 
 std::string guest_install_dir();
-std::string load_or_create_install_id();
+// Per-device supervisor identity token. Persisted owner-only next to the
+// account session; sent back to /api/v1/auth/device to continue the same
+// device identity across relaunches.
+std::string device_token_path();
+std::string load_device_token();
+bool save_device_token(const std::string& token);
 std::string supabase_session_path();
 SupabasePublicConfig load_supabase_public_config();
 void sync_rooms_best_effort(const std::string& supervisor_base,

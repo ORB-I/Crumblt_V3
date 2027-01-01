@@ -65,6 +65,28 @@ void signal_handler(int) {
     crumblt::supervisor_app::Supervisor::request_stop();
 }
 
+void append_owner_ids(const std::string& text, std::vector<std::string>& out) {
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t end = start;
+        while (end < text.size() && text[end] != ',' && text[end] != ';' &&
+               text[end] != '\r' && text[end] != '\n') {
+            ++end;
+        }
+        std::string item = crumblt::io::trim_copy(text.substr(start, end - start));
+        if (!item.empty()) out.push_back(std::move(item));
+        if (end >= text.size()) break;
+        start = end + 1;
+    }
+}
+
+bool read_text_file_bounded(const fs::path& path, std::string& out) {
+    out.clear();
+    std::string read_error;
+    if (!crumblt::io::read_file(path.generic_string(), out, &read_error, 64u * 1024u)) return false;
+    return true;
+}
+
 
 
 
@@ -80,6 +102,13 @@ int main(int argc, char* argv[]) {
 
     int i = 1;
     crumblt::sup_main::Config cfg;
+    if (const char* env_secret = std::getenv("CRUMBLT_ADMIN_API_SECRET")) {
+        const std::string secret = crumblt::io::trim_copy(env_secret);
+        if (!secret.empty()) cfg.admin_api_secret = secret;
+    }
+    if (const char* env_allow = std::getenv("CRUMBLT_OWNER_ALLOWLIST")) {
+        append_owner_ids(env_allow, cfg.owner_allowlist);
+    }
     bool upload_bytes_explicit = false;
     auto need_value = [&](const char* flag) -> std::string {
         if (i + 1 >= argc) {
@@ -160,18 +189,30 @@ int main(int argc, char* argv[]) {
             cfg.supabase_url = crumblt::io::trim_copy(need_value("--supabase-url"));
         } else if (arg == "--supabase-anon-key") {
             cfg.supabase_anon_key = crumblt::io::trim_copy(need_value("--supabase-anon-key"));
-        } else if (arg == "--owner-allowlist") {
-            // Repeatable or comma-separated host-local allowlist entries:
-            // derived supervisor ids ("sb-...") and/or profile UUIDs.
-            std::string list = need_value("--owner-allowlist");
-            size_t pos = 0;
-            while (pos <= list.size()) {
-                size_t comma = list.find(',', pos);
-                std::string item = crumblt::io::trim_copy(list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
-                if (!item.empty()) cfg.owner_allowlist.push_back(item);
-                if (comma == std::string::npos) break;
-                pos = comma + 1;
+        } else if (arg == "--owner-allowlist-file") {
+            // Owner ids are host-local operator config. Read from a file
+            // (never argv, logs, or repo defaults).
+            const std::string path = need_value("--owner-allowlist-file");
+            std::string text;
+            if (!read_text_file_bounded(path, text)) {
+                std::cerr << "[Supervisor] Could not read owner allowlist file: " << path << "\n";
+                return 2;
             }
+            cfg.owner_allowlist.clear();
+            append_owner_ids(text, cfg.owner_allowlist);
+        } else if (arg == "--admin-secret-file") {
+            const std::string path = need_value("--admin-secret-file");
+            std::string text;
+            if (!read_text_file_bounded(path, text)) {
+                std::cerr << "[Supervisor] Could not read admin secret file: " << path << "\n";
+                return 2;
+            }
+            const std::string secret = crumblt::io::trim_copy(text);
+            if (secret.empty()) {
+                std::cerr << "[Supervisor] Admin secret file is empty: " << path << "\n";
+                return 2;
+            }
+            cfg.admin_api_secret = secret;
         } else if (arg == "--cors-origin") {
             // Repeatable or comma-separated extra browser origins allowed
             // to call the API cross-origin (defaults include crumblt.com

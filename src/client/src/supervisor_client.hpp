@@ -19,11 +19,13 @@ struct BearerLogin {
     std::string error;
 };
 
-// Tokenless ("continue without a token") flow: mints a per-install device
-// token (user tier: join/upload, own rooms only) from POST /api/v1/auth/device
-// using a stable local install_id, then validates it exactly like a pasted
-// token. This is the hook Phase 2 user accounts will replace.
-bool acquire_device_login(const std::string& supervisor_url, const std::string& install_id, BearerLogin& out);
+// Tokenless ("continue without a token") flow: mints a per-device identity
+// (user tier: join/upload, own rooms only) from POST /api/v1/auth/device.
+// Passing the previously saved device token continues that identity; with
+// no/invalid token the supervisor mints a fresh unguessable one. The caller
+// persists out.token owner-only. Validates the minted token exactly like a
+// pasted token.
+bool acquire_device_login(const std::string& supervisor_url, const std::string& existing_device_token, BearerLogin& out);
 // Phase 3 account login: verifies Supabase credentials, ensures the
 // room_memberships bridge row, then mints + validates a supervisor
 // device token for the linked supervisor_user_id (hashed into the

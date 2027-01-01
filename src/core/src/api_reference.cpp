@@ -188,7 +188,11 @@ std::string render_capability_matrix() {
            "`capabilities` replaces the manifest defaults; `untrusted: true` uses the restrictive "
            "baseline.\n";
     out << "- Legacy manifests (no `version`, including v1.5.0) keep lenient parsing and the seven "
-           "legacy defaults; version 1 manifests are strict and reject unknown keys or capabilities.\n\n";
+           "legacy defaults; version 1 manifests are strict and reject unknown keys or capabilities.\n";
+    out << "- Legacy full object-model trust is an explicit flag: it applies only to a version 0 "
+           "manifest that declares no top-level `capabilities` or `deny`, and to a script whose "
+           "rule (if any) has no allow list, deny list or `untrusted` marker. Version 1 manifests and "
+           "every explicit capability/deny list never gain object-model capabilities implicitly.\n\n";
     out << "## Capability matrix (" << caps.size() << " capabilities)\n\n";
     out << "| Capability | Allowed contexts | Machine scope | Purpose |\n|---|---|---|---|\n";
     for (const auto& info : caps) {

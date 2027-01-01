@@ -26,7 +26,8 @@
 // Token source (first hit): remembered Supabase account (shared
 // %LOCALAPPDATA%\Crumblt\supabase_session.json with the client/launcher,
 // verified bridge /api/v1/auth/account -> (owner,user) token), else a
-// fresh guest device token (/api/v1/auth/device, user tier). An explicit
+// persisted per-device guest token (/api/v1/auth/device, user tier) shared
+// with the client in %LOCALAPPDATA%\Crumblt\device_token.txt. An explicit
 // bearer override in the modal wins over both. Studio also has its own
 // account login (File > Log In...): password sign-in saves to this same
 // shared session file. The password itself is never stored.
@@ -82,6 +83,17 @@ std::string shared_session_path_impl() {
     char buf[1024]{};
     DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, static_cast<DWORD>(sizeof(buf)));
     if (n > 0 && n < sizeof(buf)) return std::string(buf) + "\\Crumblt\\supabase_session.json";
+#endif
+    return std::string{};
+}
+
+// Shared device-identity token location with the client. Owner-only file;
+// sent as Authorization on /api/v1/auth/device to keep the same identity.
+std::string shared_device_token_path_impl() {
+#ifdef _WIN32
+    char buf[1024]{};
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) return std::string(buf) + "\\Crumblt\\device_token.txt";
 #endif
     return std::string{};
 }
@@ -153,11 +165,20 @@ bool mint_account_token(const std::string& supervisor_base,
 
 bool mint_guest_token(const std::string& supervisor_base, std::string& token_out, std::string& error) {
     crumblt::http::Options opts; opts.timeout_ms = 10000;
-    crumblt::json::Value body = crumblt::json::Value::make_object();
-    body["install_id"] = crumblt::json::Value::make_string("studio");
+    const std::string token_path = shared_device_token_path_impl();
+    std::string existing;
+    if (!token_path.empty() && crumblt::io::read_file(token_path, existing, nullptr, 512u)) {
+        existing = trim_str(existing);
+    }
+    if (existing.size() < 8 || existing.size() > 256) existing.clear();
+    for (unsigned char c : existing) {
+        if (c < 0x21 || c > 0x7e) { existing.clear(); break; }
+    }
+    std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
+    if (!existing.empty()) hdrs["Authorization"] = "Bearer " + existing;
     auto resp = crumblt::http::request(
         "POST", crumblt::http::join_url(supervisor_base, "/api/v1/auth/device"),
-        body.dump(), {{"Content-Type", "application/json"}}, opts);
+        "{}", hdrs, opts);
     if (!resp.ok()) {
         error = resp.error.empty() ? "guest token mint failed (HTTP " + std::to_string(resp.status) + ")" : resp.error;
         return false;
@@ -169,6 +190,12 @@ bool mint_guest_token(const std::string& supervisor_base, std::string& token_out
     token_out = root["access_token"].as_string();
     if (token_out.empty()) token_out = root["device_token"].as_string();
     if (token_out.empty()) { error = "guest token mint returned no token"; return false; }
+    if (!token_path.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(token_path).parent_path(), ec);
+        std::string werr;
+        (void)crumblt::io::write_file_owner_only(token_path, token_out + "\n", &werr);
+    }
     return true;
 }
 
@@ -465,7 +492,10 @@ bool upload_room_json(const std::string& supervisor_url,
         return false;
     }
     if (token.empty() && use_account && !account_error.empty()) {
-        // fall through to guest mint below; account_error kept for context
+        // Fail closed: an account-mode publish must never silently downgrade
+        // to a guest upload when the verified account bridge fails.
+        error = account_error;
+        return false;
     }
     if (token.empty()) {
         std::string gerr;
@@ -520,7 +550,7 @@ bool upload_room_json(const std::string& supervisor_url,
                 *listing_note_out = "Room is live, but the website listing failed: " + lerr;
             }
         } else if (use_account) {
-            *listing_note_out = "Uploaded as guest (account unavailable) - no website listing.";
+            *listing_note_out = "Uploaded with the supplied bearer token - no website listing.";
         } else {
             *listing_note_out = "Uploaded as guest - no website listing (sign in to list it).";
         }

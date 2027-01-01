@@ -12,12 +12,12 @@ namespace fs = std::filesystem;
 
 namespace crumblt::client_login {
 
-// --- Tokenless continue (public release): stable per-install identity ---
-// The install_id persists next to the client token file so the same guest
-// keeps ownership of rooms they uploaded ("delete only ones they own").
-// The minted device token itself is NOT stored long-term: each guest login
-// mints a fresh user-tier token for the same install_id (Phase 2 accounts
-// will replace this hook). Pasted tokens bypass this entirely.
+// --- Tokenless continue (public release): persistent per-device identity ---
+// The supervisor mints an unguessable device identity on first guest login
+// and only returns the same identity to callers presenting its device token.
+// The token persists owner-only next to the account session so the same
+// device keeps ownership of rooms it uploaded across relaunches. Pasted
+// tokens bypass this entirely.
 std::string guest_install_dir() {
 #ifdef _WIN32
     if (const char* local = std::getenv("LOCALAPPDATA"); local && *local) {
@@ -33,21 +33,28 @@ std::string guest_install_dir() {
 #endif
     return std::string();
 }
-std::string load_or_create_install_id() {
+std::string device_token_path() {
     const std::string dir = guest_install_dir();
-    if (dir.empty()) return "device-" + crumblt::identity::hex_u64(crumblt::identity::stable_hash("crumblt-guest-ephemeral"));
-    const fs::path path = fs::path(dir) / "install_id.txt";
+    if (dir.empty()) return std::string();
+    return (fs::path(dir) / "device_token.txt").generic_string();
+}
+std::string load_device_token() {
+    const std::string path = device_token_path();
+    if (path.empty()) return std::string();
     std::string existing;
-    if (crumblt::io::read_file(path.generic_string(), existing)) {
-        existing = crumblt::io::trim_copy(existing);
-        if (!existing.empty() && existing.size() <= 128) return existing;
-    }
-    const std::string fresh = "device-" + crumblt::identity::generate_token();
+    if (!crumblt::io::read_file(path, existing, nullptr, 512u)) return std::string();
+    existing = crumblt::io::trim_copy(existing);
+    if (!crumblt::supervisor_client::token_is_valid(existing)) return std::string();
+    return existing;
+}
+bool save_device_token(const std::string& token) {
+    if (!crumblt::supervisor_client::token_is_valid(token)) return false;
+    const std::string path = device_token_path();
+    if (path.empty()) return false;
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    fs::create_directories(fs::path(path).parent_path(), ec);
     std::string werr;
-    crumblt::io::atomic_write_file(path.generic_string(), fresh + "\n", &werr);
-    return fresh;
+    return crumblt::io::write_file_owner_only(path, token + "\n", &werr);
 }
 
 std::string supabase_session_path() {

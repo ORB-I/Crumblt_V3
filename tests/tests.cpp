@@ -396,8 +396,6 @@ int main() {
         CHECK(wasm::kDefaultTickFuel == 50000);
         CHECK(io::kDefaultSupervisorPort == 8080 && io::kDefaultRoomPort == 7777);
     }
-    if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
-    
     // --- Amendment 2026-12-25: structure slice 1 ---
     {
         using crumblt::ecs::WorldSnapshot;
@@ -1085,6 +1083,16 @@ int main() {
             CHECK(!sb.load_source("function init() env.spawn_prop(1, 0,0,0) end\nfunction on_tick(dt) env.get_users() end\n", "test", true)); // init trapped by capability gate
             CHECK(sb.last_error.find("capability denied") != std::string::npos);
             CHECK(reg.view<const crumblt::ecs::UgcOwner>().empty()); // nothing spawned without the capability
+            sb.cleanup();
+        }
+        // 3b. Explicit allow lists never gain legacy object-model trust.
+        {
+            std::unordered_set<std::string> log_only{"log"};
+            LuauSandbox sb;
+            CHECK(make_sb(sb, "scripts/test_allowlist.luau", 1, &log_only));
+            CHECK(!sb.host_ctx.legacy_full_object_trust);
+            CHECK(!sb.load_source("function init() services.World:CreateChild('RemoteEvent', {Name='Pwn'}) end\n", "test", true));
+            CHECK(sb.last_error.find("remotes") != std::string::npos);
             sb.cleanup();
         }
         // 4. Ownership: cannot move another script's prop.
@@ -1868,7 +1876,7 @@ int main() {
         std::unordered_map<uint32_t, entt::entity> idmap;
         uint32_t next_id = 500;
         std::vector<uint32_t> users{42};
-        std::unordered_set<std::string> caps{"spawn_prop","set_transform","identity","read_transform"};
+        std::unordered_set<std::string> caps{"spawn_prop","set_transform","identity","read_transform","call_scripts","hierarchy_read"};
         auto make_sb = [&](LuauSandbox& sb, const char* sid) {
             return sb.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
                            &caps, &users, sid, 1, false, 0, 8);
@@ -2253,7 +2261,7 @@ assert(not ok2)
             sb.cleanup();
 
             LuauSandbox legacy;
-            std::unordered_set<std::string> legacy_caps{"spawn_prop", "set_transform", "identity", "read_transform"};
+            std::unordered_set<std::string> legacy_caps{"spawn_prop", "set_transform", "identity", "read_transform", "hierarchy_read"};
             CHECK(legacy.init(nullptr, 400000, 16u*1024u*1024u, &reg, &idmap, &next_id,
                               &legacy_caps, &users, "scripts/v2_legacy.luau", 1, false, 0, 32));
             const bool legacy_loaded = legacy.load_source(R"LUAU(assert(services.World:FindFirstChild('Lamp') ~= nil)
@@ -3088,6 +3096,7 @@ end
                 R"({"script":"scripts/a.luau","capabilities":["spawn_prop","set_transform","bogus_cap"],"persist_across_reload":true})";
             CHECK(parse_manifest_json(legacy, m, err));
             CHECK(m.valid && m.version == 0);
+            CHECK(!m.legacy_full_object_trust);
             CHECK(m.script_path == "scripts/a.luau");
             CHECK(m.capabilities.size() == 2);
             CHECK(m.capabilities.count("spawn_prop") == 1);
@@ -3097,6 +3106,24 @@ end
             CapabilityManifest m2;
             CHECK(parse_manifest_json(R"({"capabilities":["spawn_prop"],"future_key":123})", m2, err));
             CHECK(m2.capabilities.count("spawn_prop") == 1);
+            // Legacy manifest with no capability/deny opt-in keeps explicit
+            // object-model trust; any rule narrowing removes it.
+            CapabilityManifest open;
+            CHECK(parse_manifest_json(R"({"script":"scripts/open.luau"})", open, err));
+            CHECK(open.valid && open.legacy_full_object_trust);
+            CHECK(legacy_full_object_trust_for(open, "scripts/open.luau"));
+            CapabilityManifest open_deny;
+            CHECK(parse_manifest_json(R"({"deny":["remotes"]})", open_deny, err));
+            CHECK(!open_deny.legacy_full_object_trust);
+            CHECK(!legacy_full_object_trust_for(open_deny, "scripts/x.luau"));
+            CapabilityManifest open_rule;
+            CHECK(parse_manifest_json(R"({"scripts":{"x.luau":{"capabilities":["log"]}}})", open_rule, err));
+            CHECK(open_rule.legacy_full_object_trust);
+            CHECK(legacy_full_object_trust_for(open_rule, "scripts/other.luau"));
+            CHECK(!legacy_full_object_trust_for(open_rule, "scripts/x.luau"));
+            CapabilityManifest open_rule_deny;
+            CHECK(parse_manifest_json(R"({"scripts":{"x.luau":{"deny":["remotes"]}}})", open_rule_deny, err));
+            CHECK(!legacy_full_object_trust_for(open_rule_deny, "scripts/x.luau"));
             // Not valid JSON / not an object.
             CapabilityManifest bad;
             CHECK(!parse_manifest_json("not json", bad, err) && !err.empty());
@@ -3121,6 +3148,8 @@ end
             })";
             CHECK(parse_manifest_json(v1, m, err));
             CHECK(m.valid && m.version == 1);
+            CHECK(!m.legacy_full_object_trust);
+            CHECK(!legacy_full_object_trust_for(m, "scripts/other.luau"));
             CHECK(m.capabilities.size() == 3);
             CHECK(m.deny.count("set_transform") == 1);
             CHECK(m.limits.luau_instruction_budget == 50000);
@@ -8763,7 +8792,7 @@ print('CE2:' .. tostring(err2))
                 doc.reset(gui::GuiClass::PlayerGui);
                 rt.set_document(std::move(doc));
             }
-            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween"};
+            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween", "hierarchy_read", "hierarchy_write", "call_scripts"};
             crumblt::wasm::WasmSandbox sb;
             const bool inited = sb.init(nullptr, 400000, 8u * 1024u * 1024u, nullptr, nullptr, nullptr,
                                         &caps, nullptr, "scripts/wasm_gui_abi.wat", 1, false, 0, 8);
@@ -8942,7 +8971,7 @@ print('CE2:' .. tostring(err2))
             idmap[7] = local_user;
             reg.emplace<crumblt::ecs::Name>(local_user, "LocalUser");
             reg.emplace<crumblt::ecs::Placement>(local_user, crumblt::ecs::Placement{0, false, "Players"});
-            std::unordered_set<std::string> caps{"gui_create","gui_read","gui_write","gui_events","gui_focus","gui_tween"};
+            std::unordered_set<std::string> caps{"gui_create","gui_read","gui_write","gui_events","gui_focus","gui_tween","hierarchy_read","hierarchy_write","call_scripts"};
             auto make_rt = [&](gui::GuiRuntime& rt) {
                 gui::GuiDocument doc;
                 doc.reset(gui::GuiClass::PlayerGui);
@@ -10593,7 +10622,7 @@ function on_tick(dt) error("boom") end
             idmap[7] = local_user;
             reg.emplace<crumblt::ecs::Name>(local_user, "LocalUser");
             reg.emplace<crumblt::ecs::Placement>(local_user, crumblt::ecs::Placement{0, false, "Players"});
-            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween"};
+            std::unordered_set<std::string> caps{"gui_create", "gui_read", "gui_write", "gui_events", "gui_focus", "gui_tween", "hierarchy_read", "hierarchy_write", "call_scripts"};
             gui::GuiRuntime rt;
             gui::GuiDocument doc;
             doc.reset(gui::GuiClass::PlayerGui);
@@ -11587,6 +11616,7 @@ end
                 fs::remove_all(base, ec);
             }
         }
-std::cout << "all tests passed\n";
+    if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
+    std::cout << "all tests passed\n";
     return 0;
 }

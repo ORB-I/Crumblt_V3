@@ -52,3 +52,5 @@ quarantine/
 
 # Local backups (may contain secrets/state)
 backups/
+# Host-local supervisor secrets (owner allowlist, admin API secret)
+supervisor.local.json

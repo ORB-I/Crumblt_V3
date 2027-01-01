@@ -36,5 +36,7 @@ bool load_capability_manifest(const std::string& manifest_path, std::unordered_s
 std::unordered_set<std::string> studio_effective_capabilities(
     const ScriptManifestInfo& manifest, const std::string& script_id,
     const std::string& context = "Server", bool on_client_machine = false);
+bool studio_legacy_full_object_trust(const ScriptManifestInfo& manifest,
+                                     const std::string& script_id);
 crumblt::capabilities::ScriptLimits studio_manifest_limits(const ScriptManifestInfo& manifest);
 } // namespace crumblt::studio_project

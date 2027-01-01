@@ -948,10 +948,11 @@ void ClientQtWindow::startGuestLogin() {
     state->guest = true;
     work_ = state;
     const std::string base = currentBaseUrl();
-    const std::string install_id = load_or_create_install_id();
-    worker_ = std::thread([state, base, install_id]() {
+    const std::string saved_device_token = load_device_token();
+    worker_ = std::thread([state, base, saved_device_token]() {
         crumblt::supervisor_client::BearerLogin login;
-        const bool ok = crumblt::supervisor_client::acquire_device_login(base, install_id, login);
+        const bool ok = crumblt::supervisor_client::acquire_device_login(base, saved_device_token, login);
+        if (ok && !login.token.empty()) (void)save_device_token(login.token);
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->ok = ok;

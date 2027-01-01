@@ -147,7 +147,7 @@ sample data). Auto-login is skipped while `CRUMBLT_QT_ACTION` is set.
 ## Run
 
 ```powershell
-# 1. Supervisor (prints a one-time Stage-1 admin token)
+# 1. Supervisor (writes a one-time Stage-1 admin token to rooms\admin_token.txt)
 .\build\src\supervisor\crumblt-supervisor.exe --port 8080
 
 # 2. Client with that token (upload needs room:upload; join needs room:join)
@@ -157,25 +157,37 @@ sample data). Auto-login is skipped while `CRUMBLT_QT_ACTION` is set.
 For the Qt build under `build/qt`, use `build\qt\src\client\crumblt-client.exe` with the same flags.
 
 Supervisor flags (`--help` for all): `--rooms-dir`, `--max-upload-mb`,
-`--idle-timeout`, `--no-auth` (**dev only — disables bearer auth**),
-`--admin-token-ttl`.
+`--idle-timeout`, `--no-auth` (dev only - disables bearer auth),
+`--admin-token-ttl`, `--owner-allowlist-file`, `--admin-secret-file`.
 
 ## Auth (Stage 1)
 
 Opaque CSPRNG bearer tokens; only SHA-256 hashes are stored (`rooms/tokens.json`,
 owner-only). Scopes: `room:read`, `room:join`, `room:upload`, `room:admin`.
 Public routes (`GET /api/v1/rooms`, redacted `/health`) need no token; mutations
-need the matching scope. `POST /api/v1/auth/device` issues a guest join-scoped
-token; `GET /api/v1/auth/me`, `POST /api/v1/auth/logout` (revokes).
+need the matching scope. On first start the one-time Stage-1 admin token is
+written owner-only to `rooms/admin_token.txt` (printed only when stdout is a
+terminal). `POST /api/v1/admin/token` requires an owner-tier bearer token or an
+`X-Admin-Secret` header matching `CRUMBLT_ADMIN_API_SECRET` (or
+`--admin-secret-file`); being on loopback is never treated as authentication.
+`POST /api/v1/auth/device` mints a fresh unguessable guest identity, and reissues
+an existing `device-` identity only when called with its current user-tier
+bearer token. `GET /api/v1/auth/me`, `POST /api/v1/auth/logout` (revokes). The
+client and Studio persist the device token owner-only in
+`%LOCALAPPDATA%\Crumblt\device_token.txt` and send it as `Authorization` to
+keep the same identity.
 
 Accounts (Phase 3): Supabase Auth owns credentials. The client/Studio sign in
 there, then exchange the verified Supabase token at
 `POST /api/v1/auth/account` — the supervisor re-verifies it against Supabase
 itself (never trusting a body-claimed user/tier), derives the stable
-`sb-…` supervisor id, and elevates to owner tier only for ids on the
-host-local `--owner-allowlist` (`--supabase-url` / `--supabase-anon-key`
-configure verification). The legacy `/auth/register|login|refresh` supervisor
-routes were removed; account login lives in Supabase, not the supervisor.
+`sb-…` supervisor id, and elevates to owner tier only for ids configured
+host-locally via `CRUMBLT_OWNER_ALLOWLIST` (comma-separated) or
+`--owner-allowlist-file` (`--supabase-url` / `--supabase-anon-key` configure
+verification). Account mode fails closed: client and Studio never silently
+downgrade to a guest/device token when the verified account bridge fails. The
+legacy `/auth/register|login|refresh` supervisor routes were removed; account
+login lives in Supabase, not the supervisor.
 
 ## Self-hosted server
 

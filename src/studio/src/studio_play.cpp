@@ -1391,6 +1391,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         std::vector<uint8_t> state_blob;
         // Effective (context-filtered) capabilities + clamped limits.
         std::shared_ptr<std::unordered_set<std::string>> caps;
+        bool legacy_full_object_trust{false};
         crumblt::capabilities::ScriptLimits limits{};
     };
     std::vector<PlayScriptRuntime> scripts;
@@ -1432,6 +1433,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         rt.tick_interval = std::max<uint32_t>(1u, spec.tick_interval);
         rt.caps = std::make_shared<std::unordered_set<std::string>>(
             studio_effective_capabilities(session.manifest_info, rt.script_id, rt.context, false));
+        rt.legacy_full_object_trust = studio_legacy_full_object_trust(session.manifest_info, rt.script_id);
         rt.limits = session.script_limits;
         scripts.push_back(std::move(rt));
     }
@@ -1662,6 +1664,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             }
         }
         rt.generation++;
+        rt.legacy_full_object_trust = studio_legacy_full_object_trust(session.manifest_info, rt.script_id);
         if (rt.runtime == "luau") {
             auto candidate = std::make_unique<crumblt::luau::LuauSandbox>();
             candidate->caller_context = rt.context;
@@ -1689,6 +1692,7 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
             candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
             candidate->host_ctx.physics_world = &physics_world;
             candidate->host_ctx.datastore = &play_datastore;
+            candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             candidate->set_remote_runtime(&srv_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
@@ -1783,7 +1787,8 @@ void run_server_simulation(std::atomic<bool>& should_run, ENetHost* srv, uint32_
         candidate->host_ctx.current_tick = session.server_tick.load();
         candidate->host_ctx.clock_seconds = static_cast<double>(session.server_tick.load()) / 20.0;
         candidate->host_ctx.physics_world = &physics_world;
-            candidate->host_ctx.datastore = &play_datastore;
+        candidate->host_ctx.datastore = &play_datastore;
+        candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         candidate->host_ctx.remote_runtime = &srv_remotes;
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;

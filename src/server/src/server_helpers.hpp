@@ -38,8 +38,10 @@ struct ScriptManifest {
     bool persist_across_reload{false};
     std::unordered_map<std::string, bool> persist_overrides;
     std::vector<std::string> trusted_native;
+    bool legacy_full_object_trust{false};
 };
 bool manifest_persist_for(const ScriptManifest& manifest, const std::string& script_id);
+bool legacy_full_object_trust_for(const ScriptManifest& manifest, const std::string& script_id);
 // Effective capability set for one script instance: manifest/per-script rule
 // (deny wins, untrusted baseline) filtered by runtime context/machine.
 std::unordered_set<std::string> effective_capabilities_for(

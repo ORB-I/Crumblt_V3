@@ -27,8 +27,9 @@ QUICK START (local)
 2. Run:
        .\crumblt-supervisor.exe --rooms-dir .\rooms
    On first start it listens on http://127.0.0.1:8080, creates the rooms
-   folder, and prints a one-time "Stage-1 admin token". Copy that token and
-   keep it safe - it is shown only once (only a hash is stored).
+   folder, and writes a one-time "Stage-1 admin token" to
+   rooms\admin_token.txt (owner-only; shown on a terminal only once, and
+   only a hash is stored). Keep that token safe.
 3. Start the Crumblt client from the v2.0.0 release and point it at your
    supervisor:
        crumblt-client.exe --supervisor http://127.0.0.1:8080 --admin-token <token>
@@ -48,7 +49,9 @@ PUBLIC HOSTING (HTTPS)
 The client refuses plain http/ws to non-loopback hosts. To host for other
 players, put the supervisor behind an HTTPS reverse proxy (Caddy, nginx,
 Cloudflare Tunnel, ...). Keep the supervisor itself bound to localhost and
-only expose the proxy.
+only expose the proxy. Binding to localhost is not an authentication boundary:
+every admin route still requires the admin token or admin API secret, so do
+not rely on loopback alone if the proxy can reach it.
 
 Example Caddyfile:
 
@@ -84,7 +87,14 @@ above plus guest/device tokens) and needs no external service.
 To enable Crumblt account login through your own Supabase project, pass:
 
     --supabase-url https://your-project.supabase.co --supabase-anon-key <publishable-key>
-    --owner-allowlist <sb-id,...>
+
+Configure the owner allowlist and admin API secret host-locally instead of in
+argv (values can leak through process lists and shell history):
+
+    set CRUMBLT_OWNER_ALLOWLIST=sb-id-1,sb-id-2
+    set CRUMBLT_ADMIN_API_SECRET=<long-random-secret>
+
+or pass `--owner-allowlist-file <path>` / `--admin-secret-file <path>`.
 
 Only the public anon/publishable key is used; never give the supervisor a
 service_role key. The matching database schema lives in web/supabase/ in the

@@ -382,16 +382,15 @@ bool crumblt::supervisor_client::validate_bearer_token(const std::string& superv
     return true;
 }
 
-bool crumblt::supervisor_client::acquire_device_login(const std::string& supervisor_url, const std::string& install_id, BearerLogin& out) {
+bool crumblt::supervisor_client::acquire_device_login(const std::string& supervisor_url, const std::string& existing_device_token, BearerLogin& out) {
     out = BearerLogin{};
-    const std::string iid = crumblt::io::trim_copy(install_id);
+    const std::string existing = crumblt::io::trim_copy(existing_device_token);
     crumblt::http::Options opts;
     opts.timeout_ms = 10000;
-    const std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
-    Value body = Value::make_object();
-    body["install_id"] = Value::make_string(iid.empty() ? "device" : iid);
+    std::map<std::string, std::string> hdrs{{"Content-Type", "application/json"}};
+    if (!existing.empty() && token_is_valid(existing)) hdrs["Authorization"] = "Bearer " + existing;
     auto resp = crumblt::http::request("POST",
-        crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/device"), body.dump(), hdrs, opts);
+        crumblt::http::join_url(http_base(supervisor_url), "/api/v1/auth/device"), "{}", hdrs, opts);
     out.status = resp.status;
     if (!resp.ok()) {
         out.error = resp.error.empty() ? "could not get a guest token (HTTP " + std::to_string(resp.status) + ")" : resp.error;
@@ -415,9 +414,10 @@ bool crumblt::supervisor_client::acquire_device_login(const std::string& supervi
 
 namespace {
 // Shared tail of password + remembered login: given a verified Supabase
-// session, mint a supervisor token for its derived sb- id (verified
-// bridge first, device fallback), ensure the membership row, and save
-// the (possibly refreshed) session back. Raw token never leaves here.
+// session, mint a supervisor token for its derived sb- id through the
+// verified account bridge (fail closed: never downgrade to a guest device
+// token), ensure the membership row, and save the (possibly refreshed)
+// session back. Raw token never leaves here.
 bool mint_for_session(const std::string& supervisor_url,
                       const crumblt::supabase::Config& cfg,
                       const crumblt::supabase::Session& session,
@@ -465,15 +465,13 @@ bool mint_for_session(const std::string& supervisor_url,
     }
     if (!verified) {
         crumblt::log::warn(0, -1, -1, "AccountLogin",
-            "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
+            "Verified account bridge unavailable - refusing guest fallback: " + bridge_error);
         if (bridge_error.rfind("PUNISHED|", 0) == 0) {
             out.error = bridge_error.substr(9);
             return false;
         }
-        if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
-            out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
-            return false;
-        }
+        out.error = "verified account login is unavailable on this supervisor (" + bridge_error + ")";
+        return false;
     }
     std::string muid; std::string merr;
     if (!crumblt::supabase::ensure_membership(cfg, session, sup_uid, device.token, muid, merr)) {
@@ -534,11 +532,9 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     }
     const std::string sup_uid = crumblt::supabase::supervisor_user_id_for(login.session.user_id);
     BearerLogin device;
-    // Verified bridge first (owner-tier for allowlisted accounts on
-    // supervisors that configure it); older supervisors have no such
-    // endpoint (404/501) - fall back to the device mint, which is
-    // user-tier and bound to this same sup_uid, so existing flows and
-    // room ownership keep working unchanged.
+    // Verified account bridge only (owner-tier for allowlisted accounts on
+    // supervisors that configure it). Older supervisors without the bridge
+    // fail closed instead of silently downgrading to a guest device token.
     bool verified = false;
     std::string bridge_error;
     {
@@ -579,15 +575,13 @@ bool crumblt::supervisor_client::acquire_account_login(const std::string& superv
     }
     if (!verified) {
         crumblt::log::warn(0, -1, -1, "AccountLogin",
-            "Verified account bridge unavailable - falling back to device token (user tier): " + bridge_error);
+            "Verified account bridge unavailable - refusing guest fallback: " + bridge_error);
         if (bridge_error.rfind("PUNISHED|", 0) == 0) {
             out.error = bridge_error.substr(9);
             return false;
         }
-        if (!crumblt::supervisor_client::acquire_device_login(supervisor_url, sup_uid, device)) {
-            out.error = device.error.empty() ? "could not get a supervisor token for this account" : device.error;
-            return false;
-        }
+        out.error = "verified account login is unavailable on this supervisor (" + bridge_error + ")";
+        return false;
     }
     std::string muid;
     std::string merr;

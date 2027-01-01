@@ -145,7 +145,19 @@ std::unordered_set<std::string> effective_capabilities_for(
     parsed.deny = manifest.deny;
     parsed.scripts = manifest.scripts;
     parsed.limits = manifest.limits;
+    parsed.legacy_full_object_trust = manifest.legacy_full_object_trust;
     return crumblt::capabilities::resolve_effective(parsed, script_id, context, on_client_machine);
+}
+
+bool legacy_full_object_trust_for(const ScriptManifest& manifest, const std::string& script_id) {
+    crumblt::capabilities::CapabilityManifest parsed;
+    parsed.version = manifest.version;
+    parsed.capabilities = manifest.capabilities;
+    parsed.deny = manifest.deny;
+    parsed.scripts = manifest.scripts;
+    parsed.limits = manifest.limits;
+    parsed.legacy_full_object_trust = manifest.legacy_full_object_trust;
+    return crumblt::capabilities::legacy_full_object_trust_for(parsed, script_id);
 }
 
 crumblt::capabilities::ScriptLimits manifest_limits(const ScriptManifest& manifest) {
@@ -181,6 +193,7 @@ ScriptManifest load_script_manifest(const std::string& manifest_path) {
     manifest.limits = parsed.limits;
     manifest.persist_across_reload = parsed.persist_across_reload;
     manifest.persist_overrides = parsed.persist_overrides;
+    manifest.legacy_full_object_trust = parsed.legacy_full_object_trust;
 
     manifest.script_path = parsed.script_path;
     if (!manifest.script_path.empty() && !safe_relative_script_path(manifest.script_path)) {

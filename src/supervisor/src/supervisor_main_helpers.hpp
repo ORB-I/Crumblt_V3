@@ -28,18 +28,24 @@ struct Config {
     bool show_help{false};
     bool auth_enabled{true};
     int64_t admin_token_ttl_seconds{0};
-    int64_t join_token_ttl_seconds{3600};
+    // Device identities persist across relaunches, so their token is
+    // non-expiring by default (0); owners may opt into a positive TTL.
+    int64_t join_token_ttl_seconds{0};
     int64_t account_token_ttl_seconds{7 * 24 * 3600}; // verified accounts: 7d bearer
     // Verified account bridge: when supabase_url + supabase_anon_key are
     // set, POST /api/v1/auth/account verifies the caller's Supabase
     // access token server-side. Identities in owner_allowlist (derived
     // supervisor ids like "sb-..." and/or raw profile UUIDs) receive
     // owner-tier tokens; everyone else verified receives user tier.
-    // The allowlist is host-local config only - never shipped to the
-    // client, never exposed over the API.
+    // The allowlist is host-local config only (env or file) - never
+    // shipped to the client, never exposed over the API, never in argv.
     std::string supabase_url;
     std::string supabase_anon_key;
     std::vector<std::string> owner_allowlist;
+    // Optional operator secret for X-Admin-Secret on /api/v1/admin/token.
+    // Loaded from CRUMBLT_ADMIN_API_SECRET or --admin-secret-file; never
+    // logged, echoed, or passed on the command line by helper scripts.
+    std::string admin_api_secret;
     // Browser origins allowed to call the API cross-origin (CORS). The
     // website admin Servers pane mints a verified account token with the
     // user's Supabase access token and inspects/stops rooms. Same-origin

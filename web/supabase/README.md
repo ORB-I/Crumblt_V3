@@ -123,8 +123,10 @@ The supervisor also verifies Supabase JWTs directly: the client presents
 its Supabase access token to `POST /api/v1/auth/account`, the supervisor
 re-verifies it with Supabase Auth (never trusting a body-claimed user/tier),
 derives the same `sb-…` id, and elevates to owner tier only for ids on the
-host-local `--owner-allowlist`. Configure with `--supabase-url` /
-`--supabase-anon-key` / `--owner-allowlist sb-…` on the supervisor.
+host-local owner allowlist. Configure with `--supabase-url` /
+`--supabase-anon-key` plus `CRUMBLT_OWNER_ALLOWLIST` (comma-separated) or a
+`--owner-allowlist-file` file on the supervisor. Keep the allowlist out of
+argv and repo files.
 
 ## Staff roles (Tester rank)
 
@@ -143,7 +145,8 @@ the caller's own Supabase access token. Website roles `tester`,
 `moderator` and `admin` receive the supervisor **tester** tier:
 inspect any room's internal state and stop any room server, but never
 delete rooms they do not own. Owner tier still requires the host-local
-`--owner-allowlist`; a website role never grants delete.
+owner allowlist (`CRUMBLT_OWNER_ALLOWLIST` or `--owner-allowlist-file`); a
+website role never grants delete.
 
 The website Admin -> Servers pane calls the supervisor cross-origin,
 so the supervisor allows the origins in `CRUMBLT_SUPERVISOR_URL`

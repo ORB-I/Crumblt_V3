@@ -440,6 +440,7 @@ bool load_script_manifest_info(const std::string& manifest_path, ScriptManifestI
     info.persist_across_reload = parsed.persist_across_reload;
     info.persist_overrides = parsed.persist_overrides;
     info.trusted_native = parsed.trusted_native;
+    info.legacy_full_object_trust = parsed.legacy_full_object_trust;
     return true;
 }
 
@@ -452,7 +453,20 @@ std::unordered_set<std::string> studio_effective_capabilities(
     parsed.deny = manifest.deny;
     parsed.scripts = manifest.scripts;
     parsed.limits = manifest.limits;
+    parsed.legacy_full_object_trust = manifest.legacy_full_object_trust;
     return crumblt::capabilities::resolve_effective(parsed, script_id, context, on_client_machine);
+}
+
+bool studio_legacy_full_object_trust(const ScriptManifestInfo& manifest,
+                                     const std::string& script_id) {
+    crumblt::capabilities::CapabilityManifest parsed;
+    parsed.version = manifest.version;
+    parsed.capabilities = manifest.capabilities;
+    parsed.deny = manifest.deny;
+    parsed.scripts = manifest.scripts;
+    parsed.limits = manifest.limits;
+    parsed.legacy_full_object_trust = manifest.legacy_full_object_trust;
+    return crumblt::capabilities::legacy_full_object_trust_for(parsed, script_id);
 }
 
 crumblt::capabilities::ScriptLimits studio_manifest_limits(const ScriptManifestInfo& manifest) {

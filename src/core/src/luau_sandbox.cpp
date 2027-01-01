@@ -6712,14 +6712,10 @@ bool LuauSandbox::has_object_capability(const char* cap) const {
     // Studio plugins never get the legacy full-trust fallback: their sandbox
     // capability set is mapped explicitly from granted plugin capabilities.
     if (host_ctx.plugin_instance != nullptr) return false;
-    // Legacy manifests (written before the scene object model) declared none
-    // of the object capabilities; they keep full trust. A manifest that opts
-    // into any object capability is enforced exactly.
-    const bool any_object_cap = caps->find("hierarchy_read") != caps->end() ||
-                                caps->find("hierarchy_write") != caps->end() ||
-                                caps->find("call_scripts") != caps->end() ||
-                                caps->find("remotes") != caps->end();
-    return !any_object_cap;
+    // Legacy-manifest trust is carried explicitly from manifest parsing and
+    // per-script resolution; it is never inferred from the absence of a few
+    // capability names (explicit allow lists and v1 manifests are exact).
+    return host_ctx.legacy_full_object_trust;
 }
 
 bool LuauSandbox::service_visible(const std::string& canonical_service) const {
@@ -7008,6 +7004,7 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
     host_ctx.id_to_entity = id_to_entity;
     host_ctx.next_ugc_id = next_ugc_id;
     host_ctx.capabilities = capabilities;
+    host_ctx.legacy_full_object_trust = false;
     host_ctx.online_user_ids = online_user_ids;
     host_ctx.script_id = script_id;
     host_ctx.instance_generation = instance_generation;

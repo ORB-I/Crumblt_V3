@@ -52,7 +52,8 @@ $$;
 -- presents their own Supabase access token and only gets their own role
 -- back. The supervisor maps tester/moderator/admin to the tester tier
 -- (inspect any room + stop servers, never delete). Owner-tier elevation
--- still requires the supervisor's host-local --owner-allowlist.
+-- still requires the supervisor's host-local owner allowlist
+-- (CRUMBLT_OWNER_ALLOWLIST env var or --owner-allowlist-file).
 create or replace function public.my_site_role() returns text language plpgsql stable security definer set search_path = public as $$
 declare v text;
 begin

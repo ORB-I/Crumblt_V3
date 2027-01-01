@@ -1,0 +1,4 @@
+{
+  "owner_allowlist": ["sb-replace-with-your-supervisor-id"],
+  "admin_secret": "replace-with-a-long-random-secret"
+}

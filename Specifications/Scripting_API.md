@@ -329,6 +329,12 @@ Resolution rules:
     untrusted baseline.
   - A rule with only `deny` inherits the manifest defaults minus that
     rule's deny list.
+- **Legacy object-model trust is explicit.** Only a version 0 manifest that
+  declares no top-level `capabilities` or `deny`, and a script whose rule (if
+  any) has no `capabilities`, no `deny` and no `untrusted` marker, receives the
+  legacy full object-model trust (object capabilities that are not listed are
+  treated as granted). Version 1 manifests and every explicit allow list, deny
+  list or `untrusted` rule never gain object-model capabilities implicitly.
 - After grants/denies are applied, the result is filtered through the
   context rules in the table above (Client-only caps are dropped on a
   server, `datastore` is dropped on a client).
@@ -393,7 +399,9 @@ generation). The rules are identical in both runtimes:
   server modules are not visible to clients; `datastore` is server-only.
   In Studio Play, client scripts use the same manifest-derived effective
   capabilities and limits as the embedded server; a legacy Play session
-  with no manifest keeps the seven legacy defaults.
+  with no manifest keeps the seven legacy defaults and explicit legacy
+  object-model trust. Internal sandboxes created without a capability set
+  (tests) remain full-trust.
 
 ## 8. Luau runtime library (M1)
 

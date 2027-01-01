@@ -14,6 +14,7 @@ Capabilities are the only way a script reaches host surfaces. Unknown capability
 - `datastore` requires a server-machine context: `Server` always, `Editor` when running on the server, and `Replicated`/`Module` only when executed by the server runtime. It is dropped on a client machine.
 - Deny lists win over grants (manifest `deny` and per-script `deny`). Per-script `capabilities` replaces the manifest defaults; `untrusted: true` uses the restrictive baseline.
 - Legacy manifests (no `version`, including v1.5.0) keep lenient parsing and the seven legacy defaults; version 1 manifests are strict and reject unknown keys or capabilities.
+- Legacy full object-model trust is an explicit flag: it applies only to a version 0 manifest that declares no top-level `capabilities` or `deny`, and to a script whose rule (if any) has no allow list, deny list or `untrusted` marker. Version 1 manifests and every explicit capability/deny list never gain object-model capabilities implicitly.
 
 ## Capability matrix (40 capabilities)
 

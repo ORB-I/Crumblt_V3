@@ -36,6 +36,10 @@ struct HostContext {
     std::unordered_map<uint32_t, entt::entity>* id_to_entity{nullptr};
     uint32_t* next_ugc_id{nullptr};
     const std::unordered_set<std::string>* capabilities{nullptr};
+    // Explicit legacy-manifest object-model trust. Only manifests parsed as
+    // legacy v0 with no capability/deny opt-in (and no per-script narrowing)
+    // set this true; v1 and explicit allow lists stay exact.
+    bool legacy_full_object_trust{false};
     std::vector<uint32_t>* online_user_ids{nullptr};
     uint32_t local_user_entity_id{0};
 

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
@@ -27,6 +28,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <io.h>
 #else
 #include <unistd.h>
 #endif
@@ -42,6 +44,19 @@ bool sup_owner_allowlisted(const crumblt::sup_main::Config& cfg, const std::stri
     return false;
 }
 std::string sup_random_hex(size_t bytes) { if(bytes==0) return {}; std::vector<unsigned char> raw(bytes); if(!crumblt::crypto::secure_random_bytes(raw.data(), raw.size())) return {}; static const char digits[] = "0123456789abcdef"; std::string out; out.reserve(bytes*2); for(unsigned char byte: raw){ out.push_back(digits[byte>>4]); out.push_back(digits[byte & 0x0F]); } return out; }
+bool sup_stdout_is_tty() {
+#ifdef _WIN32
+    return _isatty(_fileno(stdout)) != 0;
+#else
+    return isatty(STDOUT_FILENO) != 0;
+#endif
+}
+bool sup_admin_secret_matches(const std::string& provided, const std::string& expected) {
+    if (provided.empty() || expected.empty()) return false;
+    return crumblt::crypto::constant_time_equal(
+        crumblt::crypto::sha256_hex(provided),
+        crumblt::crypto::sha256_hex(expected));
+}
 }
 namespace crumblt::supervisor_app {
 Supervisor::Supervisor(crumblt::sup_main::Config config) : cfg_(std::move(config)), exe_dir_(crumblt::sup_main::current_executable_dir(g_exe_argv0)), server_(cfg_.max_upload_bytes, 1024u * 1024u) {
@@ -379,10 +394,24 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier("owner");
             const std::string plain = crumblt::auth::issue_token(tokens_, "admin", scopes, cfg_.admin_token_ttl_seconds, now);
             if (plain.empty()) { error = "CSPRNG failure issuing admin token"; return false; }
+            const fs::path admin_token_path = rooms_dir_ / "admin_token.txt";
+            std::string write_error;
+            if (!crumblt::io::write_file_owner_only(admin_token_path, plain + "\n", &write_error)) {
+                // Never keep an admin token whose plaintext we failed to save.
+                if (!tokens_.records.empty()) tokens_.records.pop_back();
+                error = "failed to write bootstrap admin token file: " + write_error;
+                return false;
+            }
             Supervisor::persist_tokens();
-            std::cout << "[Supervisor] Stage-1 admin token (shown once; save it now):\n"
-                      << "[Supervisor]   " << plain << "\n" << std::flush;
-            audit("admin_token_issued", "", "admin", "", "token_hash=" + crumblt::crypto::sha256_hex(plain).substr(0,12));
+            // Only an interactive console sees the plaintext bootstrap token;
+            // non-interactive service logs get the owner-only file + hash.
+            if (sup_stdout_is_tty()) {
+                std::cout << "[Supervisor] Stage-1 admin token (saved owner-only; shown once):\n"
+                          << "[Supervisor]   " << plain << "\n" << std::flush;
+            }
+            audit("admin_token_issued", "", "admin", "",
+                  "path=" + admin_token_path.generic_string() +
+                  " token_hash=" + crumblt::crypto::sha256_hex(plain).substr(0,12));
         }
         return true;
     }
@@ -739,9 +768,27 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             return HttpResponse::json(200, arr.dump());
         }
         if (path == "/api/v1/admin/token" && req.method == "POST") {
-            if (cfg_.auth_enabled && !crumblt::http::host_is_loopback(req.remote_ip)) {
-                audit("auth_rejected","","",req.remote_ip,"reason=admin_token_not_loopback");
-                return HttpResponse::json(403, sup_json_error("admin token issuance is host-local only"));
+            // Authorized by an owner-tier bearer or the operator's configured
+            // X-Admin-Secret; never by source IP (reverse proxies make every
+            // request appear to come from loopback).
+            if (cfg_.auth_enabled) {
+                bool authorized = false;
+                const std::string admin_secret = req.header("x-admin-secret");
+                if (sup_admin_secret_matches(admin_secret, cfg_.admin_api_secret)) authorized = true;
+                if (!authorized) {
+                    const std::string bearer = presented_bearer(req);
+                    if (!bearer.empty()) {
+                        std::lock_guard<std::mutex> lk(tokens_mutex_);
+                        authorized = crumblt::auth::authorize(
+                            tokens_, bearer, crumblt::auth::kScopeAdmin,
+                            crumblt::io::unix_now_seconds(), nullptr);
+                    }
+                }
+                if (!authorized) {
+                    audit("auth_rejected","","admin",req.remote_ip,"reason=admin_token_unauthorized");
+                    return HttpResponse::json(401, sup_json_error(
+                        "admin token issuance requires an owner bearer token or X-Admin-Secret"));
+                }
             }
             std::string uid = "admin";
             int64_t ttl = cfg_.admin_token_ttl_seconds;
@@ -868,9 +915,31 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             return HttpResponse::json(201, root.dump());
         }
         if (path == "/api/v1/auth/device" && req.method == "POST") {
-            // Stage-1 bridge: anonymous per-install token with join scope.
-            std::string uid = "device";
-            if (!req.body.empty()) { Value b; std::string pe; if (Value::parse(req.body, b, pe) && b.is_object() && !b["install_id"].as_string().empty()) uid = crumblt::io::sanitize_display_name(b["install_id"].as_string(), "device"); }
+            // Anonymous per-device identity. The caller may continue an
+            // existing device identity only by presenting its valid user-tier
+            // device token; caller-supplied install_id/user_id is ignored.
+            // Otherwise mint a fresh unguessable "device-<random>" identity.
+            std::string uid;
+            const std::string existing = presented_bearer(req);
+            if (!existing.empty()) {
+                crumblt::auth::TokenRecord rec;
+                bool valid = false;
+                {
+                    std::lock_guard<std::mutex> lk(tokens_mutex_);
+                    valid = crumblt::auth::authorize(
+                        tokens_, existing, "room:join",
+                        crumblt::io::unix_now_seconds(), &rec);
+                }
+                if (valid && crumblt::auth::tier_of(rec) == crumblt::auth::Tier::User &&
+                    rec.user_id.rfind("device-", 0) == 0) {
+                    uid = rec.user_id;
+                }
+            }
+            if (uid.empty()) {
+                const std::string suffix = sup_random_hex(16);
+                if (suffix.empty()) return HttpResponse::json(500, sup_json_error("CSPRNG failure issuing device identity"));
+                uid = "device-" + suffix;
+            }
             std::string plain; std::vector<std::string> scopes = crumblt::auth::scopes_for_tier("user");
             { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));

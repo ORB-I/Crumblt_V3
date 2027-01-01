@@ -583,6 +583,7 @@ int main(int argc, char* argv[]) {
         // this script instance. shared_ptr keeps the set address stable when
         // ugc_runtimes reallocates.
         std::shared_ptr<std::unordered_set<std::string>> capabilities_set;
+        bool legacy_full_object_trust{false};
         crumblt::capabilities::ScriptLimits limits{};
     };
     std::vector<ServerScriptRuntime> ugc_runtimes;
@@ -969,6 +970,8 @@ int main(int argc, char* argv[]) {
                 rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
                     crumblt::server_helpers::effective_capabilities_for(
                         script_manifest, rt.script_id, rt.context, false));
+                rt.legacy_full_object_trust = crumblt::server_helpers::legacy_full_object_trust_for(
+                    script_manifest, rt.script_id);
             }
             const auto& limits = rt.limits;
             if (!candidate->init(&room, limits.luau_instruction_budget,
@@ -987,7 +990,8 @@ int main(int argc, char* argv[]) {
             candidate->host_ctx.current_tick = room.tick;
             candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
             candidate->host_ctx.physics_world = &physics_world;
-                candidate->host_ctx.datastore = &room_datastore;
+            candidate->host_ctx.datastore = &room_datastore;
+            candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
             candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
             candidate->set_remote_runtime(&room_remotes);
             if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;
@@ -1042,6 +1046,8 @@ int main(int argc, char* argv[]) {
             rt.capabilities_set = std::make_shared<std::unordered_set<std::string>>(
                 crumblt::server_helpers::effective_capabilities_for(
                     script_manifest, rt.script_id, rt.context, false));
+            rt.legacy_full_object_trust = crumblt::server_helpers::legacy_full_object_trust_for(
+                script_manifest, rt.script_id);
         }
         const auto& limits = rt.limits;
         const uint64_t init_fuel = std::min<uint64_t>(rt.fuel_limit, limits.wasm_tick_fuel);
@@ -1061,7 +1067,8 @@ int main(int argc, char* argv[]) {
         candidate->host_ctx.current_tick = room.tick;
         candidate->host_ctx.clock_seconds = static_cast<double>(room.tick) / 20.0;
         candidate->host_ctx.physics_world = &physics_world;
-                candidate->host_ctx.datastore = &room_datastore;
+        candidate->host_ctx.datastore = &room_datastore;
+        candidate->host_ctx.legacy_full_object_trust = rt.legacy_full_object_trust;
         candidate->host_ctx.log_limiter.set_limits(limits.log_lines_per_sec, 1.0);
         candidate->host_ctx.remote_runtime = &room_remotes;
         if (rt.persist_across_reload && !rt.state_blob.empty()) candidate->pending_restore_blob = rt.state_blob;

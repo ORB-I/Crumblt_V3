@@ -477,6 +477,13 @@ bool parse_manifest_json(const std::string& text, CapabilityManifest& out, std::
         }
     }
 
+    // Legacy manifests published before the scene object model declared no
+    // capability keys and implicitly received full object-model trust. Make
+    // that eligibility an explicit parse fact; any explicit capabilities or
+    // deny entry opts out (deny-wins must stay enforceable). v1 is always
+    // exact and never receives the legacy fallback.
+    out.legacy_full_object_trust =
+        (out.version == 0 && root.find("capabilities") == nullptr && out.deny.empty());
     out.limits = clamp_limits(out.limits);
     out.valid = true;
     out.error.clear();
@@ -538,6 +545,16 @@ const CapabilityRule* find_script_rule(const CapabilityManifest& manifest,
         }
     }
     return best;
+}
+
+bool legacy_full_object_trust_for(const CapabilityManifest& manifest,
+                                  const std::string& script_id) {
+    if (!manifest.legacy_full_object_trust) return false;
+    if (!manifest.deny.empty()) return false;
+    if (const CapabilityRule* rule = find_script_rule(manifest, script_id)) {
+        if (rule->has_allow_list || rule->untrusted || !rule->deny.empty()) return false;
+    }
+    return true;
 }
 
 std::unordered_set<std::string> resolve_effective(const CapabilityManifest& manifest,

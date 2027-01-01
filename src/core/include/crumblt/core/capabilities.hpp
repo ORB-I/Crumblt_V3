@@ -120,6 +120,12 @@ struct CapabilityManifest {
     std::vector<std::string> trusted_native;
     bool valid{false};
     std::string error;
+    // True only for a legacy (version 0) manifest that never opted into an
+    // explicit capability list or deny list. Kept as an explicit parsed fact:
+    // runtime object capabilities must never infer full trust from the
+    // absence of a few capability names. Per-script rules are applied by
+    // legacy_full_object_trust_for().
+    bool legacy_full_object_trust{false};
 };
 
 // Parses and validates a manifest document. On failure returns false and
@@ -136,6 +142,13 @@ bool load_manifest_file(const std::string& path, CapabilityManifest& out, std::s
 std::string normalize_script_key(const std::string& key);
 const CapabilityRule* find_script_rule(const CapabilityManifest& manifest,
                                        const std::string& script_id);
+
+// True only for legacy manifests that did not declare a top-level capability
+// or deny list, when the matching per-script rule (if any) also has no allow
+// list, deny list, or untrusted marker. Version 1 manifests and every
+// explicit capability/deny opt-in never receive object-model full trust.
+bool legacy_full_object_trust_for(const CapabilityManifest& manifest,
+                                  const std::string& script_id);
 
 // Computes the effective capability set for one script: manifest defaults
 // or per-script override (untrusted scripts start from the restrictive

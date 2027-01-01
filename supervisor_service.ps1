@@ -6,8 +6,10 @@
 .DESCRIPTION
   Registers a hidden, at-logon scheduled task for the current (normal, non-admin)
   user that runs crumblt-supervisor.exe in the foreground of the task and asks
-  Task Scheduler to restart it if it exits. Configuration (Supabase URL/key and
-  owner allowlist) matches start_supervisor.ps1 and is read from supabase.json.
+  Task Scheduler to restart it if it exits. The public Supabase URL/key are read
+  from supabase.json; the owner allowlist and admin API secret are read from
+  the ignored host-local supervisor.local.json and passed to the supervisor via
+  environment variables (never argv, logs, or repo defaults).
 
   The supervisor listens on 127.0.0.1:8080 by default and stores its rooms and
   supervisor.log under build\src\supervisor\rooms.
@@ -27,8 +29,7 @@ param(
   [string]$TaskPath = '\Crumblt\',
   [string]$Root = '',
   [int]$Port = 8080,
-  [int]$RestartDelaySeconds = 5,
-  [string]$OwnerAllowlist = 'sb-8a74195c6a003b27'
+  [int]$RestartDelaySeconds = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +61,19 @@ function Get-SupervisorConfig {
   }
   $urlField = $urlField.TrimEnd('/')
   return @{ Url = [string]$urlField; Key = [string]$keyField }
+}
+
+function Get-LocalSupervisorConfig {
+  $localPath = Join-Path $Root 'supervisor.local.json'
+  if (-not (Test-Path -LiteralPath $localPath)) {
+    throw "missing $localPath (create owner_allowlist and admin_secret; see supervisor.local.example.json)"
+  }
+  $lc = Get-Content -LiteralPath $localPath -Raw | ConvertFrom-Json
+  $items = @($lc.owner_allowlist) | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ }
+  $secret = ([string]$lc.admin_secret).Trim()
+  if ($items.Count -eq 0) { throw "supervisor.local.json has no owner_allowlist entries" }
+  if ([string]::IsNullOrWhiteSpace($secret)) { throw "supervisor.local.json has no admin_secret" }
+  return @{ OwnerAllowlist = ($items -join ','); AdminSecret = $secret }
 }
 
 function Write-ServiceLog {
@@ -121,16 +135,19 @@ function Invoke-Run {
   if (-not (Test-Path -LiteralPath $supervisorExe)) { throw "missing supervisor executable: $supervisorExe" }
   if (-not (Test-Path -LiteralPath $serverExe)) { throw "missing room server executable: $serverExe" }
   $cfg = Get-SupervisorConfig
+  $local = Get-LocalSupervisorConfig
   if (-not (Test-Path -LiteralPath $roomsDir)) {
     New-Item -ItemType Directory -Path $roomsDir -Force | Out-Null
   }
+  # Secrets travel in the child environment only, never in argv or logs.
+  $env:CRUMBLT_OWNER_ALLOWLIST = $local.OwnerAllowlist
+  $env:CRUMBLT_ADMIN_API_SECRET = $local.AdminSecret
   $supArgs = @(
     '--port', "$Port",
     '--bind', '127.0.0.1',
     '--rooms-dir', $roomsDir,
     '--supabase-url', $cfg.Url,
-    '--supabase-anon-key', $cfg.Key,
-    '--owner-allowlist', $OwnerAllowlist
+    '--supabase-anon-key', $cfg.Key
   )
   Write-ServiceLog ("wrapper started (pid={0}) on 127.0.0.1:{1}" -f $PID, $Port)
   while ($true) {
@@ -171,6 +188,7 @@ function Invoke-Install {
   if (-not (Test-Path -LiteralPath $supervisorExe)) { throw "missing supervisor executable: $supervisorExe" }
   if (-not (Test-Path -LiteralPath $serverExe)) { throw "missing room server executable: $serverExe" }
   $null = Get-SupervisorConfig
+  $null = Get-LocalSupervisorConfig
   $uid = "$env:USERDOMAIN\$env:USERNAME"
   $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
   $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Action run -Root "{1}" -Port {2}' -f $scriptPath, $Root, $Port
