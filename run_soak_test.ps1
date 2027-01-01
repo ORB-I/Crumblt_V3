@@ -54,6 +54,8 @@ $samples    = @()
 $rssBytes   = 0
 $lastCpu    = $serverProc.TotalProcessorTime
 $failedIters = 0
+$fatalError = $null
+$exitCode = 1
 
 try {
     for ($iter = 1; $iter -le $TotalIterations; $iter++) {
@@ -63,6 +65,8 @@ try {
         $serverProc.Refresh()
         if ($serverProc.HasExited) {
             $msg = "[FATAL] Server exited at iteration $iter (exit code $($serverProc.ExitCode)). Aborting."
+            $fatalError = $msg
+            $failedIters++
             Write-Host $msg
             Add-Content -Path $LogPath -Value $msg
             break
@@ -71,6 +75,7 @@ try {
         Write-Host "`n--- Iteration $iter of $TotalIterations [$($cycleStart.ToString("HH:mm:ss"))] ---"
 
         $clients = @()
+        $iterFailed = $false
         try {
             for ($c = 1; $c -le $ClientCount; $c++) {
                 $clientName = "SoakAvatar_$c"
@@ -85,15 +90,30 @@ try {
             Write-Host "[SoakTest] $ClientCount clients connected. Running $ClientActiveSeconds s..."
             Start-Sleep -Seconds $ClientActiveSeconds
         } catch {
-            $failedIters++
+            $iterFailed = $true
             $msg = "[WARN] Iter $iter client spawn failed: $_"
             Write-Host $msg
             Add-Content -Path $LogPath -Value $msg
         }
 
+        # A client that crashed or exited nonzero before cleanup fails the iteration.
+        foreach ($cl in $clients) {
+            try {
+                $cl.Refresh()
+                if ($cl.HasExited -and $cl.ExitCode -ne 0) {
+                    $iterFailed = $true
+                    $msg = "[WARN] Iter $iter client PID $($cl.Id) exited early with code $($cl.ExitCode)."
+                    Write-Host $msg
+                    Add-Content -Path $LogPath -Value $msg
+                }
+            } catch {}
+        }
+        if ($iterFailed) { $failedIters++ }
+
         # Kill clients (including children)
         foreach ($cl in $clients) {
             try {
+                $cl.Refresh()
                 if (-not $cl.HasExited) {
                     & taskkill /PID $cl.Id /T /F 2>$null | Out-Null
                 }
@@ -104,7 +124,9 @@ try {
         # Sample server
         $serverProc.Refresh()
         if ($serverProc.HasExited) {
-            $msg = "[FATAL] Server exited during iteration $iter cleanup. Aborting."
+            $msg = "[FATAL] Server exited during iteration $iter cleanup (exit code $($serverProc.ExitCode)). Aborting."
+            $fatalError = $msg
+            $failedIters++
             Write-Host $msg
             Add-Content -Path $LogPath -Value $msg
             break
@@ -149,19 +171,27 @@ try {
     $finalMB   = [math]::Round($rssBytes / 1MB, 2)
     $peakMB    = [math]::Round($peakRss / 1MB, 2)
     $totalDeltaPct = if ($initialRss -gt 0) { [math]::Round((($rssBytes - $initialRss) / $initialRss) * 100.0, 2) } else { 0 }
-    $passStr = if ([math]::Abs($totalDeltaPct) -le 10) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
+    $memoryPass = ($samples.Count -gt 0) -and ($initialRss -gt 0) -and ([math]::Abs($totalDeltaPct) -le 10)
+    $iterationsPass = ($samples.Count -eq $TotalIterations) -and ($failedIters -eq 0) -and (-not $fatalError)
+    $allPass = $memoryPass -and $iterationsPass
+    $passStr = if ($memoryPass) { "STABLE (PASS)" } else { "EXCEEDED LIMIT (FAIL)" }
+    $resultStr = if ($allPass) { "PASSED" } else { "FAILED" }
+    $exitCode = if ($allPass) { 0 } else { 1 }
+    $fatalStr = if ($fatalError) { $fatalError } else { '(none)' }
 
     $summary = "`n========================================================================`n" +
-               " SOAK TEST RUN COMPLETED`n" +
+               " SOAK TEST RESULT: $resultStr`n" +
                " Completion Time: $($summaryTime.ToString("yyyy-MM-dd HH:mm:ss"))`n" +
                " Total Iterations Executed: $($samples.Count) / $TotalIterations`n" +
                " Failed Iterations: $failedIters`n" +
+               " Fatal Error: $fatalStr`n" +
                " Client Count: $ClientCount`n" +
                " Initial RSS: $initialMB MB`n" +
                " Final RSS:   $finalMB MB`n" +
                " Peak RSS:    $peakMB MB`n" +
                " Total Delta: $totalDeltaPct% (Target: <= 10%)`n" +
                " Memory Status: $passStr`n" +
+               " Overall Result: $resultStr`n" +
                "========================================================================"
 
     Write-Host $summary
@@ -174,3 +204,4 @@ try {
         Write-Host "[SoakTest] crumblt-server stopped."
     }
 }
+exit $exitCode

@@ -84,15 +84,36 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(jolt)
 
 # 4. Wasmtime (WebAssembly Host Engine & Sandbox)
-# x86_64 uses the v25 MinGW C API package. Windows on ARM (aarch64-w64-mingw32)
-# uses the v52 aarch64 Windows C API package; its import library links directly
-# with llvm-mingw. Keep this branch scoped to aarch64 so x64 builds are unchanged.
+# Windows selection matches the toolchain that links it:
+# - ARM64 uses the v52 aarch64 Windows C API package (LLVM import lib).
+# - MSVC (e.g. CI) uses the official v25 x86_64 Windows C API package, not the
+#   MinGW import archive.
+# - MinGW x86_64 uses the v25 MinGW C API package.
 if(WIN32)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
         FetchContent_Declare(
             wasmtime_bin
             URL https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-aarch64-windows-c-api.zip
             URL_HASH SHA256=9D9EC846D20109CB2C9DD39A209FCE16BB98991B063673D831B8B83E093D7C66
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(wasmtime_bin)
+
+        add_library(wasmtime INTERFACE)
+        target_include_directories(wasmtime INTERFACE ${wasmtime_bin_SOURCE_DIR}/include)
+        target_link_libraries(wasmtime INTERFACE
+            ${wasmtime_bin_SOURCE_DIR}/lib/wasmtime.dll.lib
+            ws2_32
+            advapi32
+            userenv
+            bcrypt
+            ntdll
+        )
+    elseif(MSVC)
+        FetchContent_Declare(
+            wasmtime_bin
+            URL https://github.com/bytecodealliance/wasmtime/releases/download/v25.0.0/wasmtime-v25.0.0-x86_64-windows-c-api.zip
+            URL_HASH SHA256=870788D74A5B779BA6C3338BEF82F814FE2CBAFE23E24311572A1DAA79365080
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         )
         FetchContent_MakeAvailable(wasmtime_bin)
