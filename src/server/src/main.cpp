@@ -162,11 +162,15 @@ int main(int argc, char* argv[]) {
     bool join_tokens_loaded = false;
     if (!tokens_file_arg.empty()) {
         std::string text;
-        if (crumblt::io::read_file(tokens_file_arg, text) && crumblt::auth::tokens_from_json(text, join_tokens)) {
-            join_tokens_loaded = true;
-        } else {
-            std::cerr << "[Server] WARNING: could not load tokens file; joins use legacy token only\n";
+        if (!crumblt::io::read_file(tokens_file_arg, text) ||
+            !crumblt::auth::tokens_from_json(text, join_tokens)) {
+            // Fail closed: a supervisor-launched room server must never fall
+            // back to client-claimed identities when its token store is
+            // missing or unreadable.
+            std::cerr << "[Server] ERROR: could not load --tokens-file; refusing to start\n";
+            return 2;
         }
+        join_tokens_loaded = true;
     }
     // resolved user_id per peer is filled in handle_join_request below via this map keyed by pointer.
     std::unordered_map<ENetPeer*, std::string> bearer_user_by_peer;
@@ -1499,11 +1503,13 @@ int main(int argc, char* argv[]) {
                 if (authed) {
                     identity_secret = rec.user_id;
                     bearer_user_by_peer[target] = rec.user_id;
-                } else if (!bearer.empty()) {
-                    reject_join(target, session, "invalid bearer token");
+                } else {
+                    // A token store is configured: every join must present a
+                    // valid room:join bearer. No anonymous fallback.
+                    reject_join(target, session, bearer.empty() ? "bearer token required"
+                                                                 : "invalid bearer token");
                     return;
                 }
-                // No bearer: legacy fallback (direct/dev connection to room server).
             } else if (!bearer.empty()) {
                 // No store configured: treat bearer presence as opaque identity secret.
                 identity_secret = bearer;
@@ -1898,13 +1904,26 @@ int main(int argc, char* argv[]) {
                     enet_packet_destroy(event.packet);
                     auto* session = static_cast<PeerSession*>(event.peer->data);
 
-                    if (payload.find("\"join_request\"") != std::string::npos) {
+                    // Parse the message type once and dispatch on the exact
+                    // value. Substring matching let a peer smuggle another
+                    // message's type name into a payload to trigger extra
+                    // handlers (for example "join_request" inside chat).
+                    std::string msg_type;
+                    if (payload.size() <= crumblt::server_helpers::kMaxJoinPayloadBytes) {
+                        crumblt::json::Value hdr;
+                        std::string hdr_err;
+                        if (crumblt::json::Value::parse(payload, hdr, hdr_err) && hdr.is_object()) {
+                            const crumblt::json::Value* tv = hdr.find("type");
+                            if (tv && tv->is_string()) msg_type = tv->as_string();
+                        }
+                    }
+                    if (msg_type == "join_request") {
                         if (payload.size() > crumblt::server_helpers::kMaxJoinPayloadBytes) {
                             reject_join(event.peer, session, "join_request exceeds size limit");
                         } else {
                             handle_join_request(event.peer, session, payload);
                         }
-                    } else if (payload.find("\"resync_request\"") != std::string::npos) {
+                    } else if (msg_type == "resync_request") {
                         if (session && payload.size() <= 1024) {
                             uint64_t have_tick = 0;
                             bool have_tick_ok = false;
@@ -1954,13 +1973,13 @@ int main(int argc, char* argv[]) {
                                     "Resync requested; dispatched full snapshot with " + std::to_string(resync_snap.entities.size()) + " entities");
                             }
                         }
-                    } else if (payload.find("\"remote_") != std::string::npos) {
+                    } else if (msg_type.rfind("remote_", 0) == 0) {
                         // M2 remotes: only joined, opted-in peers may call remotes.
                         // Size/rate/payload validation lives in RemoteRuntime.
                         if (!session || !session->joined || !session->remotes) break;
                         room_remotes.set_time(static_cast<double>(room.tick) / 20.0);
                         room_remotes.on_client_packet(session->entity_id, payload);
-                    } else if (payload.find("\"chat_message\"") != std::string::npos) {
+                    } else if (msg_type == "chat_message") {
                         // Chat is only relayed for joined identities; the sender
                         // label always comes from the authenticated session state.
                         if (!session || !session->joined || payload.size() > crumblt::server_helpers::kMaxChatPayloadBytes) break;
@@ -1991,7 +2010,7 @@ int main(int argc, char* argv[]) {
                             if (enet_peer_send(other, 0, chat_packet) < 0) enet_packet_destroy(chat_packet);
                         }
                         enet_host_flush(server);
-                    } else if (payload.find("\"player_input\"") != std::string::npos) {
+                    } else if (msg_type == "player_input") {
                         if (!session || !session->joined || session->join_rejected ||
                             payload.size() > crumblt::server_helpers::kMaxInputPayloadBytes) {
                             break;

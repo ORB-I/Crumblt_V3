@@ -105,6 +105,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
 
     void Supervisor::run() {
         auto last_registry_save = sup_now_ms();
+        auto last_tokens_save = last_registry_save;
         while (!g_stop.load()) {
             HttpServer::Handler handler = [this](const HttpRequest& req) {
                 return handle_request(req);
@@ -121,6 +122,13 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             if (registry_dirty_ && now - last_registry_save >= 1000) {
                 persist_registry();
                 last_registry_save = now;
+            }
+            // Coalesce token-store rewrites off the request path: minting
+            // only marks the store dirty; the file is written at most twice a
+            // second and once on shutdown.
+            if (tokens_dirty_.load() && now - last_tokens_save >= 500) {
+                persist_tokens();
+                last_tokens_save = now;
             }
         }
         shutdown();
@@ -369,10 +377,16 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         return crumblt::io::sanitize_display_name(uploader, "anonymous");
     }
 
-    size_t Supervisor::directory_usage_bytes() const {
+    size_t Supervisor::directory_usage_bytes() {
+        // Cache the recursive scan briefly: uploads are the only callers and
+        // walking the whole rooms tree inline on the event loop for every
+        // upload is needlessly expensive. The cache is adjusted on store and
+        // invalidated on delete, and re-scanned at most every 15s.
+        const int64_t now = crumblt::io::unix_now_seconds();
+        if (usage_cache_at_ > 0 && now - usage_cache_at_ < 15) return usage_cache_bytes_;
         size_t total = 0;
         std::error_code ec;
-        if (!fs::is_directory(rooms_dir_, ec)) return 0;
+        if (!fs::is_directory(rooms_dir_, ec)) { usage_cache_at_ = now; usage_cache_bytes_ = 0; return 0; }
         for (auto it = fs::recursive_directory_iterator(rooms_dir_, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             if (it->is_regular_file(ec)) {
@@ -380,6 +394,8 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                 if (!ec) total += static_cast<size_t>(size);
             }
         }
+        usage_cache_at_ = now;
+        usage_cache_bytes_ = total;
         return total;
     }
 
@@ -423,16 +439,43 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         }
         return true;
     }
+    void Supervisor::mark_tokens_dirty() { tokens_dirty_.store(true); }
     void Supervisor::persist_tokens() {
+        std::string text;
+        {
+            std::lock_guard<std::mutex> lk(tokens_mutex_);
+            tokens_dirty_.store(false);
+            text = crumblt::auth::tokens_to_json(tokens_);
+        }
         std::string error;
-        if (!crumblt::io::write_file_owner_only(tokens_path_, crumblt::auth::tokens_to_json(tokens_), &error)) {
+        if (!crumblt::io::write_file_owner_only(tokens_path_, text, &error)) {
+            tokens_dirty_.store(true);
             std::cerr << "[Supervisor] Failed to persist tokens: " << error << "\n";
         }
     }
+    bool Supervisor::check_rate_limit(std::map<std::string, std::deque<int64_t>>& history,
+                                      const std::string& key, int limit, int64_t window,
+                                      int64_t now) {
+        if (limit <= 0 || window <= 0) return true;
+        auto& entries = history[key];
+        while (!entries.empty() && now - entries.front() >= window) entries.pop_front();
+        if (static_cast<int>(entries.size()) >= limit) return false;
+        entries.push_back(now);
+        // Bound the map so spoofed/diverse source IPs cannot grow it forever.
+        if (history.size() > 1024) {
+            for (auto it = history.begin(); it != history.end();) {
+                auto& d = it->second;
+                while (!d.empty() && now - d.front() >= window) d.pop_front();
+                if (d.empty()) it = history.erase(it);
+                else ++it;
+            }
+        }
+        return true;
+    }
     std::string Supervisor::presented_bearer(const HttpRequest& req) const {
-        std::string tok = crumblt::auth::bearer_from_header(req.header("authorization"));
-        if (tok.empty()) tok = req.query_param("token");
-        return tok;
+        // Header-only: tokens never appear in URLs, so they cannot leak into
+        // proxy logs, browser history, or Referer headers.
+        return crumblt::auth::bearer_from_header(req.header("authorization"));
     }
     bool Supervisor::require_scope(const HttpRequest& req, const std::string& scope, HttpResponse& out,
                        crumblt::auth::TokenRecord* matched) {
@@ -589,6 +632,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             ec.clear(); fs::remove_all(dir, ec);
         }
         if (ec) { audit("delete_failed", id, room.uploaded_by, "", "reason=remove_failed"); return HttpResponse::json(500, sup_json_error("could not delete room directory")); }
+        usage_cache_at_ = 0; // force a fresh disk-usage scan after deletion
         if (fs::is_directory(quarantine_dir_, ec)) {
             for (auto& e : fs::directory_iterator(quarantine_dir_, ec)) {
                 const std::string name = e.path().filename().generic_string();
@@ -839,7 +883,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             }
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(want_tier);
             std::string plain;
-            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, ttl, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, ttl, crumblt::io::unix_now_seconds()); mark_tokens_dirty(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
             audit("admin_token_issued","","admin",req.remote_ip,"via=api");
             Value root = Value::make_object(); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid); root["tier"] = Value::make_string(crumblt::auth::tier_name(crumblt::auth::tier_of([&]{ crumblt::auth::TokenRecord t; t.user_id = uid; t.scopes = scopes; return t; }())));
@@ -847,7 +891,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         }
         if (path == "/api/v1/auth/logout" && req.method == "POST") {
             std::string tok = presented_bearer(req); bool ok = false;
-            { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::revoke_token(tokens_, tok, crumblt::io::unix_now_seconds()); if (ok) persist_tokens(); }
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); ok = crumblt::auth::revoke_token(tokens_, tok, crumblt::io::unix_now_seconds()); if (ok) mark_tokens_dirty(); }
             if (!ok) return HttpResponse::json(401, sup_json_error("invalid token"));
             return HttpResponse::json(204, "");
         }
@@ -896,16 +940,29 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             // not lock out every account login.
             if (!is_owner) {
                 std::string p_kind, p_reason, p_expires, p_err;
-                const bool punished = crumblt::supabase::check_active_punishment(scfg, access_token, p_kind, p_reason, p_expires, p_err);
+                bool punished = crumblt::supabase::check_active_punishment(scfg, access_token, p_kind, p_reason, p_expires, p_err);
                 if (!p_err.empty()) {
                     audit("punishment_check_failed", "", sup_uid, req.remote_ip, "error=" + p_err);
-                } else if (punished) {
+                    // Use the last known state instead of failing open: a
+                    // Supabase outage must not reset an active ban. With no
+                    // cached state at all, fail closed.
+                    auto cached = punishment_cache_.find(sup_uid);
+                    if (cached != punishment_cache_.end()) {
+                        punished = cached->second;
+                    } else {
+                        audit("account_login_unavailable", "", sup_uid, req.remote_ip, "reason=punishment_state_unknown");
+                        return HttpResponse::json(503, sup_json_error("punishment check unavailable; try again later"));
+                    }
+                } else {
+                    punishment_cache_[sup_uid] = punished;
+                }
+                if (punished) {
                     audit("account_login_punished", "", sup_uid, req.remote_ip, "kind=" + p_kind);
                     // Kill any previously minted tokens for this
                     // account so a 7-day bearer cannot outlive the ban.
                     { std::lock_guard<std::mutex> lk(tokens_mutex_);
                       const int rev = crumblt::auth::revoke_tokens_for_user(tokens_, sup_uid, crumblt::io::unix_now_seconds());
-                      if (rev > 0) { persist_tokens(); audit("account_tokens_revoked", "", sup_uid, req.remote_ip, "count=" + std::to_string(rev)); } }
+                      if (rev > 0) { mark_tokens_dirty(); audit("account_tokens_revoked", "", sup_uid, req.remote_ip, "count=" + std::to_string(rev)); } }
                     Value root = Value::make_object();
                     root["error"] = Value::make_string(p_kind == "ban" ? "account_banned" : "account_suspended");
                     root["kind"] = Value::make_string(p_kind);
@@ -931,7 +988,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             }
             std::vector<std::string> scopes = crumblt::auth::scopes_for_tier(tier);
             std::string plain;
-            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.account_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, sup_uid, scopes, cfg_.account_token_ttl_seconds, crumblt::io::unix_now_seconds()); mark_tokens_dirty(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
             audit("account_token_issued", "", sup_uid, req.remote_ip, "tier=" + tier);
             Value root = Value::make_object();
@@ -942,10 +999,25 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             return HttpResponse::json(201, root.dump());
         }
         if (path == "/api/v1/auth/device" && req.method == "POST") {
+            // Anonymous per-device identity. Rate-limit minting per source IP
+            // (including re-issue requests) so unauthenticated callers cannot
+            // flood the bounded token store.
+            {
+                const std::string ip = req.remote_ip.empty() ? "unknown" : req.remote_ip;
+                const int64_t now_s = crumblt::io::unix_now_seconds();
+                if (!check_rate_limit(device_mint_history_, ip, 30, 300, now_s)) {
+                    audit("auth_rejected", "", "", ip, "reason=device_mint_rate_limited");
+                    return HttpResponse::json(429, sup_json_error("device token mint rate limit exceeded"));
+                }
+            }
             // Anonymous per-device identity. The caller may continue an
             // existing device identity only by presenting its valid user-tier
             // device token; caller-supplied install_id/user_id is ignored.
             // Otherwise mint a fresh unguessable "device-<random>" identity.
+            // Device identities are anonymous and not bound to a website
+            // account, so a suspended account can still obtain a fresh guest
+            // token; account bans apply to sb- tokens only (documented
+            // limitation, see docs/self-hosting.md).
             std::string uid;
             const std::string existing = presented_bearer(req);
             if (!existing.empty()) {
@@ -968,7 +1040,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                 uid = "device-" + suffix;
             }
             std::string plain; std::vector<std::string> scopes = crumblt::auth::scopes_for_tier("user");
-            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); persist_tokens(); }
+            { std::lock_guard<std::mutex> lk(tokens_mutex_); plain = crumblt::auth::issue_token(tokens_, uid, scopes, cfg_.join_token_ttl_seconds, crumblt::io::unix_now_seconds()); mark_tokens_dirty(); }
             if (plain.empty()) return HttpResponse::json(500, sup_json_error("token issuance failed"));
             Value root = Value::make_object(); root["device_token"] = Value::make_string(plain); root["access_token"] = Value::make_string(plain); root["token_type"] = Value::make_string("Bearer"); root["user_id"] = Value::make_string(uid); root["tier"] = Value::make_string("user");
             return HttpResponse::json(201, root.dump());
@@ -987,7 +1059,14 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                 const std::string id = slash == std::string::npos ? rest : rest.substr(0, slash);
                 const std::string action = slash == std::string::npos ? "" : rest.substr(slash + 1);
                 if (!crumblt::sup_main::is_valid_room_id(id)) return HttpResponse::json(400, sup_json_error("invalid room id"));
-                if (admin_route) return room_action(req, id, action);
+                if (admin_route) {
+                    // The /api/v1/admin/rooms/<id> prefix requires admin scope
+                    // (it was previously parsed then ignored, leaving the
+                    // route with only uploader-level permissions).
+                    HttpResponse deny;
+                    if (!require_scope(req, crumblt::auth::kScopeAdmin, deny)) return deny;
+                    return room_action(req, id, action);
+                }
                 if (action.empty() && req.method == "GET") return room_action(req, id, action);
                 if (action == "publish-receipt" && req.method == "GET") return room_action(req, id, action);
                 if ((action == "spawn" || action == "stop" || action == "delete") && req.method == "POST") return room_action(req, id, action);
@@ -1073,16 +1152,11 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         // including ones that fail later validation, multipart parsing, or
         // storage, so rejected probes cannot bypass the limiter.
         const int64_t now = crumblt::io::unix_now_seconds();
-        auto& history = upload_history_[ip];
-        while (!history.empty() && now - history.front() >= cfg_.upload_rate_window_seconds) {
-            history.pop_front();
-        }
-        if (cfg_.upload_rate_limit > 0 &&
-            static_cast<int>(history.size()) >= cfg_.upload_rate_limit) {
+        if (!check_rate_limit(upload_history_, ip, cfg_.upload_rate_limit,
+                              cfg_.upload_rate_window_seconds, now)) {
             audit("upload_rejected", "", uploader, ip, "reason=rate_limited");
             return HttpResponse::json(429, sup_json_error("upload rate limit exceeded for this IP"));
         }
-        history.push_back(now);
 
         std::string json_text = req.body;
         std::string filename;
@@ -1174,6 +1248,8 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             audit("upload_rejected", id, uploader, ip, "reason=storage_error detail=\"" + write_error + "\"");
             return HttpResponse::json(500, sup_json_error("could not store room: " + write_error));
         }
+        // room.json + state.json both hold the validated JSON.
+        if (usage_cache_at_ > 0) usage_cache_bytes_ += json_text.size() * 2;
 
         crumblt::sup_main::RoomRecord room;
         room.id = id;
@@ -1528,15 +1604,22 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
         if (scfg.url.empty() || scfg.anon_key.empty()) return;
         for (const auto& [user, tunnels] : snapshot) {
             std::string p_kind, p_expires, p_err;
-            const bool punished = crumblt::supabase::punishment_for_supervisor_user(scfg, user, p_kind, p_expires, p_err);
+            bool punished = crumblt::supabase::punishment_for_supervisor_user(scfg, user, p_kind, p_expires, p_err);
             if (!p_err.empty()) {
                 audit("punishment_sweep_failed", "", user, "", "error=" + p_err);
-                continue; // fail open: a Supabase outage must not kick everyone
+                // Fall back to the last known state; never fail open for a
+                // user whose most recent check said they were punished.
+                auto cached = punishment_cache_.find(user);
+                if (cached == punishment_cache_.end() || !cached->second) continue;
+                punished = true;
+                p_kind = "cached";
+            } else {
+                punishment_cache_[user] = punished;
             }
             if (!punished) continue;
             { std::lock_guard<std::mutex> lk(tokens_mutex_);
               const int rev = crumblt::auth::revoke_tokens_for_user(tokens_, user, crumblt::io::unix_now_seconds());
-              if (rev > 0) { persist_tokens(); audit("account_tokens_revoked", "", user, "", "count=" + std::to_string(rev) + " reason=mid_session_punishment"); } }
+              if (rev > 0) { mark_tokens_dirty(); audit("account_tokens_revoked", "", user, "", "count=" + std::to_string(rev) + " reason=mid_session_punishment"); } }
             // Kick the live tunnels: shutdown wakes the forward select loop.
             audit("punishment_kick", "", user, "", "kind=" + p_kind + " tunnels=" + std::to_string(tunnels.size()));
             for (const auto& t : tunnels) {
@@ -1597,6 +1680,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             }
         }
         Supervisor::persist_registry();
+        Supervisor::persist_tokens();
         server_.stop();
         audit("supervisor_stop", "", "", "", "rooms=" + std::to_string(rooms_.size()));
     }

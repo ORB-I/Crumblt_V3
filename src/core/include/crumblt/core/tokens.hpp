@@ -19,6 +19,12 @@ struct TokenRecord {
 struct TokenStore {
     std::vector<TokenRecord> records;
 };
+// Hard cap on persisted token records. Expired/revoked records are pruned
+// first; if still full, the oldest record by issue time is evicted. This
+// keeps unauthenticated device minting from growing memory/disk without
+// bound while still allowing the active token population to exceed the cap
+// only by the number of live sessions being served.
+inline constexpr size_t kMaxTokenRecords = 4096;
 std::string issue_token(TokenStore& store, const std::string& user_id,
                         const std::vector<std::string>& scopes, int64_t ttl_seconds, int64_t now);
 bool authorize(const TokenStore& store, const std::string& presented_token,

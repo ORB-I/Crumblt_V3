@@ -42,6 +42,12 @@ private:
     HttpServer server_;
     std::map<std::string, crumblt::sup_main::RoomRecord> rooms_;
     std::map<std::string, std::deque<int64_t>> upload_history_;
+    std::map<std::string, std::deque<int64_t>> device_mint_history_;
+    // Last known punishment state per account user_id (sb-...), used to keep
+    // bans enforced when a Supabase check errors instead of failing open.
+    std::map<std::string, bool> punishment_cache_;
+    size_t usage_cache_bytes_{0};
+    int64_t usage_cache_at_{0};
     std::shared_ptr<crumblt::sup_tunnel::AuditSink> audit_sink_{std::make_shared<crumblt::sup_tunnel::AuditSink>()};
     std::shared_ptr<std::atomic<size_t>> active_tunnels_{std::make_shared<std::atomic<size_t>>(0)};
     std::shared_ptr<crumblt::sup_tunnel::TunnelIpTracker> ip_tunnels_{std::make_shared<crumblt::sup_tunnel::TunnelIpTracker>()};
@@ -49,6 +55,7 @@ private:
     crumblt::auth::TokenStore tokens_;
     fs::path tokens_path_;
     std::mutex tokens_mutex_;
+    std::atomic<bool> tokens_dirty_{false};
     // Live room tunnels by token user_id (account sb- ids and device
     // ids), for the mid-session punishment kick. Entries are added
     // at WebSocket upgrade and removed when the forward thread ends.
@@ -74,9 +81,13 @@ private:
         bool load_registry(std::string& error) ;
         void refresh_room_record(crumblt::sup_main::RoomRecord& room) ;
         std::string uploader_from_request(const HttpRequest& req) const ;
-        size_t directory_usage_bytes() const ;
+        size_t directory_usage_bytes() ;
         bool init_tokens(std::string& error) ;
         void persist_tokens() ;
+        void mark_tokens_dirty() ;
+        bool check_rate_limit(std::map<std::string, std::deque<int64_t>>& history,
+                              const std::string& key, int limit, int64_t window,
+                              int64_t now) ;
         std::string presented_bearer(const HttpRequest& req) const ;
         bool require_scope(const HttpRequest& req, const std::string& scope, HttpResponse& out,
                        crumblt::auth::TokenRecord* matched = nullptr) ;

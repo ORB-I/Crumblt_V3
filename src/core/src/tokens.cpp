@@ -7,9 +7,28 @@ namespace crumblt::auth {
 bool has_scope(const TokenRecord& rec, const std::string& scope){
     for(const auto& s: rec.scopes) if(s==scope) return true; return false;
 }
+static void prune_token_store(TokenStore& store, int64_t now) {
+    // Expired or revoked records are indistinguishable from absent tokens to
+    // authorize(), so dropping them is safe and keeps the store bounded.
+    store.records.erase(
+        std::remove_if(store.records.begin(), store.records.end(),
+                       [now](const TokenRecord& r) {
+                           if (r.revoked_at != 0) return true;
+                           return r.expires_at != 0 && now >= r.expires_at;
+                       }),
+        store.records.end());
+    while (store.records.size() >= kMaxTokenRecords) {
+        auto oldest = std::min_element(
+            store.records.begin(), store.records.end(),
+            [](const TokenRecord& a, const TokenRecord& b) { return a.issued_at < b.issued_at; });
+        if (oldest == store.records.end()) break;
+        store.records.erase(oldest);
+    }
+}
 std::string issue_token(TokenStore& store, const std::string& user_id,
                         const std::vector<std::string>& scopes, int64_t ttl_seconds, int64_t now){
     std::string plain = crypto::generate_opaque_token(); if(plain.empty()) return {};
+    prune_token_store(store, now);
     TokenRecord rec; rec.token_hash = crypto::sha256_hex(plain); rec.user_id = user_id;
     rec.scopes = scopes; rec.issued_at = now;
     rec.expires_at = ttl_seconds>0 ? now+ttl_seconds : 0; rec.revoked_at = 0;

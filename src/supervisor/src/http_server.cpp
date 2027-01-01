@@ -531,7 +531,12 @@ void HttpServer::poll(int timeout_ms, const Handler& handler) {
                         break;
                     }
 
-                    conn.limit = conn.request.path == "/rooms/upload" ? max_upload_bytes_ : max_body_bytes_;
+                    // Both the legacy and v1 upload routes get the larger
+                    // upload body limit; every other route keeps max_body.
+                    const bool is_upload_route =
+                        conn.request.path == "/rooms/upload" ||
+                        conn.request.path == "/api/v1/rooms/upload";
+                    conn.limit = is_upload_route ? max_upload_bytes_ : max_body_bytes_;
                     if (chunked) {
                         if (!has_content_length && conn.request.method == "GET") {
                             // GET with chunked transfer is permitted by RFC but

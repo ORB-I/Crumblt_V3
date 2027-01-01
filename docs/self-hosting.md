@@ -84,6 +84,8 @@ ACCOUNTS (optional)
 By default the supervisor uses host-local bearer tokens (the admin token
 above plus guest/device tokens) and needs no external service.
 
+Bearer tokens are accepted only in the `Authorization: Bearer <token>` header (never in query strings). Guest/device tokens minted via `POST /api/v1/auth/device` are anonymous and are not bound to a website account: account bans and suspensions apply to verified `sb-` account tokens, so a suspended user can still request a fresh guest token. Use Supabase Auth and account login for moderation that must follow the person.
+
 To enable Crumblt account login through your own Supabase project, pass:
 
     --supabase-url https://your-project.supabase.co --supabase-anon-key <publishable-key>
