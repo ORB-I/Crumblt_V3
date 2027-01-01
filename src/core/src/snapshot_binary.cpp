@@ -1,5 +1,6 @@
 
 #include "crumblt/core/ecs/snapshot.hpp"
+#include "snapshot_parse.hpp"
 #include <cstring>
 #include <cmath>
 #include <limits>
@@ -259,6 +260,7 @@ bool WorldSnapshot::from_binary(const std::string& payload, WorldSnapshot& out){
     for(uint32_t i=0;i<count;++i){ EntitySnapshot e; if(!get_entity(r,e,sv3,has_ext)) return false; s.entities.push_back(std::move(e)); }
     if(!r.ok) return false;
     migrate_legacy_space(s);
+    if(!snapshot_parse::validate_snapshot_semantics(s)) return false;
     out=std::move(s); return true;
 }
 
@@ -311,6 +313,7 @@ bool WorldDelta::from_binary(const std::string& payload, WorldDelta& out){
     }
     if(!r.ok) return false;
     { WorldSnapshot tmp; tmp.room_settings=d.room_settings; tmp.entities=d.entities; migrate_legacy_space(tmp); d.room_settings=tmp.room_settings; d.entities=std::move(tmp.entities); }
+    if(!snapshot_parse::validate_delta_semantics(d, compact)) return false;
     out=std::move(d); return true;
 }
 

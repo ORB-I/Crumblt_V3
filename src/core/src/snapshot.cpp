@@ -499,6 +499,7 @@ bool WorldDelta::from_json(const std::string& json_str, WorldDelta& out_delta) {
         }
     }
 
+    if (!snapshot_parse::validate_delta_semantics(result, false)) return false;
     out_delta = std::move(result);
     return true;
 }

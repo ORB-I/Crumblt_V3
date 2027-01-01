@@ -851,6 +851,7 @@ int main() {
         WorldSnapshot w; w.room_name = "BinRoom"; w.tick = 7;
         w.room_settings.interest_radius = 12.5f;
         w.room_settings.name = "BinSettings";
+        EntitySnapshot root; root.id = 9; root.service = "Workspace";
         EntitySnapshot a; a.id = 42; a.has_name = true; a.name = crumblt::ecs::Name("PropA");
         a.service = "Workspace"; a.has_parent = true; a.parent_id = 9;
         a.has_transform = true;
@@ -864,15 +865,15 @@ int main() {
         a.avatar.acked_input_seq = 54; a.avatar.acked_tick = 6;
         a.has_collider = true; a.collider.center = {0, 0.5f, 0}; a.collider.half_extents = {1,1,1}; a.collider.is_static = false;
         a.has_ugc_owner = true; a.ugc_owner = crumblt::ecs::UgcOwner("scripts/s.wat", 2, 900000);
-        WorldSnapshot bin_in; bin_in.room_name = "BinRoom"; bin_in.tick = 7; bin_in.entities = {a};
+        WorldSnapshot bin_in; bin_in.room_name = "BinRoom"; bin_in.tick = 7; bin_in.entities = {root, a};
         bin_in.room_settings = w.room_settings;
         WorldSnapshot bin_out;
         std::string bin = bin_in.to_binary();
         CHECK(crumblt::ecs::is_binary_snapshot_payload(bin));
         CHECK(WorldSnapshot::from_binary(bin, bin_out));
-        CHECK(bin_out.entities.size() == 1 && bin_out.tick == 7 && bin_out.room_name == "BinRoom");
+        CHECK(bin_out.entities.size() == 2 && bin_out.tick == 7 && bin_out.room_name == "BinRoom");
         CHECK(bin_out.room_settings.interest_radius == 12.5f && bin_out.room_settings.name == "BinSettings");
-        const auto& be = bin_out.entities[0];
+        const auto& be = bin_out.entities[1];
         CHECK(be.id == 42 && be.has_parent && be.parent_id == 9 && be.service == "Workspace" && be.has_name && be.name.value == "PropA");
         CHECK(be.has_transform && be.transform.position.x == 1.25f && be.transform.position.y == -2.5f);
         CHECK(be.has_mesh && be.mesh.mesh_asset == "models/x.obj" && !be.mesh.is_visible && be.mesh.tint_color.x == 0.5f);
@@ -880,16 +881,218 @@ int main() {
         CHECK(be.has_collider && !be.collider.is_static);
         CHECK(be.has_ugc_owner && be.ugc_owner.owner_entity_id == 900000 && be.ugc_owner.instance_generation == 2);
         // Delta round-trip + removed ids.
-        WorldDelta d; d.base_tick = 7; d.tick = 8; d.room_name = "BinRoom"; d.removed_ids = {99}; d.entities = {a};
+        WorldDelta d; d.base_tick = 7; d.tick = 8; d.room_name = "BinRoom"; d.removed_ids = {99}; d.entities = {root, a};
         WorldDelta d_out;
         CHECK(WorldDelta::from_binary(d.to_binary(), d_out));
-        CHECK(d_out.is_delta && d_out.base_tick == 7 && d_out.tick == 8 && d_out.removed_ids.size() == 1 && d_out.removed_ids[0] == 99 && d_out.entities.size() == 1);
+        CHECK(d_out.is_delta && d_out.base_tick == 7 && d_out.tick == 8 && d_out.removed_ids.size() == 1 && d_out.removed_ids[0] == 99 && d_out.entities.size() == 2);
         // Tamper rejection: truncated / garbage payloads fail, never crash.
         WorldSnapshot junk;
         CHECK(!WorldSnapshot::from_binary("", junk));
         CHECK(!WorldSnapshot::from_binary("not binary at all.......", junk));
         std::string trunc = bin.substr(0, bin.size() > 3 ? bin.size() - 3 : 0);
         CHECK(!WorldSnapshot::from_binary(trunc, junk));
+    }
+
+    // --- C-5: binary snapshot/delta semantic validation parity with JSON ---
+    {
+        using crumblt::ecs::WorldSnapshot;
+        using crumblt::ecs::WorldDelta;
+        auto u8 = [](std::string& b, uint8_t v) { b.push_back(static_cast<char>(v)); };
+        auto u16 = [](std::string& b, uint16_t v) {
+            char p[2]; std::memcpy(p, &v, 2); b.append(p, 2);
+        };
+        auto u32 = [](std::string& b, uint32_t v) {
+            char p[4]; std::memcpy(p, &v, 4); b.append(p, 4);
+        };
+        auto u64 = [](std::string& b, uint64_t v) {
+            char p[8]; std::memcpy(p, &v, 8); b.append(p, 8);
+        };
+        auto f32 = [&](std::string& b, float v) {
+            uint32_t bits = 0; std::memcpy(&bits, &v, 4); u32(b, bits);
+        };
+        auto str = [&](std::string& b, const std::string& s) {
+            u32(b, static_cast<uint32_t>(s.size())); b.append(s);
+        };
+        auto settings = [&](std::string& b) {
+            str(b, "space_alpha");
+            str(b, "Test");
+            const float bounds[] = {
+                0.0f, -9.81f, 0.0f,
+                -100.0f, -10.0f, -100.0f,
+                100.0f, 100.0f, 100.0f
+            };
+            for (float v : bounds) f32(b, v);
+            u32(b, 64);
+            f32(b, 0.0f);
+            for (int i = 0; i < 9; ++i) f32(b, 0.5f);
+        };
+        auto snapshot_prefix = [&](const std::string& room, uint32_t count) {
+            std::string b;
+            b.append("CRWB", 4); u8(b, 1); u32(b, 3); u64(b, 0);
+            str(b, room); settings(b); u32(b, count);
+            return b;
+        };
+        auto entity = [&](std::string& b, uint32_t id, uint8_t flags, uint8_t flags2,
+                          const std::string& svc, uint32_t parent, const std::string& tail) {
+            u32(b, id); u8(b, flags); u8(b, flags2);
+            if (flags & 1) u32(b, parent);
+            str(b, svc);
+            b.append(tail);
+        };
+        auto one_str_tail = [&](const std::string& s) {
+            std::string t; str(t, s); return t;
+        };
+        auto script_tail = [&](const std::string& context, const std::string& runtime) {
+            std::string t;
+            str(t, "scripts/x.luau");
+            str(t, context);
+            str(t, runtime);
+            str(t, "");
+            u64(t, 10000);
+            u8(t, 1);
+            u32(t, 1);
+            return t;
+        };
+        auto delta_prefix = [&](uint32_t count) {
+            std::string b;
+            b.append("CRWB", 4); u8(b, 2); u32(b, 3);
+            u64(b, 0); u64(b, 1);
+            str(b, ""); settings(b);
+            u32(b, 0); // removed ids
+            u32(b, count);
+            return b;
+        };
+
+        WorldSnapshot parsed;
+        // Duplicate entity IDs.
+        {
+            std::string b = snapshot_prefix("", 2);
+            entity(b, 5, 0, 0, "Workspace", 0, "");
+            entity(b, 5, 0, 0, "Workspace", 0, "");
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+        }
+        // Parent missing, later in the array, or self-parent.
+        {
+            std::string b = snapshot_prefix("", 1);
+            entity(b, 5, 1, 0, "Workspace", 9, "");
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 2);
+            entity(b, 5, 1, 0, "Workspace", 7, "");
+            entity(b, 7, 0, 0, "Workspace", 0, "");
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 1, 0, "Workspace", 5, "");
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+        }
+        // Class-name charset/length.
+        {
+            std::string b = snapshot_prefix("", 1);
+            entity(b, 5, 0, 64, "Workspace", 0, one_str_tail("Bad-Class"));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 0, 64, "Workspace", 0, one_str_tail(""));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 0, 64, "Workspace", 0, one_str_tail("RemoteEvent"));
+            CHECK(WorldSnapshot::from_binary(b, parsed));
+            CHECK(parsed.entities.size() == 1 && parsed.entities[0].has_class &&
+                  parsed.entities[0].class_tag.name == "RemoteEvent");
+        }
+        // Script runtime/context enums + shared canonicalization.
+        {
+            std::string b = snapshot_prefix("", 1);
+            entity(b, 5, 64, 0, "Workspace", 0, script_tail("Server", "javascript"));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 64, 0, "Workspace", 0, script_tail("Moon", "luau"));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 64, 0, "Workspace", 0, script_tail("client", "luau"));
+            CHECK(WorldSnapshot::from_binary(b, parsed));
+            CHECK(parsed.entities.size() == 1 && parsed.entities[0].has_script &&
+                  parsed.entities[0].script.script_context == "Client" &&
+                  parsed.entities[0].script.runtime == "luau");
+        }
+        // NUL, invalid UTF-8 and overlong encodings in binary strings.
+        {
+            std::string b = snapshot_prefix(std::string("Bad\0Name", 8), 0);
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix(std::string("\xC0\xAF", 2), 0);
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 2, 0, "Workspace", 0, one_str_tail(std::string("A\0B", 3)));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 2, 0, "Workspace", 0, one_str_tail(std::string("\xED\xA0\x80", 3)));
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+        }
+        // Shared numeric bounds (empty post kind) and service string safety.
+        {
+            std::string t;
+            str(t, "vignette");
+            u8(t, 1); f32(t, 0.5f);
+            for (int i = 0; i < 3; ++i) f32(t, 0.5f);
+            u64(t, 0);
+            std::string b = snapshot_prefix("", 1);
+            entity(b, 5, 0, 4, "Workspace", 0, t);
+            CHECK(WorldSnapshot::from_binary(b, parsed));
+
+            b = snapshot_prefix("", 1);
+            entity(b, 5, 0, 4, std::string("Work\0space", 10), 0, t);
+            CHECK(!WorldSnapshot::from_binary(b, parsed));
+        }
+        // Full delta: duplicate IDs and invalid script context rejected.
+        {
+            WorldDelta dp;
+            std::string b = delta_prefix(2);
+            entity(b, 5, 0, 0, "Workspace", 0, "");
+            entity(b, 5, 0, 0, "Workspace", 0, "");
+            CHECK(!WorldDelta::from_binary(b, dp));
+
+            b = delta_prefix(1);
+            entity(b, 5, 64, 0, "Workspace", 0, script_tail("Moon", "luau"));
+            CHECK(!WorldDelta::from_binary(b, dp));
+        }
+        // Compact delta: partial parent update may reference a baseline parent
+        // not present in the delta, but still validates field semantics.
+        {
+            auto compact_prefix = [&](uint32_t count) {
+                std::string b;
+                b.append("CRWB", 4); u8(b, 3); u32(b, 3);
+                u64(b, 0); u64(b, 1);
+                str(b, ""); settings(b);
+                u32(b, 0); // removed ids
+                u32(b, count);
+                return b;
+            };
+            std::string b = compact_prefix(1);
+            u32(b, 5);
+            u16(b, crumblt::ecs::kEntityFieldParent);
+            u8(b, 1); // has_parent
+            u32(b, 9); // baseline parent id, not in this delta
+            WorldDelta dp;
+            CHECK(WorldDelta::from_binary(b, dp));
+            CHECK(dp.changed_fields.size() == 1 &&
+                  dp.changed_fields[0] == crumblt::ecs::kEntityFieldParent &&
+                  dp.entities.size() == 1 && dp.entities[0].has_parent &&
+                  dp.entities[0].parent_id == 9);
+
+            b = compact_prefix(1);
+            u32(b, 5);
+            u16(b, crumblt::ecs::kEntityFieldClass);
+            u8(b, 1);
+            str(b, "Bad Class");
+            CHECK(!WorldDelta::from_binary(b, dp));
+        }
     }
 
     // --- Compact partial-field binary deltas (mass-moving entity path) ---

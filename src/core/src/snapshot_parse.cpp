@@ -5,6 +5,45 @@
 #include <limits>
 namespace crumblt::ecs {
 namespace snapshot_parse {
+bool valid_utf8_no_nul(const std::string& s) {
+    const size_t n = s.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == 0) return false;
+        if (c < 0x80) { ++i; continue; }
+        size_t extra = 0;
+        unsigned char lo = 0x80, hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) {
+            extra = 1;
+        } else if (c == 0xE0) {
+            extra = 2; lo = 0xA0;
+        } else if (c >= 0xE1 && c <= 0xEC) {
+            extra = 2;
+        } else if (c == 0xED) {
+            extra = 2; hi = 0x9F;
+        } else if (c >= 0xEE && c <= 0xEF) {
+            extra = 2;
+        } else if (c == 0xF0) {
+            extra = 3; lo = 0x90;
+        } else if (c >= 0xF1 && c <= 0xF3) {
+            extra = 3;
+        } else if (c == 0xF4) {
+            extra = 3; hi = 0x8F;
+        } else {
+            return false;
+        }
+        if (i + extra >= n) return false;
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        if (c1 < lo || c1 > hi) return false;
+        for (size_t j = 2; j <= extra; ++j) {
+            const unsigned char cc = static_cast<unsigned char>(s[i + j]);
+            if (cc < 0x80 || cc > 0xBF) return false;
+        }
+        i += extra + 1;
+    }
+    return true;
+}
+
 namespace {
 constexpr size_t kMaxSnapshotBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaxSnapshotEntities = 100000;
@@ -13,32 +52,195 @@ constexpr size_t kMaxAssetBytes = 1024;
 constexpr size_t kMaxScriptSourceBytes = 512u * 1024u;
 constexpr double kMaxNumericValue = 1e30;
 constexpr double kMaxExactUint = 9007199254740992.0;
-bool valid_utf8_no_nul(const std::string& s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c == 0) return false;
-        if (c < 0x80) continue;
-        size_t extra = 0;
-        if ((c & 0xE0) == 0xC0) {
-            if (c < 0xC2) return false;
-            extra = 1;
-        } else if ((c & 0xF0) == 0xE0) {
-            extra = 2;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (c > 0xF4) return false;
-            extra = 3;
-        } else {
+
+bool valid_text(const std::string& s, size_t max_bytes) {
+    return s.size() <= max_bytes && valid_utf8_no_nul(s);
+}
+
+bool valid_float(float v) {
+    return std::isfinite(v) && std::fabs(static_cast<double>(v)) <= kMaxNumericValue;
+}
+
+bool valid_float_range(float v, double lo, double hi) {
+    const double d = static_cast<double>(v);
+    return std::isfinite(d) && d >= lo && d <= hi;
+}
+
+bool valid_vec3(const math::Vec3& v) {
+    return valid_float(v.x) && valid_float(v.y) && valid_float(v.z);
+}
+
+bool valid_quat(const math::Quat& q) {
+    return valid_float(q.x) && valid_float(q.y) && valid_float(q.z) && valid_float(q.w);
+}
+
+bool validate_room_settings(const RoomSettings& rs) {
+    if (!valid_text(rs.space_id, kMaxStringBytes) ||
+        !valid_text(rs.name, kMaxStringBytes)) {
+        return false;
+    }
+    if (!valid_vec3(rs.gravity) || !valid_vec3(rs.bounds_min) ||
+        !valid_vec3(rs.bounds_max) || !valid_vec3(rs.lighting_ambient) ||
+        !valid_vec3(rs.lighting_key_ambient) || !valid_vec3(rs.lighting_sky) ||
+        !valid_vec3(rs.fog_color)) {
+        return false;
+    }
+    return rs.max_occupants <= 100000u &&
+           valid_float_range(rs.interest_radius, 0.0, 100000.0) &&
+           valid_float_range(rs.fog_density, 0.0, 10.0) &&
+           valid_float_range(rs.vignette_strength, 0.0, 2.0);
+}
+
+bool validate_entity_semantics(EntitySnapshot& e) {
+    if (!valid_text(e.service, kMaxStringBytes)) return false;
+    e.service = canonical_service_name(e.service);
+    if (e.has_name && !valid_text(e.name.value, kMaxStringBytes)) return false;
+    if (e.has_class) {
+        const std::string& cls = e.class_tag.name;
+        if (cls.empty() || cls.size() > 64 || !valid_utf8_no_nul(cls)) return false;
+        for (unsigned char c : cls) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_')) {
+                return false;
+            }
+        }
+    }
+    if (e.has_transform) {
+        if (!valid_vec3(e.transform.position) || !valid_quat(e.transform.rotation) ||
+            !valid_vec3(e.transform.scale)) {
             return false;
         }
-        if (i + extra >= s.size()) return false;
-        for (size_t j = 1; j <= extra; ++j) {
-            const unsigned char cc = static_cast<unsigned char>(s[i + j]);
-            if ((cc & 0xC0) != 0x80) return false;
+    }
+    if (e.has_mesh) {
+        if (!valid_text(e.mesh.mesh_asset, kMaxAssetBytes) ||
+            !valid_text(e.mesh.material_id, kMaxAssetBytes) ||
+            !valid_vec3(e.mesh.tint_color)) {
+            return false;
         }
-        i += extra;
+    }
+    if (e.has_collider) {
+        if (!valid_vec3(e.collider.center) || !valid_vec3(e.collider.half_extents)) {
+            return false;
+        }
+    }
+    if (e.has_avatar) {
+        if (!valid_text(e.avatar.user_id, 128) ||
+            !valid_text(e.avatar.username, 64) ||
+            !valid_float(e.avatar.eye_height)) {
+            return false;
+        }
+    }
+    if (e.has_appearance) {
+        if (!valid_text(e.appearance.model_asset, kMaxAssetBytes) ||
+            !valid_text(e.appearance.model_hash, 128) ||
+            !valid_float_range(e.appearance.scale, 0.01, 100.0) ||
+            !valid_float_range(e.appearance.height, 0.05, 100.0) ||
+            !valid_vec3(e.appearance.tint) || !valid_vec3(e.appearance.body_color) ||
+            !valid_vec3(e.appearance.shirt_color) || !valid_vec3(e.appearance.pants_color)) {
+            return false;
+        }
+    }
+    if (e.has_animator) {
+        if (!valid_text(e.animator.current_clip, 128) ||
+            !valid_text(e.animator.queued_one_shot, 128) ||
+            !valid_text(e.animator.one_shot_clip, 128) ||
+            !valid_float_range(e.animator.clip_time, 0.0, 1e9) ||
+            !valid_float_range(e.animator.speed, 0.0, 100.0) ||
+            !valid_float_range(e.animator.crossfade_time, 0.0, 10.0) ||
+            !valid_float_range(e.animator.one_shot_speed, 0.0, 100.0) ||
+            e.animator.locomotion_state > 4) {
+            return false;
+        }
+        for (const auto& clip : e.animator.locomotion_clips) {
+            if (!valid_text(clip, 128)) return false;
+        }
+    }
+    if (e.has_script) {
+        if (!valid_text(e.script.module_path, kMaxStringBytes) ||
+            !valid_text(e.script.script_source, kMaxScriptSourceBytes)) {
+            return false;
+        }
+        if (!script_runtime_from_name(e.script.runtime)) return false;
+        ScriptContext parsed = ScriptContext::Server;
+        if (!script_context_from_name(e.script.script_context, parsed)) return false;
+        e.script.script_context = script_context_name(parsed);
+        if (parsed == ScriptContext::Module) e.script.is_module = true;
+        if (e.script.is_module) e.script.script_context = "Module";
+    }
+    if (e.has_space) {
+        if (!valid_text(e.space.space_id, kMaxStringBytes) ||
+            !valid_text(e.space.name, kMaxStringBytes) ||
+            !valid_vec3(e.space.gravity) || !valid_vec3(e.space.bounds_min) ||
+            !valid_vec3(e.space.bounds_max) || e.space.max_occupants > 100000u) {
+            return false;
+        }
+    }
+    if (e.has_sun) {
+        if (!valid_float_range(e.sun.intensity, 0.0, 100.0) ||
+            !valid_vec3(e.sun.color) || !valid_vec3(e.sun.direction)) {
+            return false;
+        }
+    }
+    if (e.has_post) {
+        if (!valid_text(e.post.kind, 32) || e.post.kind.empty() ||
+            !valid_float_range(e.post.strength, -10.0, 100.0) ||
+            !valid_vec3(e.post.color) ||
+            e.post.priority < -1000000 || e.post.priority > 1000000) {
+            return false;
+        }
+    }
+    if (e.has_light) {
+        if (!valid_float_range(e.light.intensity, 0.0, 100.0) ||
+            !valid_vec3(e.light.color) ||
+            !valid_float_range(e.light.range, 0.1, 1000.0) ||
+            !valid_float_range(e.light.cone_angle, 1.0, 180.0)) {
+            return false;
+        }
+    }
+    if (e.has_ugc_owner) {
+        if (!valid_text(e.ugc_owner.script_id, kMaxAssetBytes)) return false;
     }
     return true;
 }
+} // namespace
+
+bool validate_snapshot_semantics(WorldSnapshot& snapshot, bool check_parent_order) {
+    if (!validate_room_settings(snapshot.room_settings)) return false;
+    if (!valid_text(snapshot.room_name, kMaxStringBytes)) return false;
+    if (snapshot.entities.size() > kMaxSnapshotEntities) return false;
+    std::unordered_set<uint32_t> seen_ids;
+    seen_ids.reserve(snapshot.entities.size());
+    for (auto& e : snapshot.entities) {
+        if (!seen_ids.insert(e.id).second) return false;
+        if (check_parent_order && e.has_parent) {
+            if (e.parent_id == e.id || seen_ids.find(e.parent_id) == seen_ids.end()) return false;
+        }
+        if (!validate_entity_semantics(e)) return false;
+    }
+    return true;
+}
+
+bool validate_delta_semantics(WorldDelta& delta, bool compact) {
+    if (!validate_room_settings(delta.room_settings)) return false;
+    if (!valid_text(delta.room_name, kMaxStringBytes)) return false;
+    if (delta.removed_ids.size() > kMaxSnapshotEntities ||
+        delta.entities.size() > kMaxSnapshotEntities) {
+        return false;
+    }
+    std::unordered_set<uint32_t> seen_ids;
+    seen_ids.reserve(delta.entities.size());
+    for (auto& e : delta.entities) {
+        if (!seen_ids.insert(e.id).second) return false;
+        if (e.has_parent) {
+            if (e.parent_id == e.id) return false;
+            if (!compact && seen_ids.find(e.parent_id) == seen_ids.end()) return false;
+        }
+        if (!validate_entity_semantics(e)) return false;
+    }
+    return true;
+}
+
+namespace {
 
 bool read_string(const json::Value& obj, const char* key, std::string& out,
                  size_t max_bytes, bool required) {
@@ -148,8 +350,6 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
     if (!entities || !entities->is_array()) return false;
     if (entities->size() > kMaxSnapshotEntities) return false;
 
-    std::unordered_set<uint32_t> seen_ids;
-    seen_ids.reserve(entities->size());
     result.entities.clear();
     result.entities.reserve(entities->size());
     for (size_t i = 0; i < entities->size(); ++i) {
@@ -162,14 +362,11 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
             return false;
         }
         e.id = static_cast<uint32_t>(id);
-        if (!seen_ids.insert(e.id).second) return false;
         {
             uint64_t pid = 0;
             if (read_uint(ent, "parent_id", static_cast<double>(std::numeric_limits<uint32_t>::max()), pid, false)) {
                 if (ent.find("parent_id")) { e.has_parent = true; e.parent_id = static_cast<uint32_t>(pid); }
             } else return false;
-            // Topological order: parent must appear earlier in the array.
-            if (e.has_parent && !seen_ids.count(e.parent_id)) return false;
             std::string svc;
             if (read_string(ent, "service", svc, kMaxStringBytes, false) && !svc.empty()) e.service = canonical_service_name(svc);
         }
@@ -182,13 +379,6 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         if (ent.find("class_name")) {
             std::string cls;
             if (!read_string(ent, "class_name", cls, 64, true)) return false;
-            if (cls.empty() || cls.size() > 64) return false;
-            for (unsigned char c : cls) {
-                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                      (c >= '0' && c <= '9') || c == '_')) {
-                    return false;
-                }
-            }
             e.has_class = true;
             e.class_tag.name = cls;
         }
@@ -336,43 +526,26 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
                 if (!mv->is_bool()) return false;
                 e.script.is_module = mv->as_bool();
             }
-            // Script.runtime: legacy absent = wasm. Present-but-unknown rejected.
+            // Script.runtime: legacy absent = wasm. Present-but-unknown is
+            // rejected by the shared semantic validator below.
             {
-                std::string rt;
+                std::string rt = "wasm";
                 if (!read_string(*script, "runtime", rt, kMaxStringBytes, false)) return false;
-                if (const json::Value* rv = script->find("runtime")) {
-                    ScriptContext dummy;
-                    (void)dummy;
-                    if (!rv->is_string() || !script_runtime_from_name(rv->as_string())) return false;
-                    e.script.runtime = rv->as_string();
-                } else {
-                    e.script.runtime = "wasm";
-                }
+                e.script.runtime = script->find("runtime") ? rt : "wasm";
             }
             // Script.context (amendment A-5): legacy absent = Server + one
-            // deprecation warning per load. Present-but-unknown is rejected.
+            // deprecation warning per load. Enum validation and Module
+            // normalization are shared with the binary decoder.
             {
-                std::string ctx;
+                std::string ctx = "Server";
                 if (!read_string(*script, "context", ctx, kMaxStringBytes, false)) return false;
-                if (const json::Value* cv = script->find("context")) {
-                    ScriptContext parsed;
-                    if (!cv->is_string() || !script_context_from_name(cv->as_string(), parsed)) return false;
-                    e.script.script_context = script_context_name(parsed);
+                if (script->find("context")) {
+                    e.script.script_context = ctx;
                 } else {
                     e.script.script_context = "Server";
                     static bool warned = false;
                     if (!warned) { warned = true; std::cerr << "[Crumblt] Script.context absent (legacy); defaulting to Server (deprecation)\n"; }
                 }
-            }
-            // Context "Module" and the legacy is_module flag describe the same
-            // thing; normalize so both spellings behave identically.
-            {
-                ScriptContext parsed_ctx = ScriptContext::Server;
-                if (script_context_from_name(e.script.script_context, parsed_ctx) &&
-                    parsed_ctx == ScriptContext::Module) {
-                    e.script.is_module = true;
-                }
-                if (e.script.is_module) e.script.script_context = "Module";
             }
         }
 
@@ -443,6 +616,7 @@ bool parse_snapshot_value(const json::Value& root, WorldSnapshot& result) {
         result.entities.push_back(std::move(e));
     }
     migrate_legacy_space(result);
+    if (!validate_snapshot_semantics(result)) return false;
     return true;
 }
 } // namespace snapshot_parse
