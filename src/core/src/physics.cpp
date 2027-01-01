@@ -322,7 +322,25 @@ struct PhysicsWorld::Impl {
         static_cache.clear();
     }
 
-    void reconcile_statics(const entt::registry& registry, JPH::BodyInterface& bi) {
+    // True when both boxes describe the same half extents (only the center
+    // moved), so the existing body can be teleported instead of recreated.
+    static bool same_extents(const AABB& a, const AABB& b) {
+        const float ah[3] = {0.5f * (a.max.x - a.min.x), 0.5f * (a.max.y - a.min.y), 0.5f * (a.max.z - a.min.z)};
+        const float bh[3] = {0.5f * (b.max.x - b.min.x), 0.5f * (b.max.y - b.min.y), 0.5f * (b.max.z - b.min.z)};
+        for (int i = 0; i < 3; ++i) {
+            if (std::fabs(ah[i] - bh[i]) > 1e-5f * std::max(1.0f, std::fabs(ah[i]))) return false;
+        }
+        return true;
+    }
+
+    // Reconciles static bodies incrementally. Returns true when the body set
+    // was structurally changed (body added/removed/recreated) so the caller
+    // can ask Jolt to rebuild its broadphase tree and recycle nodes. Moving
+    // a body without changing its box shape only needs a teleport: doing a
+    // full remove/re-add every tick (as script-animated static props used to)
+    // grows the quadtree without bound when PhysicsSystem::Update is not
+    // called, eventually aborting with "QuadTree: Out of nodes!".
+    bool reconcile_statics(const entt::registry& registry, JPH::BodyInterface& bi) {
         std::vector<StaticRec> desired;
         auto view = registry.view<const ecs::Transform>();
         desired.reserve(view.size());
@@ -333,34 +351,89 @@ struct PhysicsWorld::Impl {
             }
         }
 
-        bool same = desired.size() == static_cache.size();
-        if (same) {
-            for (size_t i = 0; i < desired.size(); ++i) {
-                if (desired[i].entity != static_cache[i].entity ||
-                    !same_box(desired[i].box, static_cache[i].box)) {
-                    same = false;
-                    break;
+        // Index existing bodies by entity so matching does not depend on
+        // registry iteration order (EnTT swaps entities in its dense arrays).
+        std::unordered_map<uint32_t, size_t> old_index;
+        old_index.reserve(static_cache.size());
+        for (size_t i = 0; i < static_cache.size(); ++i) {
+            old_index[static_cast<uint32_t>(static_cache[i].entity)] = i;
+        }
+        std::vector<char> old_used(static_cache.size(), 0);
+        std::vector<StaticRec> next;
+        next.reserve(desired.size());
+        bool structural = false;
+
+        for (StaticRec& rec : desired) {
+            auto it = old_index.find(static_cast<uint32_t>(rec.entity));
+            const bool has_old = it != old_index.end() && !old_used[it->second];
+            if (has_old && !static_cache[it->second].id.IsInvalid()) {
+                const StaticRec& old = static_cache[it->second];
+                old_used[it->second] = 1;
+                if (same_box(rec.box, old.box)) {
+                    rec.id = old.id;
+                    next.push_back(rec);
+                    continue;
+                }
+                if (same_extents(rec.box, old.box)) {
+                    const float cx = 0.5f * (std::min(rec.box.min.x, rec.box.max.x) + std::max(rec.box.min.x, rec.box.max.x));
+                    const float cy = 0.5f * (std::min(rec.box.min.y, rec.box.max.y) + std::max(rec.box.min.y, rec.box.max.y));
+                    const float cz = 0.5f * (std::min(rec.box.min.z, rec.box.max.z) + std::max(rec.box.min.z, rec.box.max.z));
+                    if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(cz)) {
+                        bi.SetPositionAndRotation(
+                            old.id, JPH::RVec3(cx, cy, cz), JPH::Quat::sIdentity(),
+                            JPH::EActivation::DontActivate);
+                        rec.id = old.id;
+                        next.push_back(rec);
+                        continue;
+                    }
+                }
+                // Shape changed: recreate just this body.
+                bi.RemoveBody(old.id);
+                bi.DestroyBody(old.id);
+                structural = true;
+            } else {
+                if (it != old_index.end() && !old_used[it->second]) {
+                    // Old body had already been invalidated.
+                    old_used[it->second] = 1;
+                    const JPH::BodyID old_id = static_cache[it->second].id;
+                    if (!old_id.IsInvalid()) {
+                        bi.RemoveBody(old_id);
+                        bi.DestroyBody(old_id);
+                    }
+                    structural = true;
                 }
             }
-        }
-        if (same) return;
-
-        for (const JPH::BodyID id : static_bodies) {
-            if (!id.IsInvalid()) {
-                bi.RemoveBody(id);
-                bi.DestroyBody(id);
-            }
-        }
-        static_bodies.clear();
-        static_cache = std::move(desired);
-        for (StaticRec& rec : static_cache) {
-            if (bodies.size() + static_bodies.size() >= kMaxBodies) break;
+            if (bodies.size() + next.size() >= kMaxBodies) continue;
             const JPH::BodyID id = create_static_body(rec.box, bi);
             if (!id.IsInvalid()) {
                 rec.id = id;
-                static_bodies.push_back(id);
+                next.push_back(rec);
+                structural = true;
             }
         }
+
+        for (size_t i = 0; i < static_cache.size(); ++i) {
+            if (old_used[i]) continue;
+            if (!static_cache[i].id.IsInvalid()) {
+                bi.RemoveBody(static_cache[i].id);
+                bi.DestroyBody(static_cache[i].id);
+                structural = true;
+            }
+        }
+
+        if (structural) {
+            static_cache = std::move(next);
+            static_bodies.clear();
+            static_bodies.reserve(static_cache.size());
+            for (const StaticRec& rec : static_cache) {
+                if (!rec.id.IsInvalid()) static_bodies.push_back(rec.id);
+            }
+        } else if (static_cache.size() != next.size()) {
+            // Ordering-only differences: keep the same bodies but store the
+            // canonical cache for raycast lookup; nothing to rebuild.
+            static_cache = std::move(next);
+        }
+        return structural;
     }
 
     void reconcile_dynamics(const entt::registry& registry, JPH::BodyInterface& bi) {
@@ -460,7 +533,12 @@ struct PhysicsWorld::Impl {
     void sync(const entt::registry& registry) {
         JPH::BodyInterface& bi = system.GetBodyInterface();
         reconcile_dynamics(registry, bi);
-        reconcile_statics(registry, bi);
+        if (reconcile_statics(registry, bi)) {
+            // Structural static changes allocate quadtree nodes. Rebuild the
+            // broadphase tree now so freed nodes are recycled even on ticks
+            // where PhysicsSystem::Update is skipped (no dynamic bodies).
+            system.OptimizeBroadPhase();
+        }
     }
 
     void step_dynamics(entt::registry& registry, float dt) {

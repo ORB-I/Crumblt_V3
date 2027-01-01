@@ -2946,6 +2946,47 @@ end
         CHECK(off_y > -0.7f && off_y < -0.3f);
     }
 
+    // Regression: a static collider moved by a script every tick must not
+    // leak Jolt quadtree nodes and abort with "QuadTree: Out of nodes!".
+    // Reproduces the demo UGC props (spawn_prop boxes are static) animated
+    // every tick through set_transform while no dynamic bodies exist.
+    {
+        using crumblt::physics::PhysicsWorld;
+        crumblt::Registry reg;
+        const entt::entity floor = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            floor, crumblt::math::Vec3(0.0f, -0.5f, 0.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(20.0f, 1.0f, 20.0f));
+        reg.emplace<crumblt::ecs::Mesh>(floor, "models/primitive_cube.obj", "materials/default.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(floor);
+
+        const entt::entity orb = reg.create();
+        reg.emplace<crumblt::ecs::Transform>(
+            orb, crumblt::math::Vec3(3.5f, 2.0f, -1.0f), crumblt::math::Quat::identity(),
+            crumblt::math::Vec3(0.8f, 0.8f, 0.8f));
+        reg.emplace<crumblt::ecs::Mesh>(orb, "models/ugc_orb.obj", "materials/ugc_gold.mat");
+        reg.emplace<crumblt::ecs::BoxCollider>(orb); // default Static on
+
+        PhysicsWorld sim;
+        sim.sync(reg);
+        CHECK(sim.static_body_count() == 2);
+        CHECK(sim.body_count() == 0);
+        for (int i = 0; i < 6000; ++i) {
+            reg.get<crumblt::ecs::Transform>(orb).position.y = 2.0f + 0.0025f * float(i);
+            sim.step_dynamics(reg, 0.05f);
+        }
+        CHECK(sim.static_body_count() == 2);
+        CHECK(sim.body_count() == 0);
+        // Shape change (scale) still reconciles by recreating just that body.
+        reg.get<crumblt::ecs::Transform>(orb).scale = crumblt::math::Vec3(1.5f, 1.5f, 1.5f);
+        sim.step_dynamics(reg, 0.05f);
+        CHECK(sim.static_body_count() == 2);
+        // Removing the animated prop drops its body; adding it back works.
+        reg.destroy(orb);
+        sim.step_dynamics(reg, 0.05f);
+        CHECK(sim.static_body_count() == 1);
+    }
+
     // --- M0 foundations: capabilities, manifest v1, limits, errors, ABI v2 ---
     {
         using namespace crumblt::capabilities;

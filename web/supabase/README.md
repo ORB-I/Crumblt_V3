@@ -26,7 +26,9 @@ the public **anon** key only - Row Level Security does the protecting.
    11. `play_history_patch.sql` - play history + count RPCs.
    12. `badges_patch.sql` - badges tables and RPCs.
    13. `avatar_patch.sql` - avatars storage bucket and policies.
-   14. `security_hardening_patch.sql` - **must be last**. Column-level
+   14. `room_publish_patch.sql` - unpublished/unlinked games without a
+       supervisor room stay private drafts (run before hardening).
+   15. `security_hardening_patch.sql` - **must be last**. Column-level
        profile grants, guarded privileged columns, `get_my_profile()`,
        `admin_list_profiles()`, `resolve_login_email()`, verified-email
        profile creation and the synthetic-address confirm trigger.
