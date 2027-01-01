@@ -5,12 +5,14 @@
 #include "crumblt/core/avatar_model.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
-#include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -37,17 +39,38 @@ namespace crumblt::avatar {
 
 namespace {
 
-bool file_exists_readable(const std::string& path) {
-    if (path.empty()) return false;
-    std::ifstream f(path.c_str(), std::ios::binary);
-    return f.good();
+namespace fs = std::filesystem;
+
+constexpr size_t kMaxAvatarAssetPathBytes = 1024;
+constexpr uintmax_t kMaxAvatarAssetFileBytes = 64ull * 1024ull * 1024ull;
+
+bool reserved_device_component(const std::string& component) {
+    const size_t dot = component.find('.');
+    std::string stem = component.substr(0, dot);
+    for (char& c : stem) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+    if (stem.size() == 4 && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) &&
+        stem[3] >= '1' && stem[3] <= '9') {
+        return true;
+    }
+    return false;
 }
 
-std::string slash_chars() {
-    std::string s;
-    s.push_back('/');
-    s.push_back(static_cast<char>(92));
-    return s;
+fs::path executable_directory() {
+#ifdef _WIN32
+    char buf[MAX_PATH * 4]{};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) {
+        return fs::path(std::string(buf, n)).parent_path();
+    }
+#else
+    char buf[4096]{};
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        return fs::path(std::string(buf, static_cast<size_t>(n))).parent_path();
+    }
+#endif
+    return {};
 }
 
 bool hash_equal_ci(const std::string& a, const std::string& b) {
@@ -116,47 +139,74 @@ bool is_legacy_avatar_capsule_asset(const std::string& mesh_asset) {
     return mesh_asset.find("avatar_capsule") != std::string::npos;
 }
 
-std::string resolve_avatar_asset_path(const std::string& logical_path) {
-    if (logical_path.empty()) return {};
-#ifdef _WIN32
-    if (logical_path.size() >= 2 && logical_path[1] == ':') {
-        if (file_exists_readable(logical_path)) return logical_path;
-        return {};
+bool is_safe_avatar_asset_path(const std::string& logical_path) {
+    if (logical_path.empty() || logical_path.size() > kMaxAvatarAssetPathBytes) return false;
+    for (unsigned char c : logical_path) {
+        if (c < 0x20 || c == 0x7f) return false;
+        if (c == '\\' || c == ':' || c == '<' || c == '>' || c == '"' ||
+            c == '|' || c == '?' || c == '*') {
+            return false;
+        }
     }
-#endif
-    if (logical_path[0] == '/') {
-        if (file_exists_readable(logical_path)) return logical_path;
-        return {};
-    }
-    if (file_exists_readable(logical_path)) return logical_path;
+    if (logical_path.rfind("assets/", 0) != 0) return false;
+    if (!assets::is_model_path(logical_path)) return false;
 
-    std::string exe_dir;
-#ifdef _WIN32
-    char buf[MAX_PATH * 4]{};
-    const DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
-    if (n > 0 && n < sizeof(buf)) {
-        std::string full(buf, n);
-        const size_t slash = full.find_last_of(slash_chars());
-        if (slash != std::string::npos) exe_dir = full.substr(0, slash);
+    size_t start = 0;
+    while (start <= logical_path.size()) {
+        size_t slash = logical_path.find('/', start);
+        if (slash == std::string::npos) slash = logical_path.size();
+        if (slash == start) return false;
+        const std::string component = logical_path.substr(start, slash - start);
+        if (component == "." || component == "..") return false;
+        if (component.back() == '.' || component.back() == ' ') return false;
+        if (reserved_device_component(component)) return false;
+        if (slash == logical_path.size()) break;
+        start = slash + 1;
     }
-#else
-    char buf[4096]{};
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-    if (n > 0) {
-        std::string full(buf, static_cast<size_t>(n));
-        const size_t slash = full.find_last_of(slash_chars());
-        if (slash != std::string::npos) exe_dir = full.substr(0, slash);
+    return true;
+}
+
+std::string resolve_avatar_asset_path(const std::string& logical_path) {
+    if (!is_safe_avatar_asset_path(logical_path)) return {};
+
+    std::vector<fs::path> bases;
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    if (!ec && !cwd.empty()) bases.push_back(cwd);
+
+    fs::path exe_dir = executable_directory();
+    for (int depth = 0; depth < 8 && !exe_dir.empty(); ++depth) {
+        bases.push_back(exe_dir);
+        const fs::path parent = exe_dir.parent_path();
+        if (parent.empty() || parent == exe_dir) break;
+        exe_dir = parent;
     }
-#endif
-    std::string dir = exe_dir;
-    for (int depth = 0; depth < 8 && !dir.empty(); ++depth) {
-        const std::string candidate = dir + "/" + logical_path;
-        if (file_exists_readable(candidate)) return candidate;
-        const size_t slash = dir.find_last_of(slash_chars());
-        if (slash == std::string::npos) break;
-        const std::string parent = dir.substr(0, slash);
-        if (parent == dir) break;
-        dir = parent;
+
+    for (const fs::path& base : bases) {
+        ec.clear();
+        const fs::path assets_root = fs::weakly_canonical(base / "assets", ec);
+        if (ec || assets_root.empty()) continue;
+        ec.clear();
+        if (!fs::is_directory(assets_root, ec) || ec) continue;
+
+        ec.clear();
+        const fs::path target = fs::weakly_canonical(base / fs::path(logical_path), ec);
+        if (ec || target.empty()) continue;
+        const fs::path rel = target.lexically_relative(assets_root);
+        if (rel.empty() || rel == "." || rel.is_absolute()) continue;
+        bool escapes = false;
+        for (const fs::path& component : rel) {
+            if (component == "..") { escapes = true; break; }
+        }
+        if (escapes) continue;
+        if (!assets::is_model_path(target.string())) continue;
+
+        ec.clear();
+        if (!fs::is_regular_file(target, ec) || ec) continue;
+        ec.clear();
+        const uintmax_t size = fs::file_size(target, ec);
+        if (ec || size == 0 || size > kMaxAvatarAssetFileBytes) continue;
+        return target.generic_string();
     }
     return {};
 }

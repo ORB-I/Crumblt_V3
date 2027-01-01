@@ -293,11 +293,7 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 bool unsafe_logical_asset_path(const std::string& logical) {
-    if (logical.empty()) return true;
-    if (logical[0] == '/' || logical[0] == '\\') return true;
-    if (logical.size() >= 2 && logical[1] == ':') return true;
-    if (logical.find("..") != std::string::npos) return true;
-    return false;
+    return !crumblt::avatar::is_safe_avatar_asset_path(logical);
 }
 // Checks every avatar rig referenced by room JSON: the asset must resolve
 // locally and match its recorded hash. On success fills assets with unique

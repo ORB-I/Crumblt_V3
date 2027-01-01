@@ -12,9 +12,16 @@
 
 namespace crumblt::avatar {
 
+// True when the path is a safe logical avatar asset id: a relative path under
+// assets/ with a .glb/.gltf extension and no drive, UNC, absolute, traversal,
+// backslash, control or Windows-reserved components.
+bool is_safe_avatar_asset_path(const std::string& logical_path);
+
 // Resolve a logical asset path ("assets/models/avatar/...glb") against the
-// current working directory, the executable directory and its ancestors so
-// packaged clients/Studio/tests find shipped assets regardless of cwd.
+// current working directory, the executable directory and its ancestors.
+// Only safe logical ids that resolve, after canonicalization, to a regular
+// .glb/.gltf file strictly inside one of those assets directories are
+// returned; absolute/local, UNC and traversal paths are rejected.
 std::string resolve_avatar_asset_path(const std::string& logical_path);
 
 // True only for the legacy capsule fallback mesh ("avatar_capsule"). An

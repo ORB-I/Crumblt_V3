@@ -7479,6 +7479,45 @@ print('CE2:' .. tostring(err2))
                 CHECK(!AvatarRenderer::model_available(troot + "/" + bn, "", &merr));
                 CHECK(!merr.empty());
             }
+            // A3-3: server-controlled avatar assets are logical ids under assets/.
+            {
+                using crumblt::avatar::is_safe_avatar_asset_path;
+                using crumblt::avatar::resolve_avatar_asset_path;
+                const std::string default_asset = crumblt::avatar::kDefaultAvatarModelAsset;
+                CHECK(is_safe_avatar_asset_path(default_asset));
+                CHECK(is_safe_avatar_asset_path("assets/models/avatar/blocky_avatar.glb"));
+                CHECK(!resolve_avatar_asset_path(default_asset).empty());
+                const char* bad_assets[] = {
+                    "",
+                    "/etc/passwd.glb",
+                    "C:/Windows/win.ini.glb",
+                    "C:relative.glb",
+                    "//server/share/model.glb",
+                    "\\\\server\\share\\model.glb",
+                    "assets\\models\\avatar.glb",
+                    "assets/models/../../secret.glb",
+                    "assets/models/../secret.glb",
+                    "src/models/secret.glb",
+                    "assets/models/avatar.glb:stream",
+                    "assets/models/avatar.txt",
+                    "assets//models/avatar.glb",
+                    "assets/models/./avatar.glb",
+                    "assets/models/avatar.glb.",
+                    "assets/models/CON.glb",
+                    "assets/models/COM1.glb",
+                };
+                for (const char* bad : bad_assets) {
+                    CHECK(!is_safe_avatar_asset_path(bad));
+                    CHECK(resolve_avatar_asset_path(bad).empty());
+                }
+                CHECK(resolve_avatar_asset_path(troot + "/empty.glb").empty());
+                CHECK(!resolve_avatar_asset_path("assets/models/avatar/avatar_animated_v3.glb").empty());
+                std::string bad_path_err;
+                CHECK(!AvatarRenderer::model_available("assets/models/../../secret.glb", "", &bad_path_err));
+                CHECK(bad_path_err.find("asset not found") != std::string::npos);
+                CHECK(!AvatarRenderer::model_available(troot + "/empty.glb", "", &bad_path_err));
+                CHECK(AvatarRenderer::model_resolved_hash("C:/Windows/win.ini").empty());
+            }
             {
                 SkinnedModelData m; std::string lerr;
                 SkinnedLoadLimits lim; lim.max_vertices = 10;

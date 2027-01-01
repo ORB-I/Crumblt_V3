@@ -1037,11 +1037,14 @@ when a non-looping clip (or one-shot) ends. Unknown event names map to
 
 ### 11.6 Model safety and authoring guide
 
-`AvatarRenderer::model_available(asset, expected_hash, &err, &clips)` resolves
-the logical asset (absolute paths, cwd, then up to 8 parent folders of the
-executable), loads/verifies the rig and reports clear errors:
-`asset not found: <path>`, `hash mismatch for <path>`, loader errors for
-malformed/missing-skeleton files. Failure in the renderer falls back to the
+`AvatarRenderer::model_available(asset, expected_hash, &err, &clips)` accepts
+only safe logical asset ids: relative `assets/...` paths with a `.glb`/`.gltf`
+extension, no drive/UNC/absolute paths, `..`, backslashes, control characters
+or reserved device components. It searches the cwd then up to 8 parent folders
+of the executable, requires the canonical target to remain strictly inside an
+`assets` directory as a regular non-empty file of at most 64 MiB, then
+loads/verifies the rig and reports clear errors: `asset not found: <path>`,
+`hash mismatch for <path>`, loader errors for malformed/missing-skeleton files. Failure in the renderer falls back to the
 capsule with a single stderr warning per asset. Hostile or malformed GLB/glTF
 is rejected by the M3 loader limits (`10.1-`10.2); the renderer caps live
 skinned avatars at 64 (with a 4 ms Color-pass skinning budget) and reuses the
