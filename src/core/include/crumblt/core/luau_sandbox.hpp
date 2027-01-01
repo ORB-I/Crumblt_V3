@@ -106,6 +106,10 @@ struct LuauSandbox {
     // keyed "s:<canonical service>" / "e:<entity id>", plus the caller's
     // context for visibility and capability rules.
     std::unordered_map<std::string, int> node_refs;
+    // Opaque handle validation: per-sandbox random magic stamped into every
+    // HandleBox userdata, plus cached metatable refs per handle kind.
+    uint64_t handle_magic{0};
+    int handle_mt_refs[8]{};
     std::string caller_context{"Server"}; // canonical Server/Client/Replicated/Editor/Module
     bool allow_server_services{true};     // false on real clients (server-only services hidden)
     std::string player_service;           // e.g. "PlayerStorage[<uid>]" for services.PlayerSpace

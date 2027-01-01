@@ -1069,28 +1069,19 @@ int fn_selection_set(lua_State* L) {
             out = static_cast<uint32_t>(d);
             return true;
         }
-        if (lua_istable(L, idx)) {
-            lua_getfield(L, idx, "__crumblt_id");
-            const bool ok = lua_isnumber(L, -1) != 0;
-            const double d = ok ? static_cast<double>(lua_tonumber(L, -1)) : 0.0;
-            lua_pop(L, 1);
-            if (!ok || !std::isfinite(d) || d < 0.0 || d > 4294967295.0 || d != std::floor(d)) return false;
-            out = static_cast<uint32_t>(d);
+        uint32_t id = 0;
+        if (crumblt::luau::read_node_handle_id(L, idx, id)) {
+            out = id;
             return true;
         }
         return false;
     };
     if (lua_gettop(L) < base || lua_isnil(L, base)) {
         cleared = true;
-    } else if (lua_istable(L, base) && !is_self_table(L, base) && [&]() {
-                   lua_getfield(L, base, "__crumblt_id");
-                   const bool handle = lua_isnumber(L, -1) != 0;
-                   lua_pop(L, 1);
-                   return handle;
-               }()) {
+    } else if (lua_type(L, base) == LUA_TNUMBER || lua_type(L, base) == LUA_TUSERDATA) {
         uint32_t id = 0;
         if (!read_one(base, id)) {
-            luaL_error(L, "ERR_INVALID_ARG Selection:Set expects an entity handle");
+            luaL_error(L, "ERR_INVALID_ARG Selection:Set expects a valid entity id or node handle");
             return 0;
         }
         ids.push_back(id);
@@ -1111,13 +1102,6 @@ int fn_selection_set(lua_State* L) {
             }
             ids.push_back(id);
         }
-    } else if (lua_type(L, base) == LUA_TNUMBER) {
-        uint32_t id = 0;
-        if (!read_one(base, id)) {
-            luaL_error(L, "ERR_INVALID_ARG Selection:Set expects a valid entity id");
-            return 0;
-        }
-        ids.push_back(id);
     } else {
         luaL_error(L, "ERR_INVALID_ARG Selection:Set expects nil, an entity id, a node handle or an array of them");
         return 0;

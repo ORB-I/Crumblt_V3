@@ -107,5 +107,8 @@ void push_json_value(lua_State* L, const crumblt::json::Value& v);
 // Hooks implemented in luau_sandbox.cpp (which owns output + node handles).
 void emit_sandbox_output(LuauSandbox* sb, int level, const std::string& text);
 void push_node_handle(lua_State* L, LuauSandbox* sb, uint32_t entity_id);
+// Reads the entity id from an opaque node handle; returns false for anything
+// that is not a node handle minted by the current sandbox.
+bool read_node_handle_id(lua_State* L, int idx, uint32_t& out);
 
 } // namespace crumblt::luau

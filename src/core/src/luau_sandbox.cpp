@@ -4,10 +4,13 @@
 #include "crumblt/core/ecs.hpp"
 #include "crumblt/core/ecs/snapshot.hpp"
 #include "crumblt/core/ecs/entity_class.hpp"
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
+#include <random>
 #include <iostream>
 #include <algorithm>
 
@@ -138,10 +141,15 @@ void* capped_alloc(void* ud, void* ptr, size_t osize, size_t nsize) {
     return np;
 }
 
-void instruction_interrupt(lua_State* L, int /*gc*/) {
+void instruction_interrupt(lua_State* L, int gc) {
     // Luau has no lua_sethook; lua_Callbacks.interrupt fires at safepoints
     // (loop back-edges, calls). Userdata on the callbacks struct is this
     // sandbox (set in init()), so no Lua stack access is needed here.
+    // GC-step interrupts (gc >= 0) can fire from unprotected host API calls
+    // such as lua_newuserdatadtor/luaC_checkGC; raising a Lua error there
+    // would escape as a C++ exception and abort. Only VM safepoints (gc < 0)
+    // may throw the budget error.
+    if (gc >= 0) return;
     auto* cb = lua_callbacks(L);
     auto* sb = static_cast<LuauSandbox*>(cb ? cb->userdata : nullptr);
     if (!sb) return;
@@ -190,7 +198,97 @@ LuauSandbox* sandbox_of(lua_State* L) {
     return static_cast<LuauSandbox*>(lua_touserdata(L, lua_upvalueindex(1)));
 }
 
+// ---- Opaque handles --------------------------------------------------------
+// Node/component/signal/connection/tween/module handles are host-owned userdata
+// rather than plain tables, so scripts can neither forge nor mutate their
+// identity. Each box carries the owning sandbox's random magic and is checked
+// on every read.
+enum class HandleKind : uint32_t { Node = 1, Events, Component, Signal, Connection, Tween, Module };
+
+struct HandleBox {
+    uint64_t magic{0};
+    HandleKind kind{HandleKind::Node};
+    bool is_service{false};
+    bool is_events{false};
+    uint32_t id{0};
+    int32_t owner{0};
+    std::string service;
+    std::string comp;
+    std::string key;
+    std::string sig_kind;
+    std::string name;
+};
+
+void handle_box_dtor(void* p) { static_cast<HandleBox*>(p)->~HandleBox(); }
+
+constexpr size_t kHandleBoxBytes = sizeof(HandleBox) + sizeof(void (*)(void*));
+
+// Metatable cache slots in LuauSandbox::handle_mt_refs.
+constexpr int kHandleMtNode = 0;
+constexpr int kHandleMtEvents = 1;
+constexpr int kHandleMtComponent = 2;
+constexpr int kHandleMtSignal = 3;
+constexpr int kHandleMtConnection = 4;
+constexpr int kHandleMtTween = 5;
+constexpr int kHandleMtModule = 6;
+
+bool valid_handle_userdata(lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TUSERDATA) return false;
+    if (lua_userdatatag(L, idx) != LUA_UTAG_LIMIT) return false;
+    return static_cast<size_t>(lua_objlen(L, idx)) == kHandleBoxBytes;
+}
+
+HandleBox* push_handle_box(lua_State* L, LuauSandbox* sb, HandleKind kind) {
+    void* mem = lua_newuserdatadtor(L, sizeof(HandleBox), handle_box_dtor);
+    HandleBox* box = new (mem) HandleBox();
+    box->magic = sb ? sb->handle_magic : 0;
+    box->kind = kind;
+    return box;
+}
+
+const HandleBox* peek_handle_box(lua_State* L, int idx, HandleKind kind) {
+    auto* sb = sandbox_of(L);
+    if (!sb || !valid_handle_userdata(L, idx)) return nullptr;
+    const auto* box = static_cast<const HandleBox*>(lua_touserdata(L, idx));
+    if (!box || box->magic != sb->handle_magic || box->kind != kind) return nullptr;
+    return box;
+}
+
+// Pushes the sandbox-cached metatable for a handle kind onto the stack.
+void push_handle_mt(lua_State* L, LuauSandbox* sb, int slot, lua_CFunction index,
+                    lua_CFunction newindex, lua_CFunction tostring, const char* name) {
+    if (sb && slot >= 0 && slot < 8 && sb->handle_mt_refs[slot] != 0) {
+        lua_getref(L, sb->handle_mt_refs[slot]);
+        return;
+    }
+    lua_newtable(L);
+    auto add = [&](const char* field, lua_CFunction fn) {
+        if (!fn) return;
+        lua_pushlightuserdata(L, sb);
+        lua_pushcclosure(L, fn, field, 1);
+        lua_setfield(L, -2, field);
+    };
+    add("__index", index);
+    add("__newindex", newindex);
+    add("__tostring", tostring);
+    if (name) {
+        lua_pushstring(L, name);
+        lua_setfield(L, -2, "__metatable");
+    }
+    if (sb && slot >= 0 && slot < 8) {
+        const int ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        sb->handle_mt_refs[slot] = ref;
+        lua_getref(L, ref);
+    }
+}
+
 int fn_require(lua_State* L);
+
+void push_require_closure(lua_State* L, LuauSandbox* sb) {
+    lua_pushlightuserdata(L, sb);
+    lua_pushcclosure(L, fn_require, "require", 1);
+}
 
 // One script output line: sanitized (no control chars except tab; embedded
 // newlines collapse to spaces), truncated, queued for the host to drain,
@@ -409,18 +507,16 @@ int fn_get_entity_z(lua_State* L) { return fn_get_entity_axis(L, 2); }
 
 bool safe_pcall(lua_State* L, int nargs, int nresults, int errfunc, std::string& out_error);
 
+int fn_module_handle_index(lua_State* L) { (void)L; lua_pushnil(L); return 1; }
+
 int fn_module_handle_tostring(lua_State* L) {
-    if (!lua_istable(L, 1)) { lua_pushliteral(L, "ModuleScript"); return 1; }
-    lua_getfield(L, 1, "__crumblt_module_service");
-    lua_getfield(L, 1, "__crumblt_module_name");
-    const char* svc = lua_tostring(L, -2);
-    const char* name = lua_tostring(L, -1);
+    const HandleBox* box = peek_handle_box(L, 1, HandleKind::Module);
+    if (!box) { lua_pushliteral(L, "ModuleScript"); return 1; }
     std::string s = "ModuleScript(";
-    s += svc ? svc : "?";
+    s += box->service;
     s += ".";
-    s += name ? name : "?";
+    s += box->name;
     s += ")";
-    lua_pop(L, 2);
     lua_pushlstring(L, s.data(), s.size());
     return 1;
 }
@@ -445,33 +541,28 @@ struct CompRef {
 std::string node_display_service(const LuauSandbox* sb, const std::string& canonical);
 
 bool read_node(lua_State* L, int idx, NodeInfo& out) {
-    if (!lua_istable(L, idx)) return false;
-    lua_getfield(L, idx, "__crumblt_node");
-    const std::string kind = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    if (kind != "service" && kind != "entity" && kind != "events") return false;
-    out.is_service = (kind == "service");
-    out.is_events = (kind == "events");
-    lua_getfield(L, idx, "__crumblt_service");
-    const std::string svc = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    out.service = svc;
-    lua_getfield(L, idx, "__crumblt_id");
-    out.id = lua_isnumber(L, -1) ? static_cast<uint32_t>(lua_tointeger(L, -1)) : 0u;
-    lua_pop(L, 1);
+    const HandleBox* box = peek_handle_box(L, idx, HandleKind::Node);
+    if (!box) box = peek_handle_box(L, idx, HandleKind::Events);
+    if (!box) return false;
+    if (box->kind == HandleKind::Events) {
+        out.is_service = false;
+        out.is_events = true;
+        out.service.clear();
+        out.id = 0;
+        return true;
+    }
+    out.is_service = box->is_service;
+    out.is_events = false;
+    out.service = box->service;
+    out.id = box->id;
     return true;
 }
 
 bool read_comp_ref(lua_State* L, int idx, CompRef& out) {
-    if (!lua_istable(L, idx)) return false;
-    lua_getfield(L, idx, "__crumblt_component");
-    const std::string comp = (lua_type(L, -1) == LUA_TSTRING && lua_tostring(L, -1)) ? lua_tostring(L, -1) : "";
-    lua_pop(L, 1);
-    if (comp.empty()) return false;
-    lua_getfield(L, idx, "__crumblt_owner_id");
-    out.owner_id = lua_isnumber(L, -1) ? static_cast<uint32_t>(lua_tointeger(L, -1)) : 0u;
-    lua_pop(L, 1);
-    out.comp = comp;
+    const HandleBox* box = peek_handle_box(L, idx, HandleKind::Component);
+    if (!box) return false;
+    out.owner_id = box->id;
+    out.comp = box->comp;
     return true;
 }
 
@@ -687,15 +778,6 @@ bool find_child_by_name(const LuauSandbox* sb, const NodeInfo& parent, const std
     return false;
 }
 
-void set_module_handle_fields(lua_State* L, uint32_t id, const std::string& name, const std::string& service) {
-    lua_pushinteger(L, static_cast<lua_Integer>(id));
-    lua_setfield(L, -2, "__crumblt_module_id");
-    lua_pushlstring(L, name.data(), name.size());
-    lua_setfield(L, -2, "__crumblt_module_name");
-    lua_pushlstring(L, service.data(), service.size());
-    lua_setfield(L, -2, "__crumblt_module_service");
-}
-
 // Synthetic module handle (module registered without a registry entity, e.g.
 // standalone LuauSandbox tests). require() accepts it just like a node.
 bool push_synthetic_module_handle(lua_State* L, LuauSandbox* sb, const std::string& service,
@@ -703,11 +785,12 @@ bool push_synthetic_module_handle(lua_State* L, LuauSandbox* sb, const std::stri
     if (!sb) return false;
     for (const auto& m : sb->modules) {
         if (!m.service.empty() && m.service == service && m.name == name) {
-            lua_newtable(L);
-            set_module_handle_fields(L, m.entity_id, m.name, m.service);
-            lua_newtable(L);
-            lua_pushcclosure(L, fn_module_handle_tostring, "__tostring", 0);
-            lua_setfield(L, -2, "__tostring");
+            HandleBox* box = push_handle_box(L, sb, HandleKind::Module);
+            box->id = m.entity_id;
+            box->name = m.name;
+            box->service = m.service;
+            push_handle_mt(L, sb, kHandleMtModule, fn_module_handle_index, nullptr,
+                           fn_module_handle_tostring, "ModuleScript");
             lua_setmetatable(L, -2);
             return true;
         }
@@ -811,33 +894,11 @@ void push_node(lua_State* L, LuauSandbox* sb, bool is_service, const std::string
     auto cached = sb->node_refs.find(key);
     if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return; }
 
-    lua_newtable(L);
-    const char* node_kind = is_service ? "service" : "entity";
-    lua_pushlstring(L, node_kind, std::strlen(node_kind));
-    lua_setfield(L, -2, "__crumblt_node");
-    lua_pushlstring(L, canon_service.data(), canon_service.size());
-    lua_setfield(L, -2, "__crumblt_service");
-    lua_pushinteger(L, static_cast<lua_Integer>(is_service ? 0u : id));
-    lua_setfield(L, -2, "__crumblt_id");
-    if (!is_service) {
-        const auto e = node_entity(sb, id);
-        if (e != entt::null && sb->host_ctx.registry &&
-            sb->host_ctx.registry->try_get<crumblt::ecs::Script>(e) != nullptr) {
-            set_module_handle_fields(L, id, entity_name_str(*sb->host_ctx.registry, e), canon_service);
-        }
-    }
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_node_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_node_newindex, "__newindex", 1);
-    lua_setfield(L, -2, "__newindex");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_node_tostring, "__tostring", 1);
-    lua_setfield(L, -2, "__tostring");
-    lua_pushliteral(L, "CrumbltNode");
-    lua_setfield(L, -2, "__metatable");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Node);
+    box->is_service = is_service;
+    box->id = is_service ? 0u : id;
+    box->service = canon_service;
+    push_handle_mt(L, sb, kHandleMtNode, fn_node_index, fn_node_newindex, fn_node_tostring, "CrumbltNode");
     lua_setmetatable(L, -2);
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
@@ -1313,12 +1374,10 @@ int fn_conn_index(lua_State* L) {
     auto* sb = sandbox_of(L);
     if (!sb || lua_type(L, 2) != LUA_TSTRING) { lua_pushnil(L); return 1; }
     const std::string field = lua_tostring(L, 2);
-    lua_getfield(L, 1, "__signal");
-    const std::string key = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "__conn_id");
-    const int id = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
+    const HandleBox* box = peek_handle_box(L, 1, HandleKind::Connection);
+    if (!box) { lua_pushnil(L); return 1; }
+    const std::string key = box->key;
+    const int id = static_cast<int>(box->id);
     if (field == "Disconnect") {
         lua_pushlightuserdata(L, sb);
         lua_pushlstring(L, key.data(), key.size());
@@ -1335,21 +1394,11 @@ int fn_conn_index(lua_State* L) {
 }
 
 void push_connection(lua_State* L, LuauSandbox* sb, const std::string& key, int id) {
-    lua_newtable(L);
-    lua_pushboolean(L, 1);
-    lua_setfield(L, -2, "__crumblt_conn");
-    lua_pushlstring(L, key.data(), key.size());
-    lua_setfield(L, -2, "__signal");
-    lua_pushinteger(L, static_cast<lua_Integer>(id));
-    lua_setfield(L, -2, "__conn_id");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_conn_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushcfunction(L, fn_conn_newindex, "__newindex");
-    lua_setfield(L, -2, "__newindex");
-    lua_pushcfunction(L, fn_conn_tostring, "__tostring");
-    lua_setfield(L, -2, "__tostring");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Connection);
+    box->key = key;
+    box->id = static_cast<uint32_t>(id);
+    push_handle_mt(L, sb, kHandleMtConnection, fn_conn_index, fn_conn_newindex,
+                   fn_conn_tostring, "CrumbltConnection");
     lua_setmetatable(L, -2);
 }
 
@@ -1357,21 +1406,12 @@ void push_connection(lua_State* L, LuauSandbox* sb, const std::string& key, int 
 
 bool read_signal_handle_fields(lua_State* L, int idx, std::string& key, std::string& kind,
                                std::string& name, int& owner) {
-    if (!lua_istable(L, idx)) return false;
-    lua_getfield(L, idx, "__crumblt_signal");
-    const bool has_key = lua_type(L, -1) == LUA_TSTRING;
-    if (has_key) key = lua_tostring(L, -1);
-    lua_pop(L, 1);
-    if (!has_key || key.empty()) return false;
-    lua_getfield(L, idx, "__signal_kind");
-    kind = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
-    lua_pop(L, 1);
-    lua_getfield(L, idx, "__signal_name");
-    name = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : std::string();
-    lua_pop(L, 1);
-    lua_getfield(L, idx, "__signal_owner");
-    owner = lua_isnumber(L, -1) ? static_cast<int>(lua_tointeger(L, -1)) : 0;
-    lua_pop(L, 1);
+    const HandleBox* box = peek_handle_box(L, idx, HandleKind::Signal);
+    if (!box || box->key.empty()) return false;
+    key = box->key;
+    kind = box->sig_kind;
+    name = box->name;
+    owner = box->owner;
     return true;
 }
 
@@ -1522,10 +1562,8 @@ int fn_signal_index(lua_State* L) {
         return 1;
     }
     if (field == "Fire") {
-        lua_getfield(L, 1, "__signal_kind");
-        const bool can_fire = lua_type(L, -1) == LUA_TSTRING &&
-            (std::strcmp(lua_tostring(L, -1), "event") == 0 || std::strcmp(lua_tostring(L, -1), "bindable") == 0);
-        lua_pop(L, 1);
+        const HandleBox* box = peek_handle_box(L, 1, HandleKind::Signal);
+        const bool can_fire = box && (box->sig_kind == "event" || box->sig_kind == "bindable");
         if (can_fire) {
             lua_pushlightuserdata(L, sb);
             lua_pushcclosure(L, fn_signal_fire, "Fire", 1);
@@ -1548,24 +1586,12 @@ int fn_signal_tostring(lua_State* L) {
 
 void push_signal_handle(lua_State* L, LuauSandbox* sb, const std::string& key, const char* kind,
                         const std::string& name, int owner) {
-    lua_newtable(L);
-    lua_pushlstring(L, key.data(), key.size());
-    lua_setfield(L, -2, "__crumblt_signal");
-    lua_pushstring(L, kind);
-    lua_setfield(L, -2, "__signal_kind");
-    lua_pushlstring(L, name.data(), name.size());
-    lua_setfield(L, -2, "__signal_name");
-    lua_pushinteger(L, static_cast<lua_Integer>(owner));
-    lua_setfield(L, -2, "__signal_owner");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_signal_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_signal_tostring, "__tostring", 1);
-    lua_setfield(L, -2, "__tostring");
-    lua_pushliteral(L, "CrumbltSignal");
-    lua_setfield(L, -2, "__metatable");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Signal);
+    box->key = key;
+    box->sig_kind = kind ? kind : "";
+    box->name = name;
+    box->owner = owner;
+    push_handle_mt(L, sb, kHandleMtSignal, fn_signal_index, nullptr, fn_signal_tostring, "CrumbltSignal");
     lua_setmetatable(L, -2);
 }
 
@@ -1582,18 +1608,9 @@ void push_events_hub(lua_State* L, LuauSandbox* sb) {
     const std::string cache_key = "ev:hub";
     auto cached = sb->node_refs.find(cache_key);
     if (cached != sb->node_refs.end()) { lua_getref(L, cached->second); return; }
-    lua_newtable(L);
-    lua_pushliteral(L, "events");
-    lua_setfield(L, -2, "__crumblt_node");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_events_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_events_tostring, "__tostring", 1);
-    lua_setfield(L, -2, "__tostring");
-    lua_pushliteral(L, "CrumbltEvents");
-    lua_setfield(L, -2, "__metatable");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Events);
+    box->is_events = true;
+    push_handle_mt(L, sb, kHandleMtEvents, fn_events_index, nullptr, fn_events_tostring, "CrumbltEvents");
     lua_setmetatable(L, -2);
     const int ref = lua_ref(L, -1);
     lua_pop(L, 1);
@@ -1624,12 +1641,10 @@ int fn_events_index(lua_State* L) {
 // ============================================================================
 
 bool read_handle_tween_id(lua_State* L, int idx, int& out) {
-    if (!lua_istable(L, idx)) return false;
-    lua_getfield(L, idx, "__crumblt_tween");
-    const bool ok = lua_isnumber(L, -1);
-    if (ok) out = static_cast<int>(lua_tointeger(L, -1));
-    lua_pop(L, 1);
-    return ok;
+    const HandleBox* box = peek_handle_box(L, idx, HandleKind::Tween);
+    if (!box) return false;
+    out = static_cast<int>(box->id);
+    return true;
 }
 
 LuauSandbox::TweenState* find_tween_state(LuauSandbox* sb, int id) {
@@ -1646,15 +1661,9 @@ int fn_tween_cancel(lua_State* L);
 int fn_tween_destroy(lua_State* L);
 
 void push_tween_handle(lua_State* L, LuauSandbox* sb, int id) {
-    lua_newtable(L);
-    lua_pushinteger(L, static_cast<lua_Integer>(id));
-    lua_setfield(L, -2, "__crumblt_tween");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_tween_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushcfunction(L, fn_tween_tostring, "__tostring");
-    lua_setfield(L, -2, "__tostring");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Tween);
+    box->id = static_cast<uint32_t>(id);
+    push_handle_mt(L, sb, kHandleMtTween, fn_tween_index, nullptr, fn_tween_tostring, "Tween");
     lua_setmetatable(L, -2);
 }
 
@@ -3001,23 +3010,11 @@ int luau_avatar_component_newindex(lua_State* L, LuauSandbox* sb, const CompRef&
 }
 
 void push_component_proxy(lua_State* L, LuauSandbox* sb, uint32_t owner_id, const char* comp) {
-    lua_newtable(L);
-    lua_pushinteger(L, static_cast<lua_Integer>(owner_id));
-    lua_setfield(L, -2, "__crumblt_owner_id");
-    lua_pushstring(L, comp);
-    lua_setfield(L, -2, "__crumblt_component");
-    lua_newtable(L);
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_component_index, "__index", 1);
-    lua_setfield(L, -2, "__index");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_component_newindex, "__newindex", 1);
-    lua_setfield(L, -2, "__newindex");
-    lua_pushlightuserdata(L, sb);
-    lua_pushcclosure(L, fn_component_tostring, "__tostring", 1);
-    lua_setfield(L, -2, "__tostring");
-    lua_pushliteral(L, "CrumbltComponent");
-    lua_setfield(L, -2, "__metatable");
+    HandleBox* box = push_handle_box(L, sb, HandleKind::Component);
+    box->id = owner_id;
+    box->comp = comp ? comp : "";
+    push_handle_mt(L, sb, kHandleMtComponent, fn_component_index, fn_component_newindex,
+                   fn_component_tostring, "CrumbltComponent");
     lua_setmetatable(L, -2);
 }
 
@@ -3262,7 +3259,7 @@ int fn_node_index(lua_State* L) {
                 luaL_error(L, "context_denied: %s cannot call module", ascii_lower(sb->caller_context).c_str());
                 return 0;
             }
-            lua_pushcfunction(L, fn_require, "require");
+            push_require_closure(L, sb);
             lua_pushvalue(L, 1);
             lua_call(L, 1, 1);
             lua_pushlstring(L, key.data(), key.size());
@@ -3347,7 +3344,7 @@ int fn_node_newindex(lua_State* L) {
         ScriptValue value;
         value_from_lua(L, 3, value);
         if (is_module) {
-            lua_pushcfunction(L, fn_require, "require");
+            push_require_closure(L, sb);
             lua_pushvalue(L, 1);
             lua_call(L, 1, 1);
             push_value(L, value);
@@ -3762,7 +3759,7 @@ int fn_node_method(lua_State* L) {
                         if (std::isfinite(num) && num >= 0.0 && num <= 4294967295.0) {
                             q.filter_ids.push_back(static_cast<uint32_t>(num));
                         }
-                    } else if (lua_istable(L, -1)) {
+                    } else if (lua_istable(L, -1) || lua_type(L, -1) == LUA_TUSERDATA) {
                         NodeInfo filter_node;
                         if (read_node(L, -1, filter_node)) {
                             std::vector<uint32_t> desc;
@@ -4679,10 +4676,9 @@ int fn_require(lua_State* L) {
         key = "id:" + std::to_string(static_cast<long long>(numeric_id));
     } else if (t == LUA_TSTRING) {
         key = lua_tostring(L, 1);
-    } else if (t == LUA_TTABLE) {
+    } else if (t == LUA_TUSERDATA) {
         NodeInfo node;
-        bool is_node = read_node(L, 1, node);
-        if (is_node) {
+        if (read_node(L, 1, node)) {
             if (node.is_service) {
                 return require_fail(L, sb, "expected a ModuleScript node, got a service");
             }
@@ -4690,15 +4686,13 @@ int fn_require(lua_State* L) {
             numeric_id = static_cast<lua_Integer>(node.id);
             key = "id:" + std::to_string(static_cast<long long>(numeric_id));
         } else {
-            // Legacy shallow module handle from services.<Service>.<Name>.
-            lua_getfield(L, 1, "__crumblt_module_id");
-            if (lua_isnumber(L, -1)) {
+            // Synthetic module handle from services.<Service>.<Name>.
+            const HandleBox* module_box = peek_handle_box(L, 1, HandleKind::Module);
+            if (module_box) {
                 numeric = true;
-                numeric_id = lua_tointeger(L, -1);
+                numeric_id = static_cast<lua_Integer>(module_box->id);
                 key = "id:" + std::to_string(static_cast<long long>(numeric_id));
-            }
-            lua_pop(L, 1);
-            if (!numeric) {
+            } else {
                 return require_fail(L, sb, "expected an entity id (number), a module name/path (string), or a node handle");
             }
         }
@@ -6732,6 +6726,13 @@ void push_node_handle(lua_State* L, LuauSandbox* sb, uint32_t entity_id) {
     push_node(L, sb, false, "", entity_id);
 }
 
+bool read_node_handle_id(lua_State* L, int idx, uint32_t& out) {
+    const HandleBox* box = peek_handle_box(L, idx, HandleKind::Node);
+    if (!box) return false;
+    out = box->id;
+    return true;
+}
+
 bool bridge_call_export(ScriptBridge& bridge, uint32_t caller_id, const std::string& caller_context,
                         bool caller_server_instance, uint32_t target_id, const std::string& fn,
                         const ScriptValue& arg, bool has_arg, ScriptValue* out, std::string& error) {
@@ -7044,6 +7045,14 @@ bool LuauSandbox::init_inner(crumblt::RoomState* room, uint64_t budget, size_t m
                        uint32_t owner_entity_id,
                        uint32_t spawn_limit_in) {
     cleanup();
+    {
+        std::random_device rd;
+        uint64_t m = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        m ^= static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        m ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this));
+        if (m == 0) m = 0x9e3779b97f4a7c15ull;
+        handle_magic = m;
+    }
     if (max_memory_bytes < kMinMemoryLimitBytes) max_memory_bytes = kMinMemoryLimitBytes;
     if (max_memory_bytes > kMaxMemoryLimitBytes) max_memory_bytes = kMaxMemoryLimitBytes;
     instruction_budget = budget;
@@ -7274,6 +7283,8 @@ void LuauSandbox::cleanup() {
         tick_callbacks = 0;
         tick_callback_limit_warned = false;
         stdlib_rng_state = 0;
+        handle_magic = 0;
+        for (int& r : handle_mt_refs) r = 0;
         signal_states.clear();
         bindable_destroyed.clear();
         tweens.clear();
@@ -7296,6 +7307,8 @@ void LuauSandbox::cleanup() {
     try { lua_close(st); } catch (...) { /* GC callbacks must never crash the room */ }
     delete static_cast<AllocState*>(alloc_ud);
     L = nullptr;
+    handle_magic = 0;
+    for (int& r : handle_mt_refs) r = 0;
     module_refs.clear();
     module_loading.clear();
     node_refs.clear();

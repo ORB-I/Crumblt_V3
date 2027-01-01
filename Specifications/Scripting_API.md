@@ -586,6 +586,12 @@ event hub (`:Fire(payload)` relays across the script bridge).
   `WaitForChild(name[, timeout])`, `GetChildren()`, `GetDescendants()`, `IsA(class)`,
   `GetFullName()`, `GetAttribute`, `SetAttribute`, `CreateChild(class, props)`,
   `Destroy()`, `Raycast(origin, direction, params)` (Workspace nodes).
+- Node, component, signal, connection, tween and module handles are opaque
+  userdata owned by their sandbox, not tables. Each carries a protected
+  metatable (`CrumbltNode`, `CrumbltEvents`, `CrumbltComponent`,
+  `CrumbltSignal`, `CrumbltConnection`, `Tween`, `ModuleScript`); scripts
+  cannot forge handles with matching fields, `rawset` identity fields, or swap
+  metatables, and stale/cross-sandbox handles are rejected.
 
 ### 8.7 TweenService
 

@@ -11628,6 +11628,19 @@ end
         std::unordered_set<std::string> caps{
             "spawn_prop", "set_transform", "identity", "read_transform",
             "hierarchy_read", "hierarchy_write", "call_scripts", "raycast", "instance_events"};
+        {
+            auto target = reg.create(static_cast<entt::entity>(1001));
+            idmap[1001] = target;
+            reg.emplace<crumblt::ecs::Name>(target, "AuditTarget");
+            reg.emplace<crumblt::ecs::Placement>(target, crumblt::ecs::Placement{0, false, "Workspace"});
+            reg.emplace<crumblt::ecs::Transform>(target, crumblt::math::Vec3(0.0f, 0.0f, 0.0f));
+            reg.emplace<crumblt::ecs::Light>(target).intensity = 1.25f;
+            auto remote = reg.create(static_cast<entt::entity>(1002));
+            idmap[1002] = remote;
+            reg.emplace<crumblt::ecs::Name>(remote, "AuditRemote");
+            reg.emplace<crumblt::ecs::Placement>(remote, crumblt::ecs::Placement{0, false, "Workspace"});
+            reg.emplace<crumblt::ecs::ClassTag>(remote, "RemoteEvent");
+        }
         auto init_sb = [&](LuauSandbox& sb, const char* sid, uint64_t budget) {
             return sb.init(nullptr, budget, 16u * 1024u * 1024u, &reg, &idmap, &next_id,
                            &caps, &users, sid, 1, false, 0, 32);
@@ -11796,6 +11809,76 @@ end
             CHECK(crt.remotes().limits().max_payload_bytes == 512);
             crt.stop();
             CHECK(crt.script_count() == 0);
+        }
+
+        // C-4: node/component/signal/connection/tween/module handles are opaque
+        // userdata; scripts cannot forge or mutate them, and remote listeners
+        // still require the remotes capability.
+        {
+            LuauSandbox sb;
+            CHECK(init_sb(sb, "scripts/audit_handles.luau", 400000));
+            ModuleSource mod;
+            mod.name = "AuditMod"; mod.path = "scripts/audit_mod_c4.luau";
+            mod.entity_id = 201; mod.service = "ServerScriptStorage";
+            mod.source = "return { ok = true }\n";
+            sb.register_module(mod);
+            const bool loaded = sb.load_source(R"LUAU(
+local world = services.World
+assert(type(world) == "userdata" and getmetatable(world) == "CrumbltNode")
+local t = services.Workspace:FindFirstChild("AuditTarget")
+assert(t ~= nil and type(t) == "userdata" and getmetatable(t) == "CrumbltNode")
+assert(t:GetFullName() == "World.AuditTarget")
+assert(not pcall(function() rawset(t, "__crumblt_id", 7) end))
+assert(not pcall(function() setmetatable(t, {}) end))
+assert(not pcall(function() t.__crumblt_id = 7 end))
+local light = t:GetComponent("Light")
+assert(type(light) == "userdata" and getmetatable(light) == "CrumbltComponent")
+assert(tostring(light) == "Component(Light@1001)")
+assert(not pcall(function() rawset(light, "__crumblt_owner_id", 1002) end))
+local forged = {
+  __crumblt_node = "entity", __crumblt_id = 1001,
+  __crumblt_service = "Workspace", Name = "AuditTarget"
+}
+local okTween, errTween = pcall(function()
+  return TweenService:Create(forged, TweenInfo.new(0.1), { Position = { x = 1, y = 0, z = 0 } })
+end)
+assert(not okTween and string.find(tostring(errTween), "target must be an instance node", 1, true) ~= nil)
+local tween = TweenService:Create(t, TweenInfo.new(0.1), { Position = { x = 1, y = 0, z = 0 } })
+assert(type(tween) == "userdata" and getmetatable(tween) == "Tween" and tostring(tween) == "Tween")
+assert(not pcall(function() rawset(tween, "id", 99) end))
+assert(not pcall(function() tween.__crumblt_tween = 99 end))
+local sig = services.Shared.Events.SigAuditHandle
+assert(type(sig) == "userdata" and getmetatable(sig) == "CrumbltSignal")
+assert(not pcall(function() rawset(sig, "__signal_kind", "event") end))
+local conn = sig:Connect(function() end)
+assert(type(conn) == "userdata" and getmetatable(conn) == "CrumbltConnection")
+assert(not pcall(function() rawset(conn, "__conn_id", 999) end))
+assert(not pcall(function() conn.__signal = "hijack" end))
+assert(conn.Connected == true)
+conn:Disconnect()
+assert(conn.Connected == false)
+local moduleHandle = services.ServerModules.AuditMod
+assert(type(moduleHandle) == "userdata" and getmetatable(moduleHandle) == "ModuleScript")
+assert(tostring(moduleHandle) == "ModuleScript(ServerScriptStorage.AuditMod)")
+local forgedMod = {
+  __crumblt_module_id = 201, __crumblt_module_name = "AuditMod",
+  __crumblt_module_service = "ServerScriptStorage"
+}
+assert(not pcall(function() return require(forgedMod) end))
+local m = require(moduleHandle)
+assert(m.ok == true)
+local rem = services.Workspace:FindFirstChild("AuditRemote")
+assert(rem ~= nil and type(rem) == "userdata")
+local okRemote, errRemote = pcall(function() return rem.OnServerEvent:Connect(function() end) end)
+assert(not okRemote)
+local errStr = tostring(errRemote)
+assert(string.find(errStr, "ERR_CAPABILITY", 1, true) ~= nil and string.find(errStr, "remotes", 1, true) ~= nil)
+print("c4-handles-ok")
+)LUAU", "audit_handles");
+            if (!loaded) std::cerr << "[test] audit_handles load failed: " << sb.last_error << "\n";
+            CHECK(loaded);
+            CHECK(has_exact(take_output(sb), "c4-handles-ok"));
+            sb.cleanup();
         }
     }
     if (failures) { std::cerr << failures << " test(s) failed\n"; return 1; }
