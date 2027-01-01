@@ -121,11 +121,14 @@ private:
     crumblt::math::Vec3 drag_start_pos_;
     crumblt::math::Quat drag_start_rot_;
     crumblt::math::Vec3 drag_start_scale_;
+    crumblt::math::Vec3 drag_start_bounds_min_;
+    crumblt::math::Vec3 drag_start_bounds_max_;
     crumblt::math::Vec3 drag_axis_world_;
     float drag_axis_len_ = 1.0f;
     QPointF drag_axis_screen_origin_;
     QPointF drag_axis_screen_tip_;
     int gizmo_axis_index_ = 0;
+    int gizmo_axis_sign_ = 1;
     crumblt::math::Vec3 hover_axis_cache_[3];
     float hover_len_cache_ = 1.0f;
     bool gl_ready_ = false;

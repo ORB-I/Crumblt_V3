@@ -486,6 +486,7 @@ void StudioHelpWindow::buildTopics() {
             "<h3>Editing</h3>"
             "<ul>"
             "<li><b>1 / 2 / 3</b> - move, rotate, or scale gizmo.</li>"
+            "<li>Move uses two-way arrows; Scale uses spheres on both faces of the matching axis and resizes only toward the side you drag (the opposite face stays put); Rotate uses axis rings.</li>"
             "<li><b>Delete</b> - delete the selected object (not a service).</li>"
             "<li><b>Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+Shift+S</b> - new, open, save, save as.</li>"
             "<li><b>Ctrl+I</b> - import an asset.</li>"

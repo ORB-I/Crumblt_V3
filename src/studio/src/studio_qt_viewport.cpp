@@ -43,6 +43,113 @@ crumblt::math::Quat axisAngle(const crumblt::math::Vec3& axis, float degrees) {
     const float s = std::sin(half);
     return crumblt::math::Quat(axis.x * s, axis.y * s, axis.z * s, std::cos(half));
 }
+
+// Signed gizmo handles: axis * 2 + (sign < 0 ? 0 : 1). Rotate rings use the
+// plain axis index. Keeping the sign in the handle lets hit-testing, drag and
+// drawing agree on which side of the part is being edited.
+int encodeHandle(int axis, int sign) { return axis * 2 + (sign < 0 ? 0 : 1); }
+int handleAxis(int handle) { return handle / 2; }
+int handleSign(int handle) { return (handle % 2 == 0) ? -1 : 1; }
+float axisComp(const crumblt::math::Vec3& v, int i) { return i == 0 ? v.x : (i == 1 ? v.y : v.z); }
+
+crumblt::math::Vec3 localAxisOf(const crumblt::math::Quat& rotation, int i) {
+    return crumblt::studio_scene::rotate_by_quat(rotation, axisUnit(i)).normalized();
+}
+
+// Draws a camera-independent shaded sphere using immediate mode. Normals are
+// shaded against a fixed light so the scale handles read as round beads
+// rather than flat polygons.
+void drawShadedSphere(const crumblt::math::Vec3& c, float radius,
+                      const float col[3], float light) {
+    constexpr int kLon = 14;
+    constexpr int kLat = 9;
+    auto pointAt = [&](int la, int lo, crumblt::math::Vec3& p, crumblt::math::Vec3& n) {
+        const float theta = 3.14159265359f * static_cast<float>(la) / kLat;
+        const float phi = 6.28318530718f * static_cast<float>(lo) / kLon;
+        const float st = std::sin(theta);
+        n = crumblt::math::Vec3(st * std::cos(phi), std::cos(theta), st * std::sin(phi));
+        p = c + n * radius;
+    };
+    const crumblt::math::Vec3 light_dir = crumblt::math::Vec3(0.35f, 0.75f, 0.55f).normalized();
+    auto emitVertex = [&](const crumblt::math::Vec3& p, const crumblt::math::Vec3& n) {
+        const float d = std::max(0.0f, n.x * light_dir.x + n.y * light_dir.y + n.z * light_dir.z);
+        const float k = light * (0.42f + 0.58f * d);
+        glColor4f(col[0] * k, col[1] * k, col[2] * k, 1.0f);
+        glVertex3f(p.x, p.y, p.z);
+    };
+    glBegin(GL_QUADS);
+    for (int la = 0; la < kLat; ++la) {
+        for (int lo = 0; lo < kLon; ++lo) {
+            crumblt::math::Vec3 p00, n00, p10, n10, p11, n11, p01, n01;
+            pointAt(la, lo, p00, n00);
+            pointAt(la + 1, lo, p10, n10);
+            pointAt(la + 1, lo + 1, p11, n11);
+            pointAt(la, lo + 1, p01, n01);
+            emitVertex(p00, n00); emitVertex(p10, n10); emitVertex(p11, n11); emitVertex(p01, n01);
+        }
+    }
+    glEnd();
+}
+
+// Draws a solid ribbon ring around the given axis (rotate gizmo).
+void drawRibbonRing(const crumblt::math::Vec3& origin, const crumblt::math::Vec3& axis,
+                    float radius, float width, const float col[3]) {
+    crumblt::math::Vec3 ref = std::fabs(axis.y) > 0.9f ? crumblt::math::Vec3(1.0f, 0.0f, 0.0f)
+                                                      : crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
+    const crumblt::math::Vec3 u = crumblt::studio_scene::cross3(axis, ref).normalized();
+    const crumblt::math::Vec3 v = crumblt::studio_scene::cross3(axis, u).normalized();
+    const float r_in = std::max(0.001f, radius - width);
+    const float r_out = radius + width;
+    constexpr int kSegments = 64;
+    glColor4f(col[0], col[1], col[2], 1.0f);
+    glBegin(GL_QUAD_STRIP);
+    for (int s = 0; s <= kSegments; ++s) {
+        const float a = (static_cast<float>(s) / kSegments) * 6.28318530718f;
+        const crumblt::math::Vec3 dir = u * std::cos(a) + v * std::sin(a);
+        const crumblt::math::Vec3 pi = origin + dir * r_in;
+        const crumblt::math::Vec3 po = origin + dir * r_out;
+        glVertex3f(pi.x, pi.y, pi.z);
+        glVertex3f(po.x, po.y, po.z);
+    }
+    glEnd();
+}
+
+// Draws a 3D cone arrow head from base to tip.
+void drawArrowCone(const crumblt::math::Vec3& tip, const crumblt::math::Vec3& dir,
+                   float length, float baseRadius, const float col[3]) {
+    const crumblt::math::Vec3 base = tip - dir * length;
+    crumblt::math::Vec3 ref = std::fabs(dir.y) > 0.9f ? crumblt::math::Vec3(1.0f, 0.0f, 0.0f)
+                                                      : crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
+    const crumblt::math::Vec3 u = crumblt::studio_scene::cross3(dir, ref).normalized();
+    const crumblt::math::Vec3 v = crumblt::studio_scene::cross3(dir, u).normalized();
+    constexpr int kSegments = 12;
+    crumblt::math::Vec3 ring[kSegments];
+    for (int s = 0; s < kSegments; ++s) {
+        const float a = (static_cast<float>(s) / kSegments) * 6.28318530718f;
+        ring[s] = base + (u * std::cos(a) + v * std::sin(a)) * baseRadius;
+    }
+    // Side faces with a simple directional shade so the cone reads as solid.
+    for (int s = 0; s < kSegments; ++s) {
+        const crumblt::math::Vec3& p0 = ring[s];
+        const crumblt::math::Vec3& p1 = ring[(s + 1) % kSegments];
+        const crumblt::math::Vec3 n = crumblt::studio_scene::cross3(p1 - tip, p0 - tip).normalized();
+        const float d = std::max(0.0f, n.x * 0.35f + n.y * 0.75f + n.z * 0.55f);
+        const float k = 0.58f + 0.42f * d;
+        glColor4f(col[0] * k, col[1] * k, col[2] * k, 1.0f);
+        glBegin(GL_TRIANGLES);
+        glVertex3f(tip.x, tip.y, tip.z);
+        glVertex3f(p0.x, p0.y, p0.z);
+        glVertex3f(p1.x, p1.y, p1.z);
+        glEnd();
+    }
+    // Base cap, slightly darker.
+    glColor4f(col[0] * 0.72f, col[1] * 0.72f, col[2] * 0.72f, 1.0f);
+    glBegin(GL_TRIANGLE_FAN);
+    glVertex3f(base.x, base.y, base.z);
+    for (int s = 0; s < kSegments; ++s) glVertex3f(ring[s].x, ring[s].y, ring[s].z);
+    glVertex3f(ring[0].x, ring[0].y, ring[0].z);
+    glEnd();
+}
 } // namespace
 
 ViewportWidget::ViewportWidget(StudioWindow* owner, QWidget* parent)
@@ -182,7 +289,9 @@ float ViewportWidget::ringDistance(const QPointF& pos, const crumblt::math::Vec3
 int ViewportWidget::hitTestGizmo(const QPointF& pos) const {
     if (!owner_ || owner_->session.is_playing.load() || !owner_->gizmo.enabled) return -1;
     const entt::entity e = owner_->selected_entity;
-    if (e == entt::null || !owner_->registry.valid(e) || !owner_->registry.try_get<crumblt::ecs::Transform>(e)) return -1;
+    if (e == entt::null || !owner_->registry.valid(e)) return -1;
+    const auto* tf = owner_->registry.try_get<crumblt::ecs::Transform>(e);
+    if (!tf) return -1;
     crumblt::math::Vec3 axes[3];
     crumblt::math::Vec3 origin;
     float px = 84.0f;
@@ -198,23 +307,48 @@ int ViewportWidget::hitTestGizmo(const QPointF& pos) const {
         }
         return best_axis;
     }
+    if (owner_->gizmo.operation == ImGuizmo::SCALE) {
+        // Scale handles are face-centered spheres on both local faces.
+        crumblt::math::Vec3 bounds_min, bounds_max;
+        crumblt::studio_scene::entity_local_bounds(
+            owner_->registry, e, owner_->assets, bounds_min, bounds_max);
+        int best_handle = -1;
+        float best = 14.0f;
+        for (int i = 0; i < 3; ++i) {
+            const crumblt::math::Vec3 local_axis = localAxisOf(tf->rotation, i);
+            const float scale_comp = axisComp(tf->scale, i);
+            for (int s = -1; s <= 1; s += 2) {
+                const float face_coord = s > 0 ? axisComp(bounds_max, i) : axisComp(bounds_min, i);
+                const crumblt::math::Vec3 center = origin + local_axis * (scale_comp * face_coord);
+                QPointF sp;
+                if (!projectPoint(center, sp)) continue;
+                const float d = static_cast<float>(std::hypot(pos.x() - sp.x(), pos.y() - sp.y()));
+                if (d < best) { best = d; best_handle = encodeHandle(i, s); }
+            }
+        }
+        return best_handle;
+    }
     QPointF o;
     if (!projectPoint(origin, o)) return -1;
-    int best_axis = -1;
+    int best_handle = -1;
     float best = 10.0f;
     for (int i = 0; i < 3; ++i) {
-        QPointF tip;
-        if (!projectPoint(origin + axes[i] * world_len, tip)) continue;
-        const float d = pointSegmentDistance(pos, o, tip);
-        if (d < best) { best = d; best_axis = i; }
+        for (int s = -1; s <= 1; s += 2) {
+            QPointF tip;
+            if (!projectPoint(origin + axes[i] * (world_len * static_cast<float>(s)), tip)) continue;
+            const float d = pointSegmentDistance(pos, o, tip);
+            if (d < best) { best = d; best_handle = encodeHandle(i, s); }
+        }
     }
-    return best_axis;
+    return best_handle;
 }
 
 void ViewportWidget::drawGizmo() {
     if (!owner_ || owner_->session.is_playing.load() || !owner_->gizmo.enabled) return;
     const entt::entity e = owner_->selected_entity;
-    if (e == entt::null || !owner_->registry.valid(e) || !owner_->registry.try_get<crumblt::ecs::Transform>(e)) return;
+    if (e == entt::null || !owner_->registry.valid(e)) return;
+    const auto* tf = owner_->registry.try_get<crumblt::ecs::Transform>(e);
+    if (!tf) return;
 
     crumblt::math::Vec3 axes[3];
     crumblt::math::Vec3 origin;
@@ -247,72 +381,62 @@ void ViewportWidget::drawGizmo() {
     const float hot[3] = {1.0f, 0.78f, 0.28f};
     const bool rotating = owner_->gizmo.operation == ImGuizmo::ROTATE;
     const bool scaling = owner_->gizmo.operation == ImGuizmo::SCALE;
-    glLineWidth(3.0f);
-    for (int i = 0; i < 3; ++i) {
-        const bool active = (drag_axis_ == i || (drag_ == DragMode::None && hover_axis_ == i));
-        const float* c = active ? hot : colors[i];
-        glColor4f(c[0], c[1], c[2], 1.0f);
-        if (rotating) {
-            crumblt::math::Vec3 ref = std::fabs(axes[i].y) > 0.9f ? crumblt::math::Vec3(1.0f, 0.0f, 0.0f)
-                                                                   : crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
-            const crumblt::math::Vec3 u = crumblt::studio_scene::cross3(axes[i], ref).normalized();
-            const crumblt::math::Vec3 v = crumblt::studio_scene::cross3(axes[i], u).normalized();
-            glBegin(GL_LINE_LOOP);
-            for (int s = 0; s < 56; ++s) {
-                const float a = (static_cast<float>(s) / 56.0f) * 6.28318530718f;
-                const crumblt::math::Vec3 p = origin + u * (std::cos(a) * world_len) + v * (std::sin(a) * world_len);
-                glVertex3f(p.x, p.y, p.z);
+    auto isActive = [&](int handle) {
+        return (drag_ != DragMode::None) ? (drag_axis_ == handle) : (hover_axis_ == handle);
+    };
+
+    if (rotating) {
+        for (int i = 0; i < 3; ++i) {
+            const float* c = isActive(i) ? hot : colors[i];
+            drawRibbonRing(origin, axes[i], world_len, world_len * 0.038f, c);
+        }
+    } else if (scaling) {
+        crumblt::math::Vec3 bounds_min, bounds_max;
+        crumblt::studio_scene::entity_local_bounds(
+            owner_->registry, e, owner_->assets, bounds_min, bounds_max);
+        const float radius = world_len * 0.095f;
+        for (int i = 0; i < 3; ++i) {
+            const crumblt::math::Vec3 local_axis = localAxisOf(tf->rotation, i);
+            const float scale_comp = axisComp(tf->scale, i);
+            for (int s = -1; s <= 1; s += 2) {
+                const int handle = encodeHandle(i, s);
+                const float face_coord = s > 0 ? axisComp(bounds_max, i) : axisComp(bounds_min, i);
+                const crumblt::math::Vec3 center = origin + local_axis * (scale_comp * face_coord);
+                drawShadedSphere(center, radius, isActive(handle) ? hot : colors[i], 1.0f);
             }
-            glEnd();
-            continue;
         }
-        const crumblt::math::Vec3 tip = origin + axes[i] * world_len;
-        glBegin(GL_LINES);
-        glVertex3f(origin.x, origin.y, origin.z);
-        glVertex3f(tip.x, tip.y, tip.z);
-        glEnd();
-        // Arrow head / scale block at the tip.
-        crumblt::math::Vec3 ref = std::fabs(axes[i].y) > 0.9f ? crumblt::math::Vec3(1.0f, 0.0f, 0.0f)
-                                                               : crumblt::math::Vec3(0.0f, 1.0f, 0.0f);
-        const crumblt::math::Vec3 u = crumblt::studio_scene::cross3(axes[i], ref).normalized();
-        const crumblt::math::Vec3 v = crumblt::studio_scene::cross3(axes[i], u).normalized();
-        if (scaling) {
-            const float h = world_len * 0.045f;
-            const crumblt::math::Vec3 p0 = tip + u * h + v * h;
-            const crumblt::math::Vec3 p1 = tip + u * h - v * h;
-            const crumblt::math::Vec3 p2 = tip - u * h - v * h;
-            const crumblt::math::Vec3 p3 = tip - u * h + v * h;
-            glBegin(GL_QUADS);
-            glVertex3f(p0.x, p0.y, p0.z); glVertex3f(p1.x, p1.y, p1.z);
-            glVertex3f(p2.x, p2.y, p2.z); glVertex3f(p3.x, p3.y, p3.z);
-            glEnd();
-        } else {
-            const crumblt::math::Vec3 base = origin + axes[i] * (world_len * 0.84f);
-            const float h = world_len * 0.055f;
-            glBegin(GL_TRIANGLES);
-            glVertex3f(tip.x, tip.y, tip.z);
-            glVertex3f(base.x + u.x * h, base.y + u.y * h, base.z + u.z * h);
-            glVertex3f(base.x - u.x * h, base.y - u.y * h, base.z - u.z * h);
-            glVertex3f(tip.x, tip.y, tip.z);
-            glVertex3f(base.x + v.x * h, base.y + v.y * h, base.z + v.z * h);
-            glVertex3f(base.x - v.x * h, base.y - v.y * h, base.z - v.z * h);
-            glEnd();
+    } else {
+        glLineWidth(3.5f);
+        for (int i = 0; i < 3; ++i) {
+            for (int s = -1; s <= 1; s += 2) {
+                const int handle = encodeHandle(i, s);
+                const float* c = isActive(handle) ? hot : colors[i];
+                const crumblt::math::Vec3 dir = axes[i] * static_cast<float>(s);
+                const crumblt::math::Vec3 tip = origin + dir * world_len;
+                const crumblt::math::Vec3 shaft_end = origin + dir * (world_len * 0.76f);
+                glColor4f(c[0], c[1], c[2], 1.0f);
+                glBegin(GL_LINES);
+                glVertex3f(origin.x, origin.y, origin.z);
+                glVertex3f(shaft_end.x, shaft_end.y, shaft_end.z);
+                glEnd();
+                drawArrowCone(tip, dir, world_len * 0.26f, world_len * 0.075f, c);
+            }
         }
+        glLineWidth(1.0f);
     }
-    glPointSize(7.0f);
-    glColor4f(0.95f, 0.95f, 0.97f, 1.0f);
-    glBegin(GL_POINTS);
-    glVertex3f(origin.x, origin.y, origin.z);
-    glEnd();
-    glLineWidth(1.0f);
+
+    // Center pivot marker.
+    const float pivot_col[3] = {0.95f, 0.95f, 0.97f};
+    drawShadedSphere(origin, world_len * 0.032f, pivot_col, 1.0f);
     glPopAttrib();
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
 }
 
-void ViewportWidget::beginGizmoDrag(int axis, DragMode mode, const QPointF& pos) {
+void ViewportWidget::beginGizmoDrag(int handle, DragMode mode, const QPointF& pos) {
     if (!owner_) return;
-    const auto* tf = owner_->registry.try_get<crumblt::ecs::Transform>(owner_->selected_entity);
+    const entt::entity selected = owner_->selected_entity;
+    const auto* tf = owner_->registry.try_get<crumblt::ecs::Transform>(selected);
     if (!tf) return;
     crumblt::math::Vec3 axes[3];
     crumblt::math::Vec3 origin;
@@ -321,10 +445,29 @@ void ViewportWidget::beginGizmoDrag(int axis, DragMode mode, const QPointF& pos)
     drag_start_pos_ = tf->position;
     drag_start_rot_ = tf->rotation;
     drag_start_scale_ = tf->scale;
+    drag_start_bounds_min_ = crumblt::math::Vec3(-0.5f, -0.5f, -0.5f);
+    drag_start_bounds_max_ = crumblt::math::Vec3(0.5f, 0.5f, 0.5f);
+    crumblt::studio_scene::entity_local_bounds(
+        owner_->registry, selected, owner_->assets, drag_start_bounds_min_, drag_start_bounds_max_);
     drag_start_mouse_ = pos;
-    drag_axis_ = axis;
-    gizmo_axis_index_ = axis;
-    drag_axis_world_ = axes[axis];
+    drag_axis_ = handle;
+    int axis_index = handle;
+    int sign = 1;
+    if (mode == DragMode::GizmoRotate) {
+        drag_axis_world_ = axes[handle];
+    } else {
+        axis_index = handleAxis(handle);
+        sign = handleSign(handle);
+        // Scale always changes the local component, so pull along the local
+        // face normal; Move/Scale arrows and handles use the toolbar axes.
+        if (mode == DragMode::GizmoScale) {
+            drag_axis_world_ = localAxisOf(tf->rotation, axis_index) * static_cast<float>(sign);
+        } else {
+            drag_axis_world_ = axes[axis_index] * static_cast<float>(sign);
+        }
+    }
+    gizmo_axis_index_ = axis_index;
+    gizmo_axis_sign_ = sign;
     drag_axis_len_ = std::max(0.15f, (owner_->camera.pos - origin).length() * 0.13f);
     projectPoint(origin, drag_axis_screen_origin_);
     projectPoint(origin + drag_axis_world_ * drag_axis_len_, drag_axis_screen_tip_);
@@ -354,9 +497,19 @@ void ViewportWidget::updateGizmoDrag(const QPointF& pos) {
         float factor = 1.0f + along / dir_len;
         if (snap) factor = 1.0f + std::round((factor - 1.0f) / 0.1f) * 0.1f;
         factor = std::max(0.01f, factor);
-        float* comp = gizmo_axis_index_ == 0 ? &tf->scale.x : (gizmo_axis_index_ == 1 ? &tf->scale.y : &tf->scale.z);
-        const float base = gizmo_axis_index_ == 0 ? drag_start_scale_.x : (gizmo_axis_index_ == 1 ? drag_start_scale_.y : drag_start_scale_.z);
-        *comp = std::max(0.01f, base * factor);
+        const int idx = gizmo_axis_index_;
+        float* comp = idx == 0 ? &tf->scale.x : (idx == 1 ? &tf->scale.y : &tf->scale.z);
+        const float base = axisComp(drag_start_scale_, idx);
+        const float new_scale = std::max(0.01f, base * factor);
+        *comp = new_scale;
+        // Anchor the opposite face in place so the part only grows/shrinks
+        // toward the side being pulled.
+        const float delta_scale = new_scale - base;
+        const float fix_coord = gizmo_axis_sign_ > 0
+            ? axisComp(drag_start_bounds_min_, idx)
+            : axisComp(drag_start_bounds_max_, idx);
+        const crumblt::math::Vec3 local_axis = localAxisOf(drag_start_rot_, idx);
+        tf->position = drag_start_pos_ + local_axis * (-fix_coord * delta_scale);
     } else if (drag_ == DragMode::GizmoRotate) {
         // Horizontal drag rotates around the chosen axis; 0.6 degrees per pixel.
         float degrees = static_cast<float>(delta.x() - delta.y() * 0.35) * 0.6f;
