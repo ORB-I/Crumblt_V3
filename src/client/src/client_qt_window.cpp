@@ -1247,10 +1247,6 @@ void ClientQtWindow::pollWork() {
         spawning_ = false;
         if (ok && spawned_port != 0) {
             JoinMenuResult result = makeJoinRequest(pending_join_room_);
-            if (cfg_.account_login) {
-                const std::string played_room = pending_join_room_;
-                std::thread([played_room]() { record_play_best_effort(played_room); }).detach();
-            }
             pending_join_room_.clear();
             showHandshake(result);
         } else {
@@ -1295,6 +1291,7 @@ void ClientQtWindow::teardownConnection() {
 
 void ClientQtWindow::startHandshakeAttempt() {
     teardownConnection();
+    play_recorded_this_attempt_ = false;
     if (!join_request_.error.empty()) {
         session_.phase = crumblt::client_session::SessionState::Phase::Failed;
         session_.error = join_request_.error;
@@ -1340,6 +1337,19 @@ void ClientQtWindow::tickHandshake() {
         }
     }
     if (session_.phase == crumblt::client_session::SessionState::Phase::Joined) {
+        if (cfg_.account_login && !play_recorded_this_attempt_) {
+            // Record the play only once the join completed, so the
+            // supervisor sees an active tunnel for this identity and can
+            // issue the signed play receipt Supabase requires.
+            play_recorded_this_attempt_ = true;
+            const std::string played_room = join_request_.room_id.empty()
+                ? session_.room_id : join_request_.room_id;
+            const std::string supervisor_base = currentBaseUrl();
+            const std::string bearer = cfg_.bearer_token;
+            std::thread([supervisor_base, played_room, bearer]() {
+                record_play_best_effort(supervisor_base, played_room, bearer);
+            }).detach();
+        }
         enterWorld();
     }
 }

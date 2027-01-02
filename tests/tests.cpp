@@ -12677,6 +12677,23 @@ print("c4-handles-ok")
                         {}, bearer(acct_tok));
                     CHECK(receipt_owner.status == 200);
                     CHECK(jstr(receipt_owner.body, "publish_receipt") == expected_receipt);
+                    // Play receipts require an active tunnel for the caller's
+                    // sb- identity; without one (or for device ids) they are
+                    // refused on both route prefixes.
+                    auto play_no_tunnel = call("GET",
+                        "/api/v1/rooms/" + room_id + "/play-receipt", {}, bearer(acct_tok));
+                    CHECK(play_no_tunnel.status == 403);
+                    auto play_no_tunnel_legacy = call("GET",
+                        "/rooms/" + room_id + "/play-receipt", {}, bearer(acct_tok));
+                    CHECK(play_no_tunnel_legacy.status == 403);
+                    auto play_anon = call("GET",
+                        "/api/v1/rooms/" + room_id + "/play-receipt");
+                    CHECK(play_anon.status == 401);
+                    if (!dev_tok.empty()) {
+                        auto play_not_account = call("GET",
+                            "/api/v1/rooms/" + room_id + "/play-receipt", {}, bearer(dev_tok));
+                        CHECK(play_not_account.status == 403);
+                    }
                     if (!dev_tok.empty()) {
                         auto receipt_other = call("GET", "/api/v1/rooms/" + room_id + "/publish-receipt",
                             {}, bearer(dev_tok));

@@ -186,6 +186,7 @@ private:
     bool handed_token_tried_{false};
     bool demo_mode_{false};
     bool demo_handshake_{false};
+    bool play_recorded_this_attempt_{false};
     double last_fetch_time_{-1000.0};
     bool room_list_dirty_{true};
 

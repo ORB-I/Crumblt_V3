@@ -137,12 +137,23 @@ bool enrich_login_from_saved_session(crumblt::supervisor_client::BearerLogin& lo
     return true;
 }
 
-// Play history (best-effort): after the supervisor accepts a spawn for
-// an account login, record the play against the saved account session
-// so the dashboard "Recently Played" fills in. Quiet no-op for guests /
+// Play history (best-effort): after the client has joined a supervisor
+// room for an account login, fetch a short-lived supervisor play receipt
+// (the supervisor only issues it while this identity has a live tunnel
+// to the room) and record the play against the saved account session so
+// the dashboard "Recently Played" fills in. Quiet no-op for guests /
 // handed tokens without a matching saved session / unapplied patch.
-void record_play_best_effort(const std::string& supervisor_room_id) {
-    if (supervisor_room_id.empty()) return;
+void record_play_best_effort(const std::string& supervisor_url,
+                             const std::string& supervisor_room_id,
+                             const std::string& bearer_token) {
+    if (supervisor_room_id.empty() || bearer_token.empty()) return;
+    int64_t issued_at = 0;
+    std::string receipt, receipt_error;
+    if (!crumblt::supervisor_client::fetch_play_receipt(
+            supervisor_url, supervisor_room_id, bearer_token,
+            issued_at, receipt, receipt_error)) {
+        return;
+    }
     SupabasePublicConfig pc = load_supabase_public_config();
     crumblt::supabase::Config cfg;
     if (!pc.url.empty() && !pc.anon_key.empty()) cfg = crumblt::supabase::Config{pc.url, pc.anon_key};
@@ -159,7 +170,7 @@ void record_play_best_effort(const std::string& supervisor_room_id) {
         (void)crumblt::supabase::save_session(session, session_path, serr);
     }
     std::string error;
-    (void)crumblt::supabase::record_play(cfg, session, supervisor_room_id, error);
+    (void)crumblt::supabase::record_play(cfg, session, supervisor_room_id, issued_at, receipt, error);
 }
 crumblt::http::SecureUrlPolicy join_secure_policy() {
     crumblt::http::SecureUrlPolicy policy;

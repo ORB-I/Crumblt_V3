@@ -191,6 +191,18 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             "crumblt-publish-v1\n" + room.id + "\n" + room.uploaded_by);
     }
 
+    std::string Supervisor::play_receipt_for(const std::string& room_id,
+                                             const std::string& supervisor_user_id,
+                                             int64_t issued_at) const {
+        if (cfg_.publish_receipt_secret.empty()) return {};
+        if (room_id.empty() || room_id.size() > 64) return {};
+        if (supervisor_user_id.rfind("sb-", 0) != 0) return {};
+        return crumblt::crypto::hmac_sha256_hex(
+            cfg_.publish_receipt_secret,
+            "crumblt-play-v1\n" + room_id + "\n" + supervisor_user_id + "\n" +
+                std::to_string(issued_at));
+    }
+
     void Supervisor::mark_dirty() { registry_dirty_ = true; }
 
     bool Supervisor::persist_registry() {
@@ -571,6 +583,44 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
             root["room_id"] = Value::make_string(it->second.id);
             root["uploader"] = Value::make_string(it->second.uploaded_by);
             root["publish_receipt"] = Value::make_string(receipt);
+            return HttpResponse::json(200, root.dump());
+        }
+        if (action == "play-receipt" && req.method == "GET") {
+            // Short-lived proof that the caller's supervisor identity has a
+            // live tunnel to this room. Supabase verifies the HMAC before
+            // recording a play, so play history cannot be forged from room
+            // ids alone. Only account identities (sb-...) are eligible.
+            crumblt::auth::TokenRecord rec; HttpResponse deny;
+            if (!require_scope(req, crumblt::auth::kScopeJoin, deny, &rec)) return deny;
+            if (rec.user_id.rfind("sb-", 0) != 0) {
+                audit("auth_rejected", id, it->second.uploaded_by, req.remote_ip,
+                      "reason=play_receipt_not_account");
+                return HttpResponse::json(403, sup_json_error("play receipts are only issued for account sessions"));
+            }
+            bool has_tunnel = false;
+            {
+                std::lock_guard<std::mutex> lk(tunnels_mutex_);
+                auto tit = live_tunnels_->find(rec.user_id);
+                if (tit != live_tunnels_->end()) {
+                    for (const auto& t : tit->second) {
+                        if (t.room_id == id) { has_tunnel = true; break; }
+                    }
+                }
+            }
+            if (!has_tunnel) {
+                audit("auth_rejected", id, it->second.uploaded_by, req.remote_ip,
+                      "reason=play_receipt_no_tunnel");
+                return HttpResponse::json(403, sup_json_error("join the room before requesting a play receipt"));
+            }
+            const int64_t issued_at = crumblt::io::unix_now_seconds();
+            const std::string receipt = play_receipt_for(id, rec.user_id, issued_at);
+            if (receipt.empty()) {
+                return HttpResponse::json(503, sup_json_error("play receipt signing is not configured on this supervisor"));
+            }
+            Value root = Value::make_object();
+            root["room_id"] = Value::make_string(id);
+            root["issued_at"] = Value::make_integer(issued_at);
+            root["receipt"] = Value::make_string(receipt);
             return HttpResponse::json(200, root.dump());
         }
         if (action.empty() && req.method == "GET") {
@@ -1068,7 +1118,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                     return room_action(req, id, action);
                 }
                 if (action.empty() && req.method == "GET") return room_action(req, id, action);
-                if (action == "publish-receipt" && req.method == "GET") return room_action(req, id, action);
+                if ((action == "publish-receipt" || action == "play-receipt") && req.method == "GET") return room_action(req, id, action);
                 if ((action == "spawn" || action == "stop" || action == "delete") && req.method == "POST") return room_action(req, id, action);
                 return HttpResponse::json(405, sup_json_error("method or action not allowed"));
             }
@@ -1125,7 +1175,7 @@ bool Supervisor::stop_requested() { return g_stop.load(); }
                     return HttpResponse::json(400, sup_json_error("invalid room path"));
                 }
                 if ((action == "spawn" || action == "stop" || action == "delete") && req.method == "POST") return room_action(req, id, action);
-                if (action == "status" && req.method == "GET") return room_action(req, id, action);
+                if ((action == "status" || action == "play-receipt") && req.method == "GET") return room_action(req, id, action);
                 return HttpResponse::json(405, sup_json_error("method or action not allowed"));
             }
             const std::string id = rest;

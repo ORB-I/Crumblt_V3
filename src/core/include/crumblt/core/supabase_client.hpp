@@ -171,11 +171,15 @@ bool sync_rooms_with_supervisor(const Config& cfg, const Session& session,
                                 int& deleted_out, std::string& error);
 
 // Play history: records (or refreshes) one play of a supervisor room
-// for the signed-in account via the record_play RPC. Best-effort by
-// design: callers treat failure as non-fatal (guests / unapplied
-// patch / offline). Never throws; error is informational only.
+// for the signed-in account via the record_play RPC. The supervisor
+// must supply a short-lived HMAC play receipt (only issued while the
+// caller has a live tunnel to the room). Best-effort by design:
+// callers treat failure as non-fatal (guests / unapplied patch /
+// offline). Never throws; error is informational only.
 bool record_play(const Config& cfg, const Session& session,
-                 const std::string& supervisor_room_id, std::string& error);
+                 const std::string& supervisor_room_id,
+                 int64_t issued_at, const std::string& play_receipt,
+                 std::string& error);
 
 // Session is usable right now (has an access token and is not within
 // 30 s of expiry). Sessions with expires_at == 0 count as usable.

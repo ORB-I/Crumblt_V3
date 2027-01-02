@@ -714,26 +714,60 @@ revoke all on function public.unblock_user(uuid) from public, anon, authenticate
 grant execute on function public.unblock_user(uuid) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 4. Play history: only verified, published rooms can be recorded (W4-17).
+-- 4. Play history: only supervisor-signed receipts for live tunnels (W4-17,
+--    pentest #9600). The supervisor mints a short-lived HMAC receipt only
+--    when the caller's supervisor identity (sb-...) has an active tunnel to
+--    the room. Every failure raises the same 'play not allowed' error
+--    (42501) so room IDs cannot be enumerated through error messages.
 -- ---------------------------------------------------------------------------
-create or replace function public.record_play(p_supervisor_room_id text)
+drop function if exists public.record_play(text);
+create or replace function public.record_play(
+  p_supervisor_room_id text, p_issued_at bigint, p_play_receipt text)
 returns void
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, extensions, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
+  v_sb text;
+  v_secret text;
+  v_expected text;
 begin
   if v_uid is null then
-    raise exception 'not signed in';
+    raise exception 'play not allowed' using errcode = '42501';
   end if;
   if public.caller_is_punished() then
-    raise exception 'account is suspended or banned';
+    raise exception 'play not allowed' using errcode = '42501';
   end if;
-  if p_supervisor_room_id is null or char_length(p_supervisor_room_id) = 0
-     or char_length(p_supervisor_room_id) > 64 then
-    raise exception 'invalid supervisor room id';
+  if p_supervisor_room_id is null
+     or p_supervisor_room_id !~ '^[A-Za-z0-9_-]{1,64}$' then
+    raise exception 'play not allowed' using errcode = '42501';
+  end if;
+  if p_issued_at is null
+     or p_issued_at < extract(epoch from now())::bigint - 600
+     or p_issued_at > extract(epoch from now())::bigint + 120 then
+    raise exception 'play not allowed' using errcode = '42501';
+  end if;
+  if p_play_receipt is null or p_play_receipt !~ '^[0-9a-f]{64}$' then
+    raise exception 'play not allowed' using errcode = '42501';
+  end if;
+  v_sb := 'sb-' || substr(encode(digest(v_uid::text, 'sha256'), 'hex'), 1, 16);
+  select s.secret into v_secret
+    from crumblt_private.publish_receipt_secret s
+   where s.id = true;
+  if v_secret is null then
+    raise exception 'play not allowed' using errcode = '42501';
+  end if;
+  v_expected := encode(
+    hmac(
+      convert_to('crumblt-play-v1' || E'\n' || p_supervisor_room_id || E'\n' ||
+                 v_sb || E'\n' || p_issued_at::text, 'UTF8'),
+      convert_to(v_secret, 'UTF8'),
+      'sha256'),
+    'hex');
+  if v_expected <> p_play_receipt then
+    raise exception 'play not allowed' using errcode = '42501';
   end if;
   if not exists (
     select 1 from public.games g
@@ -741,7 +775,7 @@ begin
        and g.status = 'published'
        and g.room_verified_at is not null
   ) then
-    raise exception 'room not found or not published';
+    raise exception 'play not allowed' using errcode = '42501';
   end if;
   insert into public.play_history (profile_id, supervisor_room_id, played_at)
   values (v_uid, p_supervisor_room_id, now())
@@ -749,8 +783,8 @@ begin
   do update set played_at = now();
 end;
 $$;
-revoke all on function public.record_play(text) from public, anon, authenticated;
-grant execute on function public.record_play(text) to anon, authenticated;
+revoke all on function public.record_play(text, bigint, text) from public, anon, authenticated;
+grant execute on function public.record_play(text, bigint, text) to authenticated;
 
 -- Make PostgREST pick up the new RPCs and column grants immediately.
 notify pgrst, 'reload schema';

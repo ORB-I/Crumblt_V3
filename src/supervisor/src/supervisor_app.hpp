@@ -74,6 +74,7 @@ private:
         bool path_is_inside_rooms(const fs::path& candidate) const ;
         Value room_to_json(const crumblt::sup_main::RoomRecord& room) const ;
         std::string publish_receipt_for(const crumblt::sup_main::RoomRecord& room) const ;
+        std::string play_receipt_for(const std::string& room_id, const std::string& supervisor_user_id, int64_t issued_at) const ;
         void mark_dirty() ;
         bool persist_registry() ;
         void apply_record_from_json(const Value& obj) ;

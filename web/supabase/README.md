@@ -28,7 +28,8 @@ the public **anon** key only - Row Level Security does the protecting.
    10. `termination_patch.sql` - permanent termination RPCs; also
        delists the terminated account's games and room instances.
    11. `play_history_patch.sql` - play history + count RPCs
-       (RPC-only writes; `record_play` requires a published room).
+       (RPC-only writes; the receipt-gated `record_play` is defined in
+       `publish_bridge_patch.sql`).
    12. `badges_patch.sql` - badges tables and RPCs.
    13. `avatar_patch.sql` - avatars storage bucket and policies.
    14. `room_publish_patch.sql` - unpublished/unlinked games without a
@@ -48,9 +49,9 @@ the public **anon** key only - Row Level Security does the protecting.
    16. `publish_bridge_patch.sql` - **must be last**. Supervisor-signed
        publish receipts, server-authoritative game/instance/friendship
        RPCs, direct writes revoked, verified-only public listings, the
-       server-derived account bridge, and the punished/terminated-owner
-       RLS + RPC checks. Requires the publish receipt secret configured
-       on the supervisor (see below).
+       server-derived account bridge, the receipt-gated `record_play`,
+       and the punished/terminated-owner RLS + RPC checks. Requires the
+       publish receipt secret configured on the supervisor (see below).
 
    **Re-running older patch files can undo hardening.** The files are
    idempotent in order, but some redefine the same functions/policies
@@ -208,8 +209,13 @@ secret, claims fail closed with `invalid_publish_receipt`.
   post-deploy assertion query in its comments. Review/remove test or
   probe accounts manually in the dashboard/SQL Editor.
 - **Play history**: direct writes on `play_history` are revoked;
-  `record_play(room_id)` is the only write path and requires a
-  published, receipt-verified room and an unpunished caller.
+  `record_play(room_id, issued_at, play_receipt)` is the only write path.
+  It requires an unpunished caller, a published receipt-verified room,
+  and a supervisor-signed play receipt (HMAC over room id, the caller's
+  `sb-` supervisor id and the issue time) that the supervisor only mints
+  while that identity has a live tunnel to the room. Every failure raises
+  the same `play not allowed` error (42501) so room ids cannot be
+  enumerated.
 - **Listings**: unlisted and draft games are visible only to the owner
   and staff (moderators/admins/owner). Public listings require a
   receipt-verified room and a non-terminated owner.

@@ -4,6 +4,15 @@ All notable changes to Crumblt are documented here.
 
 ## [2.0.3] - 2027-01-01
 
+### Security
+- Hardened play history against forged records and room-ID enumeration
+  (pentest #9600): the supervisor now issues a short-lived HMAC-signed play
+  receipt only while the caller's account identity has a live tunnel to the
+  room, and Supabase's `record_play` RPC requires that receipt, the issue
+  time, and a published verified room. Every failure returns the same
+  `play not allowed` error. Requires re-running `publish_bridge_patch.sql`
+  and updating the supervisor.
+
 ### Studio
 - Scale gizmo now keeps the grabbed face bead pinned under the pointer: the
   dragged face follows the cursor 1:1 in screen space with the opposite face

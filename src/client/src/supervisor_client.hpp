@@ -51,5 +51,12 @@ bool validate_bearer_token(const std::string& supervisor_url, const std::string&
 // POST /rooms/<id>/<action> (stop|delete|spawn) with the bearer token.
 bool supervisor_room_action(const std::string& supervisor_url, const std::string& room_id,
                             const std::string& action, const std::string& bearer_token, std::string& error);
+// GET /rooms/<id>/play-receipt: short-lived HMAC proving the caller has a
+// live tunnel to the room. The bearer token must be an account session's
+// supervisor token (sb-... identity).
+bool fetch_play_receipt(const std::string& supervisor_url, const std::string& room_id,
+                        const std::string& bearer_token,
+                        int64_t& issued_at_out, std::string& receipt_out,
+                        std::string& error);
 bool room_id_is_valid(const std::string& id);
 } // namespace crumblt::supervisor_client

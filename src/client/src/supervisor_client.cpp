@@ -636,6 +636,39 @@ bool crumblt::supervisor_client::supervisor_room_action(const std::string& super
     return true;
 }
 
+bool crumblt::supervisor_client::fetch_play_receipt(
+        const std::string& supervisor_url, const std::string& room_id,
+        const std::string& bearer_token,
+        int64_t& issued_at_out, std::string& receipt_out, std::string& error) {
+    issued_at_out = 0;
+    receipt_out.clear();
+    if (!crumblt::supervisor_client::room_id_is_valid(room_id)) { error = "invalid room id"; return false; }
+    if (bearer_token.empty()) { error = "missing bearer token"; return false; }
+    crumblt::http::Options opts;
+    opts.timeout_ms = 8000;
+    std::map<std::string, std::string> hdrs{{"Authorization", "Bearer " + bearer_token}};
+    auto resp = crumblt::http::request("GET",
+        crumblt::http::join_url(http_base(supervisor_url),
+            "/rooms/" + crumblt::http::url_encode_component(room_id) + "/play-receipt"),
+        {}, hdrs, opts);
+    if (!resp.ok()) { error = response_error(resp); return false; }
+    Value root;
+    std::string parse_error;
+    if (!Value::parse(resp.body, root, parse_error) || !root.is_object()) {
+        error = "supervisor returned invalid play receipt";
+        return false;
+    }
+    const int64_t issued = root["issued_at"].as_int64(0);
+    const std::string receipt = root["receipt"].as_string();
+    if (issued <= 0 || receipt.size() != 64) {
+        error = "supervisor returned invalid play receipt";
+        return false;
+    }
+    issued_at_out = issued;
+    receipt_out = receipt;
+    return true;
+}
+
 std::string load_or_create_token(const std::string& explicit_token,
                                  const std::string& token_file_override,
                                  std::string& token_path_out) {

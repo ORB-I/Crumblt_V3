@@ -25,7 +25,13 @@ void sync_rooms_best_effort(const std::string& supervisor_base,
                             const std::string& bearer_token);
 bool enrich_login_from_saved_session(crumblt::supervisor_client::BearerLogin& login,
                                      std::string* email_out = nullptr);
-void record_play_best_effort(const std::string& supervisor_room_id);
+// Best-effort play history after a room join: fetches a short-lived
+// supervisor play receipt (issued only while the caller has a live
+// tunnel to the room) and submits it to the Supabase record_play RPC.
+// Quiet no-op for guests, missing sessions, or unapplied patches.
+void record_play_best_effort(const std::string& supervisor_url,
+                             const std::string& supervisor_room_id,
+                             const std::string& bearer_token);
 crumblt::http::SecureUrlPolicy join_secure_policy();
 
 // Display label sent as join_request.username (used by the room server for
