@@ -127,6 +127,14 @@ private:
     float drag_axis_len_ = 1.0f;
     QPointF drag_axis_screen_origin_;
     QPointF drag_axis_screen_tip_;
+    // Scale drags solve for the scale that keeps the grabbed face bead
+    // pinned under the cursor, so resizing is linear with mouse movement.
+    QPointF drag_scale_origin_screen_;
+    QPointF drag_scale_dir_;
+    QPointF drag_scale_grab_offset_;
+    float drag_scale_handle_world_ = 0.0f;
+    float drag_scale_anchor_world_ = 0.0f;
+    bool drag_scale_tracks_handle_ = false;
     int gizmo_axis_index_ = 0;
     int gizmo_axis_sign_ = 1;
     crumblt::math::Vec3 hover_axis_cache_[3];

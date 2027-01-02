@@ -471,6 +471,33 @@ void ViewportWidget::beginGizmoDrag(int handle, DragMode mode, const QPointF& po
     drag_axis_len_ = std::max(0.15f, (owner_->camera.pos - origin).length() * 0.13f);
     projectPoint(origin, drag_axis_screen_origin_);
     projectPoint(origin + drag_axis_world_ * drag_axis_len_, drag_axis_screen_tip_);
+    drag_scale_tracks_handle_ = false;
+    if (mode == DragMode::GizmoScale) {
+        const float face_coord = sign > 0
+            ? axisComp(drag_start_bounds_max_, axis_index)
+            : axisComp(drag_start_bounds_min_, axis_index);
+        const float anchor_coord = sign > 0
+            ? axisComp(drag_start_bounds_min_, axis_index)
+            : axisComp(drag_start_bounds_max_, axis_index);
+        const crumblt::math::Vec3 local_axis = localAxisOf(tf->rotation, axis_index);
+        const float start_scale_comp = axisComp(drag_start_scale_, axis_index);
+        drag_scale_handle_world_ = start_scale_comp * face_coord;
+        drag_scale_anchor_world_ = start_scale_comp * anchor_coord;
+        const crumblt::math::Vec3 handle_world = origin + local_axis * drag_scale_handle_world_;
+        QPointF origin_screen, handle_screen;
+        if (projectPoint(origin, origin_screen) && projectPoint(handle_world, handle_screen)) {
+            const QPointF to_handle = handle_screen - origin_screen;
+            const float handle_px = static_cast<float>(std::hypot(to_handle.x(), to_handle.y()));
+            if (handle_px > 1.0f) {
+                drag_scale_origin_screen_ = origin_screen;
+                drag_scale_dir_ = to_handle / handle_px;
+                // Keep the same grab offset the user clicked with so the bead
+                // stays glued to the pointer instead of snapping to its center.
+                drag_scale_grab_offset_ = handle_screen - pos;
+                drag_scale_tracks_handle_ = true;
+            }
+        }
+    }
     drag_ = mode;
     grabMouse();
     setCursor(Qt::SizeAllCursor);
@@ -494,10 +521,79 @@ void ViewportWidget::updateGizmoDrag(const QPointF& pos) {
         if (snap) units = std::round(units / 0.5f) * 0.5f;
         tf->position = drag_start_pos_ + drag_axis_world_ * units;
     } else if (drag_ == DragMode::GizmoScale) {
-        float factor = 1.0f + along / dir_len;
+        const int idx = gizmo_axis_index_;
+        float factor = drag_scale_tracks_handle_ ? 0.01f : (1.0f + along / std::max(dir_len, 80.0f));
+        if (drag_scale_tracks_handle_) {
+            // With the opposite face anchored, the dragged bead sits at
+            //   handle(f) = drag_start_pos + A * (anchor + f * (handle - anchor))
+            // for a scale factor f. Project it and solve for the f whose
+            // screen position along the projected axis matches the cursor, so
+            // the bead stays glued to the pointer at any part size.
+            const crumblt::math::Vec3 local_axis = localAxisOf(drag_start_rot_, idx);
+            auto handleAlong = [&](float f, float& out) -> bool {
+                const crumblt::math::Vec3 hp = drag_start_pos_ + local_axis *
+                    (drag_scale_anchor_world_ +
+                     f * (drag_scale_handle_world_ - drag_scale_anchor_world_));
+                QPointF sp;
+                if (!projectPoint(hp, sp)) return false;
+                out = static_cast<float>((sp.x() - drag_scale_origin_screen_.x()) * drag_scale_dir_.x() +
+                                          (sp.y() - drag_scale_origin_screen_.y()) * drag_scale_dir_.y());
+                return true;
+            };
+            const QPointF target = pos + drag_scale_grab_offset_;
+            const float target_along = static_cast<float>(
+                (target.x() - drag_scale_origin_screen_.x()) * drag_scale_dir_.x() +
+                (target.y() - drag_scale_origin_screen_.y()) * drag_scale_dir_.y());
+            constexpr float kMinFactor = 0.01f;
+            float lo = kMinFactor, lo_along = 0.0f;
+            bool solved = false;
+            if (handleAlong(lo, lo_along) && target_along > lo_along) {
+                float hi = 1.0f, hi_along = 0.0f;
+                if (handleAlong(hi, hi_along)) {
+                    if (hi_along >= target_along) {
+                        for (int it = 0; it < 40; ++it) {
+                            const float mid = 0.5f * (lo + hi);
+                            float mid_along = 0.0f;
+                            if (!handleAlong(mid, mid_along)) { hi = mid; continue; }
+                            if (mid_along < target_along) lo = mid; else hi = mid;
+                        }
+                        factor = 0.5f * (lo + hi);
+                        solved = true;
+                    } else {
+                        float prev = hi;
+                        float last_valid = hi;
+                        for (int i = 0; i < 24 && !solved; ++i) {
+                            const float next = prev * 2.0f;
+                            float next_along = 0.0f;
+                            if (!handleAlong(next, next_along)) {
+                                // The handle would pass the camera plane before
+                                // reaching the cursor; cap at the last valid scale.
+                                factor = last_valid;
+                                solved = true;
+                                break;
+                            }
+                            if (next_along >= target_along) {
+                                float a = prev, b = next;
+                                for (int it = 0; it < 40; ++it) {
+                                    const float mid = 0.5f * (a + b);
+                                    float mid_along = 0.0f;
+                                    if (!handleAlong(mid, mid_along)) { b = mid; continue; }
+                                    if (mid_along < target_along) a = mid; else b = mid;
+                                }
+                                factor = 0.5f * (a + b);
+                                solved = true;
+                                break;
+                            }
+                            prev = next;
+                            last_valid = next;
+                        }
+                        if (!solved) factor = last_valid;
+                    }
+                }
+            }
+        }
         if (snap) factor = 1.0f + std::round((factor - 1.0f) / 0.1f) * 0.1f;
         factor = std::max(0.01f, factor);
-        const int idx = gizmo_axis_index_;
         float* comp = idx == 0 ? &tf->scale.x : (idx == 1 ? &tf->scale.y : &tf->scale.z);
         const float base = axisComp(drag_start_scale_, idx);
         const float new_scale = std::max(0.01f, base * factor);

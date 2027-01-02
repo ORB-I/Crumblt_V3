@@ -2,6 +2,14 @@
 
 All notable changes to Crumblt are documented here.
 
+## [2.0.3] - 2027-01-01
+
+### Studio
+- Scale gizmo now keeps the grabbed face bead pinned under the pointer: the
+  dragged face follows the cursor 1:1 in screen space with the opposite face
+  anchored, so resizing a large part is no longer overly fast and repeated
+  drags stay linear instead of compounding.
+
 ## [2.0.2] - 2027-01-01
 
 ### Client

@@ -1,12 +1,12 @@
 ﻿{
-    "version":  "2.0.2",
+    "version":  "2.0.3",
     "client":  {
-                   "sha256":  "6e00a9054707063c315eb1a90e5a8abdcde5882f0b60ac9eca7c1e7706bcb7bd",
-                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v2.0.2/crumblt-client-v2.0.2-win64.zip"
+                   "sha256":  "1b952c61d2419641f4336e471602f478ebfd8c787f8942fad5e22065afa083f7",
+                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v2.0.3/crumblt-client-v2.0.3-win64.zip"
                },
     "studio":  {
-                   "sha256":  "dc66e9858103bc9c6e5e241623c1aac0bbfaa2174c3b8c412e5b255c19b51439",
-                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v2.0.2/crumblt-studio-v2.0.2-win64.zip"
+                   "sha256":  "9972183b5e3be131d37a962ad6689164c64331620a63f9d3d06307d11b8a32d3",
+                   "url":  "https://github.com/ORB-I/Crumblt_V3/releases/download/v2.0.3/crumblt-studio-v2.0.3-win64.zip"
                },
-    "notes":  "# Crumblt v2.0.2\n\nMaintenance release fixing Studio launch from the Client in launcher-installed setups.\n\n## Client\n- Fixed **\"Could not launch Studio: crumblt-studio executable was not found next to the client\"**. The Client now also looks in the launcher\u0027s versioned layout (`%LOCALAPPDATA%\\Crumblt\\studio\\\u003cversion\u003e\\crumblt-studio.exe`), preferring the Studio version matching the running Client and falling back to the newest installed Studio.\n- The error message now mentions the Studio install folder as well.\n\n## Downloads\n- `crumblt-client-v2.0.2-win64.zip`\n- `crumblt-studio-v2.0.2-win64.zip`\n- `crumblt-launcher-setup.zip`\n- `crumblt-selfhost-v2.0.2-win64.zip` (supervisor + room server for self-hosting)"
+    "notes":  "# Crumblt v2.0.3\n\nMaintenance release fixing Studio part resizing with the Scale gizmo.\n\n## Studio\n- The Scale gizmo now keeps the dragged face bead pinned under the pointer, with the opposite face anchored. Resizing tracks the cursor 1:1 regardless of part size, so large parts no longer resize far too quickly and repeated drags stay linear instead of compounding.\n\n## Downloads\n- `crumblt-client-v2.0.3-win64.zip`\n- `crumblt-studio-v2.0.3-win64.zip`\n- `crumblt-launcher-setup.zip`\n- `crumblt-selfhost-v2.0.3-win64.zip` (supervisor + room server for self-hosting)"
 }
